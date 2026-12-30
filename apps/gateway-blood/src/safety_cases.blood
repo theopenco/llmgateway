@@ -1,0 +1,246 @@
+/// Requests that are judged while they go on: by the content filter, and by the service that screens pictures. What they find
+/// and the log rows of a request can come in any order, and the answer waits for neither: a row that is written first stays
+/// here until there is something to say in it.
+namespace gateway.safety_cases
+
+/// Who gave a case its number, a reactor or a thread, and which of its cases it is.
+@derive(Copy, Eq, Hash)
+pub struct Number {
+    pub from: u64,
+    pub n: u64,
+}
+
+/// Who judges a request, or whose word a row waits for.
+@derive(Copy, Eq)
+pub struct Parts {
+    pub filter: bool = false,
+    /// The scan of the pictures the caller sent.
+    pub pictures: bool = false,
+    /// The scan of those the model has made.
+    pub drawn: bool = false,
+}
+
+pub fn Parts.any(p: Parts) -> bool { p.filter || p.pictures || p.drawn }
+
+/// What a scan found, as far as it matters for the request.
+@derive(Copy)
+pub struct Seen {
+    /// Rows go without the pictures.
+    pub hides: bool = false,
+    /// Others may look at them.
+    pub is_passed: bool = false,
+}
+
+/// What the log rows of a request say about the filter. Nothing when it did not run after all.
+pub struct Notes {
+    pub is_filtered: bool = false,
+    /// `gatewayContentFilterEvaluation` and `gatewayContentFilterResponse` as JSON.
+    pub evaluation: Option<str> = .None,
+    pub response: Option<str> = .None,
+    /// The pictures the caller sent, and those the model made, are not to be in them.
+    pub hides_pictures: bool = false,
+    pub hides_drawn: bool = false,
+}
+
+/// What a request waits for that a verdict can block.
+pub struct Verdict {
+    /// What its caller is told instead of an answer.
+    pub message: Option<str> = .None,
+    pub notes: Notes = Notes {},
+    /// Shadows are still at it, so log rows will say more than this.
+    pub is_open: bool = false,
+}
+
+/// What a row is for.
+pub enum Goal {
+    /// `insertLog`.
+    Log,
+    /// `db.insert(log)`, with nothing but the evaluation of what the filter found.
+    Stored,
+    /// The row of this video job, which already has the evaluation `known`.
+    Video { id: str, known: Option<str> },
+}
+
+/// A log row before `insertLog`, as JSON: a desk whose world holds values that hold values cannot be moved.
+pub struct Row {
+    pub json: std.bytes.Bytes,
+    pub retains: bool,
+    pub goal: Goal = .Log,
+    pub awaits: Parts = Parts { filter: true },
+}
+
+/// What a reactor has to say about a case.
+pub enum News {
+    Row(Row),
+    /// There will be no more rows. These were asked about the request.
+    Closed(Parts),
+    /// Nor does anybody wait for the verdict of the filter.
+    Dropped(Parts),
+}
+
+priv struct Case {
+    /// The thread that is at it.
+    seat: Option<u64> = .None,
+    verdict: Option<Verdict> = .None,
+    notes: Option<Notes> = .None,
+    pictures: Option<Seen> = .None,
+    drawn: Option<Seen> = .None,
+    rows: Vec<Row> = [],
+    /// Nobody waits for the verdict any more, though it was asked for.
+    is_dropped: bool = false,
+    /// There will be no more rows, and it is over once these have said something.
+    closed_for: Option<Parts> = .None,
+}
+
+priv fn Case.knows(c: Case, parts: Parts) -> bool { (!parts.filter || c.notes is .Some(_)) && (!parts.pictures || c.pictures is .Some(_)) && (!parts.drawn || c.drawn is .Some(_)) }
+
+/// All that is known for a row.
+priv fn Case.told(c: Case) -> Notes {
+    let notes = c.notes.clone() ?? Notes {}
+    if c.pictures is .Some(seen) { notes.hides_pictures = seen.hides }
+    if c.drawn is .Some(seen) { notes.hides_drawn = seen.hides }
+    notes
+}
+
+/// The rows that wait for nothing any more.
+priv fn Case.release(mut c: Case) -> Vec<(Row, Notes)> {
+    let ready: Vec<(Row, Notes)> = []
+    let rest: Vec<Row> = []
+    let notes = c.told()
+    let rows = std.mem.take(mut c.rows)
+    // A row can hold pictures of many megabytes.
+    for row in move rows { if c.knows(row.awaits) { ready.push((row, notes.clone())) } else { rest.push(row) } }
+    c.rows = rest
+    ready
+}
+
+pub struct Cases {
+    priv open: Map<Number, Case> = Map.new<Number, Case>(),
+    /// Chains of models that went into the statistics, and until when that has to be known.
+    priv counted: Map<str, i64> = Map.new<str, i64>(),
+}
+
+pub fn Cases.new() -> Cases { Cases {} }
+
+pub fn Cases.len(c: Cases) -> u64 { c.open.len() }
+
+/// Whoever comes first opens a case, and the last one closes it.
+priv fn Cases.change<R>(mut c: Cases, number: Number, change: (mut Case) -> R from { change }) -> R {
+    let case = c.open.remove(number) ?? Case {}
+    let result = change(mut case)
+    let is_over = if case.closed_for is .Some(parts) { case.knows(parts) } else { false }
+    if !is_over { c.open.insert(number, case) }
+    result
+}
+
+/// The thread at `seat` begins. Answers whether anybody still wants to know.
+pub fn Cases.begin(mut c: Cases, number: Number, seat: u64) -> bool {
+    c.change(number) { mut case =>
+        case.seat = .Some(seat)
+        !case.is_dropped
+    }
+}
+
+pub fn Cases.tell(mut c: Cases, number: Number, move verdict: Verdict) {
+    let next: Option<Verdict> = .Some(verdict)
+    c.change(number) { mut case => std.mem.swap(mut case.verdict, mut next) }
+}
+
+/// The verdict, once.
+pub fn Cases.verdict(mut c: Cases, number: Number) -> Option<Verdict> { c.change(number) { mut case => std.mem.take(mut case.verdict) } }
+
+/// The filter has said all it has to say. Answers with the rows that waited for it.
+pub fn Cases.settle(mut c: Cases, number: Number, notes: Notes) -> Vec<(Row, Notes)> {
+    c.change(number) { mut case =>
+        case.seat = .None
+        case.notes = .Some(notes.clone())
+        case.release()
+    }
+}
+
+/// The same for a scan of the pictures the caller sent, or of those the model has made.
+pub fn Cases.see(mut c: Cases, number: Number, is_drawn: bool, seen: Seen) -> Vec<(Row, Notes)> {
+    c.change(number) { mut case =>
+        if is_drawn { case.drawn = .Some(seen) } else { case.pictures = .Some(seen) }
+        case.release()
+    }
+}
+
+/// Whether the pictures the caller sent are known to be harmless by now.
+pub fn Cases.are_cleared(mut c: Cases, number: Number) -> bool { c.change(number) { mut case => if case.pictures is .Some(seen) { seen.is_passed } else { false } } }
+
+/// Leaves a row here, or answers with what it has to say when that is known.
+pub fn Cases.leave(mut c: Cases, number: Number, move row: Row) -> Option<Notes> {
+    let left: Option<Row> = .Some(row)
+    c.change(number) { mut case =>
+        let .Some(row) = std.mem.take(mut left) else { return .None }
+        if case.knows(row.awaits) { return .Some(case.told()) }
+        case.rows.push(row)
+        .None
+    }
+}
+
+/// The request has written its last row.
+pub fn Cases.close(mut c: Cases, number: Number, parts: Parts) { c.change(number) { mut case => case.closed_for = .Some(parts) } }
+
+/// Nobody waits for the verdict any more. Answers with the thread that is to stop.
+pub fn Cases.drop(mut c: Cases, number: Number, parts: Parts) -> Option<u64> {
+    c.change(number) { mut case =>
+        case.is_dropped = true
+        case.closed_for = .Some(parts)
+        case.seat
+    }
+}
+
+/// What is known so far.
+pub fn Cases.notes(mut c: Cases, number: Number) -> Option<Notes> { c.change(number) { mut case => case.notes.clone() } }
+
+/// Whether `chain` is to be counted: the first finding of all its models is the request's (`childSafetyCounted`).
+pub fn Cases.count_chain(mut c: Cases, chain: str, now_ms: i64, keep_ms: i64) -> bool {
+    c.counted.retain { _, until => until > now_ms }
+    if c.counted.contains(chain) { return false }
+    c.counted.insert(chain.clone(), now_ms.saturating_add(keep_ms))
+    true
+}
+
+/// It could not be written down, so another model may still count it.
+pub fn Cases.uncount_chain(mut c: Cases, chain: str) { let _ = c.counted.remove(chain) }
+
+priv const MERGE: str = r#"update "video_job" set "updated_at" = $1, "upstream_create_response" = "video_job"."upstream_create_response" || $2::jsonb where "video_job"."id" = $3"#
+
+/// Writes a row, with all that goes with it (`publishLog` and `insertLog`).
+pub fn write(mut d: gateway.desk.Desk, move row: Row, notes: Notes) needs { gateway.desk.Host } {
+    let row = row
+    if row.goal is .Video { id, known } {
+        if notes.evaluation is .Some(evaluation) && notes.evaluation != known { merge(mut d, id, evaluation) }
+        return
+    }
+    let value = gateway.value.parse(row.json) ?? .Null
+    row.json = std.bytes.Bytes.new()
+    let .Object(fields) = value else { return }
+    if row.goal is .Stored {
+        if notes.evaluation is .Some(json) { gateway.value.set(mut fields, "gatewayContentFilterEvaluation", gateway.value.parse(json) ?? .Null) }
+        let done: Option<()> = try gateway.svc_log.put(mut d, move fields)
+        if done is .None { gateway.desk.tell(d, gateway.journal.error("Failed to insert blocked video log").fault("error", "the database does not answer")) }
+        return
+    }
+    gateway.log_row.note_filter(mut fields, notes)
+    if notes.hides_pictures && gateway.value.get_in(fields, "messages") is .Some(.List(messages)) {
+        gateway.value.set(mut fields, "messages", gateway.media_safety.without_pictures(.List(messages.clone())))
+        for key in ["rawRequest", "upstreamRequest"] { gateway.value.set(mut fields, key.clone(), .Null) }
+    }
+    if notes.hides_drawn {
+        for key in ["rawResponse", "upstreamResponse"] { gateway.value.set(mut fields, key.clone(), .Null) }
+        let content: Option<str> = if gateway.value.text_in(fields, "content") is .Some(text) { .Some(text.to_owned()) } else { .None }
+        if content is .Some(text) { gateway.value.set(mut fields, "content", .Text(gateway.media_safety.without_data_urls(text))) }
+    }
+    // It says itself that a row is lost.
+    let _written = try gateway.svc_log.insert(mut d, move fields, row.retains)
+}
+
+/// The worker carries it from the job onto the log row when the video is done.
+priv fn merge(mut d: gateway.desk.Desk, id: str, evaluation: str) needs { gateway.desk.Host } {
+    let now = gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")
+    let done: Option<u64> = try gateway.desk.execute(mut d, MERGE, [.Text(now), .Text("{\"llmgateway_content_filter_evaluation\":$evaluation}"), .Text(id.clone())])
+    if done is .None { gateway.desk.tell(d, gateway.journal.error("Failed to store video content filter evaluation").text("videoJobId", id).fault("error", "the database does not answer")) }
+}

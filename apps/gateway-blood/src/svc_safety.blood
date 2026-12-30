@@ -1,0 +1,180 @@
+/// The content filter for endpoints on the desk: `getContentFilterSettings`, `resolveTieredContentFilterPlan`,
+/// `startTieredContentFilter` and the `insertLog` around it, which each of those endpoints has in TypeScript. The judging is
+/// done by [[gateway.safety]] on another thread.
+///
+///     let settings = gateway.svc_safety.get_content_filter_settings(mut d)?
+///     let judged = gateway.svc_safety.start(mut d, c, settings, inquiry)?       // waits only for a verdict that can block
+///     if judged.message is .Some(why) { … a row with [[insert_log]], then a 403 }
+///     gateway.svc_safety.insert_log(mut d, mut c, judged, row, retains)?         // every row of the request
+namespace gateway.svc_safety
+
+/// What is to be judged.
+pub struct Inquiry {
+    pub organization: gateway.account.Organization,
+    pub key: gateway.account.Key,
+    /// Whose request it is for the record. The end user's session keeps the project's.
+    pub organization_id: str,
+    /// The provider the request goes to.
+    pub provider: str,
+    /// Messages as a chat has them.
+    pub messages: gateway.value.Value,
+    pub images: gateway.safety_plan.Images = gateway.safety_plan.Images {},
+    pub request_id: str,
+    /// `embeddings`, `speech` or `videos`, and the canonical id of the model.
+    pub endpoint: str,
+    pub model: str,
+    /// Whether OpenAI may see the pictures.
+    pub clearance: gateway.safety.Clearance = .Free,
+}
+
+/// What came of it so far.
+pub struct Judged {
+    /// Set when the request is blocked: what the client is told.
+    pub message: Option<str> = .None,
+    /// The client left while the request waited for the verdict, so there is none. TypeScript ends the request there.
+    pub is_given_up: bool = false,
+    /// The case whose thread fills in the rows, while anybody is at it.
+    priv case: Option<gateway.safety_cases.Number> = .None,
+    /// What the rows say when that is known already, and otherwise what the deciding classifier said.
+    priv notes: gateway.safety_cases.Notes = gateway.safety_cases.Notes {},
+}
+
+/// A request nobody has to look at.
+pub fn unjudged() -> Judged { Judged {} }
+
+/// `getContentFilterSettings`.
+pub fn get_content_filter_settings(mut d: gateway.desk.Desk) -> gateway.safety_plan.Settings needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let rows = gateway.desk.rows(mut d, gateway.queries.content_filter_setting(d.cfg.is_eu))?
+    let stored: Option<str> = if rows.root().at(0) is .Some(row) && row.at(0) is .Some(cell) { cell.as_str() } else { .None }
+    if d.cfg.is_eu { gateway.safety_plan.eu_settings(stored, d.cfg.hosted) } else { gateway.safety_plan.settings(stored, d.cfg.hosted) }
+}
+
+/// The organization as the rules of the filter see it.
+pub fn who_of(o: gateway.account.Organization) -> gateway.safety_plan.Who {
+    gateway.safety_plan.Who {
+        enterprise: o.plan == "enterprise",
+        dev_pass: o.kind == "devpass",
+        created_at_ms: o.created_at_ms,
+        trust_pin: o.trust_tier_override,
+        filter_pin: o.content_filter_tier_override,
+        log_only: o.content_filter_log_only,
+        exempt: o.content_filter_exempt,
+    }
+}
+
+/// `resolveTieredContentFilterPlan`.
+pub fn resolve_tiered_content_filter_plan(mut d: gateway.desk.Desk, o: gateway.account.Organization, provider: str, settings: gateway.safety_plan.Settings, images: gateway.safety_plan.Images = gateway.safety_plan.Images {}) -> Option<gateway.safety_plan.Plan> needs { gateway.desk.Host } {
+    let who = who_of(o)
+    let draws = (gateway.ids.fraction(mut d.entropy), gateway.ids.fraction(mut d.entropy))
+    let spent: Option<f64> = .None
+    loop {
+        match gateway.safety_plan.decide(settings, who, provider, images, d.cfg.limits, d.cfg.filter.bars, draws, spent, d.cfg.is_eu, gateway.desk.now_ms(d)) {
+            .Skip => return .None,
+            .Run(plan) => return .Some(plan),
+            .NeedsSpend => {
+                if spent is .Some(_) { return .None }
+                spent = .Some(gateway.svc_purse.get_organization_lifetime_spend(mut d, o.id))
+            },
+        }
+    }
+}
+
+/// Classifiers whose provider the policies of the organization and the key do not admit
+/// (`isContentFilterClassifierCompliant`). It goes by the catalogue alone, not by what providers state themselves.
+pub fn barred(catalogue: gateway.catalogue.Catalogue, is_eu: bool, active: gateway.compliance.Active) -> Vec<gateway.safety_plan.Classifier> {
+    if is_eu { return [.OpenAi, .Jev] }
+    let found: Vec<gateway.safety_plan.Classifier> = []
+    if active.is_open() { return found }
+    for (classifier, provider) in [(gateway.safety_plan.Classifier.OpenAi, "openai"), (gateway.safety_plan.Classifier.Jev, "typesafe")] {
+        if !gateway.compliance.admits_provider(active, gateway.compliance.question(catalogue, gateway.compliance.Claims.none(), provider, "")) { found.push(classifier) }
+    }
+    found
+}
+
+/// `startTieredContentFilter`, if anybody has to look at the request.
+pub fn start(mut d: gateway.desk.Desk, c: gateway.desk.Call, settings: gateway.safety_plan.Settings, it: Inquiry) -> Judged needs { gateway.desk.Host } {
+    let plan = resolve_tiered_content_filter_plan(mut d, it.organization, it.provider, settings, it.images)
+    if plan is .Some(found) { start_tiered_content_filter(mut d, c, found, it) } else { Judged {} }
+}
+
+/// `startTieredContentFilter`. A client that leaves meanwhile is noticed by whoever asks the provider next, so that its row
+/// is written.
+pub fn start_tiered_content_filter(mut d: gateway.desk.Desk, c: gateway.desk.Call, plan: gateway.safety_plan.Plan, it: Inquiry) -> Judged needs { gateway.desk.Host } {
+    // Shadows are not the client's, so they look at the request all the same.
+    if plan.holds() && plan.shadows.is_empty() && gateway.desk.has_left(mut d) { return Judged { is_given_up: true } }
+    let active = gateway.svc_account.get_active_compliance_policy(it.organization, it.key)
+    let json = std.bytes.Bytes.new()
+    gateway.value.push(mut json, it.messages)
+    let ask = gateway.safety.Ask {
+        case: gateway.safety_cases.Number { from: 0, n: 0 },
+        asker: .Nobody,
+        plan: plan.clone(),
+        messages_json: json.into_str_lossy(),
+        request_id: it.request_id.clone(),
+        trace: gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: gateway.ids.is_sampled(d.cfg.sampled_below, c.trace_id) },
+        organization_id: it.organization_id.clone(),
+        origin: gateway.safety.Origin {
+            project_id: it.key.project_id.clone(),
+            api_key_id: it.key.id.clone(),
+            endpoint: it.endpoint.clone(),
+            model: it.model.clone(),
+            keeps_nothing: active.keeps_nothing(),
+        },
+        barred: barred(d.catalogue, d.cfg.is_eu, active),
+        clearance: it.clearance,
+    }
+    let case = gateway.desk.judge_case(mut d, move ask)
+    if !plan.holds() { return Judged { case: .Some(case) } }
+    let verdict = gateway.desk.verdict_of(mut d, case) catch { gateway.desk.Left {} => return Judged { is_given_up: true } }
+    Judged { message: verdict.message.clone(), case: if verdict.is_open { .Some(case) } else { .None }, notes: verdict.notes.clone() }
+}
+
+/// `GatewayContentFilterEvaluation` as JSON, as far as it is known now.
+pub fn evaluation(d: gateway.desk.Desk, judged: Judged) -> Option<str> needs { gateway.desk.Host } {
+    if judged.case is .Some(case) {
+        let settled = d.world.state.cases.with { mut cases => cases.notes(case) }
+        if settled is .Some(notes) && notes.evaluation is .Some(json) { return .Some(json.clone()) }
+    }
+    judged.notes.evaluation.clone()
+}
+
+/// Whether somebody has looked at all of the request and nothing keeps it from going on (`moderationFailed`).
+pub fn is_cleared(judged: Judged) -> bool {
+    let .Some(json) = judged.notes.evaluation else { return false }
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return false }
+    let has_failed = if doc.root().get("moderationFailed") is .Some(flag) { flag.as_bool() ?? false } else { false }
+    judged.message is .None && !has_failed
+}
+
+/// Writes a row of the request with what the filter found. While somebody is still at it, the row waits there and the
+/// answer does not.
+pub fn insert_log(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, judged: Judged, move row: Vec<gateway.value.Field>, retains: bool) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let fields = row
+    if judged.case is .Some(case) {
+        c.is_logged = true
+        d.world.leave_row(case, gateway.safety_cases.Row { json: gateway.value.to_json(.Object(move fields)), retains })
+        return
+    }
+    if gateway.value.get_in(fields, "gatewayContentFilterEvaluation").is_none() { gateway.value.set(mut fields, "gatewayContentFilterEvaluation", .Null) }
+    gateway.log_row.note_filter(mut fields, judged.notes)
+    gateway.svc_log.insert_log(mut d, mut c, move fields, retains)?
+}
+
+/// The same for `insertVideoClientErrorLog`, whose rows go past the queue and say only what the filter made of the request.
+pub fn store_log(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, judged: Judged, move row: Vec<gateway.value.Field>) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let fields = row
+    if judged.case is .Some(case) {
+        c.is_logged = true
+        d.world.leave_row(case, gateway.safety_cases.Row { json: gateway.value.to_json(.Object(move fields)), retains: true, goal: .Stored })
+        return
+    }
+    if judged.notes.evaluation is .Some(json) { gateway.value.set(mut fields, "gatewayContentFilterEvaluation", gateway.value.parse(json) ?? .Null) }
+    gateway.svc_log.store(mut d, mut c, move fields)?
+}
+
+/// Brings an evaluation that is ready only after the row of a video job was made into that row. `known` is what
+/// [[evaluation]] said when it was made.
+pub fn complete_video(d: gateway.desk.Desk, judged: Judged, job_id: str, known: Option<str>) {
+    let .Some(case) = judged.case else { return }
+    d.world.leave_row(case, gateway.safety_cases.Row { json: std.bytes.Bytes.new(), retains: true, goal: .Video { id: job_id.clone(), known: known.clone() } })
+}

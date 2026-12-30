@@ -37,7 +37,9 @@ including mappings with no traffic in the selected window. Airside listings use
 their filed prices. Inactive listings remain visible but are excluded from scoring.
 Approved, active Airside carriers participate in automatic provider selection and
 fallback using their filed prices and capabilities, including carriers defined
-entirely in Airside. Inactive or unapproved carriers remain visible but are
+entirely in Airside. A carrier's approved [traffic discount and landing
+fee](/learn/airside-fares) also change the price it competes at; developers pay
+the filed price less the discount. Inactive or unapproved carriers remain visible but are
 excluded from scoring. A provider prefix is optional, including when multiple
 carriers list a model that is absent from the static catalogue.
 
@@ -527,6 +529,10 @@ See [Claude Code auto mode](/features/anthropic-endpoint#auto-mode-safeguard-rev
 for upstream availability and the opt-out that restores broader routing with
 billed client-side classifier requests.
 
+### Tools added mid-conversation
+
+When a conversation [adds tools after its start](/features/mid-conversation-tools), automatic model and provider selection, session pins, and retries keep to providers that take them in place. If there is none, routing is unchanged and the tools are declared up front.
+
 ### Sticky Session Routing
 
 When a model is served by multiple providers, every request is normally scored independently — so a multi-turn conversation can bounce between providers. That defeats provider-side **prompt caching**, which only pays off when consecutive requests with a shared prefix hit the **same** provider.
@@ -687,6 +693,8 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 ```
 
 If your provider key stores an explicit region, that region acts like a lock and LLMGateway will only use that region for provider-specific requests. If no explicit region is configured on the provider key, provider-specific requests can still score all eligible regions for that provider.
+
+[Rerank](/features/rerank) models that AWS Bedrock serves from one region are the exception: on Amazon's public endpoints they are called there whatever region your key names. A key set to Europe is not sent to such a model outside the EU, and hybrid mode does not fall back to credits. A base URL that is a proxy, private endpoint or GovCloud address is used as configured, also with a key set to Europe; where it forwards requests is up to that endpoint. See [AWS Bedrock](/integrations/aws-bedrock#model-not-available-error) for the details.
 
 Routing metadata reflects this:
 

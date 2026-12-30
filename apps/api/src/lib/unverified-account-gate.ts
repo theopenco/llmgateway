@@ -12,7 +12,7 @@ import {
 	unverifiedActionVerdict,
 } from "@llmgateway/shared/unverified-accounts";
 
-import type { Context, Next } from "hono";
+import type { Context } from "hono";
 
 interface AccountVerification {
 	id: string;
@@ -74,6 +74,9 @@ async function isHeldBack(
 	);
 }
 
+/** A slow request is checked twice, but its action is logged once. */
+const loggedRequests = new WeakSet<Context>();
+
 /**
  * Refuses an account action (403) while the admin setting holds this account
  * back, or only logs it while the setting monitors. The log names who, where
@@ -92,6 +95,10 @@ export async function assertMayAct(
 	if (verdict === "allow" || !(await isHeldBack(user.id, keyOrganizationId))) {
 		return;
 	}
+	if (verdict === "monitor" && loggedRequests.has(c)) {
+		return;
+	}
+	loggedRequests.add(c);
 	const route = routePattern(c);
 	logger.warn("Action of an unverified account", {
 		userId: user.id,
@@ -240,8 +247,11 @@ export const UNVERIFIED_EXEMPT_ROUTES: ExemptRoute[] = [
 	},
 ];
 
-/** The same for writes through a master or platform key. */
-export const UNVERIFIED_EXEMPT_KEY_ROUTES: ExemptRoute[] = [
+/**
+ * The same for writes through a master or platform key. Never with `when`: the
+ * repeated check of a slow request cannot read the body.
+ */
+export const UNVERIFIED_EXEMPT_KEY_ROUTES: Omit<ExemptRoute, "when">[] = [
 	...["/v1/master/keys/:id", "/v1/master/custom-providers/:id"].map((path) => ({
 		method: "DELETE",
 		path,
@@ -333,6 +343,7 @@ async function readJsonObject(c: Context): Promise<Body> {
 async function isExempt(
 	c: Context,
 	routes: ReturnType<typeof compile>,
+	atBodyEnd = false,
 ): Promise<boolean> {
 	if (READ_METHODS.has(c.req.method)) {
 		return true;
@@ -341,17 +352,24 @@ async function isExempt(
 		({ method, pattern }) =>
 			method === c.req.method && pattern.test(c.req.path),
 	);
-	return (
-		route !== undefined && (!route.when || route.when(await readJsonObject(c)))
-	);
+	if (!route?.when) {
+		return route !== undefined;
+	}
+	// Reading the body from its own end would wait forever. No account loses its
+	// verification, so the check at the start waits for this body and decides.
+	return atBodyEnd || route.when(await readJsonObject(c));
 }
 
-/** The gate in front of every session route. */
+/**
+ * The gate in front of every session route. `atBodyEnd` marks the repeated check
+ * of a slow request, which cannot read the body.
+ */
 export async function assertMayCallRoute(
 	c: Context,
 	user: AccountVerification,
+	{ atBodyEnd = false } = {},
 ): Promise<void> {
-	if (!user.emailVerified && !(await isExempt(c, exemptRoutes))) {
+	if (!user.emailVerified && !(await isExempt(c, exemptRoutes, atBodyEnd))) {
 		await assertMayAct(c, user);
 	}
 }
@@ -400,32 +418,34 @@ export async function assertKeyCreatorMayAct(
  * built on the platform, so it follows `unverifiedKeys` like the model requests
  * those sessions make.
  */
-export async function platformKeyServingGate(
+export async function assertPlatformKeyMayServe(
 	c: Context,
-	next: Next,
+	key: { apiKeyId: string; createdBy: string; organizationId: string },
 ): Promise<void> {
-	const key = READ_METHODS.has(c.req.method) ? undefined : c.get("platformKey");
-	const { unverifiedKeys } =
-		key && canVerifyEmails()
-			? await getSignInProtection()
-			: { unverifiedKeys: "off" };
-	if (key && unverifiedKeys !== "off") {
-		const creator = await findAccount(key.createdBy);
-		if (
-			creator &&
-			!creator.emailVerified &&
-			(await isHeldBack(creator.id, key.organizationId))
-		) {
-			logger.warn("API key of an unverified account used", {
-				apiKeyId: key.apiKeyId,
-				organizationId: key.organizationId,
-				mode: unverifiedKeys,
-				path: c.req.path,
-			});
-			if (unverifiedKeys === "enforce") {
-				throw new EmailNotVerifiedError(KEY_EMAIL_NOT_VERIFIED_MESSAGE);
-			}
-		}
+	if (READ_METHODS.has(c.req.method) || !canVerifyEmails()) {
+		return;
 	}
-	await next();
+	const { unverifiedKeys } = await getSignInProtection();
+	if (unverifiedKeys === "off") {
+		return;
+	}
+	const creator = await findAccount(key.createdBy);
+	if (
+		!creator ||
+		creator.emailVerified ||
+		!(await isHeldBack(creator.id, key.organizationId)) ||
+		(unverifiedKeys === "monitor" && loggedRequests.has(c))
+	) {
+		return;
+	}
+	loggedRequests.add(c);
+	logger.warn("API key of an unverified account used", {
+		apiKeyId: key.apiKeyId,
+		organizationId: key.organizationId,
+		mode: unverifiedKeys,
+		path: c.req.path,
+	});
+	if (unverifiedKeys === "enforce") {
+		throw new EmailNotVerifiedError(KEY_EMAIL_NOT_VERIFIED_MESSAGE);
+	}
 }

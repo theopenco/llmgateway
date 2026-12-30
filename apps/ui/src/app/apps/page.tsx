@@ -5,7 +5,7 @@ import { DevPassUpsell } from "@/components/apps/devpass-upsell";
 import { AnimatedGroup } from "@/components/landing/animated-group";
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
-import { fetchServerData } from "@/lib/server-api";
+import { fetchPublicApps } from "@/lib/fetch-models";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
 
@@ -26,18 +26,6 @@ export const metadata: Metadata = {
 };
 
 export const revalidate = 300;
-
-interface AppsResponse {
-	apps: Array<{
-		source: string;
-		totalTokens: number;
-		totalRequests: number;
-		lastUsedAt: string | null;
-	}>;
-	totalApps: number;
-	totalTokens: number;
-	totalRequests: number;
-}
 
 const BIG_NUMBER_UNITS = [
 	"K",
@@ -95,9 +83,7 @@ function HeroStat({
 }
 
 export default async function AppsPage() {
-	const data = await fetchServerData<AppsResponse>("GET", "/public/apps", {
-		params: { query: { limit: "200" } },
-	});
+	const data = await fetchPublicApps(200);
 
 	const apps = data?.apps ?? [];
 	const totalApps = data?.totalApps ?? apps.length;

@@ -1,0 +1,276 @@
+/// One row of `video_job`, what the API says about it, and how providers speak of a video in their answers.
+namespace gateway.videos_job
+
+/// What the gateway reads of a row. The two answers of the provider can hold whole videos, so they are read where
+/// they stand, with [[created]] and [[answered]].
+pub struct Job {
+    pub id: str,
+    pub request_id: str,
+    pub log_id: Option<str> = .None,
+    pub created_ms: i64,
+    pub organization_id: str,
+    pub project_id: str,
+    pub api_key_id: str,
+    pub end_user_session_id: Option<str> = .None,
+    pub end_customer_wallet_id: Option<str> = .None,
+    /// `api-keys` or `credits`.
+    pub used_mode: str,
+    pub model: str,
+    pub requested_provider: Option<str> = .None,
+    pub used_provider: str,
+    pub used_model: str,
+    pub config_index: Option<u64> = .None,
+    pub managed_provider_key_id: Option<str> = .None,
+    pub provider_key_id: Option<str> = .None,
+    pub upstream_id: str,
+    pub prompt: str = "",
+    pub status: str,
+    pub progress: i64 = 0,
+    /// The error as JSON.
+    pub error: Option<str> = .None,
+    pub content_url: Option<str> = .None,
+    pub storage_uri: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+    pub completed_ms: Option<i64> = .None,
+    pub expires_ms: Option<i64> = .None,
+    pub cost: Option<f64> = .None,
+    pub video_output_cost: Option<f64> = .None,
+    pub image_input_cost: Option<f64> = .None,
+}
+
+const COLUMNS: [str; 51] = gateway.queries.VIDEO_JOB_COLUMNS
+const ID: u64 = position("id")
+const REQUEST_ID: u64 = position("request_id")
+const LOG_ID: u64 = position("log_id")
+const CREATED_AT: u64 = position("created_at")
+const ORGANIZATION_ID: u64 = position("organization_id")
+const PROJECT_ID: u64 = position("project_id")
+const API_KEY_ID: u64 = position("api_key_id")
+const SESSION_ID: u64 = position("end_user_session_id")
+const WALLET_ID: u64 = position("end_customer_wallet_id")
+const USED_MODE: u64 = position("used_mode")
+const MODEL: u64 = position("model")
+const REQUESTED_PROVIDER: u64 = position("requested_provider")
+const USED_PROVIDER: u64 = position("used_provider")
+const USED_MODEL: u64 = position("used_model")
+const CONFIG_INDEX: u64 = position("provider_config_index")
+const MANAGED_KEY_ID: u64 = position("managed_provider_key_id")
+const OWN_KEY_ID: u64 = position("provider_key_id")
+const UPSTREAM_ID: u64 = position("upstream_id")
+const PROMPT: u64 = position("prompt")
+const STATUS: u64 = position("status")
+const PROGRESS: u64 = position("progress")
+const ERROR: u64 = position("error")
+const CONTENT_URL: u64 = position("content_url")
+const STORAGE_URI: u64 = position("storage_uri")
+const CONTENT_TYPE: u64 = position("content_type")
+const COMPLETED_AT: u64 = position("completed_at")
+const EXPIRES_AT: u64 = position("expires_at")
+const COST: u64 = position("cost")
+const VIDEO_OUTPUT_COST: u64 = position("video_output_cost")
+const IMAGE_INPUT_COST: u64 = position("image_input_cost")
+const CREATE_RESPONSE: u64 = position("upstream_create_response")
+const STATUS_RESPONSE: u64 = position("upstream_status_response")
+
+priv fn position(name: str) -> u64 {
+    let at: u64 = 0
+    while COLUMNS[at] != name { at += 1 }
+    at
+}
+
+/// Reads a row that has [[gateway.queries.VIDEO_JOB_COLUMNS]]. `None` for one that cannot be.
+pub fn parse(row: std.json.DocNode) -> Option<Job> {
+    if row.len() != COLUMNS.len() { return .None }
+    .Some(Job {
+        id: text(row, ID)?,
+        request_id: text(row, REQUEST_ID)?,
+        log_id: text(row, LOG_ID),
+        created_ms: time(row, CREATED_AT)?,
+        organization_id: text(row, ORGANIZATION_ID)?,
+        project_id: text(row, PROJECT_ID)?,
+        api_key_id: text(row, API_KEY_ID)?,
+        end_user_session_id: text(row, SESSION_ID),
+        end_customer_wallet_id: text(row, WALLET_ID),
+        used_mode: text(row, USED_MODE)?,
+        model: text(row, MODEL)?,
+        requested_provider: text(row, REQUESTED_PROVIDER),
+        used_provider: text(row, USED_PROVIDER)?,
+        used_model: text(row, USED_MODEL)?,
+        config_index: if row.at(CONFIG_INDEX) is .Some(cell) { cell.as_u64() } else { .None },
+        managed_provider_key_id: text(row, MANAGED_KEY_ID),
+        provider_key_id: text(row, OWN_KEY_ID),
+        upstream_id: text(row, UPSTREAM_ID)?,
+        prompt: text(row, PROMPT)?,
+        status: text(row, STATUS)?,
+        progress: if row.at(PROGRESS) is .Some(cell) { cell.as_i64() ?? 0 } else { 0 },
+        error: json(row, ERROR),
+        content_url: text(row, CONTENT_URL),
+        storage_uri: text(row, STORAGE_URI),
+        content_type: text(row, CONTENT_TYPE),
+        completed_ms: time(row, COMPLETED_AT),
+        expires_ms: time(row, EXPIRES_AT),
+        cost: number(row, COST),
+        video_output_cost: number(row, VIDEO_OUTPUT_COST),
+        image_input_cost: number(row, IMAGE_INPUT_COST),
+    })
+}
+
+/// `upstreamCreateResponse` of the row.
+pub fn created(row: std.json.DocNode) -> Option<std.json.DocNode> from { row } { object(row, CREATE_RESPONSE) }
+
+/// `upstreamStatusResponse` of the row.
+pub fn answered(row: std.json.DocNode) -> Option<std.json.DocNode> from { row } { object(row, STATUS_RESPONSE) }
+
+priv fn object(row: std.json.DocNode, at: u64) -> Option<std.json.DocNode> from { row } {
+    let .Some(cell) = row.at(at) else { return .None }
+    if cell.is_object() { .Some(cell) } else { .None }
+}
+
+priv fn text(row: std.json.DocNode, at: u64) -> Option<str> { if row.at(at) is .Some(cell) { cell.as_str() } else { .None } }
+
+priv fn time(row: std.json.DocNode, at: u64) -> Option<i64> { gateway.rows.timestamp_ms(text(row, at)?) }
+
+priv fn number(row: std.json.DocNode, at: u64) -> Option<f64> { if row.at(at) is .Some(cell) { cell.as_f64() } else { .None } }
+
+priv fn json(row: std.json.DocNode, at: u64) -> Option<str> {
+    let .Some(cell) = row.at(at) else { return .None }
+    if cell.is_null() { return .None }
+    let out = std.bytes.Bytes.with_capacity(128)
+    gateway.js.push_node(mut out, cell)
+    .Some(out.into_str_lossy())
+}
+
+/// `TERMINAL_VIDEO_STATUSES`.
+pub fn is_over(status: str) -> bool { status == "completed" || status == "failed" || status == "canceled" || status == "expired" }
+
+/// `serializeVideoJob`: what the API answers with. `content_url` is where the finished video can be had.
+pub fn push_json(mut out: std.bytes.Bytes, job: Job, content_url: Option<str>) {
+    out.push_str("{\"id\":")
+    gateway.js.push_str(mut out, job.id)
+    out.push_str(",\"object\":\"video\",\"model\":")
+    gateway.js.push_str(mut out, "${job.used_provider}/${job.model}")
+    out.push_str(",\"status\":")
+    gateway.js.push_str(mut out, job.status)
+    out.push_str(",\"progress\":")
+    out.push_str("${if job.status == "completed" { 100 } else { job.progress }}")
+    out.push_str(",\"created_at\":${seconds(job.created_ms)},\"completed_at\":")
+    push_seconds(mut out, job.completed_ms)
+    out.push_str(",\"expires_at\":")
+    push_seconds(mut out, job.expires_ms)
+    out.push_str(",\"error\":")
+    out.push_str(job.error ?? "null")
+    if content_url is .Some(url) && !url.is_empty() {
+        out.push_str(",\"content\":[{\"type\":\"video\",\"url\":")
+        gateway.js.push_str(mut out, url)
+        out.push_str(",\"mime_type\":")
+        if job.content_type is .Some(kind) { gateway.js.push_str(mut out, kind) } else { out.push_str("null") }
+        out.push_str("}]")
+    }
+    if job.cost is .Some(cost) {
+        out.push_str(",\"usage\":{\"cost\":")
+        gateway.js.push_number(mut out, cost)
+        out.push_str(",\"cost_details\":{\"video_output_cost\":")
+        gateway.js.push_number(mut out, job.video_output_cost ?? 0.0)
+        out.push_str(",\"image_input_cost\":")
+        gateway.js.push_number(mut out, job.image_input_cost ?? 0.0)
+        out.push_str("}}")
+    }
+    out.push_str("}")
+}
+
+priv fn seconds(ms: i64) -> i64 { (ms - (ms % 1000 + 1000) % 1000) / 1000 }
+
+priv fn push_seconds(mut out: std.bytes.Bytes, ms: Option<i64>) { if ms is .Some(at) { out.push_str("${seconds(at)}") } else { out.push_str("null") } }
+
+// What providers answer with
+
+/// `normalizeVideoStatus`.
+pub fn status_of(value: Option<view gateway.value.Value>) -> str {
+    let .Some(found) = value else { return "queued" }
+    let .Text(named) = found else { return "queued" }
+    match std.text.ascii_lower_str(named) {
+        "in_progress" | "in-progress" | "processing" | "running" | "generating" => "in_progress",
+        "completed" | "done" | "succeeded" | "success" => "completed",
+        "failed" | "error" => "failed",
+        "canceled" | "cancelled" => "canceled",
+        "expired" => "expired",
+        _ => "queued",
+    }
+}
+
+/// `extractProgress`: percent, 0 when the provider says nothing.
+pub fn progress_of(body: gateway.value.Value) -> u64 {
+    for key in ["progress", "progress_percent", "progressPercentage"] {
+        if gateway.value.get(body, key) is .Some(value) && percent(value) is .Some(done) { return done }
+    }
+    if gateway.value.get(body, "data") is .Some(data) && gateway.value.get(data, "progress") is .Some(value) { return percent(value) ?? 0 }
+    0
+}
+
+priv fn percent(value: gateway.value.Value) -> Option<u64> {
+    let x: f64 = match value {
+        .Number(n) => if finite(n) { n } else { return .None },
+        .Text(text) => if text.is_empty() { return .None } else { gateway.js.number_of(text) },
+        _ => return .None,
+    }
+    if x.is_nan() { return .None }
+    // `Math.round`, between the ends.
+    if x >= 100.0 { .Some(100) } else if x < 0.5 { .Some(0) } else { .Some((x + 0.5).floor().to_u64()) }
+}
+
+priv fn finite(x: f64) -> bool { !x.is_nan() && x != std.f64.INFINITY && x != std.f64.NEG_INFINITY }
+
+/// What stands for a point in time in an answer.
+@derive(Copy, Eq, Show)
+pub enum Moment {
+    None,
+    /// Milliseconds since the epoch.
+    At(i64),
+    /// A number no `Date` can hold. TypeScript cannot store such a job and answers 500.
+    Beyond,
+}
+
+/// `parseTimestamp`: numbers are seconds, or milliseconds when they are large.
+pub fn moment_of(value: Option<view gateway.value.Value>) -> Moment {
+    let .Some(found) = value else { return .None }
+    match found {
+        .Number(x) => if finite(x) { moment(x) } else { .None },
+        .Text(text) => {
+            if text.is_empty() { return .None }
+            let x = gateway.js.number_of(text)
+            if !x.is_nan() { return moment(x) }
+            if gateway.js_date.parse(text) is .Some(ms) { .At(ms) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn moment(x: f64) -> Moment {
+    let ms = if x > 1_000_000_000_000.0 { x } else { x * 1000.0 }
+    if ms.is_nan() || ms.abs() > 8_640_000_000_000_000.0 { .Beyond } else { .At(ms.trunc().to_i64()) }
+}
+
+/// `extractContentUrl`.
+pub fn content_url_of(body: gateway.value.Value) -> Option<str> {
+    for key in ["url", "video_url", "output_url", "video", "content", "output"] {
+        let .Some(candidate) = gateway.value.get(body, key) else { continue }
+        match candidate {
+            .Text(text) => if text.starts_with("http") { return .Some(text.clone()) },
+            .List(items) => for item in items { if gateway.value.text_at(item, "url") is .Some(url) { return .Some(url.to_owned()) } },
+            _ => if gateway.value.text_at(candidate, "url") is .Some(url) { return .Some(url.to_owned()) },
+        }
+    }
+    .None
+}
+
+/// `extractStorageUri`.
+pub fn storage_uri_of(body: gateway.value.Value) -> Option<str> {
+    for key in ["gcsUri", "storage_uri", "storageUri", "output_gcs_uri"] {
+        if gateway.value.text_at(body, key) is .Some(uri) && uri.starts_with("gs://") { return .Some(uri.to_owned()) }
+    }
+    let .Some(response) = gateway.value.get(body, "response") else { return .None }
+    let .Some(videos) = gateway.value.get(response, "videos") else { return .None }
+    let .List(items) = videos else { return .None }
+    let .Some(first) = items.get_view(0) else { return .None }
+    if gateway.value.text_at(first, "gcsUri") is .Some(uri) { .Some(uri.to_owned()) } else { .None }
+}

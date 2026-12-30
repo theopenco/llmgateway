@@ -63,7 +63,7 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-For mappings that require a binary thinking switch, the gateway translates `reasoning_effort: "none"` to the provider's native disable parameter. Omitting the effort keeps the provider's default thinking behavior. Check the live [models page](https://llmgateway.io/models) for each mapping's supported efforts.
+For mappings that require a binary thinking switch, the gateway translates `reasoning_effort: "none"` to the provider's native disable parameter. Omitting the effort keeps the provider's default thinking behavior. When one provider of a model thinks by default and another does not, the gateway can ask the second for the first one's level, so that both think; thinking tokens are billed as output. Check the live [models page](https://llmgateway.io/models) for each mapping's supported efforts.
 
 ### Option 2: Using the `reasoning` object
 

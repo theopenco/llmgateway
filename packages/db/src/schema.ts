@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
 	bigint,
 	boolean,
+	bytea,
 	check,
 	decimal,
 	index,
@@ -109,6 +110,9 @@ export const user = snakeCase.table(
 		image: text(),
 		onboardingCompleted: boolean().notNull().default(false),
 		newsletterSubscribed: boolean().notNull().default(false),
+		// The address a sign-up ticked the newsletter box for. Its confirmation
+		// email waits until this address is confirmed and clears the field.
+		newsletterRequestedFor: text(),
 		status: text({
 			enum: ["active", "deactivated"],
 		})
@@ -520,6 +524,9 @@ export const organization = snakeCase.table(
 		// it reads the `log` table on a schedule, so each org is sized first.
 		dataStreamsEnabled: boolean().notNull().default(false),
 		requestLogExportEnabled: boolean().notNull().default(false),
+		// Set by a platform admin: the gateway forwards this organization's requests
+		// to the one at BLOOD_GATEWAY_URL.
+		bloodGatewayEnabled: boolean().notNull().default(false),
 		paymentFailureCount: integer().notNull().default(0),
 		lastPaymentFailureAt: timestamp(),
 		paymentFailureStartedAt: timestamp(),
@@ -5384,11 +5391,61 @@ export const contentFilterHourlyScoreStats = snakeCase.table(
 	],
 );
 
+export const channelBot = snakeCase.table(
+	"channel_bot",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		ownerId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		platform: text({ enum: ["slack", "discord"] }).notNull(),
+		teamId: text().notNull(),
+		channelId: text().notNull(),
+		label: text().notNull(),
+		encryptedWebhook: text().notNull(),
+		alertProviderId: text(),
+	},
+	(t) => [
+		uniqueIndex("channel_bot_destination").on(
+			t.platform,
+			t.teamId,
+			t.channelId,
+		),
+		index("channel_bot_owner").on(t.ownerId),
+	],
+);
+
+export const channelBotLink = snakeCase.table(
+	"channel_bot_link",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		botId: text()
+			.notNull()
+			.references(() => channelBot.id, { onDelete: "cascade" }),
+		actorId: text().notNull(),
+		userId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		apiKeyId: text()
+			.notNull()
+			.references(() => apiKey.id, { onDelete: "cascade" }),
+		encryptedToken: text().notNull(),
+	},
+	(t) => [
+		uniqueIndex("channel_bot_link_actor").on(t.botId, t.actorId),
+		index("channel_bot_link_user").on(t.userId),
+		index("channel_bot_link_key").on(t.apiKeyId),
+	],
+);
+
 // Hourly rollup of the moderation errors stored on
 // log.gatewayContentFilterEvaluation.moderationErrors, so failed moderation
 // calls can be reviewed in the admin dashboard without reading the gateway's
 // logs or scanning `log`. One row per (org, project, classifier, source, kind,
 // status, code); an evaluation with several errors counts once per error.
+
 export const contentFilterHourlyErrorStats = snakeCase.table(
 	"content_filter_hourly_error_stats",
 	{
@@ -5728,6 +5785,7 @@ export const auditLogActions = [
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
 	"organization.api_key_lifetime.update",
+	"organization.blood_gateway.update",
 	// Project
 	"project.create",
 	"project.update",
@@ -6056,6 +6114,8 @@ export const platformAuditLogActions = [
 	// Block lifted, or its customer-visible reason changed, by a platform admin.
 	"organization.unblock",
 	"organization.block_reason.update",
+	// Master switch for forwarding organizations to the Blood gateway.
+	"blood_gateway_settings.update",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -6065,7 +6125,7 @@ export interface ProviderKeyModelSyncMetadata {
 	provider: string;
 	/** Models the run probed, i.e. live-testable ones not yet allowed. */
 	probed: number;
-	/** Models with no live probe (e.g. video); these are never enabled. */
+	/** Models the sync leaves to an admin (e.g. video, rerank). */
 	skipped: number;
 	/** Models that passed and were appended to `allowedModels`. */
 	added: string[];
@@ -6152,6 +6212,12 @@ export interface ContentFilterSettingsAuditMetadata {
 	>;
 }
 
+/** Metadata of a `blood_gateway_settings.update` entry. */
+export interface BloodGatewaySettingsAuditMetadata {
+	actorEmail: string;
+	enabled: boolean;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -6175,6 +6241,7 @@ export const platformAuditLog = snakeCase.table(
 			| ChildSafetyReviewAuditMetadata
 			| AbuseReportAuditMetadata
 			| ContentFilterSettingsAuditMetadata
+			| BloodGatewaySettingsAuditMetadata
 		>(),
 	},
 	(table) => [
@@ -6996,8 +7063,8 @@ export const providerClaim = snakeCase.table(
 		// files are approved on arrival, and the worker applies the prices the
 		// carrier publishes on its /v1/models the same way.
 		autoApproveFares: boolean().notNull().default(false),
-		// Self-declared public profile shown on the provider page. Display only:
-		// it never feeds compliance routing, which reads the static catalogue.
+		// Self-declared public profile, shown on the provider page and read by
+		// compliance routing. SOC 2 and ISO 27001 need a `providerAuditReport`.
 		website: text(),
 		privacyPolicyUrl: text(),
 		termsUrl: text(),
@@ -7031,6 +7098,33 @@ export const providerClaim = snakeCase.table(
 			.where(sql`status IN ('pending', 'active')`),
 		index("provider_claim_company_idx").on(table.providerCompanyId),
 		index("provider_claim_status_idx").on(table.status),
+	],
+);
+
+// The auditor's document behind a certification a carrier states on its
+// profile, one per kind. Confidential: only the carrier's crew and admins may
+// open it. Saving a profile that no longer states the certification deletes it.
+export const providerAuditReport = snakeCase.table(
+	"provider_audit_report",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		providerClaimId: text()
+			.notNull()
+			.references(() => providerClaim.id, { onDelete: "cascade" }),
+		// See AUDIT_REPORT_KINDS in @llmgateway/shared/airside-audit-reports.
+		kind: text({ enum: ["soc2_type1", "soc2_type2", "iso27001"] }).notNull(),
+		fileName: text().notNull(),
+		size: integer().notNull(),
+		// The PDF. Leave it out of every query that lists reports.
+		content: bytea().notNull(),
+		uploadedBy: text().references(() => user.id, { onDelete: "set null" }),
+	},
+	(table) => [
+		unique("provider_audit_report_claim_kind_unique").on(
+			table.providerClaimId,
+			table.kind,
+		),
 	],
 );
 

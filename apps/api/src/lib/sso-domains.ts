@@ -1,11 +1,12 @@
 import { HTTPException } from "hono/http-exception";
 import { getPublicSuffix } from "tldts";
 
+import { confirmAddress } from "@/auth/confirm-address.js";
+
 import {
 	and,
 	db,
 	eq,
-	inArray,
 	isNotNull,
 	isNull,
 	ne,
@@ -104,7 +105,8 @@ export async function isEmailOnOrganizationDomains(
  * first SAML login to an unverified local user, so they could never sign in.
  * Users with an existing account row (password, social, passkey, SSO) are
  * left alone: verifying someone else's pre-registered account would let the
- * IdP link into an account a third party may control.
+ * IdP link into an account a third party may control. Passkeys, device codes
+ * and sessions a member has nevertheless are removed.
  */
 export async function verifyProvisionedMembersOnDomains(
 	organizationId: string,
@@ -126,17 +128,16 @@ export async function verifyProvisionedMembersOnDomains(
 				),
 			),
 		);
-	const ids = candidates
-		.filter((user) => isEmailOnSsoDomains(user.email, domainList))
-		.map((user) => user.id);
-	if (ids.length === 0) {
-		return 0;
+	let verified = 0;
+	for (const { id, email } of candidates) {
+		if (
+			isEmailOnSsoDomains(email, domainList) &&
+			(await db.transaction(async (tx) => await confirmAddress(tx, id, email)))
+		) {
+			verified++;
+		}
 	}
-	await db
-		.update(tables.user)
-		.set({ emailVerified: true })
-		.where(inArray(tables.user.id, ids));
-	return ids.length;
+	return verified;
 }
 
 export function ssoDomainsOverlap(a: string, b: string): boolean {

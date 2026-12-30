@@ -18,8 +18,8 @@ import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { Testimonials } from "@/components/landing/testimonials";
 import { CommittedUse } from "@/components/pricing/committed-use";
+import { fetchPublicApps } from "@/lib/fetch-models";
 import { pageTitle } from "@/lib/page-title";
-import { fetchServerData } from "@/lib/server-api";
 
 import type { Metadata } from "next";
 
@@ -58,20 +58,11 @@ export const metadata: Metadata = {
 
 export const revalidate = 300;
 
-interface PublicAppsResponse {
-	totalTokens: number;
-	totalRequests: number;
-}
-
 // Awaiting the stats inside a child keeps the page component synchronous, so
 // the sibling sections' GitHub and tweet fetches start in parallel with this
 // one instead of queueing behind it.
 async function HeroEnterpriseWithStats() {
-	const stats = await fetchServerData<PublicAppsResponse>(
-		"GET",
-		"/public/apps",
-		{ params: { query: { limit: "1" } } },
-	);
+	const stats = await fetchPublicApps(1);
 
 	return (
 		<HeroEnterprise

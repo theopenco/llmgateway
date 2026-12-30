@@ -332,8 +332,9 @@ export function decisionsEndpoint(options: RunDecisionVerificationOptions) {
 		root = root.slice(0, -1);
 	}
 	const gemini = getDecisionWireFormat(provider) === "gemini";
-	// Perplexity serves the System One body on `/v1/decisions`.
-	const systemOne = provider === "perplexity";
+	// Perplexity serves the System One body on `/v1/decisions`, Prime
+	// Intellect on `/v1/systemone`.
+	const systemOne = provider === "perplexity" || provider === "prime-intellect";
 	const path =
 		gemini || systemOne
 			? getDecisionsUpstreamPath(provider)

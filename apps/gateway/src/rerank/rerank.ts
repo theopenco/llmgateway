@@ -38,6 +38,7 @@ import {
 	findOrganizationById,
 	findProjectById,
 	findProviderKey,
+	listOrganizationProviderKeys,
 } from "@/lib/cached-queries.js";
 import {
 	assertProviderCompliant,
@@ -48,6 +49,7 @@ import {
 	assertTestWalletModelAllowed,
 } from "@/lib/end-user-session.js";
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
+import { CodedHTTPException } from "@/lib/error-response.js";
 import {
 	rateLimitHeaders,
 	standardErrorResponses,
@@ -74,15 +76,20 @@ import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 
 import {
+	bedrockKeyCanServeRegion,
+	bedrockKeyStaysInEurope,
+	buildRerankRequest,
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
 	providerKeyLabel,
 	readProviderKey,
+	toBedrockRegionBaseUrl,
 	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import {
 	getProviderDefinition,
+	getProviderEnvValue,
 	models as modelDefinitions,
 	type Provider,
 } from "@llmgateway/models";
@@ -526,6 +533,11 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 			]
 		: undefined;
 
+	// Bedrock serves a rerank model from fixed regions, whatever the key says.
+	const bedrockRegion = isBedrock ? rerankMapping.region : undefined;
+	const mayServeRegion = (key: InferSelectModel<typeof tables.providerKey>) =>
+		bedrockKeyCanServeRegion(key, bedrockRegion);
+
 	interface RerankAttempt {
 		providerKey: InferSelectModel<typeof tables.providerKey> | undefined;
 		/** Platform-managed credential when one served this attempt. */
@@ -558,12 +570,44 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 
 		const excludedProviderKeyIds = failedKeys.providerKeyIdsFor(
 			providerId,
-			undefined,
+			rerankMapping.region,
 		);
 		const excludedEnvKeyIndices = failedKeys.envKeyIndicesFor(
 			providerId,
-			undefined,
+			rerankMapping.region,
 		);
+
+		const findOwnKey = async () => {
+			const byokFilter = buildByokKeyFilter(modelDefId);
+			const key = await findProviderKey(
+				project.organizationId,
+				providerId,
+				upstreamModel,
+				excludedProviderKeyIds,
+				(row) => byokFilter(row) && mayServeRegion(row),
+			);
+			if (key || !bedrockRegion) {
+				return key;
+			}
+			// Counts failed, rate-limited and disallowed keys too: hybrid mode must
+			// not send their requests out of Europe with our credential.
+			const ownKeys = await listOrganizationProviderKeys(
+				project.organizationId,
+				providerId,
+			);
+			if (
+				ownKeys.some(
+					(row) =>
+						byokFilter(row) && bedrockKeyStaysInEurope(row, bedrockRegion),
+				)
+			) {
+				throw new CodedHTTPException(400, {
+					message: `Model "${modelDefId}" runs in ${bedrockRegion}. Your ${providerId} key is set to a European region or address, so the request was not sent there. Use another key or another model.`,
+					code: "model_not_available_in_region",
+				});
+			}
+			return undefined;
+		};
 
 		const resolveCredits = async () => {
 			const platformCredential = await resolvePlatformCredential(
@@ -573,10 +617,26 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					model: modelDefId,
 					variant: envVariant,
 					organizationId: project.organizationId,
-					region: undefined,
+					region: rerankMapping.region,
+					includeUnpinned: true,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
 					excludedProviderKeyIds,
+					filter: mayServeRegion,
+					envFilter: (configIndex) => {
+						const setting = (key: string) =>
+							getProviderEnvValue(
+								providerId as Provider,
+								key,
+								configIndex,
+								undefined,
+								envVariant,
+							);
+						return bedrockKeyCanServeRegion(
+							{ baseUrl: setting("baseUrl"), region: setting("region") },
+							bedrockRegion,
+						);
+					},
 				},
 			);
 			managedKeyInner = platformCredential.managedKey;
@@ -586,13 +646,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 		};
 
 		if (project.mode === "api-keys") {
-			providerKeyInner = await findProviderKey(
-				project.organizationId,
-				providerId,
-				upstreamModel,
-				excludedProviderKeyIds,
-				buildByokKeyFilter(modelDefId),
-			);
+			providerKeyInner = await findOwnKey();
 			if (!providerKeyInner) {
 				throw new HTTPException(400, {
 					message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
@@ -611,13 +665,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 
 			await resolveCredits();
 		} else if (project.mode === "hybrid") {
-			providerKeyInner = await findProviderKey(
-				project.organizationId,
-				providerId,
-				upstreamModel,
-				excludedProviderKeyIds,
-				buildByokKeyFilter(modelDefId),
-			);
+			providerKeyInner = await findOwnKey();
 			if (providerKeyInner) {
 				usedToken = readProviderKey(providerKeyInner);
 			} else {
@@ -644,14 +692,17 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 			});
 		}
 
-		const resolvedBaseUrl = trimTrailingSlashes(
+		const configuredBaseUrl =
 			providerKeyInner?.baseUrl ??
-				getCredentialSetting(
-					providerId as Provider,
-					"baseUrl",
-					{ providerKey: providerKeyInner, managedKey: managedKeyInner },
-					{ configIndex, variant: envVariant },
-				) ??
+			getCredentialSetting(
+				providerId as Provider,
+				"baseUrl",
+				{ providerKey: providerKeyInner, managedKey: managedKeyInner },
+				{ configIndex, variant: envVariant },
+			);
+		const resolvedBaseUrl = trimTrailingSlashes(
+			(configuredBaseUrl &&
+				toBedrockRegionBaseUrl(configuredBaseUrl, bedrockRegion)) ??
 				regionBaseUrl ??
 				getProviderDefaultBaseUrl(providerId),
 		);
@@ -661,40 +712,12 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 			});
 		}
 
-		let upstreamUrl: string;
-		let requestBody: Record<string, unknown>;
-
-		if (isDeepInfra) {
-			// DeepInfra rerank uses the inference endpoint
-			// (https://api.deepinfra.com/v1/inference/{externalId}), which is a
-			// sibling of the OpenAI-compatible surface the base URL points at
-			// (https://api.deepinfra.com/v1/openai). Drop that suffix so the path
-			// doesn't double up to /v1/openai/v1/inference and 404.
-			const inferenceBaseUrl = resolvedBaseUrl.replace(/\/v1\/openai\/?$/, "");
-			upstreamUrl = `${inferenceBaseUrl}/v1/inference/${upstreamModel}`;
-			requestBody = {
-				queries: [query],
-				documents,
-			};
-		} else if (isBedrock) {
-			// Bedrock InvokeModel takes only query, documents and top_n; any other
-			// key is a 400. The gateway attaches the documents to the results.
-			upstreamUrl = `${resolvedBaseUrl}/model/${upstreamModel}/invoke`;
-			requestBody = {
-				query,
-				documents,
-				...(top_n !== undefined ? { top_n } : {}),
-			};
-		} else {
-			// Generic provider: assume a Cohere-compatible rerank endpoint
-			upstreamUrl = `${resolvedBaseUrl}/v1/rerank`;
-			requestBody = {
-				model: upstreamModel,
-				query,
-				documents,
-				...(top_n !== undefined ? { top_n } : {}),
-			};
-		}
+		const { url: upstreamUrl, body: requestBody } = buildRerankRequest(
+			providerId,
+			resolvedBaseUrl,
+			upstreamModel,
+			{ query, documents, top_n },
+		);
 
 		if (!isBedrock) {
 			if (return_documents !== undefined) {
@@ -723,7 +746,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 	async function resolveNextAttempt(
 		failedAttempt: RerankAttempt,
 	): Promise<RerankAttempt | null> {
-		failedKeys.remember(providerId, undefined, {
+		failedKeys.remember(providerId, rerankMapping.region, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
 			providerKeyId:

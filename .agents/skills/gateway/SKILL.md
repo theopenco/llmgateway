@@ -89,6 +89,19 @@ OpenAI moderation, `/v1/moderations` included, over the eligible managed keys
 order applies. Exclude a key with `excludedKeyIds`, never `filter`: filtering out
 every key of a variant falls back to the `default` ones.
 
+## Stored responses
+
+`responses/tools/response-state.ts` stores a response as a record plus items in
+Redis, or, with `RESPONSES_STORAGE_GCS_BUCKET` and the `responses_archive` admin
+setting (off by default), as one compressed bundle: Redis first, uploaded in the
+background, and only a finished upload drops the Redis TTL to an hour. Storing
+never fails or delays the request. A read that cannot reach the bucket throws
+`StoredResponsesUnavailableError` (503), never "not found". Reads keep
+asking the bucket after the setting is turned off, so old responses stay
+readable; only a setting that was never used skips it. A delete removes the
+object before it is confirmed, except on legal hold, where it only hides the
+response. Conversations, background state and tombstones stay in Redis.
+
 ## Errors
 
 Keep `getFinishReasonFromError` conservative. It lives with the neutral texts and
@@ -150,15 +163,21 @@ goes through `estimateCanceledPromptUsage`, streamed or not, unless
 `BILL_CANCELLED_REQUESTS` is off: it prices the prompt from the conversation's
 last reported turn, kept in Redis as counts (`prompt_usage:*`). The invariants,
 tested in `test-utils/canceled-request-cost.ts` per endpoint: a canceled request
-never costs more than the same request completed when a turn is remembered,
-never 0 once the provider was called, and is one log row. Its `estimatedCost` is
-false only when the provider counted everything. The key covers the messages,
-tools, native web search tool and response format; a new field that changes the
+never costs more than the same request completed when there is any sign of what
+the provider has cached (an earlier turn, the same instructions in another
+conversation, or a Redis read that failed, which counts as cached), never 0
+once the provider was called unless the model is free, and is one log row. Every
+completed request writes an entry: keep its expiry at an hour or less. Its
+`estimatedCost` is false only when the provider counted everything, reasoning
+and images included. Images added since the last turn count by size, below what
+providers count. The key covers the messages, tools, native web search tool and
+response format; a new field that changes the
 provider's whole cached prefix belongs in `Prompt`. An estimate never replaces a
 reported count, and cache writes end at the last marked block of the sent body.
 A completed request that will be remembered (prompt count reported, not free)
 hashes its whole prompt for this, through `digestMessage`: it gives the event
-loop back after a millisecond and only samples images and files. `countTokens`
+loop back after a millisecond and only samples images and files. `toolsJson`
+writes the tools in one go, so never with a replacer. `countTokens`
 tokenizes in a worker thread, and only what a canceled request has to estimate,
 never a completed one. Price with `least`: its ratios are the lowest that public
 tokenizers reach per script. Use `most` to tell whether the provider may have
@@ -302,4 +321,5 @@ and moderates again.
 - Pass `{ retentionLevel }` to every `insertLog` call; the one-argument form drops payloads for retaining orgs.
 - Log a pre-provider rejection in `chat.ts` with `logGatewayRejection` before throwing; `app.onError` writes no log.
 - Import `streamSSE` from `apps/gateway/src/lib/pending-work.ts`, not `hono/streaming`, so graceful shutdown waits for the billing tail.
+- Remove every listener on the request's signal, and every timer, on each way out: in a stream callback with `onEnd`, elsewhere in a `finally` whose `try` starts right after. One left behind keeps the request and its body for the life of the process (`request-memory.spec.ts`).
 - From response-lifecycle callbacks (`close` handlers, middleware `finally`), send Redis commands through `redisClient.pipeline().<cmd>().exec()`. An auto-pipelined bare command there can wedge the shared client.

@@ -61,6 +61,20 @@ export function dropEmptyAssistantTurns(messages: readonly BaseMessage[]): {
 	messages: BaseMessage[];
 	droppedTurns: number;
 } {
-	const kept = messages.filter((message) => !isEmptyAssistantTurn(message));
+	const kept: BaseMessage[] = [];
+	for (const message of messages) {
+		if (!isEmptyAssistantTurn(message)) {
+			kept.push(message);
+			continue;
+		}
+		// Tools added after the dropped turn are added after the one before it.
+		const previous = kept.at(-1);
+		if (message.loads_tools && previous) {
+			kept[kept.length - 1] = {
+				...previous,
+				loads_tools: [...(previous.loads_tools ?? []), ...message.loads_tools],
+			};
+		}
+	}
 	return { messages: kept, droppedTurns: messages.length - kept.length };
 }

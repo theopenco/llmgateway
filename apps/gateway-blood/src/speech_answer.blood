@@ -1,0 +1,365 @@
+/// The answers of the speech providers that send JSON, turned into ours: the audio in them, what it cost, and what the
+/// log says of it. The pure half of `apps/gateway/src/speech/speech.ts` behind the call.
+namespace gateway.speech_answer
+
+/// How a request ended, for the client and for its log row.
+pub struct Ending {
+    pub status: u16 = 200,
+    pub content_type: str = "application/json",
+    pub body: std.bytes.Bytes,
+    /// The status and error of the attempt in the routing metadata.
+    pub attempt_status: u16 = 200,
+    pub attempt_error: str = "none",
+    pub finish_reason: str = "stop",
+    pub response_size: f64 = 0.0,
+    pub content: gateway.value.Value = .Null,
+    pub input_tokens: Option<f64> = .None,
+    pub output_tokens: Option<f64> = .None,
+    pub charge: gateway.speech_request.Charge = gateway.speech_request.Charge {},
+    pub is_estimate: bool = false,
+    pub has_error: bool = false,
+    /// The client left, or stopped reading.
+    pub canceled: bool = false,
+    pub error_details: gateway.value.Value = .Null,
+}
+
+/// `(input ?? 0) + (output ?? 0)`, unless both are unknown.
+pub fn total(input: Option<f64>, output: Option<f64>) -> Option<f64> { if input.is_none() && output.is_none() { .None } else { .Some((input ?? 0.0) + (output ?? 0.0)) } }
+
+/// Where TypeScript stumbles over an answer nobody expected, and the client gets a bare 500.
+pub struct Unreadable {}
+
+/// The body of an error.
+pub fn error_body(message: gateway.value.Value, kind: str, code: str) -> std.bytes.Bytes {
+    let error: gateway.value.Value = .Object([
+        gateway.value.named("message", message.clone()),
+        gateway.value.named("type", .Text(kind.clone())),
+        gateway.value.named("param", .Null),
+        gateway.value.named("code", .Text(code.clone())),
+    ])
+    gateway.value.to_json(.Object([gateway.value.named("error", move error)]))
+}
+
+/// `text.slice(0, 2000)`.
+pub fn shortened(text: str) -> str { gateway.halves.first_units(text, 2_000) }
+
+priv fn length(text: str) -> f64 { gateway.js.utf16_len(text).to_f64() }
+
+priv fn number(value: Option<f64>) -> gateway.value.Value { if value is .Some(x) { .Number(x) } else { .Null } }
+
+/// The usage of the last event: the tokens, what they cost, and that split up.
+priv fn token_usage(input: Option<f64>, output: Option<f64>, charge: gateway.speech_request.Charge) -> Vec<gateway.value.Field> {
+    let usage: Vec<gateway.value.Field> = [
+        gateway.value.named("input_tokens", number(input)),
+        gateway.value.named("output_tokens", number(output)),
+        gateway.value.named("total_tokens", number(total(input, output))),
+    ]
+    gateway.value.spread(mut usage, gateway.usage_cost.usage_cost(charge.cost, [("input_cost", charge.input), ("output_cost", charge.output), ("request_cost", charge.request)]))
+    usage
+}
+
+/// The usage of the last event of a model that bills by characters.
+priv fn character_usage(characters: f64, charge: gateway.speech_request.Charge) -> Vec<gateway.value.Field> {
+    let usage: Vec<gateway.value.Field> = [gateway.value.named("input_characters", .Number(characters))]
+    gateway.value.spread(mut usage, gateway.usage_cost.usage_cost(charge.cost, [("input_cost", charge.input), ("request_cost", charge.request)]))
+    usage
+}
+
+/// What audio that passes through says at its end. Unlike the other answers it only adds up tokens it knows both of.
+pub fn streamed_usage(p: gateway.speech_request.Plan, ask: gateway.speech_request.Ask, facts: gateway.audio.Facts, input: Option<f64>, output: Option<f64>) -> Vec<gateway.value.Field> {
+    let charge = gateway.speech_request.streamed_charge(p, ask, facts, true, input, output)
+    let usage: Vec<gateway.value.Field> = if p.upstream_events {
+        [
+            gateway.value.named("input_tokens", number(input)),
+            gateway.value.named("output_tokens", number(output)),
+            gateway.value.named("total_tokens", if input is .Some(a) && output is .Some(b) { .Number(a + b) } else { .Null }),
+        ]
+    } else {
+        [gateway.value.named("input_characters", .Number(gateway.halves.len(ask.input).to_f64()))]
+    }
+    gateway.value.spread(mut usage, gateway.usage_cost.usage_cost(charge.cost, [("input_cost", charge.input), ("output_cost", charge.output), ("request_cost", charge.request)]))
+    usage
+}
+
+/// How the passing on of audio stopped, when it did before its end.
+pub struct Stop {
+    /// The client left, or read nothing for too long.
+    pub canceled: bool = false,
+    pub error: Option<str> = .None,
+    /// The error is that the time for the request was up.
+    pub is_late: bool = false,
+}
+
+/// Audio that was passed on, for the log. A client that leaves pays for what was made until then, and one that leaves a
+/// provider that counts tokens for all of it, since that is read to its end.
+pub fn of_stream(
+    p: gateway.speech_request.Plan, ask: gateway.speech_request.Ask, facts: gateway.audio.Facts, stats: gateway.speech_stream.Stats, stop: Stop, status: u16, content_type: str, sent: u64,
+) -> Ending {
+    // Out of time after the provider had sent everything means that the client did not take it.
+    let canceled = stop.canceled || (stop.is_late && stats.completed_ms.is_some())
+    let timed_out = stop.is_late && !canceled
+    let lacks_count = p.upstream_events && (stats.input_tokens.is_none() || stats.output_tokens.is_none())
+    let has_error = stop.error.is_some() && (!canceled || lacks_count)
+    let finish = if canceled { "canceled" } else if timed_out { "timeout" } else if has_error { "upstream_error" } else { "stop" }
+    let is_billable = stats.audio_bytes > 0 || stats.input_tokens.is_some() || stats.output_tokens.is_some()
+    let details: gateway.value.Value = .Null
+    if stop.error is .Some(message) { details = gateway.log_row.error_details(if timed_out { 504.0 } else if canceled { 499.0 } else { 502.0 }, finish, shortened(message)) }
+    Ending {
+        content_type: content_type.clone(),
+        body: std.bytes.Bytes.new(),
+        attempt_status: if timed_out { 504 } else if has_error { 502 } else { status },
+        attempt_error: if has_error { "upstream_error" } else { "none" },
+        finish_reason: finish.clone(),
+        response_size: sent.to_f64(),
+        content: if stats.audio_bytes > 0 { gateway.speech_request.logged(stats.audio_bytes, content_type) } else { .Null },
+        input_tokens: stats.input_tokens,
+        output_tokens: stats.output_tokens,
+        charge: gateway.speech_request.streamed_charge(p, ask, facts, is_billable, stats.input_tokens, stats.output_tokens),
+        is_estimate: lacks_count,
+        has_error,
+        canceled,
+        error_details: details,
+    }
+}
+
+/// Puts the audio into the answer, as it is or as events that end with `usage`.
+priv fn deliver(mut e: Ending, ask: gateway.speech_request.Ask, audio: [u8], content_type: str, usage: Vec<gateway.value.Field>) {
+    e.response_size = audio.len().to_f64()
+    if ask.wants_events {
+        e.content_type = "text/event-stream"
+        gateway.speech_payload.push_events(mut e.body, audio, gateway.value.to_json(.Object(usage.clone())))
+    } else {
+        e.content_type = content_type.clone()
+        e.body.push_bytes(audio)
+    }
+}
+
+/// `text.replace(/^data:[^,]*,/, "")`.
+priv fn without_data_prefix(text: str) -> str {
+    if !text.starts_with("data:") { return text.clone() }
+    let comma = std.text.find_byte_in(text, 0, text.len(), ',')
+    if comma == text.len() { text.clone() } else { text[(comma + 1)..].clone() }
+}
+
+/// Mistral, and DeepInfra's own API. They bill the characters of a request that brought audio.
+pub fn of_base64(p: gateway.speech_request.Plan, ask: gateway.speech_request.Ask, facts: gateway.audio.Facts, json: gateway.value.Value, text: str, status: u16) -> Ending {
+    let audio: Option<std.bytes.Bytes> = .None
+    if field(json, if p.api is .Mistral { "audio_data" } else { "audio" }) is .Text(data) { audio = gateway.buffered.decode_base64(without_data_prefix(data)) }
+    if audio is .Some(bytes) && gateway.speech_payload.kind_of(bytes, true) is .Invalid { audio = .None }
+    if p.api is .Mistral && p.format == "pcm" && audio is .Some(floats) { audio = .Some(gateway.speech_payload.int16_of(floats)) }
+    // The header of a file without samples is no audio.
+    let least = if p.format == "wav" { gateway.speech_payload.WAV_HEADER } else { 0 }
+    if audio is .Some(bytes) && bytes.len() > least {
+        let characters = gateway.speech_request.characters(ask.input).to_f64()
+        let charge = gateway.speech_request.charge(characters, facts.input_character_price, 0.0, .None, facts.request_price)
+        let kind = gateway.speech_request.content_type(p.format)
+        let e = Ending { body: std.bytes.Bytes.new(), attempt_status: status, content: gateway.speech_request.logged(bytes.len(), kind), charge }
+        deliver(mut e, ask, bytes, kind, character_usage(characters, charge))
+        return e
+    }
+    Ending {
+        status: 502,
+        body: error_body(.Text("The model did not return any audio."), "upstream_error", "no_audio"),
+        attempt_status: 502,
+        attempt_error: "upstream_error",
+        finish_reason: "upstream_error",
+        response_size: length(text),
+        has_error: true,
+        error_details: gateway.log_row.error_details(502.0, "no_audio", shortened(text)),
+    }
+}
+
+/// What came of the download behind the URL in DashScope's answer.
+pub struct Download {
+    pub audio: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub error: Option<str> = .None,
+    pub status: Option<u16> = .None,
+    /// The place wanted to send us elsewhere.
+    pub redirected: bool = false,
+}
+
+/// Judges what was behind the URL.
+pub fn downloaded(status: u16, content_type: Option<str>, bytes: [u8]) -> Download {
+    if !gateway.buffered.is_ok(status.to_u64()) { return Download { status: .Some(status), error: .Some("Audio download failed with status $status") } }
+    if gateway.speech_payload.is_text_type(content_type) || !(gateway.speech_payload.kind_of(bytes, false) is .Audio) {
+        return Download { status: .Some(502), error: .Some("Expected audio from provider") }
+    }
+    let audio = std.bytes.Bytes.new()
+    audio.push_bytes(bytes)
+    Download { audio }
+}
+
+/// The URL of the audio, if DashScope sent one.
+pub fn audio_url(json: gateway.value.Value) -> Option<str> {
+    let .Text(url) = field(field(field(json, "output"), "audio"), "url") else { return .None }
+    if url.is_empty() { .None } else { .Some(gateway.speech_payload.https_result(url)) }
+}
+
+/// `usageCount`.
+priv fn count_in(usage: gateway.value.Value, key: str) -> Option<f64> {
+    let .Some(.Number(x)) = gateway.value.get(usage, key) else { return .None }
+    if x >= 0.0 && x.is_finite() && x.floor() == x { .Some(x) } else { .None }
+}
+
+/// DashScope. Models priced by the character bill the characters it counted, the others its tokens. `download_message`
+/// makes what a client is told of an error of the download, `hidden` what it is told in place of an error in the answer,
+/// if anything.
+pub fn of_dashscope(
+    ask: gateway.speech_request.Ask, facts: gateway.audio.Facts, json: gateway.value.Value, text: str, status: u16, download: Download,
+    download_message: str -> str, hidden: gateway.value.Value -> Option<str>,
+) -> Ending {
+    if download.audio.len() == 0 {
+        let logged: u16 = if download.redirected { 400 } else { download.status ?? 502 }
+        let kind = if download.redirected { "client_error" } else { "upstream_error" }
+        let message: gateway.value.Value = .Text("The model did not return any audio. The content may have been filtered.")
+        if download.error is .Some(error) {
+            message = .Text(download_message(error))
+        } else if gateway.value.get(json, "message") is .Some(own) && !(own is .Null) {
+            message = own.to_owned()
+            if gateway.value.is_truthy(own) && hidden(json) is .Some(instead) { message = .Text(instead) }
+        }
+        let said: str = if download.error is .Some(error) { error.clone() } else { text.clone() }
+        return Ending {
+            status: if download.redirected { 400 } else { 502 },
+            body: error_body(message, kind, if download.redirected { "unexpected_redirect" } else { "no_audio" }),
+            attempt_status: logged,
+            attempt_error: kind.clone(),
+            finish_reason: kind.clone(),
+            response_size: length(text),
+            has_error: true,
+            error_details: gateway.log_row.error_details(logged.to_f64(), if download.redirected { "Bad Request" } else { "no_audio" }, shortened(said)),
+        }
+    }
+    let usage = field(json, "usage")
+    let by_tokens = facts.input_character_price.is_none()
+    let characters = count_in(usage, "characters") ?? gateway.halves.len(ask.input).to_f64()
+    let input: Option<f64> = if by_tokens { count_in(usage, "input_tokens") } else { .None }
+    let output: Option<f64> = if by_tokens { count_in(usage, "output_tokens") } else { .None }
+    let charge = if by_tokens {
+        gateway.speech_request.charge(input ?? 0.0, facts.input_price, output ?? 0.0, gateway.speech_request.output_price(facts), facts.request_price)
+    } else {
+        gateway.speech_request.charge(characters, facts.input_character_price, 0.0, .None, facts.request_price)
+    }
+    let e = Ending {
+        body: std.bytes.Bytes.new(),
+        attempt_status: status,
+        content: gateway.speech_request.logged(download.audio.len(), "audio/wav"),
+        input_tokens: input,
+        output_tokens: output,
+        charge,
+        is_estimate: by_tokens && (input.is_none() || output.is_none()),
+    }
+    deliver(mut e, ask, download.audio, "audio/wav", if by_tokens { token_usage(input, output, charge) } else { character_usage(characters, charge) })
+    e
+}
+
+/// `value[0]`.
+priv fn first_of(value: gateway.value.Value) -> gateway.value.Value {
+    if value is .List(items) { return gateway.value.or_undefined(items.get_view(0)) }
+    field(value, "0")
+}
+
+priv fn field(value: gateway.value.Value, key: str) -> gateway.value.Value { gateway.value.or_undefined(gateway.value.get(value, key)) }
+
+/// `/^(?:audio\/|application\/octet-stream\b)/i`.
+priv fn is_audio_type(mime: str) -> bool {
+    let kind = std.text.ascii_lower_str(mime)
+    if kind.starts_with("audio/") { return true }
+    if !kind.starts_with("application/octet-stream") { return false }
+    if kind.len() == 24 { return true }
+    let next = kind.byte(24)
+    !((next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') || next == '_')
+}
+
+/// Whether what TypeScript walks through as a list is one, or is not there.
+priv fn is_walkable(value: gateway.value.Value) -> bool { value is .List(_) | .Null | .Undefined }
+
+/// Gemini and Lyria. Lyria has a price per song, so its tokens are only for information.
+pub fn of_google(p: gateway.speech_request.Plan, ask: gateway.speech_request.Ask, facts: gateway.audio.Facts, json: gateway.value.Value, text: str, status: u16) -> Ending fails { Unreadable } {
+    let sings = p.api is .Music
+    let candidate = first_of(field(json, "candidates"))
+    let data: Option<str> = .None
+    let mime: gateway.value.Value = .Undefined
+    let input: Option<f64> = .None
+    let output: Option<f64> = .None
+    if sings {
+        if !is_walkable(field(json, "predictions")) { fail Unreadable {} }
+        let song = gateway.speech_payload.song_in(json)
+        if song.data.is_none() && !is_walkable(field(json, "steps")) { fail Unreadable {} }
+        data = song.data.clone()
+        if song.mime is .Some(named) { mime = .Text(named.clone()) }
+        input = song.input_tokens
+        output = song.output_tokens
+    } else {
+        if field(field(candidate, "content"), "parts") is .List(parts) {
+            for part in parts {
+                let inline = field(part, "inlineData")
+                if data.is_none() && gateway.value.text_at(inline, "data") is .Some(found) {
+                    data = .Some(found.to_owned())
+                    mime = field(inline, "mimeType")
+                }
+            }
+        }
+        let usage = field(json, "usageMetadata")
+        if field(usage, "promptTokenCount") is .Number(x) { input = .Some(x) }
+        if field(usage, "candidatesTokenCount") is .Number(x) { output = .Some(x) }
+    }
+    let audio: Option<std.bytes.Bytes> = if data is .Some(found) { gateway.buffered.decode_base64(found) } else { .None }
+    let is_right = if mime is .Text(named) { is_audio_type(named) } else { mime is .Undefined }
+    if audio is .Some(bytes) && is_right && !(gateway.speech_payload.kind_of(bytes, true) is .Invalid) && has_samples(bytes) {
+        let named: Option<str> = if mime is .Text(known) { .Some(known.clone()) } else { .None }
+        return good_google(p, ask, facts, bytes, named, status, input, output)?
+    }
+    let reason = field(field(json, "promptFeedback"), "blockReason")
+    if gateway.value.is_nullish(reason) { reason = field(candidate, "finishReason") }
+    let is_filtered = if reason is .Text(named) { gateway.log_entry.unified_finish_reason(named, p.provider) == "content_filter" } else { false }
+    let finish = if is_filtered { "content_filter" } else { "upstream_error" }
+    Ending {
+        status: 500,
+        body: error_body(.Text("The model did not return any audio. The content may have been filtered."), "upstream_error", "no_audio"),
+        attempt_status: status,
+        attempt_error: finish.clone(),
+        finish_reason: finish.clone(),
+        response_size: length(text),
+        has_error: true,
+        error_details: gateway.log_row.error_details(status.to_f64(), "no_audio", shortened(text)),
+    }
+}
+
+/// A WAV file without samples is no audio.
+priv fn has_samples(audio: [u8]) -> bool { if gateway.speech_payload.wav_samples(audio) is .Some(samples) { samples.len() > 0 } else { true } }
+
+priv fn good_google(
+    p: gateway.speech_request.Plan, ask: gateway.speech_request.Ask, facts: gateway.audio.Facts, audio: [u8], mime: Option<str>, status: u16, input: Option<f64>, output: Option<f64>,
+) -> Ending fails { Unreadable } {
+    let sings = p.api is .Music
+    let samples = gateway.speech_payload.wav_samples(audio)
+    let out = std.bytes.Bytes.new()
+    if p.format == "pcm" {
+        out.push_bytes(samples ?? audio)
+    } else if sings || samples.is_some() {
+        out.push_bytes(audio)
+    } else {
+        let rate = gateway.speech_payload.sample_rate(mime)
+        if !gateway.speech_payload.has_header(rate) { fail Unreadable {} }
+        out = gateway.speech_payload.wav_of(audio, rate)
+    }
+    let charge = gateway.speech_request.charge(input ?? 0.0, facts.input_price, output ?? 0.0, gateway.speech_request.output_price(facts), facts.request_price)
+    let named: str = if mime is .Some(known) { known.clone() } else { "audio/wav" }
+    let e = Ending {
+        body: std.bytes.Bytes.new(),
+        attempt_status: status,
+        content: gateway.speech_request.logged(out.len(), named),
+        input_tokens: input,
+        output_tokens: output,
+        charge,
+        is_estimate: !sings && (input.is_none() || output.is_none()),
+    }
+    let kind = match p.format {
+        "pcm" => "audio/pcm",
+        "mp3" => "audio/mpeg",
+        _ => "audio/wav",
+    }
+    deliver(mut e, ask, out, kind, token_usage(input, output, charge))
+    e
+}

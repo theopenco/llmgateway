@@ -1,0 +1,387 @@
+/// What a request to `/v1/decisions` asks, and how each provider is asked it: the pure half of `apps/gateway/src/decisions/` before
+/// the call. Pictures are loaded by [[gateway.decisions_pictures]].
+namespace gateway.decisions_request
+
+pub struct Ask {
+    pub model: str,
+    /// A text, or messages with parts, as the schema leaves them.
+    pub input: gateway.value.Value,
+    pub questions: Vec<gateway.decision_questions.Question>,
+    /// The questions as the schema leaves them, for providers that take them so.
+    pub written: gateway.value.Value,
+}
+
+/// What zod found wrong with the body, or what it asks for.
+pub enum Reading {
+    Right(Ask),
+    Wrong(Vec<gateway.zod.Issue>),
+}
+
+/// Reads the body with `decisionRequestSchema`.
+pub fn read(body: gateway.value.Value) -> Reading fails { gateway.zod.Broken } {
+    let schema = gateway.zod.Schema.load(gateway.decisions_rules.BODY)?
+    let found = gateway.zod.parse(schema, body, gateway.zod.no_hooks())
+    if !found.issues.is_empty() { return .Wrong(found.issues.clone()) }
+    let written = gateway.value.or_null(gateway.value.get(found.value, "questions"))
+    let questions: Vec<gateway.decision_questions.Question> = []
+    if written is .List(items) { for item in items { questions.push(question_of(item)) } }
+    .Right(Ask { model: said(found.value, "model") ?? "", input: gateway.value.or_null(gateway.value.get(found.value, "input")), questions, written })
+}
+
+priv fn said(value: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(value, key) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+priv fn question_of(item: gateway.value.Value) -> gateway.decision_questions.Question {
+    let kind: gateway.decision_questions.Kind = .Predicate
+    if gateway.value.get(item, "choices") is .Some(.List(items)) {
+        let choices: Vec<gateway.decision_questions.Choice> = Vec.with_capacity(items.len())
+        for one in items { choices.push(gateway.decision_questions.Choice { value: gateway.value.or_null(gateway.value.get(one, "value")), description: said(one, "description") }) }
+        kind = .Choice(choices)
+    } else if gateway.value.get(item, "levels") is .Some(.List(items)) {
+        let levels: Vec<gateway.decision_questions.Level> = Vec.with_capacity(items.len())
+        for one in items { levels.push(gateway.decision_questions.Level { label: said(one, "label") ?? "", description: said(one, "description") }) }
+        kind = .Score(levels)
+    }
+    gateway.decision_questions.Question { name: said(item, "name"), instructions: said(item, "instructions") ?? "", kind }
+}
+
+// Refusals
+
+/// The answer to a body that does not fit the schema, in the envelope of OpenAI.
+pub fn wrong_body(issues: Vec<gateway.zod.Issue>) -> std.bytes.Bytes {
+    let message: str = "unknown"
+    let path: str = ""
+    if issues.get_view(0) is .Some(issue) {
+        message = issue.message.clone()
+        path = issue.dotted()
+    }
+    envelope("Invalid request parameters: $message", if path.is_empty() { .None } else { .Some(path) }, "invalid_parameters")
+}
+
+/// The answer when no deployment is found. `is_unsupported` says that there is one, but not on this endpoint.
+pub fn no_such_model(requested: str, is_unsupported: bool, is_system_one: bool) -> std.bytes.Bytes {
+    let message = if is_unsupported && is_system_one {
+        "Model $requested is not available on /v1/systemone. Use /v1/decisions for this model."
+    } else {
+        "Model $requested not found or is not a decision model"
+    }
+    envelope(message, .Some("model"), "model_not_found")
+}
+
+priv fn envelope(message: str, param: Option<str>, code: str) -> std.bytes.Bytes {
+    let error: gateway.value.Value = .Object([
+        gateway.value.named("message", .Text(message.clone())),
+        gateway.value.named("type", .Text("invalid_request_error")),
+        gateway.value.named("param", if param is .Some(name) { .Text(name.clone()) } else { .Null }),
+        gateway.value.named("code", .Text(code.clone())),
+    ])
+    gateway.value.to_json(.Object([gateway.value.named("error", error)]))
+}
+
+/// What of the request the deployment cannot take.
+pub fn unfit(facts: gateway.decisions_facts.Facts, requested: str, has_pictures: bool, wants_boxes: bool) -> Option<gateway.auth.Refusal> {
+    if has_pictures && !facts.sees_pictures { return .Some(bad("Model $requested accepts text input only; remove the input_image parts.")) }
+    if !wants_boxes { return .None }
+    if !facts.draws_boxes { return .Some(bad("Model $requested does not answer box questions.")) }
+    if !has_pictures { return .Some(bad("A box question needs an image in the request.")) }
+    .None
+}
+
+// The input
+
+/// Whether a message has a part of this type.
+pub fn Ask.has_part(ask: Ask, kind: str) -> bool {
+    let .List(messages) = ask.input else { return false }
+    messages.any { message => if gateway.value.get(message, "content") is .Some(.List(parts)) { parts.any({ part => gateway.value.says(part, "type", kind) }) } else { false } }
+}
+
+/// The addresses of the pictures, in the order of the input.
+pub fn Ask.pictures(ask: Ask) -> Vec<str> {
+    let found: Vec<str> = []
+    let .List(messages) = ask.input else { return found }
+    for message in messages {
+        let .Some(.List(parts)) = gateway.value.get(message, "content") else { continue }
+        for part in parts { if gateway.value.says(part, "type", "input_image") { found.push(said(part, "image_url") ?? "") } }
+    }
+    found
+}
+
+/// The videos in base64 among the files (`listDecisionVideos`).
+pub fn Ask.films(ask: Ask) -> Vec<gateway.media_hashes.Film> {
+    let found: Vec<gateway.media_hashes.Film> = []
+    let .List(messages) = ask.input else { return found }
+    for message in messages {
+        let .Some(.List(parts)) = gateway.value.get(message, "content") else { continue }
+        for part in parts {
+            if !gateway.value.says(part, "type", "input_file") { continue }
+            if gateway.value.text_at(part, "file_data") is .Some(url) && gateway.media_hashes.data_of(url) is .Some(_) { found.push(gateway.media_hashes.Film { index: found.len(), video: .Url(url.to_owned()) }) }
+        }
+    }
+    found
+}
+
+/// The texts of the input as one, with what `picture` and `file` say in the place of each of those. Parts are lines, messages
+/// paragraphs.
+priv fn flat(input: gateway.value.Value, pictures: Vec<str>, picture: str, file: str) -> str {
+    let messages = match input {
+        .Text(text) => return text.clone(),
+        .List(items) => items,
+        _ => return "",
+    }
+    let out = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    for i in 0..messages.len() {
+        if i > 0 { out.push_str("\n\n") }
+        match gateway.value.get(messages[i], "content") {
+            .Some(.Text(text)) => out.push_str(text),
+            .Some(.List(parts)) => for j in 0..parts.len() {
+                if j > 0 { out.push_byte('\n') }
+                if gateway.value.text_at(parts[j], "text") is .Some(text) {
+                    out.push_str(text)
+                } else if gateway.value.says(parts[j], "type", "input_file") {
+                    out.push_str(file)
+                } else {
+                    if pictures.get_view(seen) is .Some(name) { out.push_str(name) } else { out.push_str(picture) }
+                    seen += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// The most a log row shows of an input.
+const MOST_SHOWN: u64 = 4_000
+
+/// `text.length > 4000 ? `${text.slice(0, 4000)}…` : text`.
+pub fn shortened(text: str) -> str { if gateway.halves.len(text) > MOST_SHOWN { "${gateway.halves.first_units(text, MOST_SHOWN)}\u{2026}" } else { text.clone() } }
+
+/// What the log row shows as the message of the user.
+pub fn Ask.summary(ask: Ask) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("input: ")
+    out.push_str(shortened(flat(ask.input, [], "[image]", "[file]")))
+    out.push_str("\nquestions: ")
+    for i in 0..ask.questions.len() {
+        if i > 0 { out.push_str(", ") }
+        if ask.questions[i].name is .Some(name) {
+            out.push_str(name)
+        } else {
+            out.push_byte('#')
+            out.push_u64(i + 1)
+        }
+        out.push_str(match ask.questions[i].kind {
+            .Predicate => " (predicate)",
+            .Choice(_) => " (choice)",
+            .Score(_) => " (score)",
+        })
+    }
+    out.into_str_lossy()
+}
+
+// How the provider is asked
+
+/// What is sent to a provider.
+pub struct Upstream {
+    /// Behind the base URL.
+    pub path: str,
+    pub body: Vec<gateway.value.Field>,
+    pub headers: Vec<(str, str)> = [],
+    /// The pictures to load before the body is complete.
+    pub pictures: Option<gateway.decisions_pictures.Album> = .None,
+}
+
+pub fn bad(message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, message: message.clone() } }
+
+/// `getDecisionsUpstreamPath`.
+pub fn path_of(provider: str, wire: gateway.decisions_facts.Wire, model: str) -> str {
+    match wire {
+        .Gemini => "/v1beta/decisions",
+        .OpenAi => if provider == "azure" { "/openai/v1/decisions" } else { "/v1/decisions" },
+        .SystemOne => match provider {
+            "perplexity" => "/v1/decisions",
+            "cloudflare" => "/run/$model",
+            "azure" => "/providers/microsoft/v1/systemone",
+            _ => "/v1/systemone",
+        },
+    }
+}
+
+/// Where the provider is asked. The base URL of DeepInfra is that of its chats, and System One is beside them.
+pub fn url_of(provider: str, base: str, path: str) -> str {
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    let chats = "/v1/openai"
+    let place: view str = base[..end]
+    if provider == "deepinfra" && place.ends_with(chats) { "${place[..(end - chats.len())]}$path" } else { "$place$path" }
+}
+
+/// The request for `model`, the provider's name of it. `identifier` is the organization's for providers that watch for abuse.
+/// `fresh` holds names nobody can have guessed, for as many pictures as there are.
+pub fn upstream(ask: Ask, provider: str, model: str, identifier: str, wire: gateway.decisions_facts.Wire, fresh: Vec<str>) -> Upstream fails { gateway.auth.Refusal } {
+    let path = path_of(provider, wire, model)
+    if wire is .Gemini { return gemini(ask, model, path)? }
+    if ask.has_part("input_file") { fail bad("This decision model does not accept input_file parts.") }
+    if wire is .OpenAi {
+        let body: Vec<gateway.value.Field> = [
+            gateway.value.named("model", .Text(model.clone())),
+            gateway.value.named("input", ask.input.clone()),
+            gateway.value.named("questions", ask.written.clone()),
+        ]
+        if provider == "openai" { body.push(gateway.value.named("safety_identifier", .Text(identifier.clone()))) }
+        return Upstream { path, body }
+    }
+    let urls = ask.pictures()
+    match provider {
+        "perplexity" => {
+            let album = gateway.decisions_pictures.Album.perplexity(urls)?
+            let body: Vec<gateway.value.Field> = [gateway.value.named("model", .Text(model.clone())), gateway.value.named("state", mixed_state(ask, urls)), gateway.value.named("questions", system_one_questions(ask.questions)?)]
+            Upstream { path, body, pictures: if urls.is_empty() { .None } else { .Some(album) } }
+        },
+        "cloudflare" => {
+            let album = gateway.decisions_pictures.Album.clef(urls)?
+            // Clef reads the pictures before the text, which refers to them by number.
+            let refs: Vec<str> = []
+            for i in 0..urls.len() { refs.push("[image ${i + 1}]") }
+            let from: u64 = 0
+            for i in 0..model.len() { if model.byte(i) == '/' { from = i + 1 } }
+            let body = system_one(ask, model[from..].clone(), refs)?
+            Upstream { path, body, pictures: if urls.is_empty() { .None } else { .Some(album) } }
+        },
+        _ => {
+            let album = gateway.decisions_pictures.Album.assets(urls, fresh, 0.0, [], 0)?
+            let body = system_one(ask, model, fresh)?
+            let headers: Vec<(str, str)> = if provider == "typesafe" { system_one_headers(body, !urls.is_empty(), false) } else { [] }
+            Upstream { path, body, headers, pictures: if urls.is_empty() { .None } else { .Some(album) } }
+        },
+    }
+}
+
+/// `toTypeSafeRequest`.
+priv fn system_one(ask: Ask, model: str, refs: Vec<str>) -> Vec<gateway.value.Field> fails { gateway.auth.Refusal } {
+    [
+        gateway.value.named("model", .Text(model.clone())),
+        gateway.value.named("state", .Text(flat(ask.input, refs, "", ""))),
+        gateway.value.named("questions", system_one_questions(ask.questions)?),
+    ]
+}
+
+/// System One rates a score question across two to ten levels.
+priv const MOST_LEVELS: u64 = 10
+
+priv fn system_one_questions(questions: Vec<gateway.decision_questions.Question>) -> gateway.value.Value fails { gateway.auth.Refusal } {
+    if has_levels_past(questions, MOST_LEVELS) { fail bad("This model accepts at most $MOST_LEVELS score levels per question") }
+    let keys = gateway.decision_questions.keys(questions)?
+    let found: Vec<gateway.value.Field> = Vec.with_capacity(questions.len())
+    for i in 0..questions.len() { found.push(gateway.value.named(keys[i], gateway.decision_questions.to_keyed(questions[i], .SystemOne)?)) }
+    .Object(move found)
+}
+
+priv fn has_levels_past(questions: Vec<gateway.decision_questions.Question>, most: u64) -> bool {
+    questions.any { question => if question.kind is .Score(levels) { levels.len() > most } else { false } }
+}
+
+/// Text from which on a request runs with a long context.
+priv const LONG_BYTES: u64 = 32_000
+
+/// `typeSafeRequestHeaders`: what System One wants said aloud, for a body without its pictures.
+pub fn system_one_headers(body: Vec<gateway.value.Field>, has_pictures: bool, draws_boxes: bool) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    if has_pictures || draws_boxes { found.push(("TypeSafe-Danger-Zone-Images", "true")) }
+    if has_pictures || gateway.value.to_json(.Object(body.clone())).len() > LONG_BYTES { found.push(("TypeSafe-Danger-Zone-Long-Context", "true")) }
+    found
+}
+
+/// The `state` of Perplexity: a text, or with pictures a list of texts and pictures with `urls` in their order.
+pub fn mixed_state(ask: Ask, urls: Vec<str>) -> gateway.value.Value {
+    if urls.is_empty() { return .Text(flat(ask.input, [], "", "")) }
+    let found: Vec<gateway.value.Value> = []
+    let .List(messages) = ask.input else { return .List(found) }
+    let seen: u64 = 0
+    for message in messages {
+        match gateway.value.get(message, "content") {
+            .Some(.Text(text)) => found.push(.Text(text.clone())),
+            .Some(.List(parts)) => for part in parts {
+                if gateway.value.text_at(part, "text") is .Some(text) {
+                    found.push(.Text(text.to_owned()))
+                    continue
+                }
+                let url = gateway.value.named("url", .Text(urls.get_cloned(seen) ?? ""))
+                found.push(.Object([gateway.value.named("type", .Text("image_url")), gateway.value.named("image_url", .Object([url]))]))
+                seen += 1
+            },
+            _ => {},
+        }
+    }
+    .List(move found)
+}
+
+// Gemini
+
+priv const GEMINI_QUESTIONS: u64 = 1_000
+priv const GEMINI_LEVELS: u64 = 255
+priv const GEMINI_PICTURES: u64 = 16
+priv const GEMINI_BYTES: f64 = 50_000_000.0
+
+/// `toGeminiDecisionRequest`.
+priv fn gemini(ask: Ask, model: str, path: str) -> Upstream fails { gateway.auth.Refusal } {
+    if ask.questions.len() > GEMINI_QUESTIONS { fail bad("Gemini accepts at most 1,000 questions per request.") }
+    if has_levels_past(ask.questions, GEMINI_LEVELS) { fail bad("Gemini accepts at most 255 score levels per question.") }
+    let body: Vec<gateway.value.Field> = [gateway.value.named("model", .Text(model.clone()))]
+    let questions = gateway.value.named("questions", gateway.decision_questions.to_gemini(ask.questions)?)
+    let messages = match ask.input {
+        .List(items) => items,
+        other => {
+            body.push(gateway.value.named("input", other.clone()))
+            body.push(questions)
+            return Upstream { path: path.clone(), body }
+        },
+    }
+    let input: Vec<gateway.value.Value> = []
+    let spots: Vec<gateway.decisions_pictures.Spot> = []
+    let left = GEMINI_BYTES
+    for message in messages {
+        let content = gateway.value.get(message, "content")
+        if content is .Some(.Text(text)) { push_text(mut input, text) }
+        let .Some(.List(parts)) = content else { continue }
+        for part in parts {
+            if gateway.value.text_at(part, "text") is .Some(text) {
+                push_text(mut input, text)
+            } else if gateway.value.says(part, "type", "input_file") {
+                let (block, bytes) = file_block(said(part, "file_data") ?? "")?
+                left -= bytes
+                if left < 0.0 { fail bad("Gemini decision media may total at most 50 MB.") }
+                input.push(block)
+            } else {
+                if spots.len() >= GEMINI_PICTURES { fail bad("Gemini decisions accept at most $GEMINI_PICTURES images.") }
+                spots.push(gateway.decisions_pictures.Spot { at: input.len(), url: said(part, "image_url") ?? "", detail: said(part, "detail") })
+                input.push(.Object([gateway.value.named("type", .Text("image"))]))
+            }
+        }
+    }
+    if spots.is_empty() {
+        body.push(gateway.value.named("input", .List(move input)))
+        body.push(questions)
+        return Upstream { path: path.clone(), body }
+    }
+    body.push(questions)
+    Upstream { path: path.clone(), body, pictures: .Some(gateway.decisions_pictures.Album.gemini(input, spots, left)) }
+}
+
+/// Two texts in a row are lines.
+priv fn push_text(mut input: Vec<gateway.value.Value>, text: str) {
+    let follows = input.len() > 0 && gateway.value.says(input[input.len() - 1], "type", "text")
+    input.push(.Object([gateway.value.named("type", .Text("text")), gateway.value.named("text", .Text(if follows { "\n$text" } else { text.clone() }))]))
+}
+
+/// A recording, video or PDF as Gemini takes it, and its size.
+priv fn file_block(url: str) -> (gateway.value.Value, f64) fails { gateway.auth.Refusal } {
+    let refused = "input_file requires a base64 audio, video or PDF data URL in file_data."
+    let .Some(file) = gateway.contents.base64_file(url) else { fail bad(refused) }
+    let mime = gateway.safety_env.lower(file.mime)
+    let kind: str = if mime == "application/pdf" { "document" } else if mime.starts_with("video/") { "video" } else if mime.starts_with("audio/") { "audio" } else { "" }
+    let data: view str = url[file.data..]
+    if data.is_empty() || kind.is_empty() { fail bad(refused) }
+    let block: gateway.value.Value = .Object([gateway.value.named("type", .Text(kind)), gateway.value.named("mime_type", .Text(mime)), gateway.value.named("data", .Text(data.to_owned()))])
+    (block, gateway.decisions_pictures.decoded_size(data))
+}

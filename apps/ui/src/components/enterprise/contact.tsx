@@ -284,6 +284,7 @@ export function ContactFormEnterprise() {
 								) : (
 									<Form {...form}>
 										<form
+											method="post"
 											onSubmit={form.handleSubmit(onSubmit)}
 											onFocusCapture={trackStart}
 											className="space-y-6"

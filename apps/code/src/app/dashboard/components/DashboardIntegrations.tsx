@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, ArrowUpRight } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Terminal } from "lucide-react";
 
 import {
 	AnthropicIcon,
@@ -56,6 +56,13 @@ const integrations: Integration[] = [
 		description: "Repo-aware desktop workspace",
 		path: "/guides/mezair",
 		icon: MezairIcon,
+	},
+	{
+		name: "Picasso",
+		description: "Coding agent for terminal and Mac",
+		path: "",
+		external: "https://picassohq.com",
+		icon: Terminal,
 	},
 	{
 		name: "SoulForge",

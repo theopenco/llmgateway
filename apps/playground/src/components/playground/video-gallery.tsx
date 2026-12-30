@@ -1,9 +1,10 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { AlertCircle, Download, Film, Loader2, RotateCw } from "lucide-react";
+import { Download, Film, Loader2, RotateCw } from "lucide-react";
 import { memo, useEffect, useState } from "react";
 
+import { ModelError } from "@/components/playground/model-error";
 import {
 	VideoDraftAction,
 	type DraftRender,
@@ -301,10 +302,7 @@ function SingleModeItem({ item }: { item: VideoGalleryItem }) {
 				</span>
 			</div>
 			{model.error ? (
-				<div className="flex items-center gap-2 p-4 rounded-lg border border-destructive/50 bg-destructive/5">
-					<AlertCircle className="h-4 w-4 text-destructive shrink-0" />
-					<p className="text-sm text-destructive">{model.error}</p>
-				</div>
+				<ModelError message={model.error} />
 			) : model.isLoading && model.job ? (
 				<div className="max-w-lg">
 					<VideoProgress
@@ -357,10 +355,7 @@ function ComparisonModeItem({ item }: { item: VideoGalleryItem }) {
 								{model.modelName}
 							</Badge>
 							{model.error ? (
-								<div className="flex items-center gap-2 p-4 rounded-lg border border-destructive/50 bg-destructive/5">
-									<AlertCircle className="h-4 w-4 text-destructive shrink-0" />
-									<p className="text-sm text-destructive">{model.error}</p>
-								</div>
+								<ModelError message={model.error} />
 							) : model.isLoading && model.job ? (
 								<VideoProgress
 									status={model.job.status}

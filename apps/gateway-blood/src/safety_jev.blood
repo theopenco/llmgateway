@@ -1,0 +1,101 @@
+/// The content filter's calls to Jev, `jev-content-filter.ts`: one yes or no question for each category of OpenAI's
+/// moderation, all about the whole conversation at once. The questions come from the catalogue.
+namespace gateway.safety_jev
+
+priv const PATH: str = "/v1/systemone"
+priv const PROVIDER: str = "typesafe"
+pub const TIMEOUT_MS: u64 = 60_000
+
+pub fn is_available(mut d: gateway.desk.Desk, organization_id: str) -> bool needs { gateway.desk.Host } { !d.cfg.is_eu && gateway.safety_keys.has_key(mut d, PROVIDER, organization_id) }
+
+/// `checkJevContentFilter`. Without text there is nothing to ask.
+pub fn read_text(mut d: gateway.desk.Desk, about: gateway.safety_openai.About, text: str, until_ns: u64) -> gateway.safety_verdict.Check needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    if text.is_empty() { return gateway.safety_verdict.Check { classifier: .Jev } }
+    let model = d.catalogue.moderation.jev_model.clone()
+    let wanted = gateway.safety_keys.Wanted { provider: PROVIDER, path: PATH, model: model.clone(), organization_id: about.organization_id.clone() }
+    let key = gateway.safety_keys.resolve(mut d, wanted) catch { gateway.safety_keys.Missing { message } => return failed(gateway.safety_calls.thrown(.Jev, .Some("text"), false, .None, message)) }
+    let now = gateway.desk.now_ns(d)
+    if now >= until_ns { return failed(gateway.safety_calls.timed_out(.Jev, .Some("text"))) }
+    let request = gateway.desk.Request {
+        method: "POST",
+        url: key.url.clone(),
+        headers: gateway.safety_openai.headers(d, PROVIDER, about, key.credential.key),
+        body: .Bytes(body_of(model, text, d.catalogue.moderation.jev_questions)),
+        redirects: .Shown,
+        trace: .Some(about.trace.clone()),
+        total_ms: .Some((until_ns - now) / 1_000_000 + 1),
+    }
+    let (status, body, _) = gateway.safety_openai.send(mut d, move request) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        broken => {
+            gateway.safety_keys.report(d, key, model, 0, "")
+            return failed(gateway.safety_calls.failure_of(.Jev, .Some("text"), gateway.safety_calls.broken(broken)))
+        },
+    }
+    if status is 301 | 302 | 303 | 307 | 308 {
+        gateway.safety_keys.report(d, key, model, 0, "")
+        return failed(gateway.safety_calls.failure_of(.Jev, .Some("text"), gateway.safety_calls.redirected()))
+    }
+    gateway.safety_keys.report(d, key, model, status, body)
+    check_of(status, body, model, d.catalogue.moderation.jev_categories, d.cfg.filter.jev_threshold)
+}
+
+priv fn failed(move error: gateway.safety_verdict.Failed) -> gateway.safety_verdict.Check {
+    gateway.safety_verdict.Check { classifier: .Jev, errors: [error], text: .Some(gateway.safety_verdict.TextCheck { expected: 1, scored: 0 }) }
+}
+
+priv fn body_of(model: str, text: str, questions: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + questions.len() + 128)
+    out.push_str("{\"model\":")
+    gateway.js.push_str(mut out, model)
+    out.push_str(",\"state\":{\"text\":")
+    gateway.js.push_str(mut out, text)
+    out.push_str("},\"questions\":")
+    if gateway.halves.has_stand_ins(out) { gateway.halves.unmark(mut out, 0) }
+    out.push_str(questions)
+    out.push_byte('}')
+    out
+}
+
+/// What an answer says. A probability above `threshold` only marks the category; what blocks is decided by the plan.
+pub fn check_of(status: u64, body: str, model: str, categories: Vec<str>, threshold: f64) -> gateway.safety_verdict.Check {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => std.json.Doc.new() }
+    let answers: Option<std.json.DocNode> = if status >= 200 && status < 300 { doc.root().get("answers") } else { .None }
+    let .Some(said) = answers else { return failed(gateway.safety_calls.refused(.Jev, .Some("text"), status, body)) }
+    if said.is_null() || said.as_bool() == .Some(false) || said.as_str() == .Some("") || said.as_f64() == .Some(0.0) { return failed(gateway.safety_calls.refused(.Jev, .Some("text"), status, body)) }
+    let scored = gateway.safety_verdict.Scored {}
+    let marks = std.bytes.Bytes.new()
+    let scores = std.bytes.Bytes.new()
+    for category in categories {
+        let .Some(answer) = said.get(category) else { continue }
+        let .Some(value) = answer.get("noul") else { continue }
+        if !value.is_number() { continue }
+        let score = value.as_f64() ?? std.f64.NAN
+        if !score.is_finite() { continue }
+        if !scored.scores.is_empty() {
+            marks.push_byte(',')
+            scores.push_byte(',')
+        }
+        gateway.js.push_str(mut marks, category)
+        marks.push_str(if score > threshold { ":true" } else { ":false" })
+        gateway.js.push_str(mut scores, category)
+        scores.push_byte(':')
+        gateway.js.push_number(mut scores, score)
+        if score > threshold { scored.categories.push(category.clone()) }
+        scored.scores.push((category.clone(), score))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    if doc.root().get("model") is .Some(named) && !named.is_null() { gateway.js.push_node(mut out, named) } else { gateway.js.push_str(mut out, model) }
+    out.push_str(",\"results\":[{\"categories\":{")
+    out.push_bytes(marks)
+    out.push_str("},\"category_scores\":{")
+    out.push_bytes(scores)
+    out.push_str("}}]}")
+    gateway.safety_verdict.Check {
+        classifier: .Jev,
+        responses: [out.into_str_lossy()],
+        text: .Some(gateway.safety_verdict.TextCheck { expected: 1, scored: if scored.scores.is_empty() { 0 } else { 1 }, results: [scored.clone()] }),
+        results: [scored],
+    }
+}

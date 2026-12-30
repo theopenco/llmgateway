@@ -13,6 +13,7 @@ export const anthropicModels = [
 				test: "skip",
 				providerId: "anthropic",
 				midConversationSystem: true,
+				midConversationTools: true,
 				externalId: "claude-fable-5-2",
 				inputPrice: "8.0e-6",
 				outputPrice: "40.0e-6",
@@ -113,6 +114,7 @@ export const anthropicModels = [
 				test: "skip",
 				providerId: "anthropic",
 				midConversationSystem: true,
+				midConversationTools: true,
 				externalId: "claude-fable-5-1",
 				inputPrice: "10.0e-6",
 				outputPrice: "50.0e-6",
@@ -238,6 +240,7 @@ export const anthropicModels = [
 				test: "skip",
 				providerId: "anthropic",
 				midConversationSystem: true,
+				midConversationTools: true,
 				externalId: "claude-fable-5",
 				inputPrice: "10.0e-6",
 				outputPrice: "50.0e-6",
@@ -982,6 +985,7 @@ export const anthropicModels = [
 			{
 				providerId: "anthropic",
 				midConversationSystem: true,
+				midConversationTools: true,
 				externalId: "claude-sonnet-5-6",
 				supportsAssistantPrefill: false,
 				inputPrice: "2.0e-6",
@@ -1115,6 +1119,7 @@ export const anthropicModels = [
 			{
 				providerId: "anthropic",
 				midConversationSystem: true,
+				midConversationTools: true,
 				externalId: "claude-sonnet-5-5",
 				inputPrice: "2.0e-6",
 				outputPrice: "10.0e-6",
@@ -1142,6 +1147,7 @@ export const anthropicModels = [
 			{
 				test: "skip",
 				providerId: "azure-anthropic",
+				midConversationTools: true,
 				externalId: "claude-sonnet-5-5",
 				inputPrice: "2.0e-6",
 				outputPrice: "10.0e-6",
@@ -1241,6 +1247,7 @@ export const anthropicModels = [
 		providers: [
 			{
 				providerId: "anthropic",
+				midConversationTools: true,
 				externalId: "claude-haiku-5-5",
 				inputPrice: "0.1e-6",
 				outputPrice: "0.5e-6",
@@ -2295,6 +2302,7 @@ export const anthropicModels = [
 			{
 				providerId: "anthropic",
 				midConversationSystem: true,
+				midConversationTools: true,
 				externalId: "claude-opus-4-8",
 				inputPrice: "5.0e-6",
 				outputPrice: "25.0e-6",
@@ -2354,6 +2362,7 @@ export const anthropicModels = [
 			},
 			{
 				providerId: "azure-anthropic",
+				midConversationTools: true,
 				externalId: "claude-opus-4-8",
 				inputPrice: "5.0e-6",
 				outputPrice: "25.0e-6",
@@ -2390,6 +2399,7 @@ export const anthropicModels = [
 			{
 				providerId: "anthropic",
 				midConversationSystem: true,
+				midConversationTools: true,
 				externalId: "claude-opus-5-6",
 				supportsAssistantPrefill: false,
 				inputPrice: "4.0e-6",
@@ -2527,6 +2537,7 @@ export const anthropicModels = [
 			{
 				providerId: "anthropic",
 				midConversationSystem: true,
+				midConversationTools: true,
 				externalId: "claude-opus-5-5",
 				inputPrice: "4.0e-6",
 				outputPrice: "20.0e-6",
@@ -2553,6 +2564,7 @@ export const anthropicModels = [
 			{
 				test: "skip",
 				providerId: "azure-anthropic",
+				midConversationTools: true,
 				externalId: "claude-opus-5-5",
 				inputPrice: "4.0e-6",
 				outputPrice: "20.0e-6",
@@ -2656,6 +2668,7 @@ export const anthropicModels = [
 			{
 				providerId: "anthropic",
 				midConversationSystem: true,
+				midConversationTools: true,
 				externalId: "claude-opus-5",
 				inputPrice: "5.0e-6",
 				outputPrice: "25.0e-6",

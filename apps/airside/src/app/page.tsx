@@ -124,6 +124,11 @@ const FAQ: {
 		a: "Yes. Preflight, benchmarks, load tests and scheduled checks when enabled consume real usage on the same provider-key account as live traffic. We record those requests as gateway inference and bill our operator project, so the usage is included on both sides for accounting, billing and reconciliation. Your agreed carrier billing mode does not change.",
 	},
 	{
+		id: "certifications",
+		q: "Can we show our SOC 2 and ISO 27001 status?",
+		a: "Yes, with proof. Attach the SOC 2 report or ISO 27001 certificate as a PDF and the status goes on your provider page and counts for customers whose policies require it. Only your crew and LLM Gateway can open the file. No report yet? List without it and add it later. GDPR and HIPAA are your own statement.",
+	},
+	{
 		id: "multiple-carriers",
 		q: "Can we run more than one carrier?",
 		a: "Yes. A company can hold multiple providers — regional deployments, a fast-inference brand and a budget brand — all under one operations console.",
@@ -136,7 +141,7 @@ const FAQ: {
 	{
 		id: "more-traffic",
 		q: "How do we get routed more traffic?",
-		a: "Dispatch scores every candidate on fares, on-time performance, runway capacity and taxi time. Cutting your fares, offering a discount, or accepting a higher landing fee lowers your routing score — and lower scores win.",
+		a: "Dispatch scores every candidate on fares, on-time performance, runway capacity and taxi time. Cutting your fares, offering a discount, or accepting a higher landing fee (20% is standard, 90% is the most) lowers your routing score — and lower scores win.",
 	},
 	{
 		id: "traffic-visibility",
@@ -314,8 +319,10 @@ export default function LandingPage() {
 							</p>
 							<p className="text-muted-foreground mt-3">
 								That means the controls in this console are not cosmetic:
-								cutting a fare, filing a lower tariff, or accepting a smaller
-								landing fee measurably moves traffic to your gates.
+								cutting a fare, offering a discount, or accepting a higher
+								landing fee lowers the price you compete at, which lowers your
+								score. That gives you a better chance at each request, but it
+								does not guarantee traffic.
 							</p>
 						</div>
 						<div className="border-border bg-card rounded-xl border p-6">

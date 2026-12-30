@@ -1,0 +1,809 @@
+/// Bodies for the image APIs of every provider: the image branches of `prepareRequestBody`, for a model that is
+/// asked through chat and answers with pictures alone. Gemini's are in [[gateway.google]].
+namespace gateway.image_body
+
+@derive(Copy, Eq, Show)
+pub enum Api {
+    OpenAi
+    Xai
+    Zai
+    MiniMax
+    Meta
+    Alibaba
+    ByteDance
+    Tencent
+    Fal
+    /// OpenAI's Responses API with a tool that draws. [[gateway.responses]] writes and reads it.
+    Responses
+}
+
+/// What is special about a mapping, found out by `scripts/export/images.mjs`.
+@derive(Eq)
+pub struct Traits {
+    pub api: Api,
+    /// Whether the provider is made to stream a single picture, see [[forces_stream]].
+    pub streams: bool = false,
+    /// The tiers of a fal model that is asked for one, and the ratios it takes. The others get pixels.
+    pub resolutions: Vec<str> = [],
+    pub ratios: Vec<str> = [],
+    /// The sizes fal has prices for.
+    pub sizes: Vec<str> = [],
+    /// How many pictures Meta takes at most.
+    pub most_inputs: Option<u64> = .None,
+    /// Edits are limited to 2048x2048 pixels.
+    pub caps_edits: bool = false,
+    /// The body can name a background, a format and a seed (ByteDance), or a count, a format and a seed (fal).
+    pub takes_options: bool = false,
+}
+
+/// `image_config`, with `None` for what was not sent.
+pub struct Config {
+    pub aspect_ratio: Option<str> = .None,
+    pub size: Option<str> = .None,
+    pub quality: Option<str> = .None,
+    pub moderation: Option<str> = .None,
+    pub complexity: Option<str> = .None,
+    pub background: Option<str> = .None,
+    pub format: Option<str> = .None,
+    pub frame_count: Option<f64> = .None,
+    pub frame_duration_ms: Option<f64> = .None,
+    /// The picture that shows what to change.
+    pub markup: Option<str> = .None,
+    /// `svg` as JSON, `null` left out.
+    pub svg_json: Option<str> = .None,
+    pub svg_model: str = "",
+    pub svg_effort: Option<str> = .None,
+    pub compression: Option<f64> = .None,
+    pub count: Option<f64> = .None,
+    pub seed: Option<f64> = .None,
+}
+
+/// A part of the last user message.
+pub enum Part {
+    Text(str),
+    Picture(str),
+}
+
+/// What a request asks for, apart from the model.
+pub struct Ask {
+    pub parts: Vec<Part> = [],
+    pub config: Config = Config {},
+}
+
+/// A picture for a multipart body.
+pub struct File {
+    /// As the data URL or the server named it.
+    pub mime: str,
+    pub bytes: Vec<u8>,
+}
+
+/// What the body says besides the caller's wishes.
+pub struct Terms {
+    /// The model's name at the provider and in the catalogue.
+    pub model: str,
+    pub model_id: str = "",
+    pub safety_identifier: Option<str> = .None,
+    /// Whether the provider has to send the picture as a stream (`injectImageStreamParams`).
+    pub streams: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.Invalid } {
+    let api: Api = match text(node, "api") ?? "" {
+        "openai" => .OpenAi,
+        "xai" => .Xai,
+        "zai" => .Zai,
+        "minimax" => .MiniMax,
+        "meta" => .Meta,
+        "alibaba" => .Alibaba,
+        "bytedance" => .ByteDance,
+        "tencent" => .Tencent,
+        "fal" => .Fal,
+        "responses" => .Responses,
+        _ => fail gateway.catalogue.Invalid { field: "images.api" },
+    }
+    Traits {
+        api
+        streams: gateway.completion.is_truthy(node.get("streams"))
+        resolutions: texts(node, "resolutions")
+        ratios: texts(node, "ratios")
+        sizes: texts(node, "sizes")
+        most_inputs: gateway.catalogue.optional_count(node, "mostInputs")?
+        caps_edits: is_on(node, "capsEdits")
+        takes_options: is_on(node, "takesOptions")
+    }
+}
+
+/// The last user message of `messages` (`extractLastUserPromptAndImages`).
+pub fn parts_of(messages: std.json.DocNode) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let at = messages.len()
+    while at > 0 {
+        at -= 1
+        let .Some(message) = messages.at(at) else { continue }
+        if (text(message, "role") ?? "") != "user" { continue }
+        let .Some(content) = message.get("content") else { break }
+        if content.as_str() is .Some(whole) {
+            parts.push(.Text(whole))
+            break
+        }
+        let items = content.elems()
+        while items.next(content) is .Some(item) {
+            let kind = text(item, "type") ?? ""
+            if kind == "text" {
+                if text(item, "text") is .Some(found) { if found.len() > 0 { parts.push(.Text(found)) } }
+            } else if kind == "image_url" {
+                let .Some(image) = item.get("image_url") else { continue }
+                let url = image.as_str() ?? (text(image, "url") ?? "")
+                if url.len() > 0 { parts.push(.Picture(url)) }
+            }
+        }
+        break
+    }
+    parts
+}
+
+/// Reads a validated `image_config`.
+pub fn parse_config(node: std.json.DocNode) -> Config {
+    let config = Config {
+        aspect_ratio: text(node, "aspect_ratio")
+        size: text(node, "image_size")
+        quality: text(node, "image_quality")
+        moderation: text(node, "moderation")
+        complexity: text(node, "complexity")
+        background: text(node, "background")
+        format: text(node, "output_format")
+        frame_count: number(node, "frame_count")
+        frame_duration_ms: number(node, "frame_duration_ms")
+        compression: number(node, "output_compression")
+        count: number(node, "n")
+        seed: number(node, "seed")
+    }
+    if node.get("markup") is .Some(markup) { config.markup = text(markup, "image_url") }
+    if node.get("svg") is .Some(svg) {
+        if svg.get("model").is_some() {
+            let json = std.bytes.Bytes.new()
+            gateway.js.push_node(mut json, svg)
+            config.svg_json = .Some(json.into_str_lossy())
+            config.svg_model = text(svg, "model") ?? ""
+            if svg.get("reasoning") is .Some(reasoning) { config.svg_effort = text(reasoning, "effort") }
+        }
+    }
+    config
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_str()
+}
+
+priv fn number(node: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_f64()
+}
+
+priv fn is_on(node: std.json.DocNode, key: str) -> bool { if node.get(key) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+priv fn texts(node: std.json.DocNode, key: str) -> Vec<str> {
+    let list: Vec<str> = []
+    let .Some(found) = node.get(key) else { return list }
+    let items = found.elems()
+    while items.next(found) is .Some(item) { if item.as_str() is .Some(entry) { list.push(entry) } }
+    list
+}
+
+// ---------------------------------------------------------------------------
+// What the caller asks for
+// ---------------------------------------------------------------------------
+
+/// The texts of the message, a line each.
+pub fn prompt_of(ask: Ask) -> str {
+    let prompt: str = ""
+    for part in ask.parts {
+        if part is .Text(line) {
+            if prompt.len() > 0 && line.len() > 0 { prompt.push("\n") }
+            prompt.push(line)
+        }
+    }
+    prompt
+}
+
+/// How many pictures came with the message.
+pub fn pictures_in(ask: Ask) -> u64 {
+    let count: u64 = 0
+    for part in ask.parts { if part is .Picture(_) { count += 1 } }
+    count
+}
+
+/// `value || undefined`.
+priv fn told(value: Option<str>) -> Option<view str> from { value } {
+    let .Some(found) = value else { return .None }
+    if found.len() > 0 { .Some(found) } else { .None }
+}
+
+/// A number JavaScript takes as true.
+priv fn counted(value: Option<f64>) -> Option<f64> { if value is .Some(x) && x != 0.0 { value } else { .None } }
+
+/// Whether the edits endpoint gets the request instead of the one for new pictures (`resolveImageEditUrl`).
+pub fn edits(traits: Traits, ask: Ask) -> bool { traits.api is .OpenAi | .Xai | .MiniMax | .Meta && pictures_in(ask) > 0 }
+
+/// The URL for edits, made from the one for new pictures.
+pub fn edit_url(url: str) -> str {
+    let wanted = b"/images/generations"
+    let at = std.bytes.find(url, 0, url.len(), wanted)
+    if at >= url.len() { return url.clone() }
+    let out: str = ""
+    out.push(url[..at])
+    out.push("/images/edits")
+    out.push(url[(at + wanted.len())..])
+    out
+}
+
+/// Whether the body is multipart, with the pictures as files. Meta gets them as data URLs, and the others
+/// the way they came.
+pub fn is_multipart(traits: Traits, ask: Ask) -> bool { traits.api is .OpenAi && pictures_in(ask) > 0 }
+
+/// Whether the provider is made to stream the one picture, which keeps the connection alive while it is
+/// drawn (`forceImageStreamUpstream`).
+pub fn forces_stream(traits: Traits, config: Config) -> bool { traits.streams && streams_one(config) }
+
+/// Whether what is asked for can be streamed: one picture, in most formats.
+pub fn streams_one(config: Config) -> bool {
+    if (config.count ?? 1.0) != 1.0 { return false }
+    if config.format is .Some(format) { format != "svg" && format != "gif" } else { true }
+}
+
+// ---------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------
+
+/// What TypeScript refuses while it builds the body, before it fetches a picture.
+pub fn refusal(traits: Traits, ask: Ask, terms: Terms) -> Option<str> {
+    let config = ask.config
+    match traits.api {
+        .Meta => {
+            let .Some(most) = traits.most_inputs else { return .None }
+            if pictures_in(ask) > most { .Some("${terms.model_id} accepts at most $most input images") } else { .None }
+        },
+        .Alibaba => {
+            if !traits.caps_edits || pictures_in(ask) == 0 { return .None }
+            let .Some(size) = told(config.size) else { return .None }
+            if !is_past_2k(size) { return .None }
+            .Some("Wan 2.7 image edits support at most 2K (2048x2048 pixels); use \"1K\", \"2K\" or a smaller size with input images")
+        },
+        .Fal => fal_refusal(traits, config, terms.model_id),
+        _ => .None,
+    }
+}
+
+priv fn is_past_2k(size: str) -> bool {
+    if std.text.upper(size) == "4K" { return true }
+    let .Some((width, height)) = pixels(size, false, false) else { return false }
+    width * height > 2048.0 * 2048.0
+}
+
+priv fn fal_refusal(traits: Traits, config: Config, model_id: str) -> Option<str> {
+    if traits.resolutions.is_empty() {
+        let size: view str = if config.size is .Some(asked) { asked } else { "1024x1024" }
+        if traits.sizes.any({ known => known == size }) { return .None }
+        return .Some("Unsupported image_size \"$size\". Supported sizes: ${listed(traits.sizes)}")
+    }
+    let size = tier_asked(config)
+    let tier = fal_resolution(size)
+    if tier is .None || !traits.resolutions.any({ known => known == (tier ?? "") }) {
+        return .Some("Unsupported image_size \"$size\". Supported sizes: ${listed(traits.resolutions)}, or WIDTHxHEIGHT")
+    }
+    if config.count is .Some(count) && count > 1.0 {
+        return .Some("$model_id generates one image per request; n=${number_text(count)} is not supported")
+    }
+    let .Some(asked) = config.aspect_ratio else { return .None }
+    let ratio = reduced(asked)
+    if traits.ratios.is_empty() || traits.ratios.any({ known => known == ratio }) { return .None }
+    .Some("Unsupported aspect_ratio \"$ratio\". Supported aspect ratios: ${listed(traits.ratios)}")
+}
+
+priv fn tier_asked(config: Config) -> view str from { config } {
+    let .Some(size) = told(config.size) else { return "1K" }
+    if size == "auto" { "1K" } else { size }
+}
+
+priv fn listed(names: Vec<str>) -> str {
+    let out: str = ""
+    for name in names {
+        if out.len() > 0 { out.push(", ") }
+        out.push(name)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sizes
+// ---------------------------------------------------------------------------
+
+/// Width and height of `1024x768` or `1024*768`; around the sign `is_loose` allows whitespace, and
+/// `any_case` a capital X.
+pub fn pixels(size: [u8], is_loose: bool, any_case: bool) -> Option<(f64, f64)> {
+    let mid = digits(size)
+    if mid == 0 { return .None }
+    let rest = if is_loose { gateway.completion.trimmed_start(size[mid..]) } else { size[mid..] }
+    if rest.len() < 2 || !(rest[0] == 'x' || rest[0] == '*' || (any_case && rest[0] == 'X')) { return .None }
+    let last = if is_loose { gateway.completion.trimmed_start(rest[1..]) } else { rest[1..] }
+    if last.len() == 0 || digits(last) != last.len() { return .None }
+    .Some((whole(size[..mid]), whole(last)))
+}
+
+priv fn digits(s: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s[n] >= '0' && s[n] <= '9' { n += 1 }
+    n
+}
+
+/// `Number(text)` of digits, which past the largest double is an infinity.
+priv fn whole(s: [u8]) -> f64 {
+    std.num.parse_f64_bytes(s) ?? std.f64.INFINITY
+}
+
+/// `String(x)`.
+priv fn number_text(x: f64) -> str {
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x.is_nan() { return "NaN" }
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, x)
+    out.into_str_lossy()
+}
+
+/// `mapXaiImageResolution`.
+pub fn xai_resolution(size: str) -> Option<str> {
+    let lowered = std.text.lower(size)
+    let name = gateway.completion.trimmed(lowered)
+    if std.bytes.eq(name, b"1k") { return .Some("1k") }
+    if std.bytes.eq(name, b"2k") { return .Some("2k") }
+    let .Some((width, height)) = pixels(name, true, false) else { return .None }
+    .Some(if width > 1536.0 || height > 1536.0 { "2k" } else { "1k" })
+}
+
+/// `mapFalImageResolution`.
+pub fn fal_resolution(size: str) -> Option<str> {
+    let raised = std.text.upper(size)
+    let name = gateway.completion.trimmed(raised)
+    if std.bytes.eq(name, b"1K") { return .Some("1K") }
+    if std.bytes.eq(name, b"2K") { return .Some("2K") }
+    if std.bytes.eq(name, b"4K") { return .Some("4K") }
+    let .Some((width, height)) = pixels(name, true, true) else { return .None }
+    let area = width * height
+    let mega = 1024.0 * 1024.0
+    if area <= 2.0 * mega { return .Some("1K") }
+    .Some(if area <= 8.0 * mega { "2K" } else { "4K" })
+}
+
+/// `reduceAspectRatio`.
+pub fn reduced(ratio: str) -> str {
+    let bytes: [u8] = ratio
+    let mid = digits(bytes)
+    if mid == 0 || mid + 1 >= bytes.len() || bytes[mid] != ':' || digits(bytes[(mid + 1)..]) != bytes.len() - mid - 1 { return ratio.clone() }
+    let width = whole(bytes[..mid])
+    let height = whole(bytes[(mid + 1)..])
+    if width == 0.0 || height == 0.0 { return ratio.clone() }
+    let a = width
+    let b = height
+    while b != 0.0 && !b.is_nan() {
+        let left = if a == std.f64.INFINITY { std.f64.NAN } else if b == std.f64.INFINITY { a } else { a % b }
+        a = b
+        b = left
+    }
+    "${number_text(width / a)}:${number_text(height / a)}"
+}
+
+// ---------------------------------------------------------------------------
+// JSON
+// ---------------------------------------------------------------------------
+
+priv struct Writer {
+    out: std.bytes.Bytes,
+    first: bool = true,
+}
+
+priv fn put(mut w: Writer, key: str, value: str) {
+    gateway.value.push_key(mut w.out, key, mut w.first)
+    gateway.js.push_str(mut w.out, value)
+}
+
+priv fn put_told(mut w: Writer, key: str, value: Option<str>) { if told(value) is .Some(found) { put(mut w, key, found) } }
+
+priv fn put_number(mut w: Writer, key: str, value: Option<f64>) {
+    let .Some(x) = value else { return }
+    gateway.value.push_key(mut w.out, key, mut w.first)
+    gateway.js.push_number(mut w.out, x)
+}
+
+/// Opens an object or a list under `key`.
+priv fn open(mut w: Writer, key: str, bracket: str) {
+    gateway.value.push_key(mut w.out, key, mut w.first)
+    w.out.push_str(bracket)
+}
+
+/// Appends the JSON body. For Meta the pictures in `ask` have to be data URLs by now. A caller that asked for
+/// something [[refusal]] names must not get here, nor one whose body is multipart.
+pub fn push_json(mut out: std.bytes.Bytes, traits: Traits, ask: Ask, terms: Terms) {
+    let config = ask.config
+    let from = out.len()
+    let w = Writer { out: std.mem.replace(mut out, std.bytes.Bytes.new()) }
+    w.out.push_byte('{')
+    if !(traits.api is .Fal) { put(mut w, "model", terms.model) }
+    match traits.api {
+        .OpenAi => openai(mut w, ask, terms),
+        .Xai => {
+            put(mut w, "prompt", prompt_of(ask))
+            put(mut w, "response_format", "url")
+            put_told(mut w, "aspect_ratio", config.aspect_ratio)
+            if told(config.quality) is .Some(quality) { if quality == "low" || quality == "medium" || quality == "high" { put(mut w, "quality", quality) } }
+            if told(config.size) is .Some(size) { put_told(mut w, "resolution", xai_resolution(size)) }
+            put_number(mut w, "n", counted(config.count))
+            xai_pictures(mut w, ask)
+        },
+        .Zai => {
+            put(mut w, "prompt", prompt_of(ask))
+            put_told(mut w, "size", config.size)
+            put_number(mut w, "n", counted(config.count))
+        },
+        .MiniMax => minimax(mut w, ask),
+        .Meta => {
+            put(mut w, "prompt", prompt_of(ask))
+            references(mut w, ask)
+            if told(config.size) is .Some(size) { put(mut w, "size", std.text.lower(size).replace("*", "x")) }
+            put_number(mut w, "n", counted(config.count))
+            raster_format(mut w, config)
+            if terms.safety_identifier is .Some(id) { put(mut w, "safety_identifier", id) }
+        },
+        .Alibaba => alibaba(mut w, ask),
+        .ByteDance => bytedance(mut w, traits, ask),
+        .Tencent => tencent(mut w, ask),
+        .Fal => fal(mut w, traits, ask),
+        .Responses => {},
+    }
+    if terms.streams { w.out.push_str(",\"stream\":true,\"partial_images\":1") }
+    w.out.push_byte('}')
+    out = std.mem.replace(mut w.out, std.bytes.Bytes.new())
+    gateway.value.settle(mut out, from)
+}
+
+priv fn openai(mut w: Writer, ask: Ask, terms: Terms) {
+    let config = ask.config
+    put(mut w, "prompt", prompt_of(ask))
+    if terms.safety_identifier is .Some(id) { put(mut w, "user", id) }
+    put_told(mut w, "size", config.size)
+    put_told(mut w, "quality", config.quality)
+    put_told(mut w, "moderation", config.moderation)
+    put_told(mut w, "complexity", config.complexity)
+    put_number(mut w, "frame_count", config.frame_count)
+    put_number(mut w, "frame_duration_ms", config.frame_duration_ms)
+    put_told(mut w, "background", config.background)
+    if told(config.format) is .Some(format) {
+        put(mut w, "output_format", format)
+        if config.svg_json is .Some(svg) { open(mut w, "svg", svg) }
+    }
+    put_number(mut w, "output_compression", config.compression)
+    put_number(mut w, "n", counted(config.count))
+}
+
+priv fn xai_pictures(mut w: Writer, ask: Ask) {
+    let count = pictures_in(ask)
+    if count == 0 { return }
+    open(mut w, if count == 1 { "image" } else { "images" }, if count == 1 { "" } else { "[" })
+    let first = true
+    for part in ask.parts {
+        if part is .Picture(url) {
+            if !first { w.out.push_byte(',') }
+            first = false
+            w.out.push_str("{\"url\":")
+            gateway.js.push_str(mut w.out, url)
+            w.out.push_str(",\"type\":\"image_url\"}")
+        }
+    }
+    if count > 1 { w.out.push_byte(']') }
+}
+
+/// `images: [{ image_url }]`, as MiniMax and Meta take them.
+priv fn references(mut w: Writer, ask: Ask) {
+    if pictures_in(ask) == 0 { return }
+    open(mut w, "images", "[")
+    let first = true
+    for part in ask.parts {
+        if part is .Picture(url) {
+            if !first { w.out.push_byte(',') }
+            first = false
+            w.out.push_str("{\"image_url\":")
+            gateway.js.push_str(mut w.out, url)
+            w.out.push_byte('}')
+        }
+    }
+    w.out.push_byte(']')
+}
+
+priv fn raster_format(mut w: Writer, config: Config) {
+    let .Some(format) = config.format else { return }
+    if format == "png" || format == "jpeg" || format == "jpg" || format == "webp" { put(mut w, "output_format", format) }
+}
+
+priv fn minimax(mut w: Writer, ask: Ask) {
+    let config = ask.config
+    put(mut w, "prompt", prompt_of(ask))
+    references(mut w, ask)
+    let in_pixels = false
+    if told(config.size) is .Some(size) {
+        in_pixels = pixels(size, false, true) is .Some(_) && !size.contains("*")
+        let raised = std.text.upper(size)
+        if in_pixels {
+            put(mut w, "size", std.text.lower(size))
+        } else if raised == "1K" || raised == "2K" || raised == "4K" {
+            put(mut w, "area", raised)
+        }
+    }
+    if !in_pixels { put_told(mut w, "aspect_ratio", config.aspect_ratio) }
+    put_number(mut w, "n", counted(config.count))
+    raster_format(mut w, config)
+    put_number(mut w, "output_compression", config.compression)
+}
+
+priv fn alibaba(mut w: Writer, ask: Ask) {
+    let config = ask.config
+    open(mut w, "input", "{\"messages\":[{\"role\":\"user\",\"content\":[")
+    for part in ask.parts {
+        if part is .Picture(url) {
+            w.out.push_str("{\"image\":")
+            gateway.js.push_str(mut w.out, url)
+            w.out.push_str("},")
+        }
+    }
+    w.out.push_str("{\"text\":")
+    gateway.js.push_str(mut w.out, prompt_of(ask))
+    w.out.push_str("}]}]}")
+    open(mut w, "parameters", "{\"watermark\":false")
+    put_number(mut w, "n", counted(config.count))
+    put_number(mut w, "seed", config.seed)
+    if told(config.size) is .Some(size) {
+        let at = std.bytes.find_byte(size, 0, size.len(), 'x')
+        if at < size.len() { put(mut w, "size", "${size[..at]}*${size[(at + 1)..]}") } else { put(mut w, "size", size) }
+    }
+    w.out.push_byte('}')
+}
+
+priv fn bytedance(mut w: Writer, traits: Traits, ask: Ask) {
+    let config = ask.config
+    put(mut w, "prompt", prompt_of(ask))
+    put_told(mut w, "size", config.size)
+    let count = pictures_in(ask)
+    if count > 0 {
+        open(mut w, "image", if count > 1 { "[" } else { "" })
+        let first = true
+        for part in ask.parts {
+            if part is .Picture(url) {
+                if !first { w.out.push_byte(',') }
+                first = false
+                gateway.js.push_str(mut w.out, url)
+            }
+        }
+        if count > 1 { w.out.push_byte(']') }
+    }
+    if !traits.takes_options { return }
+    if config.background is .Some(background) {
+        if background == "auto" || background == "opaque" || background == "transparent" { put(mut w, "background", background) }
+    }
+    if config.format is .Some(format) { if format == "png" || format == "jpeg" { put(mut w, "output_format", format) } }
+    put_number(mut w, "seed", config.seed)
+}
+
+priv fn tencent(mut w: Writer, ask: Ask) {
+    open(mut w, "messages", "[{\"role\":\"user\",\"content\":[")
+    let first = true
+    for part in ask.parts {
+        if !first { w.out.push_byte(',') }
+        first = false
+        match part {
+            .Text(line) => {
+                w.out.push_str("{\"type\":\"text\",\"text\":")
+                gateway.js.push_str(mut w.out, line)
+                w.out.push_byte('}')
+            },
+            .Picture(url) => {
+                w.out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                gateway.js.push_str(mut w.out, url)
+                w.out.push_str("}}")
+            },
+        }
+    }
+    w.out.push_str("]}]")
+    put_told(mut w, "size", ask.config.size)
+    put_number(mut w, "seed", ask.config.seed)
+}
+
+priv fn fal(mut w: Writer, traits: Traits, ask: Ask) {
+    let config = ask.config
+    put(mut w, "prompt", prompt_of(ask))
+    let format: view str = if config.format is .Some(asked) { asked } else { "" }
+    let is_plain = format == "png" || format == "jpeg"
+    if !traits.resolutions.is_empty() {
+        put(mut w, "resolution", std.text.lower(fal_resolution(tier_asked(config)) ?? ""))
+        if config.aspect_ratio is .Some(asked) { put(mut w, "aspect_ratio", reduced(asked)) }
+        if is_plain { put(mut w, "output_format", format) }
+        return
+    }
+    let size: view str = if config.size is .Some(asked) { asked } else { "1024x1024" }
+    if pixels(size, false, false) is .Some((width, height)) {
+        open(mut w, "image_size", "{\"width\":")
+        gateway.js.push_number(mut w.out, width)
+        w.out.push_str(",\"height\":")
+        gateway.js.push_number(mut w.out, height)
+        w.out.push_byte('}')
+    }
+    if !traits.takes_options { return }
+    put_number(mut w, "num_images", config.count)
+    if is_plain || format == "webp" { put(mut w, "output_format", format) }
+    put_number(mut w, "seed", config.seed)
+}
+
+// ---------------------------------------------------------------------------
+// Multipart
+// ---------------------------------------------------------------------------
+
+/// The picture in a data URL, or none for another URL, which has to be fetched. Fails where
+/// `decodeURIComponent` throws.
+pub fn file_of(url: str) -> Option<File> fails { BadEscape } {
+    let .Some(found) = gateway.picture.parse_data_url(url) else { return .None }
+    let mime: str = if found.mime.len() > 0 { found.mime.to_owned() } else { "image/png" }
+    if found.is_base64 { return .Some(File { mime, bytes: gateway.picture.decode_base64(found.data) }) }
+    .Some(File { mime, bytes: percent_decoded(found.data)? })
+}
+
+/// What `decodeURIComponent` throws for.
+pub struct BadEscape {}
+
+/// `decodeURIComponent(text)` as UTF-8.
+pub fn percent_decoded(text: [u8]) -> Vec<u8> fails { BadEscape } {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let escaped: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] != '%' {
+            check_escaped(mut escaped)?
+            out.push(text[at])
+            at += 1
+            continue
+        }
+        if at + 2 >= text.len() { fail BadEscape {} }
+        let .Some(high) = std.enc.hex_nibble(text[at + 1]) else { fail BadEscape {} }
+        let .Some(low) = std.enc.hex_nibble(text[at + 2]) else { fail BadEscape {} }
+        out.push(high * 16 + low)
+        escaped.push(high * 16 + low)
+        at += 3
+    }
+    check_escaped(mut escaped)?
+    out
+}
+
+/// Bytes escaped in a row have to be whole characters.
+priv fn check_escaped(mut escaped: Vec<u8>) fails { BadEscape } {
+    if escaped.is_empty() { return }
+    if !std.bytes.is_valid_utf8(escaped.view_of()) { fail BadEscape {} }
+    escaped.clear()
+}
+
+/// The boundary undici draws for a form, for a number below 100,000,000,000.
+pub fn boundary(draw: u64) -> str {
+    let number = "${draw % 100_000_000_000}"
+    let out: str = "----formdata-undici-0"
+    for _ in number.len()..11 { out.push("0") }
+    out.push(number)
+    out
+}
+
+/// Appends the multipart body for an edit as undici writes a `FormData`. `files` are the pictures in the order
+/// of the message.
+pub fn push_form(mut out: std.bytes.Bytes, ask: Ask, terms: Terms, files: Vec<File>, markup: Option<File>, boundary: str) {
+    let config = ask.config
+    let size: u64 = 2_048
+    for file in files { size += file.bytes.len() + 256 }
+    if markup is .Some(file) { size += file.bytes.len() }
+    out.reserve(size)
+    field(mut out, boundary, "model", terms.model)
+    field(mut out, boundary, "prompt", prompt_of(ask))
+    if terms.safety_identifier is .Some(id) { field(mut out, boundary, "user", id) }
+    field_told(mut out, boundary, "size", config.size)
+    field_told(mut out, boundary, "quality", config.quality)
+    field_told(mut out, boundary, "moderation", config.moderation)
+    field_told(mut out, boundary, "complexity", config.complexity)
+    field_told(mut out, boundary, "background", config.background)
+    if told(config.format) is .Some(format) {
+        field(mut out, boundary, "output_format", format)
+        if config.svg_json is .Some(_) {
+            field(mut out, boundary, "svg[model]", config.svg_model)
+            field_told(mut out, boundary, "svg[reasoning][effort]", config.svg_effort)
+        }
+    }
+    field_number(mut out, boundary, "output_compression", config.compression)
+    field_number(mut out, boundary, "n", counted(config.count))
+    field_number(mut out, boundary, "frame_count", config.frame_count)
+    field_number(mut out, boundary, "frame_duration_ms", config.frame_duration_ms)
+    if markup is .Some(file) { push_file(mut out, boundary, "markup", "markup.png", file) }
+    let name = if files.len() == 1 { "image" } else { "image[]" }
+    for at in 0..files.len() { push_file(mut out, boundary, name, "image-$at.${extension(files[at].mime)}", files[at]) }
+    if terms.streams {
+        // Azure takes only the capitalised form for true.
+        field(mut out, boundary, "stream", "True")
+        field(mut out, boundary, "partial_images", "1")
+    }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+}
+
+/// `mimeType.split("/")[1]?.split("+")[0] ?? "png"`.
+priv fn extension(mime: str) -> str {
+    let slash = std.bytes.find_byte(mime, 0, mime.len(), '/')
+    if slash >= mime.len() { return "png" }
+    let end = std.bytes.find_byte2(mime, slash + 1, mime.len(), '/', '+')
+    let found: view str = mime[(slash + 1)..end]
+    found.to_owned()
+}
+
+priv fn field_told(mut out: std.bytes.Bytes, boundary: str, name: str, value: Option<str>) { if told(value) is .Some(found) { field(mut out, boundary, name, found) } }
+
+priv fn field_number(mut out: std.bytes.Bytes, boundary: str, name: str, value: Option<f64>) { if value is .Some(x) { field(mut out, boundary, name, number_text(x)) } }
+
+/// A field with its line ends as `\r\n`. Half a character becomes U+FFFD.
+priv fn field(mut out: std.bytes.Bytes, boundary: str, name: str, value: str) {
+    push_name(mut out, boundary, name)
+    out.push_str("\r\n\r\n")
+    let joined = if gateway.halves.has_stand_ins(value) { gateway.halves.joined(value) } else { value.clone() }
+    let bytes: [u8] = joined
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte2(bytes, at, bytes.len(), '\r', '\n')
+        out.push_bytes(bytes[at..end])
+        if end >= bytes.len() { break }
+        out.push_str("\r\n")
+        at = if bytes[end] == '\r' && end + 1 < bytes.len() && bytes[end + 1] == '\n' { end + 2 } else { end + 1 }
+    }
+    out.push_str("\r\n")
+}
+
+priv fn push_name(mut out: std.bytes.Bytes, boundary: str, name: str) {
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("\r\nContent-Disposition: form-data; name=\"")
+    out.push_str(name)
+    out.push_byte('"')
+}
+
+priv fn push_file(mut out: std.bytes.Bytes, boundary: str, name: str, filename: str, file: File) {
+    push_name(mut out, boundary, name)
+    out.push_str("; filename=\"")
+    let shown = if gateway.halves.has_stand_ins(filename) { gateway.halves.joined(filename) } else { filename.clone() }
+    let bytes: [u8] = shown
+    for c in bytes {
+        if c == '\n' {
+            out.push_str("%0A")
+        } else if c == '\r' {
+            out.push_str("%0D")
+        } else if c == '"' {
+            out.push_str("%22")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_str("\"\r\nContent-Type: ")
+    out.push_str(blob_type(file.mime))
+    out.push_str("\r\n\r\n")
+    out.push_bytes(file.bytes.view_of())
+    out.push_str("\r\n")
+}
+
+/// The type a `Blob` keeps: in small letters, and none at all when a character is not printable ASCII.
+priv fn blob_type(mime: str) -> str {
+    let bytes: [u8] = mime
+    for c in bytes { if c < 0x20 || c > 0x7e { return "application/octet-stream" } }
+    if mime.len() == 0 { "application/octet-stream" } else { std.text.ascii_lower_str(mime) }
+}

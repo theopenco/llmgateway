@@ -1,0 +1,115 @@
+/// Where the MCP server is and whom its tools ask (`mcp/request-url.ts` and the environment `mcp.ts` reads).
+namespace gateway.mcp_settings
+
+pub struct Settings {
+    /// The address clients are told, and that of the document which says who gives access. None when `GATEWAY_URL` is no
+    /// address, and then nobody can be told.
+    pub endpoint: Option<str> = .None,
+    pub resource: Option<str> = .None,
+    /// Browsers on these sites may ask.
+    pub origins: Vec<str> = [],
+    /// The gateway that serves the chats of the tools, or why none may be asked.
+    pub chats: Asked = .Nobody("Invalid URL"),
+    /// The platform's API, which knows about usage.
+    pub usage: Asked = .Nobody("Invalid URL"),
+    /// The folder for pictures. When it is no absolute path it begins where the process runs.
+    pub uploads: Option<str> = .None,
+}
+
+pub enum Asked {
+    At(str),
+    Nobody(str),
+}
+
+priv const US_HOST: str = "api.llmgateway.io"
+
+/// Reads the settings by their environment names through `get`.
+pub fn settings(get: str -> Option<str>) -> Settings {
+    let public = get("GATEWAY_URL") ?? "https://$US_HOST"
+    let origins: Vec<str> = []
+    let s = Settings {}
+    if gateway.url.parse(public) is .Some(url) {
+        origins.push(url.origin())
+        s.endpoint = .Some("${url.origin()}/mcp")
+        s.resource = .Some("${url.origin()}/.well-known/oauth-protected-resource/mcp")
+    }
+    origins.push(get("UI_URL") ?? "https://llmgateway.io")
+    origins.append_move(gateway.gates.allowed_origins(get("GATEWAY_CORS_ORIGINS") ?? ""))
+    s.origins = origins
+    let is_production = get("NODE_ENV") is .Some("production")
+    let is_eu = get("GATEWAY_REGION") is .Some("eu")
+    s.chats = if get("MCP_GATEWAY_URL") is .Some(named) { secure(named) } else {
+        let filled = (get("GATEWAY_URL") ?? "").trim()
+        let own: str = if !filled.is_empty() { filled } else if !is_production { "http://localhost:4001" } else if is_eu { "https://eu.llmgateway.io" } else { "https://$US_HOST" }
+        backend(get("GATEWAY_BACKEND_URL"), own)
+    }
+    if is_eu && s.chats is .At(place) && gateway.url.parse(place) is .Some(url) && url.hostname() == US_HOST {
+        s.chats = .Nobody("MCP on the EU gateway must not call the US gateway; set GATEWAY_URL or MCP_GATEWAY_URL to the EU gateway")
+    }
+    s.usage = backend(get("API_BACKEND_URL"), get("API_URL") ?? if is_production { "https://internal.llmgateway.io" } else { "http://localhost:4002" })
+    if get("UPLOAD_DIR") is .Some(folder) && !folder.is_empty() { s.uploads = .Some(folder) }
+    s
+}
+
+/// `resolveBackendUrl`: an address inside the deployment may do without TLS.
+priv fn backend(named: Option<str>, public: str) -> Asked {
+    let place = (named ?? "").trim()
+    if place.is_empty() { return secure(public) }
+    let .Some(url) = gateway.url.parse(place) else { return .Nobody("Invalid URL") }
+    if url.scheme == "http" { .At(without_slashes(place)) } else { secure(place) }
+}
+
+priv fn secure(place: str) -> Asked {
+    let .Some(url) = gateway.url.parse(place) else { return .Nobody("Invalid URL") }
+    if url.scheme == "https" { .At(without_slashes(place)) } else { .Nobody("Authenticated MCP requests require an HTTPS URL.") }
+}
+
+priv fn without_slashes(place: str) -> str {
+    let end = place.len()
+    while end > 0 && place.byte(end - 1) == '/' { end -= 1 }
+    place[..end].clone()
+}
+
+priv fn asked(a: Asked) -> str {
+    match a {
+        .At(place) => place.clone(),
+        .Nobody(why) => why.clone(),
+    }
+}
+
+test "tools ask this deployment, and only over TLS unless it is named as one of its own" {
+    let plain = settings { _ => .None }
+    assert asked(plain.chats) == "Authenticated MCP requests require an HTTPS URL."
+    let production = settings { name => if name == "NODE_ENV" { .Some("production") } else { .None } }
+    assert asked(production.chats) == "https://api.llmgateway.io" && asked(production.usage) == "https://internal.llmgateway.io"
+    assert (production.endpoint ?? "") == "https://api.llmgateway.io/mcp"
+    let named = settings { name =>
+        match name {
+            "GATEWAY_BACKEND_URL" => .Some(" http://gateway:80// "),
+            "API_BACKEND_URL" => .Some("http://api:80/base/"),
+            "GATEWAY_URL" => .Some("https://Gateway.Example/x?y"),
+            _ => .None,
+        }
+    }
+    assert asked(named.chats) == "http://gateway:80" && asked(named.usage) == "http://api:80/base"
+    assert (named.resource ?? "") == "https://gateway.example/.well-known/oauth-protected-resource/mcp"
+}
+
+test "the EU gateway never asks the US gateway" {
+    let eu = settings { name =>
+        match name {
+            "GATEWAY_REGION" => .Some("eu"),
+            "GATEWAY_URL" => .Some("https://API.llmgateway.io"),
+            _ => .None,
+        }
+    }
+    assert asked(eu.chats).starts_with("MCP on the EU gateway must not call")
+    let own = settings { name =>
+        match name {
+            "GATEWAY_REGION" => .Some("eu"),
+            "NODE_ENV" => .Some("production"),
+            _ => .None,
+        }
+    }
+    assert asked(own.chats) == "https://eu.llmgateway.io"
+}

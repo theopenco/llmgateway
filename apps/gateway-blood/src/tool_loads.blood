@@ -1,0 +1,173 @@
+/// Tools that are added in the middle of a conversation: a message names in `loads_tools` those that are there from then on. Some
+/// providers are told of them at that place, so that what they have cached of the prompt stays valid. For all others they are tools
+/// like any other.
+///
+/// Mirrors `mid-conversation-tools.ts` and `dropEmptyAssistantTurns`.
+namespace gateway.tool_loads
+
+priv const LOADS: str = "loads_tools"
+
+/// What becomes of a message before any provider sees it.
+@derive(Copy, Eq)
+pub enum Fate {
+    Stays,
+    /// It says nothing. What it adds is added by the message before it.
+    Silent,
+    /// It goes, and what it adds with it.
+    Foreign,
+}
+
+/// Which names stay where they are.
+pub struct Filter {
+    /// The one tool the caller demands. Some models only take that from the usual place.
+    priv forced: Option<str> = .None,
+    /// If it has to be one of these.
+    priv known: Option<std.BTreeSet<str>> = .None,
+}
+
+priv fn Filter.keeps(filter: Filter, name: str) -> bool {
+    if filter.forced is .Some(forced) && forced == name { return false }
+    if filter.known is .Some(names) { names.contains(name) } else { true }
+}
+
+/// The one function `tool_choice` demands.
+priv fn forced_in(req: gateway.types.ChatRequest) -> Option<str> {
+    if gateway.chat_request.tool_choice_mode(req) != "function" { return .None }
+    let choice = gateway.chat_request.tool_choice_json(req)?
+    let doc = std.json.Doc.parse_with(choice, gateway.completion.STRICT) catch { std.json.Bad { .. } => return .None }
+    doc.root().get("function")?.get("name")?.as_str()
+}
+
+/// Whether the request adds a tool that some provider can take in place (`requestLoadsTools`).
+pub fn asks(req: gateway.types.ChatRequest) -> bool {
+    if !req.has_loads { return false }
+    let .Some(tools) = req.tools else { return false }
+    let filter = Filter { forced: forced_in(req), known: .Some(function_names(tools)) }
+    let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let called = std.BTreeSet.new<str>()
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        note_calls(message, mut called)
+        let .Some(names) = message.get(LOADS) else { continue }
+        let items = names.elems()
+        while items.next(names) is .Some(item) {
+            let name = item.as_str() ?? ""
+            if !called.contains(name) && filter.keeps(name) { return true }
+        }
+    }
+    false
+}
+
+priv fn function_names(tools: gateway.types.Tools) -> std.BTreeSet<str> {
+    let names = std.BTreeSet.new<str>()
+    let doc = std.json.Doc.parse_with(tools.json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return names }
+    let items = doc.root().elems()
+    while items.next(doc.root()) is .Some(tool) { if tool.get("function") is .Some(function) && function.get("name") is .Some(name) { let _ = names.insert(name.as_str() ?? "") } }
+    names
+}
+
+priv fn note_calls(message: std.json.DocNode, mut called: std.BTreeSet<str>) {
+    let .Some(calls) = message.get("tool_calls") else { return }
+    let items = calls.elems()
+    while items.next(calls) is .Some(call) { if call.get("function") is .Some(function) && function.get("name") is .Some(name) { let _ = called.insert(name.as_str() ?? "") } }
+}
+
+/// Whether the deployment is told of added tools where they are added.
+pub fn goes_in_place(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
+    if !req.has_loads { return false }
+    match route.mapping.wire {
+        .Responses => if route.mapping.responses is .Some(traits) { traits.adds_tools } else { false },
+        .Anthropic => if route.mapping.anthropic is .Some(traits) { traits.adds_tools } else { false },
+        // Google offers added tools only while the model is free to choose.
+        .Google => gateway.interactions.takes(req, route) && gateway.chat_request.tool_choice_mode(req) is "" | "auto",
+        _ => false,
+    }
+}
+
+/// The messages a body is written from then: without answers that say nothing, and with `loads_tools` only where a provider can
+/// take the tool, which it cannot once the tool has been called.
+pub fn placed(req: gateway.types.ChatRequest, wire: gateway.types.Wire, with: gateway.types.Outgoing) -> str {
+    let json = gateway.contents.read_by(req, wire)
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return json.to_owned() }
+    let root = doc.root()
+    let fates: Vec<Fate> = Vec.with_capacity(root.len())
+    let messages = root.elems()
+    // The others read messages those are gone from already.
+    while messages.next(root) is .Some(message) { fates.push(if wire is .Anthropic && gateway.anthropic.says_nothing(message) && !gateway.anthropic.carries_more(message, with) { .Silent } else { .Stays }) }
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    push(mut out, root, fates, true, .Some(Filter { forced: forced_in(req) }))
+    out.into_str_lossy()
+}
+
+/// The messages that are [[placed]], or the usual ones.
+pub fn either(placed: Option<str>, usual: str) -> view str from { placed, usual } {
+    if placed is .Some(json) { return json }
+    usual
+}
+
+/// Appends the messages that stay, without Anthropic's own blocks unless it `keeps_native` ones.
+pub fn push(mut out: std.bytes.Bytes, messages: std.json.DocNode, fates: [Fate], keeps_native: bool, filter: Option<Filter>) {
+    // The names each message adds in the end.
+    let added: Vec<Vec<str>> = []
+    let before: Option<u64> = .None
+    let at: u64 = 0
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        added.push([])
+        let to: Option<u64> = if fates[at] is .Silent { before } else { .Some(at) }
+        if to is .Some(place) && message.get(LOADS) is .Some(names) {
+            let each = names.elems()
+            while each.next(names) is .Some(name) { added[place].push(name.as_str() ?? "") }
+        }
+        if !(fates[at] is .Silent) { before = .Some(at) }
+        at += 1
+    }
+    let called = std.BTreeSet.new<str>()
+    let is_first = true
+    at = 0
+    out.push_byte('[')
+    let again = messages.elems()
+    while again.next(messages) is .Some(message) {
+        let names = std.mem.take(mut added[at])
+        at += 1
+        if !(fates[at - 1] is .Stays) { continue }
+        if filter is .Some(rule) {
+            note_calls(message, mut called)
+            names.retain({ name => !called.contains(name) && rule.keeps(name) })
+        }
+        if !is_first { out.push_byte(',') }
+        is_first = false
+        push_message(mut out, message, names, keeps_native)
+    }
+    out.push_byte(']')
+}
+
+priv fn push_message(mut out: std.bytes.Bytes, message: std.json.DocNode, names: Vec<str>, keeps_native: bool) {
+    out.push_byte('{')
+    let first = true
+    let fields = message.fields()
+    while fields.next(message) is .Some(field) {
+        if field.key_eq(LOADS) || (!keeps_native && field.key_eq("anthropic_native_blocks")) { continue }
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        out.push_bytes(field.value.raw_bytes())
+    }
+    if !names.is_empty() {
+        gateway.completion.push_key(mut out, LOADS, mut first)
+        for i in 0..names.len() {
+            out.push_byte(if i == 0 { '[' } else { ',' })
+            gateway.js.push_str(mut out, names[i])
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+/// The names a message adds, each as often as it is there.
+pub fn names_in(message: std.json.DocNode) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(names) = message.get(LOADS) else { return found }
+    let items = names.elems()
+    while items.next(names) is .Some(name) { found.push(name.as_str() ?? "") }
+    found
+}

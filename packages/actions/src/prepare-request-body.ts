@@ -61,7 +61,18 @@ import {
 } from "./drop-empty-assistant-turns.js";
 import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 import { toGoogleImageSize } from "./google-image-size.js";
+import {
+	googleInteractionsCover,
+	mappingTakesGoogleInteractions,
+	toGoogleInteractionsBody,
+} from "./google-interactions.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
+import {
+	addsToolsInPlace,
+	filterToolLoads,
+	getForcedToolName,
+	placeAnthropicToolAdditions,
+} from "./mid-conversation-tools.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
 import { parseDataUrl } from "./parse-data-url.js";
 import { parseToolCallArguments } from "./parse-tool-call-arguments.js";
@@ -1681,8 +1692,26 @@ function extractEncryptedReasoningItems(
 function transformMessagesForResponsesApi(
 	messages: any[],
 	replayReasoningText = false,
+	/** Tools by name; the ones a message loads move out of it, in place. */
+	loadableTools = new Map<string, unknown>(),
 ): any[] {
 	const items: any[] = [];
+	const loadedNames = new Set<string>();
+	const loadToolsAfter = (msg: { loads_tools?: string[] } | undefined) => {
+		const tools = (msg?.loads_tools ?? []).flatMap((name) => {
+			const tool = loadableTools.get(name);
+			loadableTools.delete(name);
+			return tool ? [{ name, tool }] : [];
+		});
+		if (tools.length > 0) {
+			tools.forEach(({ name }) => loadedNames.add(name));
+			items.push({
+				type: "additional_tools",
+				role: "developer",
+				tools: tools.map(({ tool }) => tool),
+			});
+		}
+	};
 
 	// FIFO of function calls emitted from assistant tool_calls that have not yet
 	// been consumed by a function_call_output. Used to recover the call_id of a
@@ -1720,7 +1749,8 @@ function transformMessagesForResponsesApi(
 		return undefined;
 	};
 
-	for (const msg of messages) {
+	for (const [index, msg] of messages.entries()) {
+		loadToolsAfter(messages[index - 1]);
 		// Tool/function result messages become function_call_output items
 		if (msg.role === "tool" || msg.role === "function") {
 			const callId = resolveCallId(msg);
@@ -1839,6 +1869,11 @@ function transformMessagesForResponsesApi(
 					type: "function_call",
 					call_id: toolCall.id,
 					name: toolCall.function.name,
+					// Models before GPT-5.6 put a tool added in place in a namespace
+					// of its own name and require it back; later ones accept it.
+					...(loadedNames.has(toolCall.function.name) && {
+						namespace: toolCall.function.name,
+					}),
 					arguments: toolCall.function.arguments,
 				});
 				pendingCalls.push({
@@ -1878,6 +1913,7 @@ function transformMessagesForResponsesApi(
 			...(msg.role === "assistant" && msg.phase ? { phase: msg.phase } : {}),
 		});
 	}
+	loadToolsAfter(messages.at(-1));
 
 	return items;
 }
@@ -2186,6 +2222,8 @@ export async function prepareRequestBody(
 	keepUnsetToolStrict = false,
 	stop?: string | string[],
 	seed?: number,
+	/** The caller opted in to Google's Interactions API where it can serve. */
+	googleInteractions = false,
 ): Promise<ProviderRequestBody | FormData> {
 	const unnamedToolCalls = dropUnnamedToolCalls(messages);
 	if (unnamedToolCalls.droppedToolCalls > 0) {
@@ -2292,6 +2330,37 @@ export async function prepareRequestBody(
 			: modelDef?.providers,
 		optionsProvider,
 		usedRegion,
+	);
+	const toolLoadMapping = resolvedProviderMapping ?? providerMappingForOptions;
+	const usesGoogleInteractions =
+		googleInteractions &&
+		usedProvider === "google-ai-studio" &&
+		toolLoadMapping !== undefined &&
+		mappingTakesGoogleInteractions(toolLoadMapping) &&
+		googleInteractionsCover({
+			// Cache-only search is dropped for Google below.
+			webSearchTool:
+				webSearchTool?.external_web_access === false
+					? undefined
+					: webSearchTool,
+			imageGenerations,
+			image_config,
+			n,
+			reasoning_max_tokens,
+		});
+	const toolsLoadInPlace = usesGoogleInteractions
+		? // Google offers added tools only while the choice is `auto`.
+			tool_choice === undefined || tool_choice === "auto"
+		: addsToolsInPlace(
+				usedProvider,
+				toolLoadMapping,
+				useResponsesApi ??
+					providerMappingForOptions?.supportsResponsesApi === true,
+			);
+	const forcedToolName = getForcedToolName(tool_choice);
+	messages = filterToolLoads(
+		messages,
+		(name) => toolsLoadInPlace && name !== forcedToolName,
 	);
 	// `supportedParameters` lists are partial, so their silence never gates
 	// long-standing fields — but stop/seed were never forwarded before this
@@ -2434,6 +2503,17 @@ export async function prepareRequestBody(
 		usedProvider === "azure-anthropic" ||
 		usesBedrockClaudeConverse ||
 		(providerMappingForOptions?.reasoningEfforts?.includes("none") ?? false);
+	// Tencent thinks on `high` when a request sets no level, DeepInfra not at all.
+	// Ask for `high` there, so the answer does not depend on the route.
+	if (
+		supportsReasoning &&
+		usedProvider === "deepinfra" &&
+		usedInternalModel === "hy4.1-flash" &&
+		reasoning_effort === undefined &&
+		reasoning_max_tokens === undefined
+	) {
+		reasoning_effort = "high";
+	}
 	// Automatic routing skips mappings that do not declare the requested effort,
 	// but a request that names the provider still arrives here. Where the
 	// upstream is known to answer 400 to an undeclared tier, send the nearest
@@ -3218,6 +3298,7 @@ export async function prepareRequestBody(
 	if (
 		(usedProvider === "novita" && usedInternalModel === "glm-5.3-flash") ||
 		(usedProvider === "baidu" && usedInternalModel === "kimi-k3") ||
+		(usedProvider === "moonshot" && usedInternalModel === "kimi-k3.2-flash") ||
 		(usedProvider === "sakana" && usedInternalModel === "sakana-namazu") ||
 		(usedProvider === "tencent" &&
 			["kimi-k2.8-preview", "glm-5.3-flash", "glm-5.3-flashx"].includes(
@@ -3580,9 +3661,40 @@ export async function prepareRequestBody(
 									: [rest];
 							})
 						: messagesWithReasoningDetails;
+				// Chat Completions treats an unset `strict` as false, the Responses
+				// API as true. Only OpenAI and Azure get the default: carriers on the
+				// "openai" transport keep the omission.
+				const strictHost = resolvedProviderMapping?.providerId ?? usedProvider;
+				const defaultStrict =
+					!keepUnsetToolStrict &&
+					(strictHost === "openai" || strictHost === "azure")
+						? false
+						: undefined;
+				// Only function tools; web_search is handled separately.
+				const responsesTools = (tools ?? [])
+					.filter(isFunctionTool)
+					.map((tool) => {
+						const strict = tool.function.strict ?? defaultStrict;
+						return {
+							type: "function" as const,
+							name: tool.function.name,
+							description: tool.function.description,
+							parameters: tool.function.parameters as FunctionParameter,
+							...(typeof strict === "boolean" && { strict }),
+						};
+					});
+				const toolsToLoad = new Set(
+					responsesMessages.flatMap((m) => m.loads_tools ?? []),
+				);
+				const loadableTools = new Map(
+					responsesTools
+						.filter((tool) => toolsToLoad.has(tool.name))
+						.map((tool) => [tool.name, tool]),
+				);
 				const responsesInput = transformMessagesForResponsesApi(
 					responsesMessages,
 					isDeepseekV4,
+					loadableTools,
 				);
 				const transformedMessages =
 					usedProvider === "quiver"
@@ -3778,33 +3890,12 @@ export async function prepareRequestBody(
 					responsesBody.stream = true;
 				}
 
-				// Add tools support for responses API (transform format if needed)
-				if (tools && tools.length > 0) {
-					// Filter to only function tools (web_search is handled separately)
-					const functionTools = tools.filter(isFunctionTool);
-					if (functionTools.length > 0) {
-						// Transform tools from chat completions format to responses API format
-						// Chat Completions treats an unset `strict` as false, the
-						// Responses API as true. Only OpenAI and Azure get the default:
-						// carriers on the "openai" transport keep the omission.
-						const strictHost =
-							resolvedProviderMapping?.providerId ?? usedProvider;
-						const defaultStrict =
-							!keepUnsetToolStrict &&
-							(strictHost === "openai" || strictHost === "azure")
-								? false
-								: undefined;
-						responsesBody.tools = functionTools.map((tool) => {
-							const strict = tool.function.strict ?? defaultStrict;
-							return {
-								type: "function" as const,
-								name: tool.function.name,
-								description: tool.function.description,
-								parameters: tool.function.parameters as FunctionParameter,
-								...(typeof strict === "boolean" && { strict }),
-							};
-						});
-					}
+				// Tools loaded in place already went into the input.
+				const topLevelTools = responsesTools.filter(
+					(tool) => !toolsToLoad.has(tool.name),
+				);
+				if (topLevelTools.length > 0) {
+					responsesBody.tools = topLevelTools;
 				}
 
 				// Add web search tool for Responses API
@@ -3883,7 +3974,7 @@ export async function prepareRequestBody(
 				if (
 					acceptsParallelToolCalls &&
 					parallel_tool_calls !== undefined &&
-					responsesBody.tools?.length
+					(responsesBody.tools?.length || toolsToLoad.size > 0)
 				) {
 					responsesBody.parallel_tool_calls = parallel_tool_calls;
 				}
@@ -4465,11 +4556,22 @@ export async function prepareRequestBody(
 			// system and message passes spend slots the tools already took, and
 			// Anthropic rejects the fifth breakpoint outright.
 			let toolMarkersKeptSoFar = 0;
+			// A tool added in place, which takes a user turn, is sent without its
+			// marker.
+			const lastUserIndex = nonSystemMessages
+				.map((message) => message.role === "user" || message.role === "tool")
+				.lastIndexOf(true);
+			const toolsToLoad = new Set(
+				nonSystemMessages
+					.slice(0, lastUserIndex + 1)
+					.flatMap((message) => message.loads_tools ?? []),
+			);
 			const toolCacheControlKept = anthropicFunctionTools.map((tool, index) => {
 				const marker = tool.cache_control;
 				if (
 					!allowProviderCacheWrites ||
 					!marker ||
+					toolsToLoad.has(tool.function.name) ||
 					toolMarkersKeptSoFar >= maxCacheControlBlocks
 				) {
 					return false;
@@ -4591,7 +4693,7 @@ export async function prepareRequestBody(
 				}
 			}
 
-			requestBody.messages = await transformAnthropicMessages(
+			const transformedMessages = await transformAnthropicMessages(
 				nonSystemMessages.map((m) => ({
 					...m, // Preserve original properties for transformation
 					role:
@@ -4615,35 +4717,55 @@ export async function prepareRequestBody(
 				automaticCacheTtl,
 				optionsProvider === "deepseek",
 			);
+			const toAnthropicTool = (tool: OpenAIFunctionToolInput) => ({
+				name: tool.function.name,
+				description: tool.function.description,
+				input_schema: tool.function.parameters,
+				...(tool.function.strict === true && { strict: true }),
+				// Bedrock rejects programmatic tool calling.
+				...(tool.allowed_callers &&
+					!awsBedrockMessages && {
+						allowed_callers: tool.allowed_callers,
+					}),
+				...(tool.eager_input_streaming !== undefined && {
+					eager_input_streaming: tool.eager_input_streaming,
+				}),
+			});
+			const { messages: anthropicMessages, placed: toolsAddedInPlace } =
+				placeAnthropicToolAdditions(
+					transformedMessages,
+					new Map(
+						anthropicFunctionTools.map((tool) => [
+							tool.function.name,
+							toAnthropicTool(tool),
+						]),
+					),
+				);
+			requestBody.messages = anthropicMessages;
 
 			// Transform tools from OpenAI format to Anthropic format
 			if (tools && tools.length > 0) {
 				// Filter to only function tools (web_search is handled separately)
 				const functionTools = anthropicFunctionTools;
 				if (functionTools.length > 0) {
-					requestBody.tools = functionTools.map((tool, index) => ({
-						name: tool.function.name,
-						description: tool.function.description,
-						input_schema: tool.function.parameters,
+					const topLevelTools = functionTools.map((tool, index) => ({
+						...toAnthropicTool(tool),
 						// Anthropic strips deferred tools from the rendered tools
 						// section before the cache key is computed, so forwarding this
 						// is what keeps a large tool catalogue out of the cached prefix.
 						...(tool.defer_loading === true && { defer_loading: true }),
-						...(tool.function.strict === true && { strict: true }),
-						// Bedrock rejects programmatic tool calling.
-						...(tool.allowed_callers &&
-							!awsBedrockMessages && {
-								allowed_callers: tool.allowed_callers,
-							}),
-						...(tool.eager_input_streaming !== undefined && {
-							eager_input_streaming: tool.eager_input_streaming,
-						}),
 						// Budget and TTL ordering were both settled above, where the
 						// system pass needed the resulting count.
 						...(toolCacheControlKept[index] && {
 							cache_control: tool.cache_control,
 						}),
 					}));
+					requestBody.tools = topLevelTools.filter(
+						(tool) => !toolsAddedInPlace.has(tool.name),
+					);
+					if (requestBody.tools.length === 0) {
+						delete requestBody.tools;
+					}
 				}
 				// The tool search tool has to come first: Anthropic rejects a request
 				// whose tools are all deferred, and it is the one tool that never is.
@@ -4722,7 +4844,7 @@ export async function prepareRequestBody(
 			// tool_choice, which rejects it alongside type "none".
 			if (
 				parallel_tool_calls === false &&
-				requestBody.tools?.length &&
+				(requestBody.tools?.length || toolsAddedInPlace.size > 0) &&
 				requestBody.tool_choice?.type !== "none"
 			) {
 				requestBody.tool_choice = {
@@ -5669,6 +5791,7 @@ export async function prepareRequestBody(
 				userPlan,
 				undefined,
 				usedProvider,
+				usesGoogleInteractions,
 			);
 
 			// Transform tools from OpenAI format to Google format
@@ -5877,6 +6000,14 @@ export async function prepareRequestBody(
 					threshold: "OFF",
 				},
 			];
+
+			if (usesGoogleInteractions) {
+				return toGoogleInteractionsBody(
+					requestBody,
+					usedExternalId,
+					stream,
+				) as unknown as ProviderRequestBody;
+			}
 
 			break;
 		}

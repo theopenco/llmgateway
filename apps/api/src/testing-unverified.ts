@@ -79,14 +79,11 @@ export async function expectRefused(response: Response) {
 	});
 }
 
-/**
- * Signs in or up with Google. Its signing key is ours here; the rest of the
- * check is real. Needs GOOGLE_CLIENT_ID to be `test-google-client`.
- */
-export async function signInWithGoogle(
+/** An ID token of Google that the API accepts. */
+export async function googleIdToken(
 	address: string,
 	{ emailVerified = false, accountId = "google-account" } = {},
-): Promise<Response> {
+): Promise<string> {
 	const context = await apiAuth.$context;
 	const google = context.socialProviders.find(({ id }) => id === "google")!;
 	const { privateKey, publicKey } = generateKeyPairSync("rsa", {
@@ -112,21 +109,40 @@ export async function signInWithGoogle(
 	const signature = createSign("RSA-SHA256")
 		.update(unsigned)
 		.sign(privateKey, "base64url");
-	return await send("POST", "/auth/sign-in/social", {
-		provider: "google",
-		requestSignUp: true,
-		idToken: { token: `${unsigned}.${signature}` },
-	});
+	return `${unsigned}.${signature}`;
 }
 
 /**
- * Signs in through a company's own identity provider. Its answers are ours
- * here; the plugin, the account it creates and the join are real.
+ * Signs in or up with Google. Its signing key is ours here; the rest of the
+ * check is real. Needs GOOGLE_CLIENT_ID to be `test-google-client`.
  */
-export async function signInThroughCompany(
+export async function signInWithGoogle(
+	address: string,
+	answer: Parameters<typeof googleIdToken>[1] = {},
+): Promise<Response> {
+	return await send("POST", "/auth/sign-in/social", {
+		provider: "google",
+		requestSignUp: true,
+		idToken: { token: await googleIdToken(address, answer) },
+	});
+}
+
+const cookiesOf = (response: Response) =>
+	response.headers
+		.getSetCookie()
+		.map((cookie) => cookie.split(";")[0])
+		.join("; ");
+
+/**
+ * Returns from a company's own identity provider. Its answers are ours here;
+ * the plugin, the account it creates and the join are real. `sharedPath` uses
+ * the callback address that does not name the connection.
+ */
+export async function returnFromCompany(
 	address: string,
 	organizationId: string,
-): Promise<{ Cookie: string }> {
+	{ sharedPath = false } = {},
+): Promise<Response> {
 	const providerId = `${organizationId}-sso`;
 	const issuer = "https://idp.example.com";
 	await db
@@ -176,19 +192,21 @@ export async function signInThroughCompany(
 		expect(start.status).toBe(200);
 		const { url } = (await start.json()) as { url: string };
 		const state = new URL(url).searchParams.get("state")!;
-		const cookieOf = (response: Response) =>
-			response.headers
-				.getSetCookie()
-				.map((cookie) => cookie.split(";")[0])
-				.join("; ");
-		const callback = await app.request(
-			`/auth/sso/callback/${providerId}?code=test&state=${state}`,
-			{ headers: { Cookie: cookieOf(start) } },
-		);
-		const Cookie = cookieOf(callback);
-		expect(Cookie).toContain("session_token");
-		return { Cookie };
+		const path = `/auth/sso/callback${sharedPath ? "" : `/${providerId}`}`;
+		return await app.request(`${path}?code=test&state=${state}`, {
+			headers: { Cookie: cookiesOf(start) },
+		});
 	} finally {
 		idp.mockRestore();
 	}
+}
+
+/** Signs in through a company's own identity provider. */
+export async function signInThroughCompany(
+	address: string,
+	organizationId: string,
+): Promise<{ Cookie: string }> {
+	const Cookie = cookiesOf(await returnFromCompany(address, organizationId));
+	expect(Cookie).toContain("session_token");
+	return { Cookie };
 }

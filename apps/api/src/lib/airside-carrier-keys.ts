@@ -36,12 +36,8 @@ export async function fileProviderKey(
 ) {
 	const key = storedKey ?? (await storeCarrierProviderKey(tx, claim, apiKey));
 	const id = key.id;
-	if (claim.pendingProviderKeyId) {
-		await tx
-			.update(tables.providerKey)
-			.set({ status: "deleted" })
-			.where(eq(tables.providerKey.id, claim.pendingProviderKeyId));
-	}
+	// The claim before its keys, like an approval: the other way round, the two
+	// can wait for each other.
 	const updated = await tx
 		.update(tables.providerClaim)
 		.set({ pendingProviderKeyId: id })
@@ -59,6 +55,12 @@ export async function fileProviderKey(
 		throw new HTTPException(409, {
 			message: "Your provider key changed in the meantime — reload and retry.",
 		});
+	}
+	if (claim.pendingProviderKeyId) {
+		await tx
+			.update(tables.providerKey)
+			.set({ status: "deleted" })
+			.where(eq(tables.providerKey.id, claim.pendingProviderKeyId));
 	}
 	return {
 		masked: key.tokenMasked ?? "",

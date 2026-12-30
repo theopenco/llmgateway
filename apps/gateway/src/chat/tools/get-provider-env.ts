@@ -22,7 +22,7 @@ export interface ProviderEnvResult {
 	envVarName: string;
 }
 
-function getEnvCredentialCount(
+export function getEnvCredentialCount(
 	provider: Provider,
 	variant?: EnvVarVariant,
 ): number {

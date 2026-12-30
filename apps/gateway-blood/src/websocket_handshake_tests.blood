@@ -1,0 +1,99 @@
+namespace gateway.websocket_handshake_tests
+
+priv struct Broken { what: str }
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: key.clone() } }
+    found
+}
+
+priv const GOLDEN: str = "testdata/realtime-handshake.json"
+
+test "clients are let in and turned away as ws does it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let cases = field(doc.root(), "served")?
+        let items = cases.elems()
+        let seen: u64 = 0
+        while items.next(cases) is .Some(case) {
+            let headers: Vec<gateway.desk.Header> = []
+            let pairs = field(case, "headers")?
+            let list = pairs.elems()
+            while list.next(pairs) is .Some(pair) {
+                let both: Vec<str> = []
+                let halves = pair.elems()
+                while halves.next(pair) is .Some(half) { both.push(half.as_str() ?? "") }
+                headers.push(gateway.desk.Header { name: both[0].clone(), value: both[1].clone() })
+            }
+            let is_open = true
+            let method = field(case, "method")?.as_str() ?? ""
+            let answer: str = gateway.websocket_handshake.accept(method, headers) catch {
+                gateway.websocket_handshake.Declined { status, answer } => {
+                    is_open = false
+                    assert answer.starts_with("HTTP/1.1 $status ")
+                    answer
+                },
+            }
+            assert "$seen $answer" == "$seen ${field(case, "answer")?.as_str() ?? ""}"
+            assert is_open == (field(case, "is_open")?.as_bool() ?? !is_open)
+            seen += 1
+        }
+        assert seen > 50
+    }
+}
+
+test "answers of providers are checked as ws checks them" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let cases = field(doc.root(), "opened")?
+        let items = cases.elems()
+        let seen: u64 = 0
+        while items.next(cases) is .Some(case) {
+            let headers: Vec<gateway.desk.Header> = []
+            let lines = field(case, "lines")?
+            let list = lines.elems()
+            while list.next(lines) is .Some(line) {
+                let text = (line.as_str() ?? "").replace("ACCEPT", http.websocket_accept_key(KEY))
+                let colon = text.find(":")?
+                headers.push(gateway.desk.Header { name: std.text.from_utf8_lossy(std.bytes.of_str(text)[..colon]), value: std.text.from_utf8_lossy(std.bytes.of_str(text)[(colon + 1)..]).trim() })
+            }
+            let made: str = try {
+                match gateway.websocket_handshake.check(headers, KEY)? {
+                    .None => "plain",
+                    .Some(is_fresh) => "fresh $is_fresh",
+                }
+            } catch { gateway.websocket_handshake.Unopened { message } => message }
+            let wanted: str = if case.get("error") is .Some(error) { error.as_str() ?? "" } else if field(case, "deflate")?.as_bool() is .Some(is_fresh) { "fresh $is_fresh" } else { "plain" }
+            assert "$seen $made" == "$seen $wanted"
+            seen += 1
+        }
+        assert seen > 30
+        let request = std.bytes.Bytes.new()
+        gateway.websocket_handshake.push_request(
+            mut request,
+            "/v1/realtime?model=a%20b",
+            "127.0.0.1:80",
+            [gateway.desk.Header { name: "Authorization", value: "Bearer k" }, gateway.desk.Header { name: "X-Client-Request-Id", value: "r 1" }],
+            KEY,
+        )?
+        assert request.to_str()? == (field(doc.root(), "request")?.as_str() ?? "")
+    }
+}
+
+test "header values are what Node.js lets through" {
+    let out = std.bytes.Bytes.new()
+    gateway.websocket_handshake.push_request(mut out, "/", "h", [gateway.desk.Header { name: "a", value: "é\tÿ" }], KEY, .Some("Basic x"))?
+    assert std.bytes.starts_with(out, b"GET / HTTP/1.1\r\na: \xe9\x09\xff\r\nSec-")
+    assert std.bytes.ends_with(out, b"\r\nHost: h\r\nAuthorization: Basic x\r\n\r\n")
+    for value in ["a\r\nb: c", "€", "\u{7f}", "𝄞"] {
+        let refused = try gateway.websocket_handshake.push_request(mut out, "/", "h", [gateway.desk.Header { name: "a", value: value.clone() }], KEY)
+        assert refused is .Err(_)
+    }
+    let switching = [gateway.desk.Header { name: "UPGRADE", value: "websocket" }, gateway.desk.Header { name: "Connection", value: "keep-alive, Upgrade" }]
+    assert gateway.websocket_handshake.is_switch(switching)
+    assert !gateway.websocket_handshake.is_switch(switching[1..])
+}
+
+priv const KEY: str = "dGhlIHNhbXBsZSBub25jZQ=="

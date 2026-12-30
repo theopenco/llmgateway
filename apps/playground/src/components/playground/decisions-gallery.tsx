@@ -1,10 +1,11 @@
 "use client";
 
-import { AlertCircle, Check, Code2, Copy, Scale } from "lucide-react";
+import { Check, Code2, Copy, Scale } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import { ModelError } from "@/components/playground/model-error";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -344,10 +345,7 @@ function ModelResult({
 				)}
 			</div>
 			{result.error ? (
-				<div className="flex items-center gap-2 rounded-lg border border-destructive/50 bg-destructive/5 p-4">
-					<AlertCircle className="h-4 w-4 shrink-0 text-destructive" />
-					<p className="text-sm text-destructive">{result.error}</p>
-				</div>
+				<ModelError message={result.error} />
 			) : result.isLoading ? (
 				<LoadingSkeleton count={item.questions.length} />
 			) : showJson && result.answers ? (

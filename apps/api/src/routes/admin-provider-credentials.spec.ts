@@ -4111,6 +4111,7 @@ describe("managed credential allowed models", () => {
 					ocr: string[];
 					embedding: string[];
 					video: string[];
+					rerank: string[];
 				};
 			}[];
 		};
@@ -4130,6 +4131,10 @@ describe("managed credential allowed models", () => {
 		expect(openai?.image).toContain("gpt-image-2");
 		expect(openai?.embedding).toContain("text-embedding-3-small");
 		expect(mistral?.ocr).toContain("mistral-ocr-latest");
+		expect(openai?.rerank).toEqual([]);
+		expect((await catalogModelsByKind("aws-bedrock"))?.rerank).toEqual([
+			"rerank-v1",
+		]);
 	});
 
 	test("stores a normalized allowed-models list", async () => {
@@ -4618,6 +4623,88 @@ describe("managed credential allowed models", () => {
 				.results[0]?.valid,
 		).toBe(true);
 		expect(validateProviderKeyMock).toHaveBeenCalledTimes(1);
+	});
+
+	test("verify-models reports a passed and a failed rerank model", async () => {
+		vi.stubEnv("E2E_TEST", "true");
+		const models = (await catalogModelsByKind("cohere"))?.rerank ?? [];
+		expect(models).toHaveLength(2);
+		const probe = async (...args: unknown[]) =>
+			args[5] === models[0]
+				? { valid: true }
+				: {
+						valid: false,
+						statusCode: 200,
+						error: "The provider answered without a valid ranking",
+					};
+		validateProviderKeyMock
+			.mockImplementationOnce(probe)
+			.mockImplementationOnce(probe);
+
+		const res = await post("/admin/provider-credentials/verify-models", {
+			provider: "cohere",
+			token: "cohere-rerank-verify",
+			models,
+		});
+
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			results: [
+				{ model: models[0], valid: true },
+				{ model: models[1], valid: false, statusCode: 200 },
+			],
+			allValid: false,
+		});
+		expect(validateProviderKeyMock).toHaveBeenCalledTimes(2);
+	});
+
+	// The claimed-carrier validator sends chat requests only.
+	test("verify-models probes rerank directly on a claimed provider", async () => {
+		vi.stubEnv("E2E_TEST", "true");
+		validateProviderKeyMock.mockResolvedValueOnce({ valid: true });
+		const [company] = await db
+			.insert(tables.providerCompany)
+			.values({ name: "Test Catalogue Carrier" })
+			.returning();
+		await db.insert(tables.providerClaim).values({
+			providerCompanyId: company.id,
+			providerId: "cohere",
+			kind: "catalogue",
+			matchedDomain: "example.com",
+			status: "active",
+		});
+		const [model] = (await catalogModelsByKind("cohere"))?.rerank ?? [];
+
+		const res = await post("/admin/provider-credentials/verify-models", {
+			provider: "cohere",
+			token: "cohere-claimed-verify",
+			models: [model],
+		});
+
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			results: [{ model, inCatalog: true, valid: true }],
+		});
+		expect(validateProviderKeyMock).toHaveBeenCalledTimes(1);
+		expect(runProviderKeySmokeTestMock).not.toHaveBeenCalled();
+	});
+
+	test("saving a rerank-only credential sends no live request", async () => {
+		vi.stubEnv("E2E_TEST", "true");
+		const allowedModels = (await catalogModelsByKind("cohere"))?.rerank ?? [];
+
+		const res = await create({
+			provider: "cohere",
+			token: "cohere-rerank-only",
+			allowedModels,
+		});
+
+		expect(res.status).toBe(201);
+		expect(
+			((await res.json()) as { credential: { allowedModels: string[] } })
+				.credential.allowedModels,
+		).toEqual(allowedModels);
+		expect(validateProviderKeyMock).not.toHaveBeenCalled();
 	});
 
 	test("verify-models skips video generation", async () => {

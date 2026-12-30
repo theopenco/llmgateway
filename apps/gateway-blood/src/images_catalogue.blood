@@ -1,0 +1,105 @@
+/// What the image endpoints have to know of the models that draw before they ask a chat, written by
+/// `scripts/export/image-endpoints.mjs`.
+namespace gateway.images_catalogue
+
+pub struct Images {
+    /// What draws when the caller leaves the choice to us.
+    pub stand_in: str = "",
+    /// What the client hears when a chat brought no picture.
+    pub nothing_drawn: str = "",
+    pub models: Vec<Model> = [],
+}
+
+pub struct Model {
+    pub id: str,
+    /// In the order of the catalogue, those that are over among them. Regions do not count as mappings here.
+    pub mappings: Vec<Mapping> = [],
+}
+
+/// What a provider takes for a model. An empty list, or none, is no limit.
+pub struct Mapping {
+    pub provider: str,
+    pub ends_ms: Option<i64> = .None,
+    /// `1K`, `2K` and so on, where the provider wants those instead of pixels.
+    pub resolutions: Vec<str> = [],
+    pub sizes: Vec<str> = [],
+    pub takes_any_size: bool = false,
+    pub ratios: Vec<str> = [],
+    pub qualities: Vec<str> = [],
+    /// Pictures a request may ask for, and bring along.
+    pub most: Option<f64> = .None,
+    pub most_inputs: Option<f64> = .None,
+    pub takes_no_input: bool = false,
+    pub draws_svg: bool = false,
+    pub draws_only_svg: bool = false,
+    /// The format of the picture is a field of its API, although it is neither OpenAI's nor Azure's.
+    pub takes_format: bool = false,
+}
+
+pub fn parse(node: std.json.DocNode) -> Images fails { gateway.catalogue.Invalid } {
+    let found = Images { stand_in: gateway.catalogue.text(node, "standIn")?, nothing_drawn: gateway.catalogue.text(node, "nothingDrawn")? }
+    let list = gateway.catalogue.array(node, "models")?
+    let each = list.elems()
+    while each.next(list) is .Some(entry) {
+        let model = Model { id: gateway.catalogue.text(entry, "id")? }
+        let mappings = gateway.catalogue.array(entry, "mappings")?
+        let every = mappings.elems()
+        while every.next(mappings) is .Some(one) { model.mappings.push(mapping(one)?) }
+        found.models.push(model)
+    }
+    found
+}
+
+priv fn mapping(node: std.json.DocNode) -> Mapping fails { gateway.catalogue.Invalid } {
+    let ends = gateway.catalogue.optional_number(node, "deactivatedAtMs")?
+    Mapping {
+        provider: gateway.catalogue.text(node, "providerId")?,
+        ends_ms: if ends is .Some(ms) { .Some(ms.to_i64()) } else { .None },
+        resolutions: listed(node, "resolutions")?,
+        sizes: listed(node, "sizes")?,
+        takes_any_size: gateway.completion.is_truthy(node.get("anySize")),
+        ratios: listed(node, "aspectRatios")?,
+        qualities: listed(node, "qualities")?,
+        most: gateway.catalogue.optional_number(node, "most")?,
+        most_inputs: gateway.catalogue.optional_number(node, "mostInputs")?,
+        takes_no_input: gateway.completion.is_truthy(node.get("takesNoInput")),
+        draws_svg: gateway.completion.is_truthy(node.get("svg")),
+        draws_only_svg: gateway.completion.is_truthy(node.get("svgOnly")),
+        takes_format: gateway.completion.is_truthy(node.get("encodes")),
+    }
+}
+
+priv fn listed(node: std.json.DocNode, field: str) -> Vec<str> fails { gateway.catalogue.Invalid } { if node.get(field).is_some() { gateway.catalogue.texts(node, field)? } else { [] } }
+
+pub fn Images.model(all: Images, id: str) -> Option<view Model> from { all } {
+    for model in all.models { if model.id == id { return .Some(model) } }
+    .None
+}
+
+/// The mappings that still serve the model, only those of `provider` when the caller names one.
+pub fn Images.active(all: Images, wanted: Wanted, now_ms: i64) -> Vec<Mapping> {
+    let found: Vec<Mapping> = []
+    let .Some(model) = all.model(wanted.model) else { return found }
+    for mapping in model.mappings {
+        if wanted.provider is .Some(id) && mapping.provider != id { continue }
+        if mapping.ends_ms is .Some(ms) && ms <= now_ms { continue }
+        found.push(mapping.clone())
+    }
+    found
+}
+
+/// A model as callers name it: `[provider/]model[:region]`, where only a provider makes a region of what follows the last colon.
+pub struct Wanted {
+    pub provider: Option<str> = .None,
+    pub model: str,
+}
+
+/// `parseImageModelRef`.
+pub fn wanted(name: str) -> Wanted {
+    let slash = std.text.find_byte_in(name, 0, name.len(), '/')
+    if slash == 0 || slash == name.len() { return Wanted { model: name.clone() } }
+    let rest: view str = name[(slash + 1)..]
+    let end = rest.len()
+    for at in 0..rest.len() { if rest.byte(at) == ':' { end = at } }
+    Wanted { provider: .Some(name[..slash].clone()), model: rest[..end].clone() }
+}

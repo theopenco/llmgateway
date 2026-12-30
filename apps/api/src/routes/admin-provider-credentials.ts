@@ -77,6 +77,7 @@ import {
 	encryptProviderKey,
 	getManagedCredentialConfigKeys,
 	getMissingManagedCredentialKeys,
+	getPinnedValidationModel,
 	getUnknownManagedCredentialKeys,
 	managedCredentialValidationOptions,
 	MODEL_PROBE_TIMEOUT_MS,
@@ -420,6 +421,7 @@ const catalogEntrySchema = z.object({
 		embedding: z.array(z.string()),
 		video: z.array(z.string()),
 		decision: z.array(z.string()),
+		rerank: z.array(z.string()),
 	}),
 });
 
@@ -3630,28 +3632,38 @@ adminProviderCredentials.openapi(verifyCredentialModels, async (c) => {
 				};
 			}
 		}
+		// The Airside validator below only sends chat and decision requests.
+		const isRerank =
+			getPinnedValidationModel(
+				target.provider as ProviderId,
+				modelId,
+				validationOptions,
+			)?.kind === "rerank";
 		return await probeProviderKeyModel({
 			provider: target.provider,
 			token: target.token,
 			modelId,
 			validationOptions,
 			skipLiveProbe: isCredentialTestEnv(),
-			validate: async (...args: Parameters<typeof validateProviderKey>) =>
-				(await validateAirsideKey(
-					target.provider,
-					target.token,
-					args[2],
-					[modelId],
-					{
-						providerKeyOptions: validationOptions,
-						skipEnvVars: true,
-						useGateway: true,
-						providerKeyId: target.providerKeyId,
-						region: target.region,
-						incomingHeaders: c.req.raw.headers,
-						abortSignal: args[6] ?? AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS),
-					},
-				)) ?? (await validateProviderKey(...args)),
+			validate: isRerank
+				? validateProviderKey
+				: async (...args: Parameters<typeof validateProviderKey>) =>
+						(await validateAirsideKey(
+							target.provider,
+							target.token,
+							args[2],
+							[modelId],
+							{
+								providerKeyOptions: validationOptions,
+								skipEnvVars: true,
+								useGateway: true,
+								providerKeyId: target.providerKeyId,
+								region: target.region,
+								incomingHeaders: c.req.raw.headers,
+								abortSignal:
+									args[6] ?? AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS),
+							},
+						)) ?? (await validateProviderKey(...args)),
 		});
 	};
 

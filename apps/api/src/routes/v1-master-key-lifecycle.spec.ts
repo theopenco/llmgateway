@@ -103,6 +103,55 @@ describe("v1/master key expiry and rotation", () => {
 		});
 	}
 
+	test.each(["PATCH", "DELETE"])(
+		"master %s immediately unlinks personal bot keys",
+		async (method) => {
+			const [bot] = await db
+				.insert(tables.channelBot)
+				.values({
+					platform: "slack",
+					teamId: "T1",
+					channelId: "C1",
+					ownerId: "test-user-id",
+					label: "Test",
+					encryptedWebhook: "unused",
+				})
+				.returning();
+			await db.insert(tables.channelBotLink).values({
+				botId: bot.id,
+				actorId: "actor",
+				userId: "test-user-id",
+				apiKeyId: "test-api-key-id",
+				encryptedToken: "unused",
+			});
+			const path = "/v1/master/keys/test-api-key-id";
+			const result = await masterRequest(
+				path,
+				method,
+				method === "PATCH" ? { status: "inactive" } : undefined,
+			);
+			expect(result.status).toBe(200);
+			if (method === "PATCH") {
+				expect(
+					await db.query.channelBotLink.findFirst({ where: { botId: bot.id } }),
+				).toBeUndefined();
+				await db.insert(tables.channelBotLink).values({
+					botId: bot.id,
+					actorId: "legacy",
+					userId: "test-user-id",
+					apiKeyId: "test-api-key-id",
+					encryptedToken: "stale",
+				});
+				expect(
+					(await masterRequest(path, "PATCH", { status: "active" })).status,
+				).toBe(200);
+			}
+			expect(
+				await db.query.channelBotLink.findFirst({ where: { botId: bot.id } }),
+			).toBeUndefined();
+		},
+	);
+
 	async function setPolicy(days: number | null) {
 		await db
 			.update(tables.organization)

@@ -1,0 +1,163 @@
+/// What `golden/contents/bodies.mjs` recorded: what every kind of native mapping is sent for a conversation
+/// with pictures, recordings and documents, or how it is refused.
+namespace gateway.contents_tests
+
+priv struct Broken {}
+
+priv fn list(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken {} }
+    found
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str { gateway.completion_tests.text(node, key) }
+
+priv fn read_route(kind: std.json.DocNode) -> gateway.types.Route fails { Broken, gateway.catalogue.Invalid } {
+    let wire = gateway.catalogue.parse_wire(text(kind, "wire"))?
+    let traits = list(kind, "traits")?
+    gateway.types.Route {
+        model: gateway.types.Model { id: "", name: "", family: "" }
+        mapping: gateway.types.Mapping {
+            provider_id: text(kind, "provider")
+            external_id: "MODEL"
+            wire
+            reasoning: gateway.completion.is_truthy(kind.get("reasoning"))
+            inlines_images: gateway.completion.is_truthy(kind.get("inlinesImages"))
+            max_output: gateway.catalogue.optional_count(kind, "maxOutput")?
+            dropped_parameters: gateway.catalogue.texts(kind, "droppedParameters")?
+            anthropic: if wire is .Anthropic { .Some(gateway.anthropic.parse_traits(traits)?) } else { .None }
+            google: if wire is .Google { .Some(gateway.google.parse_traits(traits)?) } else { .None }
+            responses: if wire is .Responses { .Some(gateway.responses.parse_traits(traits)?) } else { .None }
+            converse: if wire is .Converse { .Some(gateway.converse.parse_traits(traits)?) } else { .None }
+            openai: if wire is .OpenAi { .Some(gateway.chat_request.parse_traits(traits)?) } else { .None }
+        }
+        provider_id: text(kind, "provider")
+        label: text(kind, "label")
+    }
+}
+
+priv fn read_request(messages: str) -> gateway.types.ChatRequest fails { Broken } {
+    match move gateway.chat_request.parse("{\"model\":\"MODEL\",\"stream\":true,\"messages\":$messages}") {
+        .Native(req) => req,
+        _ => fail Broken {},
+    }
+}
+
+/// Fetches from the hosts the golden data plays.
+priv fn fetch(remotes: Vec<gateway.contents.Remote>, hosted: std.json.DocNode) -> Vec<gateway.contents.Fetched> {
+    let fetched: Vec<gateway.contents.Fetched> = []
+    for remote in remotes {
+        if gateway.contents.read_here(remote) is .Some(found) {
+            fetched.push(gateway.contents.Fetched { part: found.part, mime: found.mime.clone(), base64: found.base64.clone() })
+            continue
+        }
+        let items = hosted.elems()
+        while items.next(hosted) is .Some(item) {
+            if text(item, "url") != remote.url { continue }
+            fetched.push(gateway.contents.Fetched { part: remote.part, mime: .Some(text(item, "mime")), base64: text(item, "base64") })
+        }
+    }
+    fetched
+}
+
+test "who may get pictures, recordings and documents" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/contents-checks.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let asks = list(doc.root(), "asks")?
+        let cases = list(doc.root(), "cases")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let facts = list(case, "facts")?
+            let answers = list(case, "answers")?
+            let mappings: Vec<gateway.types.Mapping> = []
+            let able = gateway.refuse.Abilities {}
+            let each = facts.elems()
+            while each.next(facts) is .Some(fact) {
+                let extras = gateway.refuse.Extras {
+                    vision: gateway.completion.is_truthy(fact.get("vision"))
+                    most_images: gateway.catalogue.optional_count(fact, "mostImages")?
+                    audio: gateway.completion.is_truthy(fact.get("audio"))
+                    documents: gateway.completion.is_truthy(fact.get("documents"))
+                }
+                let mapping = gateway.types.Mapping { provider_id: text(fact, "provider"), external_id: "", extras: move extras }
+                able = able.or(gateway.refuse.Abilities.of(mapping))
+                mappings.push(move mapping)
+            }
+            for at in 0..asks.len() {
+                let .Some(ask) = asks.at(at) else { fail Broken {} }
+                let .Some(answer) = answers.at(at) else { fail Broken {} }
+                let images = (gateway.completion_tests.number(ask, "inputImageCount") ?? 0.0).to_u64()
+                let vision = gateway.completion.is_truthy(ask.get("hasImages"))
+                let documents = gateway.completion.is_truthy(ask.get("hasDocuments"))
+                let refusal = gateway.refuse.unsupported(gateway.refuse.Asked { vision, images, documents }, able, text(case, "model"), gateway.completion_tests.optional_text(case, "provider"))
+                let label = "${text(case, "model")} $at"
+                std.test.assert_eq_str(label, if refusal is .Some(found) { found.message.clone() } else { "" }, text(answer, "refusal"))
+                let formats: Vec<str> = if ask.get("audioFormats") is .Some(_) { gateway.catalogue.texts(ask, "audioFormats")? } else { [] }
+                let needs = gateway.choose.Needs { vision, images, documents, audio_formats: move formats }
+                let reasons = gateway.catalogue.texts(answer, "reasons")?
+                for i in 0..mappings.len() {
+                    let codes: Vec<str> = []
+                    for why in gateway.choose.media_misfits(mappings[i], needs) { codes.push(why.code().to_owned()) }
+                    std.test.assert_eq_str("$label $i", std.text.join(codes, " "), reasons[i])
+                }
+            }
+        }
+        assert cases.len() > 20
+    }
+}
+
+test "pictures, recordings and documents reach every provider as TypeScript sends them" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/contents-bodies.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let refusals = list(root, "refusals")?
+        let requests = list(root, "requests")?
+        let hosted = list(root, "hosted")?
+        let kinds = list(root, "kinds")?
+        let limits = gateway.contents.Limits { max_mb: gateway.completion_tests.number(root, "limit") ?? 0.0, plan: "pro" }
+        let with = gateway.types.Outgoing { safety_identifier: .Some("org_probe"), model: "MODEL" }
+        let report = std.bytes.Bytes.new()
+        let wrong: u64 = 0
+        let checked: u64 = 0
+        let out = std.bytes.Bytes.new()
+        let routes = kinds.elems()
+        while routes.next(kinds) is .Some(kind) {
+            let route = read_route(kind)?
+            let answers = list(kind, "answers")?
+            for at in 0..requests.len() {
+                let .Some(request) = requests.at(at) else { fail Broken {} }
+                let .Some(want) = answers.at(at) else { fail Broken {} }
+                let req = read_request(text(request, "messages"))?
+                let survey = gateway.contents.survey(req.messages_json, route, limits)
+                let got = ""
+                if survey.refusal is .Some(refused) {
+                    got = refused.message.clone()
+                } else {
+                    let given = req.messages_json.clone()
+                    let wire = route.mapping.wire
+                    let own: Option<str> = .None
+                    if survey.remotes.len() > 0 { own = gateway.contents.fill(mut req, wire, fetch(survey.remotes, hosted)) }
+                    out.clear()
+                    gateway.wire.push_body(mut out, req, route, with)
+                    if survey.remotes.len() > 0 { let _ = gateway.contents.put(mut req, wire, move own) }
+                    assert req.messages_json == given && req.history_json is .None
+                    // Bedrock's Responses API gets the model's name with a prefix, which the golden data left out.
+                    let body = (out.to_str() ?? "").replace("\"global.MODEL\"", "\"MODEL\"").replace("\"us.MODEL\"", "\"MODEL\"")
+                    let digest = std.crypto.sha256(body)
+                    got = std.enc.hex_str(digest[..4])
+                }
+                let expected = if want.as_u64() is .Some(index) && refusals.at(index) is .Some(refusal) { refusal.as_str() ?? "" } else { want.as_str() ?? "" }
+                checked += 1
+                if got == expected { continue }
+                wrong += 1
+                if wrong <= 40 {
+                    let body = out.to_str() ?? "?"
+                    report.push_str("${route.label} ${text(request, "name")}: want $expected, got $got ${body[..body.floor_char_boundary(700)]}\n")
+                }
+            }
+        }
+        if wrong > 0 { std.test.fail_msg("$wrong of $checked are wrong\n${report.to_str() ?? ""}") }
+        assert checked > 1_500
+    }
+}

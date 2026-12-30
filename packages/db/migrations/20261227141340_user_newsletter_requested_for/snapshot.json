@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "1d187739-2d77-4923-8ed5-9aa830b50eb2",
+  "prevIds": [
+    "0d9dce31-2bbf-4ec9-bd43-b91d073a466e"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "user",
+        "newsletter_requested_for"
+      ],
+      "writes": [
+        "s|col|public.user.newsletter_requested_for",
+        "n|col|public.user.newsletter_requested_for",
+        "e|col|public.user.newsletter_requested_for"
+      ],
+      "reads": [
+        "n|tbl|public.user",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user",
+        "name": "newsletter_requested_for",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

@@ -1,0 +1,145 @@
+/// Listings of carriers against what the TypeScript exporter says of them, see `golden/carriers/generate.mjs`.
+namespace gateway.carriers_tests
+
+const GOLDEN: str = "testdata/carriers.json"
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+/// The names of what a deployment has otherwise than TypeScript's.
+priv fn differences(made: gateway.types.Mapping, wanted: gateway.types.Mapping) -> Vec<str> {
+    let checks: Vec<(str, bool)> = [
+        ("externalId", made.external_id == wanted.external_id),
+        ("region", made.location == wanted.location),
+        ("inputPrice", made.input_price == wanted.input_price),
+        ("outputPrice", made.output_price == wanted.output_price),
+        ("cachedInputPrice", made.cached_input_price == wanted.cached_input_price),
+        ("requestPrice", made.request_price == wanted.request_price),
+        ("contextSize", made.context_size == wanted.context_size),
+        ("maxOutput", made.max_output == wanted.max_output),
+        ("streaming", made.streaming == wanted.streaming),
+        ("tools", made.tools == wanted.tools),
+        ("forcesFunction", made.forces_function == wanted.forces_function),
+        ("jsonOutput", made.json_output == wanted.json_output),
+        ("jsonOutputSchema", made.json_output_schema == wanted.json_output_schema),
+        ("deactivatedAtMs", made.deactivated_at_ms == wanted.deactivated_at_ms),
+        ("replacedBy", made.replaced_by == wanted.replaced_by),
+        ("caching", made.caching == wanted.caching),
+        ("costsNothing", made.charges == wanted.charges),
+        ("reasoning", made.reasoning == wanted.reasoning),
+        ("answers", made.answers == wanted.answers),
+        ("maxTemperature", made.max_temperature == wanted.max_temperature),
+        ("inferenceLocation", made.inference_location == wanted.inference_location),
+        ("dataPolicy", made.data_policy == wanted.data_policy),
+        ("routing", made.routing == wanted.routing),
+        ("wire", made.wire == wanted.wire && made.framed == wanted.framed),
+        ("anthropic", made.anthropic == wanted.anthropic),
+        ("google", made.google == wanted.google),
+        ("responses", made.responses == wanted.responses),
+        ("converse", made.converse == wanted.converse),
+        ("whole", made.whole == wanted.whole && made.whole_search == wanted.whole_search),
+        ("outlivesClient", made.outlives_client == wanted.outlives_client),
+        ("endpoint", made.endpoint == wanted.endpoint),
+        ("droppedParameters", made.dropped_parameters == wanted.dropped_parameters),
+        ("inlinesImages", made.inlines_images == wanted.inlines_images),
+        // Developers who become the user either way can be told of or not.
+        ("roles", (made.renames_developer == wanted.renames_developer || made.renames_system) && made.renames_system == wanted.renames_system),
+        ("imagePrices", made.image_prices == (if wanted.image_prices is .Some(prices) { .Some(prices.listed()) } else { .None })),
+        ("images", made.images == wanted.images),
+        ("takesPrefill", made.takes_prefill == wanted.takes_prefill),
+        ("extras", made.extras == wanted.extras),
+        ("offer", made.offer == wanted.offer),
+        ("search", made.search == wanted.search),
+        ("prices", made.prices == (if wanted.prices is .Some(prices) { .Some(prices.listed()) } else { .None })),
+    ]
+    if made.openai is .Some(own) && wanted.openai is .Some(theirs) {
+        checks.push(("model", own.model == theirs.model))
+        checks.push(("choices", own.choices == theirs.choices))
+        checks.push(("quietChoices", own.quiet_choices == theirs.quiet_choices))
+        checks.push(("quietsForcedTools", own.quiets_forced_tools == theirs.quiets_forced_tools))
+        checks.push(("tails", own.tails == theirs.tails))
+        let rest = own.clone()
+        rest.model = theirs.model.clone()
+        rest.choices = theirs.choices.clone()
+        rest.quiet_choices = theirs.quiet_choices.clone()
+        rest.quiets_forced_tools = theirs.quiets_forced_tools
+        rest.tails = theirs.tails.clone()
+        checks.push(("traits", rest == theirs))
+    } else {
+        checks.push(("openai", made.openai.is_some() == wanted.openai.is_some()))
+    }
+    let found: Vec<str> = []
+    for one in checks { if !one.1 { found.push(one.0.clone()) } }
+    found
+}
+
+priv fn other_way(ways: Vec<(u64, gateway.types.Mapping)>, at: u64) -> Option<gateway.types.Mapping> {
+    for (place, mapping) in ways { if place == at { return .Some(mapping.clone()) } }
+    .None
+}
+
+test "listings become the deployments TypeScript makes of them" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.sys.Fs.read("testdata/carriers-catalogue.json")?)?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let now = gateway.catalogue.optional_time(doc.root(), "now")? ?? 0
+        let .Some(cases) = doc.root().get("listings") else { fail Broken {} }
+        let wrong: Vec<str> = []
+        let served: u64 = 0
+        let notes: Vec<str> = []
+        let all: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let provider = text(case, "provider") ?? ""
+            let id = text(case, "model") ?? ""
+            let .Some(rows) = case.get("rows") else { fail Broken {} }
+            let .Some(wants) = case.get("wanted") else { fail Broken {} }
+            let owned = gateway.carriers.owned(catalogue, rows, { _ => true })
+            let listings = gateway.carriers.listings_in(catalogue.listing, owned, now)
+            assert listings.len() == 1
+            let .Some(model) = catalogue.model(id) else { fail Broken {} }
+            let before = gateway.carriers.said_before(catalogue.listing, id, provider)
+            // Nobody gets as far as to the deployments of a model that is for other endpoints.
+            if model.refuses_chat is .Some(_) { continue }
+            let made = gateway.carriers.forms(catalogue.wording, gateway.carriers.Maker.of(catalogue, provider), model, listings[0], before, { at =>
+                gateway.carriers.Known { own: model.providers[at].clone(), searching: other_way(model.searching, at), elsewhere: other_way(model.elsewhere, at) }
+            })
+            if made.len() != wants.len() { std.test.fail_msg("$provider/$id: ${made.len()} deployments for ${wants.len()}") }
+            for i in 0..std.num.min(made.len(), wants.len()) {
+                let .Some(item) = wants.at(i) else { fail Broken {} }
+                all += 1
+                let mapping = made[i].used
+                if !mapping.native {
+                    notes.push("$provider/$id #$i ${text(item, "wire") ?? "?"} ${text(item, "obstacle") ?? ""}")
+                    continue
+                }
+                served += 1
+                // What no golden describes is held against TypeScript's own words by `prepareRequestBody` alone.
+                if item.get("wireTraits") is .None && item.get("images") is .None {
+                    wrong.push("$provider/$id #$i: undescribed ${text(item, "obstacle") ?? ""}")
+                    continue
+                }
+                let wanted = gateway.catalogue.parse_mapping(item)?
+                let differs = differences(mapping, wanted)
+                // A deployment that never streams is refused later, for a stream alone.
+                if !wanted.native && wanted.streaming { differs.push("native") }
+                for way in [("searching", made[i].searching.clone()), ("elsewhere", made[i].elsewhere.clone()), ("uncovered", made[i].uncovered.clone())] {
+                    let theirs: Option<gateway.types.Mapping> = if item.get(way.0) is .Some(other) { .Some(gateway.catalogue.parse_mapping(other)?) } else { .None }
+                    // The exporter only has those of providers whose keys work in one region.
+                    if way.0 == "uncovered" && theirs is .None { continue }
+                    if way.1 is .Some(own) && theirs is .Some(other) {
+                        for name in differences(own, other) { differs.push("${way.0}.$name") }
+                    } else if way.1.is_some() != theirs.is_some() {
+                        differs.push(way.0.clone())
+                    }
+                }
+                if !differs.is_empty() { wrong.push("$provider/$id #$i: ${std.text.join(differs, " ")}") }
+            }
+        }
+        if !wrong.is_empty() { std.test.fail_msg("${wrong.len()} of $served served of $all:\n${std.text.join(wrong, "\n")}\ndeclined: ${std.text.join(notes, ", ")}") }
+        // Nobody else would serve what is declined.
+        if !notes.is_empty() { std.test.fail_msg("$served of $all served, declined: ${std.text.join(notes, ", ")}") }
+    }
+}

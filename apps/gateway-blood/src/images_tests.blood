@@ -1,0 +1,138 @@
+/// Holds the image endpoints against testdata/images-cases.json, whole requests to the compiled TypeScript with a chat that answers
+/// what `golden/images/cases.mjs` made up: what is refused and logged, the chat that is asked, and what its answer becomes.
+namespace gateway.images_tests
+
+priv fn text(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(found) { found.to_owned() } else { "" } }
+
+priv fn listed(value: gateway.value.Value, key: str) -> Vec<gateway.value.Value> { if gateway.value.get(value, key) is .Some(.List(items)) { items.clone() } else { [] } }
+
+/// What came of a request.
+priv struct Outcome {
+    status: u16 = 200,
+    /// The body, or the message of a refusal.
+    answer: str,
+    asked: Option<str> = .None,
+    row: Option<str> = .None,
+}
+
+/// The parts of a row the script writes down, as JSON.
+priv fn row_of(told: gateway.images_request.Logged, images: gateway.images_catalogue.Images, status: u16, message: str) -> str {
+    let params: Vec<gateway.value.Field> = []
+    if !(told.config is .Undefined) { params.push(gateway.value.named("image_config", told.config.clone())) }
+    if told.safety_identifier is .Some(id) { params.push(gateway.value.named("safety_identifier", .Text(id.clone()))) }
+    let said: gateway.value.Value = .Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(told.prompt.clone()))])
+    let row: gateway.value.Value = .Object([
+        gateway.value.named("usedModel", .Text(gateway.images_request.resolved(images, told.model))),
+        gateway.value.named("requestedModel", .Text(told.model.clone() ?? "auto")),
+        gateway.value.named("messages", .List([said])),
+        gateway.value.named("responseSize", .Number(gateway.halves.len(message).to_f64())),
+        gateway.value.named("errorDetails", gateway.log_row.error_details(status.to_f64(), gateway.images_request.status_text(status), message)),
+        gateway.value.named("params", if params.is_empty() { .Null } else { .Object(params) }),
+    ])
+    gateway.value.to_json(row).into_str_lossy()
+}
+
+priv fn refused(refusal: gateway.auth.Refusal, told: Option<gateway.images_request.Logged>, images: gateway.images_catalogue.Images) -> Outcome {
+    Outcome { status: refusal.status, answer: refusal.message.clone(), row: if told is .Some(logged) { .Some(row_of(logged, images, refusal.status, refusal.message)) } else { .None } }
+}
+
+priv fn run(case: gateway.value.Value, catalogue: gateway.catalogue.Catalogue, replies: Vec<gateway.value.Value>, now_ms: i64) -> Outcome fails { gateway.zod.Broken } {
+    let images = catalogue.images
+    let kind: gateway.images_request.Kind = if text(case, "kind") == "edits" { .Edit } else { .Generation }
+    let content_type: str = if gateway.value.text_at(case, "type") is .Some(given) { given.to_owned() } else { "application/json" }
+    let body = std.bytes.Bytes.new()
+    if gateway.value.text_at(case, "bytes") is .Some(encoded) { body.push_bytes(gateway.picture.decode_base64(std.bytes.of_str(encoded))) } else { body.push_str(text(case, "body")) }
+    let nobody = gateway.images_request.Logged {}
+    let raw: gateway.value.Value = .Undefined
+    let is_form = gateway.images.is_form(kind, content_type)
+    if is_form {
+        let parts: Vec<gateway.desk.Part> = gateway.images.parts_of(body.view_of(), content_type) catch { gateway.multipart.Unreadable { .. } => return Outcome { status: 500, answer: "Internal Server Error" } }
+        raw = gateway.images_request.read_form(parts) catch { gateway.auth.Refusal { status, message, .. } => return refused(gateway.auth.Refusal { status, message }, .Some(nobody), images) }
+    } else {
+        if !gateway.messages_route.is_json(content_type) && (!content_type.is_empty() || !body.is_empty()) { return Outcome { status: 415, answer: "Unsupported Media Type" } }
+        raw = gateway.value.parse(body.view_of()) catch {
+            std.json.Bad { .. } => {
+                let refusal = gateway.auth.Refusal { status: 400, message: if content_type.is_empty() { "Invalid JSON in request body" } else { "Malformed JSON in request body" } }
+                return refused(refusal, if content_type.is_empty() { .Some(nobody) } else { .None }, images)
+            },
+        }
+    }
+    let reading = gateway.images_request.read(images, kind, raw)?
+    let ask = match move reading {
+        .Wrong(issues) => {
+            if !is_form { return Outcome { status: 400, answer: std.text.from_utf8_lossy(gateway.zod.answer(issues)) } }
+            return refused(gateway.auth.Refusal { status: 400, message: gateway.images_request.form_issues(issues) }, .Some(nobody), images)
+        },
+        .Right(found) => found,
+    }
+    if gateway.images_request.check(mut ask, catalogue, now_ms) is .Some(why) { return refused(why.refusal, if why.is_logged { .Some(gateway.images_request.logged(ask)) } else { .None }, images) }
+    if gateway.images_request.unusable_picture(ask) is .Some(why) { return refused(why.refusal, .Some(gateway.images_request.logged(ask)), images) }
+    let pictures: Vec<gateway.images_request.Picture> = []
+    for at in 0..ask.pictures() {
+        let picture = gateway.images.read_here(ask.picture(at)) catch {
+            gateway.contents.Refused { message, .. } => return refused(gateway.images_request.invalid_picture(at, message).refusal, .Some(gateway.images_request.logged(ask)), images),
+        }
+        if gateway.images_request.why_refused(ask.picture(at)) is .Some(_) {
+            return refused(gateway.images_request.invalid_picture(at, gateway.refused_url.MESSAGE).refusal, .Some(gateway.images_request.logged(ask)), images)
+        }
+        if picture is .Some(found) { pictures.push(found.clone()) }
+    }
+    let asked = gateway.images_request.chat_body(ask, images, pictures, now_ms).into_str_lossy()
+    let .Some(.Number(at)) = gateway.value.get(case, "reply") else { return Outcome { answer: "no chat expected", asked: .Some(asked) } }
+    let .List(reply) = replies[at.to_u64()] else { return Outcome { answer: "" } }
+    let status: u16 = if reply.get_view(0) is .Some(.Number(x)) { x.to_u16() } else { 0 }
+    let said: str = if reply.get_view(1) is .Some(.Text(found)) { found.clone() } else { "" }
+    if status != 200 {
+        let (refusal, _) = gateway.images_answer.failed(status, said)
+        return Outcome { status: refusal.status, answer: refusal.message.clone(), asked: .Some(asked) }
+    }
+    let chat = gateway.value.parse(std.bytes.of_str(said)) catch { std.json.Bad { .. } => return Outcome { answer: "no JSON" } }
+    let drawn: Vec<str> = []
+    for found in gateway.images_answer.pictures(chat) { if found is .Here(base64) { drawn.push(base64.clone()) } }
+    if drawn.is_empty() { drawn = gateway.images_answer.pictures_in_text(chat) }
+    if drawn.is_empty() {
+        let end: Result<(), gateway.auth.Refusal> = try gateway.images_answer.nothing_drawn(chat, images)
+        if end is .Err(refusal) { return Outcome { status: refusal.status, answer: refusal.message.clone(), asked: .Some(asked) } }
+    }
+    Outcome { answer: gateway.images_answer.answer(ask, chat, drawn, 0).into_str_lossy(), asked: .Some(asked) }
+}
+
+/// Whether the text is the one in the file, which has most long ones as eight digits of their SHA-256.
+priv fn is_same(expected: Option<view str>, got: Option<str>) -> bool {
+    let .Some(text) = got else { return expected.is_none() }
+    let .Some(known) = expected else { return false }
+    if known == text { return true }
+    if known.len() != 9 || !known.starts_with("#") { return false }
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    std.enc.hex_str(digest[..4]) == known[1..]
+}
+
+test "requests to the image endpoints come to what TypeScript makes of them" {
+    provide { std.sys.Host } { check_all()? }
+}
+
+priv fn check_all() needs { std.sys.Fs, std.test.Asserts } fails { std.json.Bad, std.sys.IoError, gateway.catalogue.Invalid, gateway.zod.Broken } {
+    let catalogue = gateway.catalogue.parse(std.sys.Fs.read("catalogue.json")?)?
+    let golden = gateway.value.parse(std.sys.Fs.read("testdata/images-cases.json")?)?
+    let cases = listed(golden, "cases")
+    let replies = listed(golden, "replies")
+    assert cases.len() > 1_000
+    // Mappings end, so it is the time at which the cases were written down.
+    let now_ms: i64 = if gateway.value.get(golden, "at") is .Some(.Number(ms)) { ms.to_i64() } else { 0 }
+    let wrong: u64 = 0
+    let shown: str = ""
+    for at in 0..cases.len() {
+        let case: view gateway.value.Value = cases[at]
+        // Forms with a coding plan and the like are up to the handler.
+        let expected: u16 = if gateway.value.get(case, "status") is .Some(.Number(x)) { x.to_u16() } else { 0 }
+        if expected == 403 && !text(case, "answer").contains("child-safety") && gateway.value.get(case, "reply").is_none() { continue }
+        let got = run(case, catalogue, replies, now_ms)?
+        let is_right = got.status == expected && is_same(gateway.value.text_at(case, "answer"), .Some(got.answer.clone())) && is_same(gateway.value.text_at(case, "asked"), got.asked) && is_same(gateway.value.text_at(case, "row"), got.row)
+        if is_right { continue }
+        wrong += 1
+        if wrong <= 8 {
+            shown.push("case $at: ${gateway.value.to_json(case).into_str_lossy()[..std.num.min(1_500, gateway.value.to_json(case).len())]}\n  status ${got.status}\n  answer ${got.answer}\n  asked ${got.asked ?? "-"}\n  row ${got.row ?? "-"}\n")
+        }
+    }
+    std.test.assert_eq(shown, wrong, 0)
+}

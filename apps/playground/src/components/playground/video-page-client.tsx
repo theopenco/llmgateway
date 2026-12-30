@@ -21,6 +21,7 @@ import {
 	useUpdateVideoHistory,
 	useVideoHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import {
 	useStudioSelection,
 	replaceStudioItem,
@@ -156,6 +157,7 @@ export default function VideoPageClient({
 	initialModelPreference,
 }: VideoPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 	const posthog = usePostHog();
 	const config = useAppConfig();
 	const fetchClient = useFetchClient();
@@ -214,6 +216,9 @@ export default function VideoPageClient({
 	);
 	const [isGenerating, setIsGenerating] = useState(false);
 	const [showTopUp, setShowTopUp] = useState(false);
+	// Mounted on first open and kept mounted, so the Stripe chunk is only
+	// fetched when the dialog is actually used (see credits-display.tsx).
+	const [topUpMounted, setTopUpMounted] = useState(false);
 
 	const [videoSize, setVideoSize] = useState<VideoSize>("1280x720");
 	const [videoDuration, setVideoDuration] = useState<VideoDuration>(8);
@@ -1161,7 +1166,7 @@ export default function VideoPageClient({
 					}
 					const errorMessage =
 						error instanceof Error ? error.message : "Video generation failed";
-					toast.error(errorMessage);
+					toast.error(refusalText(errorMessage));
 					updateGalleryModel(itemId, slot, {
 						isLoading: false,
 						error: errorMessage,
@@ -1268,6 +1273,7 @@ export default function VideoPageClient({
 			selectedOrganization?.role,
 			selectedProject?.id,
 			formSelection,
+			refusalText,
 			isChatPlanContext,
 			chatPlanSubscribed,
 			pathname,
@@ -1401,7 +1407,12 @@ export default function VideoPageClient({
 								<Button
 									variant="outline"
 									size="sm"
-									onClick={() => setShowTopUp(true)}
+									onClick={() => {
+										setTopUpMounted(true);
+										setShowTopUp(true);
+									}}
+									onMouseEnter={() => setTopUpMounted(true)}
+									onFocus={() => setTopUpMounted(true)}
 								>
 									Top Up
 								</Button>
@@ -1484,11 +1495,13 @@ export default function VideoPageClient({
 				</div>
 			</div>
 			<AuthDialog open={showAuthDialog} returnUrl={returnUrl} />
-			<TopUpCreditsDialog
-				open={showTopUp}
-				onOpenChange={setShowTopUp}
-				organizationId={selectedOrganization?.id}
-			/>
+			{topUpMounted && (
+				<TopUpCreditsDialog
+					open={showTopUp}
+					onOpenChange={setShowTopUp}
+					organizationId={selectedOrganization?.id}
+				/>
+			)}
 		</SidebarProvider>
 	);
 }

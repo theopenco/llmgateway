@@ -1,3 +1,5 @@
+import { Building2, PlaneTakeoff } from "lucide-react";
+
 import { cn } from "@/lib/utils";
 
 import type { paths } from "@/lib/api/v1";
@@ -217,4 +219,136 @@ export function initials(name: string): string {
 		.slice(0, 2)
 		.map((p) => p[0]!.toUpperCase())
 		.join("");
+}
+
+export type AccountType = CrmAccount["accountTypes"][number];
+
+export const ACCOUNT_TYPES = [
+	{
+		value: "enterprise-client",
+		label: "Enterprise client",
+		icon: Building2,
+		chip: "bg-indigo-500/10 text-indigo-700 ring-indigo-500/20 dark:text-indigo-300",
+	},
+	{
+		value: "airside-provider",
+		label: "Airside provider",
+		icon: PlaneTakeoff,
+		chip: "bg-teal-500/10 text-teal-700 ring-teal-500/20 dark:text-teal-300",
+	},
+] as const satisfies readonly {
+	value: AccountType;
+	label: string;
+	icon: typeof Building2;
+	chip: string;
+}[];
+
+export function otherTags(tags: string[]) {
+	return tags.filter(
+		(tag) => !ACCOUNT_TYPES.some((type) => type.value === tag),
+	);
+}
+
+export function typeLabels(account: CrmAccount) {
+	return ACCOUNT_TYPES.filter((type) =>
+		account.accountTypes?.includes(type.value),
+	)
+		.map((type) => type.label)
+		.join(", ");
+}
+
+export function AccountTypeChips({ account }: { account: CrmAccount }) {
+	return ACCOUNT_TYPES.map(({ value, label, icon: Icon, chip }) =>
+		account.accountTypes?.includes(value) ? (
+			<span
+				key={value}
+				className={cn(
+					"inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset",
+					chip,
+				)}
+			>
+				<Icon aria-hidden="true" className="size-3" />
+				{label}
+			</span>
+		) : null,
+	);
+}
+
+function typeSelection(tags?: string[]) {
+	if (!tags) {
+		return "keep";
+	}
+	const chosen = ACCOUNT_TYPES.filter(({ value }) => tags.includes(value));
+	return chosen.length === 2 ? "both" : (chosen[0]?.value ?? "auto");
+}
+
+export function accountTagChanges(data: FormData, saved?: string[]) {
+	const changes: { accountTypes?: AccountType[]; customTags?: string[] } = {};
+	const selection = data.get("accountType");
+	if (selection && selection !== "keep" && selection !== typeSelection(saved)) {
+		changes.accountTypes = ACCOUNT_TYPES.filter(
+			({ value }) => selection === "both" || selection === value,
+		).map(({ value }) => value);
+	}
+	const text = data.get("tags");
+	if (
+		saved &&
+		typeof text === "string" &&
+		text !== otherTags(saved).join(", ")
+	) {
+		changes.customTags = parseCustomTags(text);
+	}
+	return changes;
+}
+
+export function AccountTypeField({
+	tags,
+	disabled,
+}: {
+	tags?: string[];
+	disabled?: boolean;
+}) {
+	const initial = typeSelection(tags);
+	return (
+		<label className="grid gap-1.5 text-sm font-medium">
+			Account type
+			<select
+				name="accountType"
+				disabled={disabled}
+				className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm font-normal shadow-xs focus-visible:ring-2 focus-visible:ring-ring"
+				key={initial}
+				defaultValue={initial}
+			>
+				{!tags && <option value="keep">Keep existing or detect</option>}
+				<option value="auto">Automatic</option>
+				{ACCOUNT_TYPES.map(({ value, label }) => (
+					<option key={value} value={value}>
+						{label}
+					</option>
+				))}
+				<option value="both">Both</option>
+			</select>
+			<span className="text-xs font-normal text-muted-foreground">
+				{tags
+					? "Automatic uses current enterprise plans and active Airside claims."
+					: "New accounts use automatic detection. Choose Automatic to reset an existing account’s type."}
+			</span>
+		</label>
+	);
+}
+
+function parseCustomTags(text: string) {
+	return text
+		.split(",")
+		.map((tag) => tag.trim().toLowerCase())
+		.filter(Boolean);
+}
+
+export function customTagError(text: string) {
+	const tags = parseCustomTags(text);
+	const reserved = ACCOUNT_TYPES.filter(({ value }) => tags.includes(value));
+	if (!reserved.length) {
+		return "";
+	}
+	return `Remove ${reserved.map(({ value }) => value).join(" and ")} from Tags. Choose ${reserved.length === 1 ? reserved[0]!.label : "Both"} under Account type.`;
 }

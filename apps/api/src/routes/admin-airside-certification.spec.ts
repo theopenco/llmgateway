@@ -30,6 +30,7 @@ const COMPLETE_PROFILE = {
 interface Carrier {
 	claimId: string;
 	missingKeys: string[];
+	auditReports: { id: string }[];
 	certification: {
 		id: string;
 		certificateNumber: string;
@@ -65,15 +66,33 @@ describe("Airworthy certification", () => {
 		hipaa: COMPLETE_PROFILE.hipaa,
 	};
 
-	const certify = (attested: Record<string, unknown> = REVIEWED) =>
+	const certify = (
+		attested: Record<string, unknown> = REVIEWED,
+		auditReportIds?: string[],
+	) =>
 		app.request(`/admin/airside/claims/${CLAIM_ID}/certification`, {
 			method: "POST",
 			headers: { Cookie: cookie, "Content-Type": "application/json" },
 			body: JSON.stringify({
 				reviewNote: "DPA, registry extract and SOC 2 report",
 				attested,
+				auditReportIds,
 			}),
 		});
+
+	const fileReport = async (id: string) => {
+		await db
+			.delete(tables.providerAuditReport)
+			.where(eq(tables.providerAuditReport.providerClaimId, CLAIM_ID));
+		await db.insert(tables.providerAuditReport).values({
+			id,
+			providerClaimId: CLAIM_ID,
+			kind: "soc2_type2",
+			fileName: `${id}.pdf`,
+			size: 4,
+			content: Buffer.from("%PDF"),
+		});
+	};
 
 	const revoke = (id: string) =>
 		app.request(`/admin/airside/certifications/${id}/revoke`, {
@@ -190,6 +209,22 @@ describe("Airworthy certification", () => {
 		);
 		expect((await adminCarrier())?.certification).toBeNull();
 		expect(await publicCertificate()).toBeNull();
+	});
+
+	test("refuses to certify on a report the reviewer never opened", async () => {
+		await fileReport("report-2025");
+		const [report] = (await adminCarrier())!.auditReports;
+		await fileReport("report-2026");
+
+		for (const opened of [[report.id], [], undefined]) {
+			const response = await certify(REVIEWED, opened);
+			expect(response.status).toBe(409);
+			expect(((await response.json()) as { message: string }).message).toBe(
+				"The carrier changed its audit reports since you opened the review. Reload and review them again.",
+			);
+		}
+		expect((await adminCarrier())?.certification).toBeNull();
+		expect((await certify(REVIEWED, ["report-2026"])).status).toBe(200);
 	});
 
 	test("hides the stamp once the carrier changes an attested claim", async () => {

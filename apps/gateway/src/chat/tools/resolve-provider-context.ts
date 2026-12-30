@@ -228,6 +228,7 @@ export interface ProviderContextOptions {
 	keepUnsetToolStrict?: boolean;
 	stop?: string | string[];
 	seed?: number;
+	googleInteractions?: boolean;
 }
 
 interface ProjectInfo {
@@ -1181,6 +1182,7 @@ export async function resolveProviderContext(
 		options.keepUnsetToolStrict,
 		options.stop,
 		options.seed,
+		options.googleInteractions,
 	);
 
 	// Post-validation of max_tokens in request body

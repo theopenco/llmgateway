@@ -1,0 +1,224 @@
+/// A program for golden/realtime/live.mjs, which does the same in TypeScript and compares: it takes one request a line as JSON, opens a
+/// session or makes a client secret, runs every job a session has, and answers what came of it, in a line too. The gateway
+/// does not contain it.
+namespace gateway.realtime_probe
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { gateway.desk.Host, std.tasks.PoolTasks } {
+        try {
+            run()?
+            0
+        } catch {
+            gateway.config.Startup { message } => complain(message),
+            gateway.catalogue.Invalid { field } => complain("the catalogue has no usable `$field`"),
+            std.json.Bad { at, .. } => complain("no JSON at byte $at"),
+            std.sys.IoError { .. } => complain("cannot read or write"),
+        }
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("probe: $message")
+    1
+}
+
+priv fn run() needs { gateway.desk.Host, std.sys.Env, std.tasks.Tasks } fails { gateway.config.Startup, gateway.catalogue.Invalid, std.json.Bad, std.sys.IoError } {
+    let cfg = gateway.config.load()?
+    let catalogue = gateway.catalogue.parse(std.sys.Fs.read(cfg.catalogue_path)?)?
+    let table = gateway.route.Table.take(mut catalogue)
+    // No reactor runs, so nobody listens for clients.
+    let video = gateway.video_source.settings { name => std.sys.Env.var(name) }
+    let w = gateway.desk.World.new(cfg, video, move catalogue, move table, gateway.desk.Threads { requests: 1, errands: 1, later: 1 }, -1)
+    let is_lost = false
+    scope {
+        let lanes = fork {
+            std.tasks.parallel_for(3) { i =>
+                if i < 2 { gateway.pg_lane.work(w, i) } else { gateway.pg_lane.look_up(w.names, w.boxes) }
+            }
+        }
+        is_lost = (try serve(w)).is_err()
+        w.queries.close()
+        w.names.close()
+        lanes.join_ok()
+    }
+    w.close()
+    if is_lost { fail gateway.config.Startup { message: "cannot read or write" } }
+}
+
+priv fn serve(w: gateway.desk.World) needs { gateway.desk.Host } fails { std.sys.IoError } {
+    let .Some(d) = gateway.desk.Desk.open(w, 0) else { return }
+    answer_all(mut d)?
+}
+
+priv fn answer_all(mut d: gateway.desk.Desk) needs { gateway.desk.Host } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let end = std.bytes.find_byte(rx, 0, rx.len(), '\n')
+        if end >= rx.len() {
+            if std.sys.Stdio.read_in(mut rx)? == 0 { return }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(rx.view_of()[..end])
+        rx.consume(end + 1)
+        let doc = std.json.Doc.new()
+        let said: Vec<str> = []
+        if (try doc.parse_into(line)) is .Ok(_) { said = ask(mut d, doc.root()) }
+        let out = std.bytes.Bytes.new()
+        out.push_byte('[')
+        for i in 0..said.len() {
+            if i > 0 { out.push_byte(',') }
+            gateway.js.push_str(mut out, said[i])
+        }
+        out.push_str("]\n")
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn shown(value: Option<str>) -> str { if value is .Some(found) { "'$found'" } else { "-" } }
+
+/// The request `node` describes. Its headers are a list of pairs, since they can repeat.
+priv fn call_of(d: gateway.desk.Desk, node: std.json.DocNode) -> Option<gateway.desk.Call> {
+    let headers: Vec<gateway.desk.Header> = []
+    let raw = b"GET / HTTP/1.1\r\nhost: probe\r\n\r\n"
+    if node.get("headers") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(pair) {
+            if pair.at(0) is .Some(name) && pair.at(1) is .Some(value) { headers.push(gateway.desk.Header { name: name.as_str() ?? "", value: value.as_str() ?? "" }) }
+        }
+    }
+    let .Whole { head, .. } = gateway.heads.read(raw) else { return .None }
+    let c = gateway.desk.Call { method: "GET", path: text(node, "path") ?? "", query: text(node, "query") ?? "", headers, trace_id: "", started_ms: 0, lines: "", head }
+    if c.header(d.cfg.client_ip_header) is .Some(value) { c.client_ip = gateway.chat.first_hop(.Some(value.to_owned())) }
+    .Some(c)
+}
+
+priv fn ask(mut d: gateway.desk.Desk, node: std.json.DocNode) -> Vec<str> needs { gateway.desk.Host } {
+    let .Some(c) = call_of(d, node) else { return ["no request"] }
+    if text(node, "body") is .Some(body) { return [mint(mut d, c, body)] }
+    let opening = gateway.realtime_door.open(mut d, c, node.get("closed").is_none()) catch { closed => return ["refused: ${closed.answer().into_str_lossy()}"] }
+    if text(node, "end") is .Some(end) {
+        if end == "failed" { return ["failed: ${opening.failed(mut d, .None).answer().into_str_lossy()}"] }
+        let _ = opening.aborted(mut d, end)
+        return ["aborted"]
+    }
+    gateway.realtime_door.report(d, opening.about, opening.access, true)
+    let said = [about_text(opening.about), target_text(d, opening)]
+    if node.get("work") is .Some(_) {
+        let about = opening.about.clone()
+        // The account of another tenant stands for one that changed while the session was open.
+        let swap = text(node, "swap")
+        if swap is .Some(name) {
+            about.token = "parity-token-$name"
+            about.organization_id = "parity-org-$name"
+            about.project_id = "parity-project-$name"
+        }
+        work(mut d, about, mut said, swap.is_some())
+    }
+    gateway.realtime_leases.release(mut d, opening.about.id, opening.about.organization_id, opening.about.api_key_id)
+    said
+}
+
+/// What the endpoint answers to `body`, behind the checks every endpoint has.
+priv fn mint(mut d: gateway.desk.Desk, c: gateway.desk.Call, body: str) -> str needs { gateway.desk.Host } {
+    let refusal: gateway.auth.Refusal = gateway.refuse.unexpected()
+    try {
+        let order = gateway.realtime_mint.ordered(d, body)?
+        let token = gateway.svc_account.extract_api_token(c)?
+        let source = gateway.svc_account.validate_source(gateway.svc_account.header(c, "x-source"), gateway.svc_account.header(c, "http-referer"))?
+        let made = gateway.realtime_mint.mint(mut d, order, token, source, c.client_ip)?
+        return "200 ${made.into_str_lossy()}"
+    } catch {
+        gateway.desk.Unavailable {} => return "unavailable",
+        told => refusal = told.clone(),
+    }
+    "${refusal.status} ${gateway.realtime_mint.error_body(refusal).into_str_lossy()}"
+}
+
+/// The name of a variant without that of its type.
+priv fn bare(name: str) -> str {
+    let dot = std.text.find_byte_in(name, 0, name.len(), '.')
+    if dot < name.len() { name[dot + 1..].clone() } else { name.clone() }
+}
+
+priv fn about_text(a: gateway.realtime.About) -> str {
+    let pinned: Option<str> = if a.pinned_transcriber is .Some(at) { .Some(a.transcribers[at].label()) } else { .None }
+    "session: ${bare("${a.kind}")} ${a.token} ${a.requested_model} ${a.own.label()} ${a.own.external_id} ${a.organization_id} ${a.project_id} ${a.project_mode} ${a.api_key_id} ${if a.uses_credits { "credits" } else { "api-keys" }} source ${shown(a.source)} agent ${shown(a.user_agent)} ip ${shown(a.client_ip)} user ${shown(a.client_safety_identifier)} key ${shown(a.tracked_key_id)} pinned ${shown(pinned)} ${shown(a.pinned_instructions)} ${shown(a.pinned_voice)} allowed ${std.text.join(a.allowed_transcribers, ",")}"
+}
+
+priv fn target_text(d: gateway.desk.Desk, o: gateway.realtime_door.Opening) -> str {
+    let target = gateway.realtime_target.resolve(o.about, o.access, d.catalogue.provider(o.about.own.provider_id), d.cfg.environment, o.about.extra_query) catch { _ => return "target: none" }
+    let out = "target: ${target.url}"
+    for (name, value) in target.headers { out.push(" $name=$value") }
+    out
+}
+
+priv fn job(mut d: gateway.desk.Desk, about: gateway.realtime.About, move job: gateway.realtime.Job, name: str) -> str needs { gateway.desk.Host } {
+    let .Some(answer) = gateway.realtime_jobs.run(mut d, about, job) else { return "$name: nobody" }
+    match answer {
+        .Allowed { credits } => "$name: allowed $credits",
+        .Refused { code, message, severity, key_expired } => "$name: refused $code | $message | ${bare("$severity")} $key_expired",
+        .Left(left) => if left is .Some(n) { "$name: left ${n.to_text()}" } else { "$name: left unknown" },
+        .Rate { allowed, retry_after } => "$name: $allowed ${retry_after ?? 0}",
+        .Discount(share) => "$name: ${gateway.limits.number_text(gateway.js.number_of(share))}",
+        .Recorded { inserted } => "$name: $inserted",
+        .Failed { .. } => "$name: failed",
+        .Checked => "$name: done",
+        _ => "$name: other",
+    }
+}
+
+priv const ANSWER: str = "{\"total_tokens\":1500,\"input_tokens\":1000,\"output_tokens\":500,\"input_token_details\":{\"text_tokens\":300,\"audio_tokens\":700,\"cached_tokens\":130,\"cached_tokens_details\":{\"text_tokens\":30,\"audio_tokens\":100}},\"output_token_details\":{\"text_tokens\":123,\"audio_tokens\":377}}"
+priv const HEARD: str = "{\"type\":\"tokens\",\"total_tokens\":111,\"input_tokens\":100,\"output_tokens\":11,\"input_token_details\":{\"text_tokens\":1,\"audio_tokens\":99}}"
+
+/// Every job, in an order in which each changes what the next ones see.
+priv fn work(mut d: gateway.desk.Desk, about: gateway.realtime.About, mut said: Vec<str>, only_account: bool) needs { gateway.desk.Host } {
+    said.push(job(mut d, about, .Authorize { model: .Own }, "account"))
+    said.push(job(mut d, about, .RateLimit { model: .Own }, "rate"))
+    said.push(job(mut d, about, .RateLimit { model: .Own }, "rate again"))
+    said.push(job(mut d, about, .Discount { model: .Own }, "discount"))
+    if about.transcribers.len() > 0 { said.push(job(mut d, about, .Authorize { model: .Transcriber(0) }, "transcriber")) }
+    // The rows need an account that exists.
+    if only_account { return }
+    let share = gateway.scores.Num.parse("0.1") ?? gateway.scores.ZERO
+    for (id, status) in [("resp_1", "completed"), ("resp_1", "completed"), ("resp_2", "failed"), ("resp_3", "cancelled"), ("resp_4", "incomplete"), ("resp_5", "odd")] {
+        if answered(about, id, status, share) is .Some(usage) { said.push(job(mut d, about, .Record(usage), "$id $status")) }
+    }
+    if heard(about, share) is .Some(usage) { said.push(job(mut d, about, .Record(usage), "transcript")) }
+    if lived(about, share) is .Some(usage) { said.push(job(mut d, about, .Record(usage), "live")) }
+    said.push(job(mut d, about, .Credits { credits: "10.5" }, "credits"))
+    said.push(job(mut d, about, .Mark { provider_session: "sess_up" }, "mark"))
+    for code in ["rate_limit_exceeded", "gate_unavailable", "insufficient_credits", "model_access_denied"] {
+        said.push(job(mut d, about, .Denied { code: code.clone(), message: "No: $code" }, "denied"))
+    }
+    said.push(job(mut d, about, .Renew, "renew"))
+    said.push(job(mut d, about, .CloseRecord { failed: false, reason: "client_closed", bytes_in: 5, bytes_out: 6 }, "close"))
+}
+
+priv fn answered(about: gateway.realtime.About, id: str, status: str, share: gateway.scores.Num) -> Option<gateway.realtime.Usage> {
+    let .Ok(doc) = try std.json.Doc.parse(ANSWER) else { return .None }
+    let .Ok(counts) = try gateway.realtime_pricing.normalize(.Some(doc.root())) else { return .None }
+    let prices = gateway.realtime_pricing.snapshot(about.own.prices)
+    let .Ok(costs) = try gateway.realtime_pricing.price(counts, prices) else { return .None }
+    .Some(gateway.realtime_billing.answer(about, id, status, 1234.0, 99, counts, gateway.realtime_pricing.discounted(costs, share), prices, share))
+}
+
+priv fn heard(about: gateway.realtime.About, share: gateway.scores.Num) -> Option<gateway.realtime.Usage> {
+    let .Some(entry) = about.transcribers.get_view(0) else { return .None }
+    let .Ok(doc) = try std.json.Doc.parse(HEARD) else { return .None }
+    let .Ok(usage) = try gateway.realtime_transcription.normalize(.Some(doc.root())) else { return .None }
+    let p = entry.prices.clone()
+    let prices = gateway.realtime_transcription.Prices.of(p.input, p.input_audio, p.output, p.input_audio_hour, p.request)
+    let .Ok(costs) = try gateway.realtime_transcription.price(usage, prices) else { return .None }
+    .Some(gateway.realtime_billing.transcript(.Transcriber(0), "heard-as", "item_1:0", 77, usage, costs.after(share), prices, share))
+}
+
+priv fn lived(about: gateway.realtime.About, share: gateway.scores.Num) -> Option<gateway.realtime.Usage> {
+    if !(about.kind is .Live) { return .None }
+    let usage = gateway.realtime_live_pricing.Usage { seconds: 90.0, active: 60.0, paused: 30.0 }
+    let more = usage.beyond(gateway.realtime_live_pricing.Usage { seconds: 30.0, active: 30.0, paused: 0.0 })
+    let prices = gateway.realtime_live_pricing.Prices { active_hour: about.own.prices.input_audio_hour.clone(), standby_hour: about.own.prices.standby_audio_hour.clone() }
+    let .Ok(total) = try gateway.realtime_live_pricing.price(more, prices) else { return .None }
+    .Some(gateway.realtime_billing.live_time(about, usage, more, "reported", total.times(gateway.scores.ONE.minus(share)), prices, share))
+}

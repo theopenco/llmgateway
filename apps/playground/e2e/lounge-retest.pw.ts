@@ -493,9 +493,10 @@ test("resizing keeps the primary attachment and secondary response settings", as
 		.toBe(upload.buffer.length);
 });
 
+const pixel =
+	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+
 test("image-only comparison replies survive a reload", async ({ page }) => {
-	const pixel =
-		"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
 	const saves: number[] = [];
 	page.on("response", (response) => {
 		if (
@@ -865,6 +866,9 @@ for (const mode of ["primary", "secondary", "stop"] as const) {
 				hold();
 			} else {
 				await expect(log.getByRole("alert")).toContainText("Retry offline");
+				await expect(
+					log.getByRole("button", { name: "Fork chat" }),
+				).toBeEnabled();
 			}
 			await expect(log.getByText("A sample answer")).toBeVisible();
 			const input = page.getByPlaceholder("Message", { exact: true }).last();
@@ -1742,4 +1746,513 @@ test("Escape keeps a saved text model that also outputs images", async ({
 	await step.click();
 	expect((await move).postDataJSON()).toEqual({ levelId, moves: [], model });
 	expect(await readPreference()).toBe(value);
+});
+
+test("an unanswered image chat can be forked and retried after reopening", async ({
+	page,
+}) => {
+	let turns = 0;
+	await page.route("**/api/chat", (route) => {
+		turns++;
+		return turns === 2
+			? route.fulfill({ status: 503, json: { error: "No reply available" } })
+			: complete(route);
+	});
+	await page.goto("/?orgId=" + org + "&model=anthropic/claude-opus-5-6");
+	await page
+		.locator('input[aria-label="Upload files"]')
+		.first()
+		.setInputFiles({
+			name: "pixel.png",
+			mimeType: "image/png",
+			buffer: Buffer.from(pixel.split(",")[1]!, "base64"),
+		});
+	const log = page.getByRole("log");
+	const fork = log.getByRole("button", { name: "Fork chat" });
+	await sendPrompt(page);
+	await expect(fork).toBeEnabled();
+	await page.waitForURL(/[?&]id=/);
+	await page.reload();
+	await expect(log.getByText("A sample answer")).toBeVisible();
+	const prompt = page.getByPlaceholder("Message", { exact: true });
+	const followUp = page.waitForRequest("**/api/chat");
+	await prompt.fill("Describe the same image");
+	await prompt.press("Enter");
+	const history = (await followUp).postDataJSON().messages;
+	expect(history[0].parts).toContainEqual(
+		expect.objectContaining({ type: "file", url: pixel }),
+	);
+	await expect(log.getByRole("alert")).toContainText("No reply available");
+	await expect(fork).toBeVisible();
+	const original = new URL(page.url()).searchParams.get("id");
+	const staleSettings = await page.request.patch(`${api}/chats/${original}`, {
+		data: { model: "mistral-ocr-latest" },
+	});
+	expect(staleSettings.ok()).toBe(true);
+	await page.reload();
+	await page.waitForURL(/[?&]model=mistral-ocr-latest/);
+	await expect(log.getByText("Describe the same image")).toBeVisible();
+	await fork.click();
+	await page.waitForURL(
+		(url) =>
+			!!url.searchParams.get("id") && url.searchParams.get("id") !== original,
+	);
+	await expect(log.getByText("Describe the same image")).toBeVisible();
+	const picker = page.getByRole("combobox").first();
+	await expect(picker).toContainText("Mistral OCR");
+	await picker.click();
+	await page.locator('[data-model="auto"]').click();
+	await expect(picker).toContainText("Auto Route");
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toBeVisible();
+	const retried = page.waitForRequest("**/api/chat");
+	await log.getByRole("button", { name: "Retry", exact: true }).click();
+	const { messages } = (await retried).postDataJSON();
+	expect(messages).toHaveLength(3);
+	expect(messages[0].parts).toEqual(history[0].parts);
+	await expect(log.getByText("A sample answer")).toHaveCount(2);
+});
+
+test("a saved unanswered OCR upload can be forked without retrying as chat", async ({
+	page,
+}) => {
+	await page.route("**/api/ocr", (route) =>
+		route.fulfill({ status: 503, json: { error: "OCR offline" } }),
+	);
+	await page.goto("/?orgId=" + org + "&model=mistral-ocr-latest");
+	await expect(
+		page.getByRole("button", { name: /admin@example\.com/ }),
+	).toBeVisible();
+	await page
+		.locator('input[aria-label="Upload files"]')
+		.first()
+		.setInputFiles({
+			name: "note.pdf",
+			mimeType: "application/pdf",
+			buffer: Buffer.from("%PDF-1.4"),
+		});
+	await expect(page.getByText("note.pdf")).toBeVisible();
+	await page.getByRole("button", { name: "Submit", exact: true }).click();
+	const log = page.getByRole("log");
+	await expect(log.getByRole("alert")).toContainText("OCR offline");
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toBeEnabled();
+	await page.waitForURL(/[?&]id=/);
+	await page.reload();
+	const original = new URL(page.url()).searchParams.get("id");
+	await log.getByRole("button", { name: "Fork chat" }).click();
+	await page.waitForURL(
+		(url) =>
+			!!url.searchParams.get("id") && url.searchParams.get("id") !== original,
+	);
+	await expect(log.getByText("note.pdf")).toBeVisible();
+	const retry = log.getByRole("button", { name: "Retry", exact: true });
+	await expect(retry).toHaveCount(0);
+	await page.getByRole("combobox").first().click();
+	await page.locator('[data-model="auto"]').click();
+	await expect(page.getByRole("combobox").first()).toContainText("Auto Route");
+	await expect(retry).toHaveCount(0);
+	const copy = new URL(page.url()).searchParams.get("id");
+	const staleSettings = await page.request.patch(`${api}/chats/${copy}`, {
+		data: { model: "auto" },
+	});
+	expect(staleSettings.ok()).toBe(true);
+	await page.reload();
+	await expect(log.getByText("note.pdf")).toBeVisible();
+	await expect(page.getByRole("combobox").first()).toContainText("Auto Route");
+	await expect(retry).toHaveCount(0);
+	await expect(log.getByRole("button", { name: "Edit and retry" })).toHaveCount(
+		0,
+	);
+});
+
+test("a failed comparison panel keeps Fork but not chat Retry on an OCR model", async ({
+	page,
+}) => {
+	await page.route("**/api/chat", (route) =>
+		route.fulfill({ status: 503, json: { error: "Offline" } }),
+	);
+	await page.goto("/?orgId=" + org + "&model=auto,auto&compare=1");
+	const log = page.getByRole("log");
+	await expect(log).toHaveCount(2);
+	await sendPrompt(page);
+	const panel = log.last();
+	const retry = panel.getByRole("button", { name: "Retry", exact: true });
+	await expect(retry).toBeEnabled();
+	const picker = page.getByRole("combobox").last();
+	await picker.click();
+	await page.getByPlaceholder("Search models...").fill("mistral-ocr-latest");
+	await page
+		.getByRole("option", { name: /Mistral OCR/ })
+		.first()
+		.click();
+	await expect(picker).toContainText("Mistral OCR");
+	await expect(retry).toHaveCount(0);
+	await expect(panel.getByRole("button", { name: "Fork chat" })).toBeEnabled();
+});
+
+test("an older upload without a known request type can be forked but not replayed as chat", async ({
+	page,
+}) => {
+	const response = await page.request.post(api + "/chats", {
+		data: { title: "Older scan", model: "auto", organizationId: org },
+	});
+	expect(response.status()).toBe(201);
+	const { chat } = await response.json();
+	const saved = await page.request.post(
+		api + "/chats/" + chat.id + "/messages",
+		{
+			data: {
+				role: "user",
+				images: JSON.stringify([{ image_url: { url: pixel } }]),
+			},
+		},
+	);
+	expect(saved.status()).toBe(201);
+	await page.goto("/?orgId=" + org + "&id=" + chat.id);
+	const log = page.getByRole("log");
+	await expect(log.getByRole("button", { name: "Fork chat" })).toBeVisible();
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toHaveCount(0);
+	await expect(page.getByPlaceholder("Message", { exact: true })).toBeEnabled();
+});
+
+test("a synced text prompt never becomes an OCR upload", async ({ page }) => {
+	await page.goto(
+		"/?orgId=" + org + "&model=mistral-ocr-latest,auto&compare=1",
+	);
+	await expect(page.getByRole("log")).toHaveCount(2);
+	await expect(
+		page.getByRole("button", { name: /admin@example\.com/ }),
+	).toBeVisible();
+	const prompt = page.getByPlaceholder("Message", { exact: true }).last();
+	await prompt.fill("Compare the letters");
+	await prompt.press("Enter");
+	await expect(
+		page.getByText(
+			"Choose a chat model in the first pane or turn off Sync prompt input.",
+		),
+	).toBeVisible();
+	await expect(prompt).toHaveValue("Compare the letters");
+	await expect(page.getByRole("log").getByRole("article")).toHaveCount(0);
+});
+
+test("an image-only chat revision stays retryable after a failed reply and reload", async ({
+	page,
+}) => {
+	const response = await page.request.post(api + "/chats", {
+		data: { title: "Revised image", model: "auto", organizationId: org },
+	});
+	expect(response.status()).toBe(201);
+	const { chat } = await response.json();
+	const saved = await page.request.post(
+		api + "/chats/" + chat.id + "/messages",
+		{
+			data: {
+				role: "user",
+				content: "Check the picture",
+				images: JSON.stringify([{ image_url: { url: pixel } }]),
+				metadata: { ocr: false },
+			},
+		},
+	);
+	expect(saved.status()).toBe(201);
+	await page.route("**/api/chat", (route) =>
+		route.fulfill({ status: 503, json: { error: "Offline" } }),
+	);
+	await page.goto("/?orgId=" + org + "&id=" + chat.id);
+	const log = page.getByRole("log");
+	const edit = log.getByRole("button", { name: "Edit and retry" });
+	await edit.click();
+	await log.getByRole("textbox").fill("");
+	await log.getByRole("button", { name: "Send", exact: true }).click();
+	await expect(log.getByRole("alert")).toContainText("Offline");
+	await page.reload();
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toBeVisible();
+	await expect(edit).toBeEnabled();
+});
+
+test("a fork waits for its history when the detail arrives before navigation", async ({
+	page,
+}) => {
+	await page.route("**/api/chat", (route) => complete(route));
+	await page.goto("/?orgId=" + org + "&model=anthropic/claude-opus-5-6");
+	await uploadPixel(page);
+	await sendPrompt(page);
+	const log = page.getByRole("log");
+	const fork = log.getByRole("button", { name: "Fork chat" });
+	await expect(fork).toBeEnabled();
+	await page.waitForURL(/[?&]id=/);
+	const source = new URL(page.url()).searchParams.get("id");
+	const navigation = Promise.withResolvers<null>();
+	await page.route(
+		(url) =>
+			url.searchParams.has("_rsc") &&
+			!!url.searchParams.get("id") &&
+			url.searchParams.get("id") !== source,
+		async (route) => {
+			await navigation.promise;
+			await route.continue();
+		},
+	);
+	const detail = page.waitForResponse((response) => {
+		const path = new URL(response.url()).pathname;
+		return (
+			response.request().method() === "GET" &&
+			/^\/chats\/[^/]+$/.test(path) &&
+			path !== "/chats/" + source
+		);
+	});
+	const box = page.getByPlaceholder("Message", { exact: true });
+	const submit = page.getByRole("button", { name: "Submit", exact: true });
+	await box.fill("Describe that picture again");
+	try {
+		await fork.click();
+		const response = await detail;
+		expect(response.ok()).toBe(true);
+		await response.finished();
+		await expect(box).toBeDisabled();
+		await expect(submit).toBeDisabled();
+		await expect(box).toHaveValue("Describe that picture again");
+	} finally {
+		navigation.resolve(null);
+	}
+	await expect(log.getByText("A sample answer")).toBeVisible();
+	await expect(submit).toBeEnabled();
+	const sending = page.waitForRequest("**/api/chat");
+	await submit.click();
+	const { messages } = (await sending).postDataJSON();
+	expect(messages).toHaveLength(3);
+	expect(messages[0].parts).toContainEqual(
+		expect.objectContaining({ type: "file", url: pixel }),
+	);
+	expect(messages[1].parts).toContainEqual(
+		expect.objectContaining({ text: "A sample answer" }),
+	);
+});
+
+async function uploadPixel(page: Page) {
+	await page
+		.locator('input[aria-label="Upload files"]')
+		.last()
+		.setInputFiles({
+			name: "pixel.png",
+			mimeType: "image/png",
+			buffer: Buffer.from(pixel.split(",")[1]!, "base64"),
+		});
+	await expect(
+		page.getByRole("button", { name: "Remove attachment" }).last(),
+	).toBeAttached();
+}
+
+for (const text of ["Explain this image", ""]) {
+	test(
+		"an independent image prompt survives failure and " +
+			(text ? "reload" : "fork"),
+		async ({ page }) => {
+			await page.route("**/api/chat", (route) => complete(route));
+			await page.goto(
+				"/?orgId=" + org + "&model=auto,anthropic/claude-opus-5-6&compare=1",
+			);
+			const logs = page.getByRole("log");
+			await expect(logs).toHaveCount(2);
+			await sendPrompt(page);
+			await expect(logs.getByRole("button", { name: "Fork chat" })).toHaveCount(
+				2,
+			);
+			await page.waitForURL(/[?&]id=/);
+			await page.getByRole("button", { name: "On", exact: true }).click();
+			await uploadPixel(page);
+			await page.getByPlaceholder("Message", { exact: true }).last().fill(text);
+			await page.route(
+				"**/api/chat",
+				(route) => route.fulfill({ status: 503, json: { error: "Offline" } }),
+				{ times: 1 },
+			);
+			const sending = page.waitForRequest("**/api/chat", { timeout: 10000 });
+			await page
+				.getByRole("button", { name: "Submit", exact: true })
+				.last()
+				.click();
+			const initial = (await sending).postDataJSON().messages.at(-1);
+			expect(initial.parts).toContainEqual(
+				expect.objectContaining({ type: "file", url: pixel }),
+			);
+			await expect(logs.last().getByRole("alert")).toContainText("Offline");
+			if (text) {
+				await page.reload();
+				await expect(logs).toHaveCount(2);
+				await expect(logs.last().getByText(text)).toBeVisible();
+			} else {
+				const draft = page.getByPlaceholder("Message", { exact: true }).last();
+				await draft.fill("A follow-up for this pane");
+				await logs.last().getByRole("button", { name: "Fork chat" }).click();
+				await expect(logs).toHaveCount(1);
+				await expect(logs.getByText("No reply saved.")).toBeVisible();
+				await expect(draft).toHaveValue("A follow-up for this pane");
+			}
+			const retried = page.waitForRequest("**/api/chat");
+			await logs
+				.last()
+				.getByRole("button", { name: "Retry", exact: true })
+				.click();
+			const { messages } = (await retried).postDataJSON();
+			expect(messages).toHaveLength(3);
+			expect(messages[2].parts).toContainEqual(
+				expect.objectContaining({ type: "file", url: pixel }),
+			);
+			await expect(logs.last().getByText("A sample answer")).toHaveCount(2);
+		},
+	);
+}
+
+test("a fork can retry loading its history without submitting the draft", async ({
+	page,
+}) => {
+	await page.route("**/api/chat", (route) => complete(route));
+	await page.goto("/?orgId=" + org);
+	await sendPrompt(page);
+	const log = page.getByRole("log");
+	const fork = log.getByRole("button", { name: "Fork chat" });
+	await expect(fork).toBeEnabled();
+	await page.waitForURL(/[?&]id=/);
+	const source = new URL(page.url()).searchParams.get("id");
+	let offline = true;
+	await page.route("**/chats/*", (route) => {
+		const request = route.request();
+		if (
+			offline &&
+			request.method() === "GET" &&
+			!request.url().endsWith("/" + source)
+		) {
+			return route.fulfill({ status: 503, json: { message: "Offline" } });
+		}
+		return route.continue();
+	});
+	const box = page.getByPlaceholder("Message", { exact: true });
+	await box.fill("A draft for the copy");
+	await fork.click();
+	const retry = page.getByRole("button", { name: "Retry loading chat" });
+	await expect(retry).toBeVisible();
+	await expect(box).toBeDisabled();
+	offline = false;
+	await retry.click();
+	await expect(log.getByText("A sample answer")).toBeVisible();
+	await expect(box).toBeEnabled();
+	await expect(box).toHaveValue("A draft for the copy");
+});
+
+test("selecting another chat wins over a delayed fork response", async ({
+	page,
+}) => {
+	const title = "Selected chat " + Date.now();
+	const other = await page.request.post(api + "/chats", {
+		data: { model: "auto", title, organizationId: org },
+	});
+	const { chat } = await other.json();
+	await page.route("**/api/chat", (route) => complete(route));
+	await page.goto("/?orgId=" + org);
+	await sendPrompt(page);
+	const fork = page.getByRole("log").getByRole("button", { name: "Fork chat" });
+	await expect(fork).toBeEnabled();
+	await page.waitForURL(/[?&]id=/);
+	const held = Promise.withResolvers<Route>();
+	const navigating = Promise.withResolvers<Route>();
+	await page.route("**/chats/*/fork", (route) => held.resolve(route));
+	await page.route(
+		(url) =>
+			url.searchParams.has("_rsc") && url.searchParams.get("id") === chat.id,
+		(route) => navigating.resolve(route),
+		{ times: 1 },
+	);
+	await fork.click();
+	const forkRequest = await held.promise;
+	await page.getByTitle(title, { exact: true }).click();
+	const visit = await navigating.promise;
+	const refreshed = page.waitForResponse(
+		(r) =>
+			r.request().method() === "GET" && new URL(r.url()).pathname === "/chats",
+	);
+	await forkRequest.continue();
+	await refreshed;
+	await visit.continue();
+	await expect
+		.poll(() => new URL(page.url()).searchParams.get("id"))
+		.toBe(chat.id);
+	await expect(page.getByTitle(title, { exact: true })).toHaveAttribute(
+		"aria-current",
+		"page",
+	);
+});
+
+test("independent comparison files stay local and survive reload", async ({
+	page,
+}) => {
+	await page.route("**/api/chat", (route) => complete(route));
+	await page.goto(
+		"/?orgId=" +
+			org +
+			"&model=auto,google-ai-studio/gemini-3-flash-preview&compare=1",
+	);
+	const logs = page.getByRole("log");
+	await expect(logs).toHaveCount(2);
+	await sendPrompt(page);
+	await expect(logs.getByRole("button", { name: "Fork chat" })).toHaveCount(2);
+	const files = [
+		{
+			name: "scan.pdf",
+			mimeType: "application/pdf",
+			buffer: Buffer.from("%PDF-1.4"),
+		},
+		{ name: "memo.wav", mimeType: "audio/wav", buffer: Buffer.from("RIFF") },
+	];
+	await page
+		.locator('input[aria-label="Upload files"]')
+		.last()
+		.setInputFiles(files);
+	const box = page.getByPlaceholder("Message", { exact: true }).last();
+	await box.fill("Read these together");
+	await box.press("Enter");
+	await expect(
+		page.getByText("Turn off Sync prompt input to send files from this pane."),
+	).toBeVisible();
+	await expect(box).toHaveValue("Read these together");
+	await box.fill("Use the revised instructions");
+	await box.press("Enter");
+	await box.fill("Use the latest instructions");
+	await page.getByRole("button", { name: "On", exact: true }).click();
+	await expect(box).toHaveValue("Use the latest instructions");
+	await page.route(
+		"**/api/chat",
+		(route) => route.fulfill({ status: 503, json: { error: "Offline" } }),
+		{ times: 1 },
+	);
+	await box.fill("");
+	await page
+		.getByRole("button", { name: "Submit", exact: true })
+		.last()
+		.click();
+	await expect(logs.last().getByRole("alert")).toContainText("Offline");
+	await page.reload();
+	await expect(logs).toHaveCount(2);
+	await expect(logs.last().getByText("scan.pdf")).toBeVisible();
+	await expect(logs.first().getByText("scan.pdf")).toHaveCount(0);
+	const retried = page.waitForRequest("**/api/chat");
+	await logs.last().getByRole("button", { name: "Retry", exact: true }).click();
+	const { messages } = (await retried).postDataJSON();
+	for (const file of files) {
+		expect(messages.at(-1).parts).toContainEqual(
+			expect.objectContaining({
+				type: "file",
+				mediaType: file.mimeType,
+				url:
+					"data:" + file.mimeType + ";base64," + file.buffer.toString("base64"),
+			}),
+		);
+	}
 });

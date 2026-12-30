@@ -16,8 +16,9 @@ name: pr-risk
 #   classify and gate post `pending` first, so a failed run never leaves an
 #   earlier success standing.
 #
-# Reviews arrive through workflow_run from pr-review-relay.yml: the
-#   pull_request_review event itself has a read-only token for forks.
+# PR and review events arrive through workflow_run from pr-review-relay.yml:
+#   the events themselves have a read-only token for forks, and GitHub blocks
+#   pull_request_target in public repositories.
 #
 # merge-queue — the queue re-runs checks on a synthetic commit that no
 #   approval covers; the gate already passed on the PR head, so report success.
@@ -37,13 +38,6 @@ on:
     types:
       - created
       - edited
-  pull_request_target:
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - labeled
-      - unlabeled
   workflow_run:
     workflows:
       - pr-review-relay
@@ -172,7 +166,6 @@ jobs:
     if: >-
       always() &&
       (
-        github.event_name == 'pull_request_target' ||
         (github.event_name == 'issue_comment' && needs.classify.result != 'skipped') ||
         github.event_name == 'workflow_run'
       )

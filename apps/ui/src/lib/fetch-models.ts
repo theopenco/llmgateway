@@ -51,3 +51,38 @@ export const fetchProviders = cache(async (): Promise<ApiProvider[]> => {
 	const config = getConfig();
 	return await fetchProvidersFromApi(config.apiBackendUrl);
 });
+
+export interface PublicAppsData {
+	apps: {
+		source: string;
+		totalTokens: number;
+		totalRequests: number;
+		lastUsedAt: string | null;
+	}[];
+	totalApps: number;
+	totalTokens: number;
+	totalRequests: number;
+}
+
+// Cookie-free fetch so the all-time aggregation behind /public/apps is cached
+// across requests; fetchServerData forwards cookies, which opts this public
+// response out of the data cache and re-runs the aggregation per page view.
+export const fetchPublicApps = cache(
+	async (limit: number): Promise<PublicAppsData | null> => {
+		const config = getConfig();
+		try {
+			const response = await fetch(
+				`${config.apiBackendUrl}/public/apps?limit=${limit}`,
+				{ next: { revalidate: 300 } },
+			);
+			if (!response.ok) {
+				console.error("Failed to fetch public apps:", response.statusText);
+				return null;
+			}
+			return (await response.json()) as PublicAppsData;
+		} catch (error) {
+			console.error("Error fetching public apps:", error);
+			return null;
+		}
+	},
+);

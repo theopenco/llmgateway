@@ -17,7 +17,7 @@ import type { ServerTypes } from "@/vars.js";
  */
 export const platformCustomers = new OpenAPIHono<ServerTypes>();
 
-platformCustomers.use("*", platformSecretAuth);
+platformCustomers.use("*", platformSecretAuth());
 
 const walletSummarySchema = z
 	.object({

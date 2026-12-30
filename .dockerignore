@@ -16,6 +16,9 @@
 .conductor
 .context
 scripts/internal
+# What a local build of the Blood gateway leaves behind.
+**/.blood
+apps/gateway-blood/bin
 
 packages/**/*.js
 apps/**/*.js

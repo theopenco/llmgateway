@@ -1,0 +1,56 @@
+/// Holds gateway.mlkem against testdata/tls-mlkem.json, which OpenSSL produced.
+namespace gateway.mlkem
+
+priv fn field(item: std.json.DocNode, name: str) -> str { if item.get(name) is .Some(node) { node.as_str() ?? "" } else { "" } }
+
+priv fn number(item: std.json.DocNode, name: str) -> u64 { if item.get(name) is .Some(node) { node.as_u64() ?? 0 } else { 0 } }
+
+priv fn digit(d: u8) -> u8 { if d >= 'a' { d - 'a' + 10 } else { d - '0' } }
+
+priv fn hex(item: std.json.DocNode, name: str) -> std.bytes.Bytes {
+    let digits = std.bytes.Bytes.from_vec(std.bytes.of_str(field(item, name)))
+    let out = std.bytes.Bytes.new()
+    for i in 0..(digits.len() / 2) { out.push_byte((digit(digits.view_of()[2 * i]) << 4) | digit(digits.view_of()[2 * i + 1])) }
+    out
+}
+
+test "keys and secrets are those of OpenSSL" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/tls-mlkem.json")?)?
+        let cases = doc.root()
+        let each = cases.elems()
+        let seen: u64 = 0
+        while each.next(cases) is .Some(item) {
+            let size: Size = if number(item, "size") == 768 { .Kem768 } else { .Kem1024 }
+            let (public, private) = pair(size, hex(item, "seed"))
+            assert std.bytes.eq(std.crypto.sha256(public), hex(item, "public"))
+            let cipher = hex(item, "cipher")
+            let found = open(size, private, cipher)
+            assert found is .Some(secret) && std.bytes.eq(secret, hex(item, "secret"))
+            let changed = number(item, "changed")
+            let wrong = std.bytes.Bytes.new()
+            for i in 0..cipher.len() { wrong.push_byte(if i == changed { cipher.view_of()[i] ^ (1 << number(item, "bit").to_u8()) } else { cipher.view_of()[i] }) }
+            let other = open(size, private, wrong)
+            assert other is .Some(secret) && std.bytes.eq(secret, hex(item, "other"))
+            assert open(size, private, cipher.view_of()[1..]) is .None
+            seen += 1
+        }
+        assert seen == 8
+    }
+}
+
+test "every number is divided right" {
+    let fine = true
+    let x: u32 = 0
+    while x < 40_000_000 {
+        let (t, r) = split(x)
+        fine = fine && t == x / Q && r == x % Q
+        x += 331
+    }
+    assert fine
+    let edges: [u32; 7] = [Q * Q, 2 * Q * Q, 3 * Q * Q + 1, 3328 * 2048 + 1664, 3329 * 2048 - 1, std.u32.MAX, std.u32.MAX - Q]
+    for edge in edges {
+        let (t, r) = split(edge)
+        assert t == edge / Q && r == edge % Q
+    }
+}

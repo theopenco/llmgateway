@@ -19,9 +19,19 @@ import { logger } from "@llmgateway/logger";
 export const SENT_NOT_LOGGED =
 	"The email was sent, but it could not be added to the CRM feed. Do not send it again; add a note to the account instead.";
 
-/** Added to an unclear send's message when no note of it could be saved. */
-export function notRecorded(where: string): string {
-	return ` Nothing could be recorded about it, so do not send it again before you have checked ${where}.`;
+/** How many of its accounts got the note of an unclear send. */
+type Noted = "all" | "some" | "none";
+
+/** Added to an unclear send's message when a note of it could not be saved. */
+export function notRecorded(
+	where: string,
+	noted: Exclude<Noted, "all"> = "none",
+): string {
+	const what =
+		noted === "some"
+			? "It was recorded for some of the accounts only"
+			: "Nothing could be recorded about it";
+	return ` ${what}, so do not send it again before you have checked ${where}.`;
 }
 
 export function canUseMailbox(row: CrmIntegrationRow, userId: string): boolean {
@@ -54,8 +64,8 @@ export async function sharedMailbox(
 
 /**
  * Notes an email that may have gone out on its accounts, so the send guard
- * counts it. False unless every account got its note, or when there is no
- * account to note it on; the caller then adds `notRecorded` to its message.
+ * counts it. "none" also when there is no account to note it on. Unless "all",
+ * the caller adds `notRecorded` to its message.
  */
 export async function noteUnconfirmedMail(input: {
 	accountIds: string[];
@@ -64,9 +74,10 @@ export async function noteUnconfirmedMail(input: {
 	subject: string;
 	text: string;
 	authorEmail: string | null;
-}): Promise<boolean> {
-	try {
-		for (const accountId of input.accountIds) {
+}): Promise<Noted> {
+	let saved = 0;
+	for (const accountId of input.accountIds) {
+		try {
 			await db
 				.insert(tables.crmAccount)
 				.values({ id: accountId })
@@ -81,15 +92,18 @@ export async function noteUnconfirmedMail(input: {
 				authorEmail: input.authorEmail,
 				externalRef: `${UNCONFIRMED_SENT_REF}${randomUUID()}`,
 			});
+			saved++;
+		} catch (error) {
+			logger.error("Unconfirmed email could not be noted", {
+				accountIds: [withoutAddresses(accountId)],
+				error: errorClass(error),
+			});
 		}
-		return input.accountIds.length > 0;
-	} catch (error) {
-		logger.error("Unconfirmed email could not be noted", {
-			accountIds: input.accountIds.map(withoutAddresses),
-			error: errorClass(error),
-		});
-		return false;
 	}
+	if (saved === 0) {
+		return "none";
+	}
+	return saved === input.accountIds.length ? "all" : "some";
 }
 
 /** Sends from a CRM mailbox and notes a send Gmail did not confirm. */
@@ -110,10 +124,10 @@ export async function sendCrmMail(
 				text: mail.text,
 				authorEmail: context.authorEmail,
 			});
-			if (!noted) {
+			if (noted !== "all") {
 				throw new GmailSendUnconfirmedError(
 					mailbox.accountEmail,
-					notRecorded(`the Sent folder of ${mailbox.accountEmail}`),
+					notRecorded(`the Sent folder of ${mailbox.accountEmail}`, noted),
 				);
 			}
 		}

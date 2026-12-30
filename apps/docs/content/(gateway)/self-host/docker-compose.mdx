@@ -217,6 +217,8 @@ Managed credentials cover the same axes as the environment variables they replac
   shows one as **Not converted**, convert it as above. After a rollback, add
   credentials with **Selected kinds** and tick all three. Next to credentials
   you left unconverted, pick **All organizations** instead.
+  Releases from before these lists ignore them: deactivate credentials that
+  leave a kind out before you roll back to one.
 - A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
   providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the

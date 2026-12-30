@@ -1,0 +1,204 @@
+/// What a session leaves in Postgres: its own row and one row of `log` for everything it is billed for. The half of
+/// `realtime/billing.ts` that asks somebody; [[gateway.realtime_billing]] is the pure one.
+///
+/// Nothing here goes over the log queue: a charge has to be stored before the client gets what it paid for.
+namespace gateway.realtime_ledger
+
+priv fn text(value: str) -> gateway.queries.Param { .Text(gateway.halves.joined(value)) }
+
+priv fn optional(value: Option<str>) -> gateway.queries.Param { if value is .Some(found) { text(found) } else { .Null } }
+
+priv fn time(d: gateway.desk.Desk) -> gateway.queries.Param needs { gateway.desk.Host } { .Text(gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")) }
+
+/// `provider/model`, as a row names what served it.
+priv fn used_model(entry: gateway.realtime_catalog.Entry) -> str { "${entry.provider_id}/${entry.model}" }
+
+// The session's row
+
+priv const OPEN: str = "insert into \"realtime_session\" (\"id\", \"organization_id\", \"project_id\", \"api_key_id\", \"requested_model\", \"used_model\", \"used_model_mapping\", \"used_provider\", \"mode\", \"used_mode\") values ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10)"
+
+/// `createRealtimeSessionRecord`, for the session `about.id`.
+pub fn open(mut d: gateway.desk.Desk, about: gateway.realtime.About) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let _ = gateway.desk.execute(mut d, OPEN, [
+        text(about.id), text(about.organization_id), text(about.project_id), text(about.api_key_id), text(about.requested_model),
+        text(used_model(about.own)), text(about.own.external_id), text(about.own.provider_id), text(about.project_mode), text(used_mode(about)),
+    ])?
+}
+
+priv fn used_mode(about: gateway.realtime.About) -> str { if about.uses_credits { "credits" } else { "api-keys" } }
+
+priv const NAME: str = "update \"realtime_session\" set \"upstream_session_id\" = $$1, \"last_activity_at\" = $$2, \"updated_at\" = $$2 where \"id\" = $$3"
+
+/// `markRealtimeSessionUpstream`.
+pub fn mark(mut d: gateway.desk.Desk, session: str, provider_session: str) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let now = time(d)
+    let _ = gateway.desk.execute(mut d, NAME, [text(provider_session), now, text(session)])?
+}
+
+priv const CLOSE: str = "update \"realtime_session\" set \"status\" = $$1, \"close_reason\" = $$2, \"bytes_in\" = $$3, \"bytes_out\" = $$4, \"closed_at\" = $$5, \"last_activity_at\" = $$5, \"updated_at\" = $$5 where \"id\" = $$6"
+
+/// `closeRealtimeSessionRecord`.
+pub fn close(mut d: gateway.desk.Desk, session: str, failed: bool, reason: str, bytes_in: u64, bytes_out: u64) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let now = time(d)
+    let _ = gateway.desk.execute(mut d, CLOSE, [
+        text(if failed { "error" } else { "closed" }), text(reason), .Text("$bytes_in"), .Text("$bytes_out"), now, text(session),
+    ])?
+}
+
+// What is billed
+
+/// The columns of a row of `log` that realtime sessions fill, in the order of [[values_of]].
+priv const COLUMNS: [str; 50] = [
+    "id", "params", "organization_id", "project_id", "api_key_id", "provider_key_id", "upstream_client_request_id", "messages",
+    "streamed", "cached", "mode", "used_mode", "source", "api_origin", "user_agent", "cost", "request_cost", "estimated_cost",
+    "discount", "billing_cost", "realtime_session_id", "realtime_usage_key", "realtime_usage", "data_storage_cost", "request_id",
+    "duration", "requested_model", "requested_provider", "used_model", "used_model_mapping", "used_provider",
+    "provider_margin_percent", "provider_discount_percent", "response_size", "finish_reason", "unified_finish_reason",
+    "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "audio_input_tokens", "audio_output_tokens",
+    "image_input_tokens", "has_error", "canceled", "input_cost", "output_cost", "cached_input_cost", "audio_input_cost", "audio_output_cost",
+]
+
+/// The last column. Rows of anything else but a session's answers have zero there as well.
+priv const LAST_COLUMN: str = "image_input_cost"
+
+/// Writes the row and adds it to its session, both or neither, and answers how many rows are new. The parameters are those
+/// of [[values_of]] and the time. Naming the index keeps every other conflict an error; Postgres finds a partial one by its
+/// condition only.
+priv fn insert(is_answer: bool) -> str {
+    let names: str = ""
+    let marks: str = ""
+    for i in 0..COLUMNS.len() {
+        names.push("\"${COLUMNS[i]}\", ")
+        marks.push("$$${i + 1}, ")
+    }
+    let row = "insert into \"log\" ($names\"$LAST_COLUMN\") values ($marks$$${COLUMNS.len() + 1}) on conflict (\"realtime_session_id\", \"realtime_usage_key\") where realtime_usage_key is not null do nothing returning \"id\""
+    let answers = if is_answer { "\"response_count\" = \"realtime_session\".\"response_count\" + 1, " } else { "" }
+    let now = COLUMNS.len() + 2
+    let session = "update \"realtime_session\" set $answers\"total_cost\" = \"realtime_session\".\"total_cost\" + $$$BILLED, \"last_activity_at\" = $$$now, \"updated_at\" = $$$now where \"id\" = $$$SESSION and exists (select 1 from \"added\")"
+    "with \"added\" as ($row), \"counted\" as ($session) select count(*)::int from \"added\""
+}
+
+/// Where the billed cost and the session's id are among [[COLUMNS]], counted from one.
+priv const BILLED: u64 = 20
+priv const SESSION: u64 = 21
+
+/// `toReal`: what a column of type `real` can hold.
+priv fn real(x: f64) -> gateway.queries.Param {
+    let size = x.abs()
+    if !(size < 3.402_823_567_797_336_6e38) { return .Null }
+    if size <= 7.006_492_321_624_085e-46 { .Text("0") } else { .Text(gateway.limits.number_text(x)) }
+}
+
+priv fn cost(n: gateway.scores.Num) -> gateway.queries.Param { real(n.to_f64()) }
+
+/// `toDecimal` of a count.
+priv fn count(x: f64) -> gateway.queries.Param { if x.is_finite() { .Text(gateway.limits.number_text(x)) } else { .Null } }
+
+/// `params`: only the caller's name for its end user.
+priv fn params_of(about: gateway.realtime.About) -> gateway.queries.Param {
+    let .Some(id) = about.client_safety_identifier else { return .Null }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\"safety_identifier\":")
+    gateway.value.push(mut out, .Text(id.clone()))
+    out.push_str("}")
+    gateway.value.settle(mut out, 0)
+    .Text(out.into_str_lossy())
+}
+
+/// `realtimeUsage`.
+pub fn usage_json(usage: gateway.realtime.Usage) -> std.bytes.Bytes {
+    let counts: Vec<gateway.value.Field> = []
+    for (name, n) in usage.counts { gateway.value.set(mut counts, name.clone(), .Number(n)) }
+    let pricing: Vec<gateway.value.Field> = []
+    for (name, price) in usage.pricing { gateway.value.set(mut pricing, name.clone(), .Text(price.clone())) }
+    gateway.value.to_json(.Object([
+        gateway.value.named("usage", .Object(move counts)),
+        gateway.value.named("pricing", .Object(move pricing)),
+        gateway.value.named("status", .Text(usage.status.clone())),
+    ]))
+}
+
+priv fn values_of(
+    d: gateway.desk.Desk, id: str, about: gateway.realtime.About, usage: gateway.realtime.Usage, carrier: gateway.discounts.Snapshot,
+) -> Vec<gateway.queries.Param> {
+    let entry = about.entry(usage.model)
+    let source: Option<str> = if about.source is .Some(name) { gateway.source.logged_as(d.catalogue.agents, name) } else { .None }
+    [
+        text(id), params_of(about), text(about.organization_id), text(about.project_id), text(about.api_key_id), optional(about.tracked_key_id),
+        optional(about.provider_request_id), .Text("[]"), .Bool(true), .Bool(false), text(about.project_mode), text(used_mode(about)),
+        optional(source), .Text("realtime"), optional(about.user_agent), cost(usage.costs.total), .Text("0"), .Bool(false),
+        if usage.discount.is_zero() { .Null } else { .Text(gateway.limits.number_text(usage.discount.to_f64())) },
+        .Text(usage.costs.total.to_text()), text(about.id), text(usage.key), .Text(usage_json(usage).into_str_lossy()), .Text("0"),
+        text(gateway.log_entry.indexed("${about.id}:${usage.request}")), .Text(gateway.limits.number_text(usage.duration_ms)),
+        text(usage.requested_model), text(entry.provider_id), text(gateway.log_entry.indexed(used_model(entry))), text(entry.external_id),
+        text(entry.provider_id), percent(carrier.margin_percent), percent(carrier.discount_percent), .Text("${usage.response_size}"),
+        optional(usage.finish_reason), text(usage.unified_finish_reason), count(usage.tokens.prompt), count(usage.tokens.completion),
+        count(usage.tokens.total), count(usage.tokens.cached), count(usage.tokens.audio_input), count(usage.tokens.audio_output),
+        count(usage.tokens.image_input), .Bool(usage.has_error), .Bool(usage.canceled), cost(usage.costs.input), cost(usage.costs.output),
+        cost(usage.costs.cached_input), cost(usage.costs.audio_input), cost(usage.costs.audio_output), cost(usage.costs.image_input),
+    ]
+}
+
+priv fn percent(x: Option<f64>) -> gateway.queries.Param { if x is .Some(known) { .Text(gateway.limits.number_text(known)) } else { .Null } }
+
+/// `insertRealtimeUsageRow`: writes the row, adds it to the session and counts what was spent. `false` when the same
+/// usage was there already, which costs nothing.
+pub fn record(mut d: gateway.desk.Desk, about: gateway.realtime.About, usage: gateway.realtime.Usage) -> bool needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let entry = about.entry(usage.model)
+    let carrier = carrier_of(mut d, entry.provider_id, entry.model)
+    let id = gateway.desk.short_id(mut d)
+    let values = values_of(d, id, about, usage, carrier)
+    values.push(time(d))
+    let added = gateway.desk.sql(mut d, insert(usage.is_response), values)?
+    let count = if added.root().at(0) is .Some(row) && row.at(0) is .Some(cell) { cell.as_u64() ?? 0 } else { 0 }
+    if count == 0 {
+        let words = if about.kind is .Live { "Duplicate live usage event ignored" } else if usage.is_response { "Duplicate realtime usage event ignored" } else { "Duplicate realtime transcription event ignored" }
+        gateway.desk.tell(d, gateway.journal.info(words).text("realtimeSessionId", about.id))
+        return false
+    }
+    // A session with the organization's own key costs nothing here, but its work counts as activity.
+    gateway.svc_log.record_spend(mut d, about.organization_id, if about.uses_credits { usage.costs.total.to_f64() } else { 0.0 })
+    true
+}
+
+/// `getAirsideRoutingSnapshot`. Without an answer the row says nothing about the carrier.
+priv fn carrier_of(mut d: gateway.desk.Desk, provider: str, model: str) -> gateway.discounts.Snapshot needs { gateway.desk.Host } {
+    let rows = gateway.desk.rows(mut d, gateway.queries.carrier_margins(provider, model)) catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Failed to snapshot Airside routing settings").cause("the database does not answer"))
+            return gateway.discounts.Snapshot {}
+        },
+    }
+    gateway.discounts.snapshot(rows.root(), model)
+}
+
+// What is spent and not settled
+
+/// How long the sum is used. No write to `log` tells the cache, so this is what keeps the limit close.
+priv const UNSETTLED_SECONDS: u64 = 2
+
+pub fn unsettled_query(organization: str) -> gateway.queries.Query {
+    let tag = "realtime-unsettled:$organization"
+    gateway.queries.Query {
+        sql: "select sum(coalesce(\"billing_cost\", \"cost\"::float8::numeric)) from \"log\" where ((\"log\".\"organization_id\" = $$1) and (\"log\".\"realtime_session_id\" is not null) and (\"log\".\"processed_at\" is null) and (\"log\".\"cached\" = $$2))",
+        params: [.Text(organization.clone()), .Bool(false)],
+        key: tag.clone(),
+        tables: [],
+        checks_tables: false,
+        tag: .Some(tag),
+        ttl_seconds: UNSETTLED_SECONDS,
+        copy_tables: ["log"],
+        coalesce: "realtimeUnsettled:$organization",
+    }
+}
+
+/// `getUnsettledRealtimeOrganizationSpend`: what sessions of the organization cost that the worker has not taken from its
+/// credits yet. All of its sessions, so that several cannot spend the same money.
+pub fn unsettled(mut d: gateway.desk.Desk, organization: str) -> gateway.scores.Num needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let rows = gateway.desk.rows(mut d, unsettled_query(organization))?
+    let .Some(row) = rows.root().at(0) else { return gateway.scores.ZERO }
+    let .Some(cell) = row.at(0) else { return gateway.scores.ZERO }
+    let sum = cell.as_str() ?? "0"
+    // Longer than an exact number may be. It must not count as nothing.
+    gateway.scores.Num.parse(sum) ?? gateway.scores.Num.from_f64(gateway.js.number_of(sum))
+}

@@ -1,0 +1,4 @@
+/// Written by golden/audio/transcriptions.mjs from the TypeScript gateway's zod schemas, for gateway.zod. Do not edit.
+namespace gateway.transcript_rules
+
+pub const FORM: str = r#"{"root":0,"nodes":[{"is":"object","names":["model","file","url","language","diarize","filler_words","keyterm","safety_identifier","user"],"of":[1,2,4,6,8,10,12,14,17]},{"is":"string"},{"is":"optional","of":[3],"in":1,"out":1},{"is":"any"},{"is":"optional","of":[5],"in":1,"out":1},{"is":"string"},{"is":"optional","of":[7],"in":1,"out":1},{"is":"string"},{"is":"optional","of":[9],"in":1,"out":1},{"is":"string"},{"is":"optional","of":[11],"in":1,"out":1},{"is":"string"},{"is":"optional","of":[13],"in":1,"out":1},{"is":"string"},{"is":"optional","of":[15],"in":1,"out":1},{"is":"nullable","of":[16]},{"is":"string","checks":[{"c":"max","n":128}]},{"is":"optional","of":[18],"in":1,"out":1},{"is":"any"}]}"#

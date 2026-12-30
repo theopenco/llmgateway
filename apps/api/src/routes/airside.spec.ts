@@ -6,6 +6,7 @@ import { app } from "@/index.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
 import { whileSwitchingOff } from "@/testing-credential-lock.js";
+import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 import * as emailUtils from "@/utils/email.js";
@@ -254,6 +255,10 @@ async function createSecondUser(email: string) {
 		password:
 			"c11ef27a7f9264be08db228ebb650888:a4d985a9c6bd98608237fd507534424950aa7fc255930d972242b81cbe78594f8568feb0d067e95ddf7be242ad3e9d013f695f4414fce68bfff091079f1dc460",
 	});
+	return await signInSecondUser(email);
+}
+
+async function signInSecondUser(email: string) {
 	const auth = await app.request("/auth/sign-in/email", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
@@ -875,7 +880,16 @@ describe("airside provider portal", () => {
 				await (await app.request("/internal/provider-facts")).json()
 			).providers.find((p: { id: string }) => p.id === "mistral");
 
-		const declared = await patch({ soc2: 1, iso27001: false });
+		const declared = await patch({
+			soc2: 1,
+			iso27001: false,
+			auditReports: {
+				soc2_type1: {
+					fileName: "type-1.pdf",
+					contentBase64: buildPdf([["Type I"]]).toString("base64"),
+				},
+			},
+		});
 		expect(declared.status).toBe(200);
 		expect((await declared.json()).claim.profile).toEqual({
 			...reviewed,
@@ -5170,19 +5184,24 @@ describe("airside provider portal", () => {
 		});
 
 		// Out-of-bounds margins are rejected outright.
-		const outOfBounds = await app.request(
-			"/airside/routing-settings/mistral",
-			json(
-				cookie,
-				{
-					providerCompanyId: company.id,
-					discountPercent: 0,
-					marginPercent: 0.9,
-				},
-				"PUT",
-			),
-		);
-		expect(outOfBounds.status).toBe(400);
+		const fileMargin = async (marginPercent: number) =>
+			await app.request(
+				"/airside/routing-settings/mistral",
+				json(
+					cookie,
+					{ providerCompanyId: company.id, discountPercent: 0, marginPercent },
+					"PUT",
+				),
+			);
+		expect((await fileMargin(0.04)).status).toBe(400);
+		expect((await fileMargin(0.91)).status).toBe(400);
+
+		const highest = await fileMargin(0.9);
+		expect(highest.status).toBe(201);
+		expect((await highest.json()).filing).toMatchObject({
+			marginPercent: 0.9,
+			routingAdjustment: -0.7,
+		});
 	});
 
 	it("publishes only approved Airside discounts across catalogue and detail feeds", async () => {
@@ -6689,7 +6708,7 @@ describe("airside provider portal", () => {
 				...carrierProfile,
 				headquarters: "DE",
 				apiTraining: false,
-				soc2: 2,
+				soc2: 0,
 			},
 		});
 		expect(created.status).toBe(201);
@@ -6698,7 +6717,7 @@ describe("airside provider portal", () => {
 			...carrierProfile,
 			headquarters: "DE",
 			apiTraining: false,
-			soc2: 2,
+			soc2: 0,
 			statusPageUrl: null,
 		});
 		expect(claim.profileMissing).toEqual([]);
@@ -6711,7 +6730,7 @@ describe("airside provider portal", () => {
 			privacyPolicyUrl: carrierProfile.privacyPolicyUrl,
 			termsUrl: carrierProfile.termsUrl,
 			headquarters: "DE",
-			soc2: 2,
+			soc2: 0,
 		});
 	});
 
@@ -7426,6 +7445,108 @@ describe("airside provider portal", () => {
 		expect(remaining.map((k) => k.id)).toEqual([pending.id]);
 	});
 
+	it.each([
+		{
+			first: "approval",
+			approval: 200,
+			filing: 409,
+			after: { serving: "deleted", filed: "active", refiled: "deleted" },
+			linked: "filed",
+			pending: null,
+		},
+		{
+			first: "filing",
+			approval: 409,
+			filing: 200,
+			after: { serving: "active", filed: "deleted", refiled: "inactive" },
+			linked: "serving",
+			pending: "refiled",
+		},
+	])(
+		"refuses the later one when a key is approved while the carrier files another ($first first)",
+		async ({ first, approval, filing, after, linked, pending }) => {
+			const { company, claim } = await approvedCarrier();
+			stubCarrierUpstream(
+				new Set(["sk-sky-serving", "sk-sky-filed", "sk-sky-refiled"]),
+			);
+			const file = async (apiKey: string) =>
+				await app.request(
+					`/airside/claims/${claim.id}/provider-key`,
+					json(cookie, { apiKey }, "PUT"),
+				);
+			const approve = async () =>
+				await app.request(
+					`/admin/airside/claims/${claim.id}/provider-key/approve`,
+					json(cookie),
+				);
+			const { model } = await (
+				await createModel(
+					cookie,
+					company.id,
+					sky("sky-large", "sk-sky-serving"),
+				)
+			).json();
+			await app.request(
+				`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+				json(cookie),
+			);
+			expect((await file("sk-sky-filed")).status).toBe(200);
+
+			// Both queue for the claim, in this order, until it is let go.
+			const { running } = await db.transaction(async (tx) => {
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, claim.id))
+					.for("update")
+					.$withCache(false);
+				const waiting = async (count: number) =>
+					await vi.waitUntil(
+						async () => {
+							// Not on `tx`: a transaction keeps the first list it reads.
+							const { rows } = await db.execute<{ pid: number }>(
+								sql`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+							);
+							return rows.length === count;
+						},
+						{ timeout: 5000, interval: 20 },
+					);
+				const refile = async () => await file("sk-sky-refiled");
+				const approving = first === "approval" ? approve() : undefined;
+				const filingAgain = first === "filing" ? refile() : undefined;
+				await waiting(1);
+				const both = [approving ?? approve(), filingAgain ?? refile()];
+				await waiting(2);
+				// Wrapped, so the transaction does not wait for them.
+				return { running: both };
+			});
+			const responses = await Promise.all(running);
+			expect(responses.map((response) => response.status)).toEqual([
+				approval,
+				filing,
+			]);
+
+			const keys = await db.query.providerKey.findMany({
+				where: { provider: { eq: "acme-sky" } },
+			});
+			const byName = new Map(
+				keys.map((key) => [readProviderKey(key).replace("sk-sky-", ""), key]),
+			);
+			expect(
+				Object.fromEntries(
+					[...byName].map(([name, key]) => [name, key.status]),
+				),
+			).toEqual(after);
+			const saved = await db.query.providerClaim.findFirst({
+				where: { id: { eq: claim.id } },
+			});
+			expect(saved).toMatchObject({
+				providerKeyId: byName.get(linked)!.id,
+				pendingProviderKeyId: pending ? byName.get(pending)!.id : null,
+			});
+		},
+	);
+
 	it("smoke-tests a replacement provider key against a listing in service", async () => {
 		const { company, claim } = await approvedCarrier();
 		const upstream = stubCarrierUpstream(
@@ -7864,9 +7985,9 @@ describe("airside provider portal", () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
 		const teammateCookie = await createSecondUser("pilot@mistral.ai");
-		const teammateCompanies = async () => {
+		const teammateCompanies = async (session: string) => {
 			const response = await app.request("/airside/companies", {
-				headers: { Cookie: teammateCookie },
+				headers: { Cookie: session },
 			});
 			return ((await response.json()) as { companies: unknown[] }).companies;
 		};
@@ -7889,11 +8010,11 @@ describe("airside provider portal", () => {
 			expect.objectContaining({
 				to: "pilot@mistral.ai",
 				text: expect.stringMatching(
-					/Sign in and verify your email[^]*\/login[^]*Reset its password first[^]*\/forgot-password/,
+					/Sign in and verify your email[^]*\/login[^]*Reset its password, which also verifies your email[^]*\/forgot-password/,
 				),
 			}),
 		);
-		expect(await teammateCompanies()).toHaveLength(0);
+		expect(await teammateCompanies(teammateCookie)).toHaveLength(0);
 
 		const { secret } = await apiAuth.$context;
 		const token = await createEmailVerificationToken(
@@ -7902,7 +8023,32 @@ describe("airside provider portal", () => {
 		);
 		const confirmed = await app.request(`/auth/verify-email?token=${token}`);
 		expect(confirmed.status).toBe(200);
-		expect(await teammateCompanies()).toHaveLength(1);
+		const signedInAgain = await signInSecondUser("pilot@mistral.ai");
+		expect(await teammateCompanies(signedInAgain)).toHaveLength(1);
+	});
+
+	it("does not promise a blocked account that a reset verifies it", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await createSecondUser("pilot@mistral.ai");
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false, status: "deactivated" })
+			.where(eq(tables.user.email, "pilot@mistral.ai"));
+
+		const invited = await app.request(
+			`/airside/companies/${company.id}/members`,
+			json(cookie, { email: "pilot@mistral.ai" }),
+		);
+
+		expect(invited.status).toBe(201);
+		expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: "pilot@mistral.ai",
+				text: expect.stringContaining("Reset its password, then sign in:"),
+			}),
+		);
 	});
 
 	describe("crew invites on a self-hosted install", () => {
@@ -7937,6 +8083,10 @@ describe("airside provider portal", () => {
 			const { member, invite } = await invited.json();
 			expect(member?.email).toBe(joins ? email : undefined);
 			expect(invite?.email).toBe(joins ? undefined : email);
+			const mail = vi.mocked(emailUtils.sendTransactionalEmail).mock
+				.lastCall?.[0].text;
+			expect(mail?.includes("Reset its password, then sign in")).toBe(!joins);
+			expect(mail).not.toContain("also verifies");
 		});
 
 		it.each([

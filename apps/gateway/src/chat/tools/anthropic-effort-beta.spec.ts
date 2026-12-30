@@ -97,6 +97,28 @@ describe("anthropicToolBetas", () => {
 		).toEqual(["advanced-tool-use-2025-11-20"]);
 	});
 
+	it("reads tools added mid-conversation too", () => {
+		expect(
+			anthropicToolBetas("anthropic", {
+				model: "claude-opus-4-8",
+				messages: [
+					{
+						role: "system",
+						content: [
+							{
+								type: "tool_addition",
+								tool: {
+									type: "tool_definition",
+									definition: { ...tool, strict: true },
+								},
+							},
+						],
+					},
+				],
+			} as never),
+		).toEqual(["structured-outputs-2025-11-13", "inline-tools-2026-09-15"]);
+	});
+
 	it("adds nothing for plain tools or other providers", () => {
 		expect(anthropicToolBetas("anthropic", body([tool]))).toEqual([]);
 		expect(

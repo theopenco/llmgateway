@@ -4,7 +4,7 @@ import { logAuditEvent } from "@llmgateway/audit";
 import {
 	and,
 	cdb,
-	deleteBatchCredentialsForApiKeys,
+	deleteStoredApiKeyCredentials,
 	eq,
 	ne,
 	shortid,
@@ -43,8 +43,7 @@ export async function rollApiKey(
 	if (!updatedApiKey) {
 		throw new HTTPException(404, { message: "API key not found" });
 	}
-	// Batches hold the old secret, which no longer authenticates.
-	await deleteBatchCredentialsForApiKeys([apiKey.id]);
+	await deleteStoredApiKeyCredentials([apiKey.id]);
 
 	await logAuditEvent({
 		organizationId,

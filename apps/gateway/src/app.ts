@@ -50,6 +50,7 @@ import { imagesRoute } from "./images/route.js";
 import { airsideInference } from "./internal/airside-inference.js";
 import { keyRoute } from "./key/route.js";
 import { backpressureMiddleware } from "./lib/backpressure.js";
+import { bloodGateway } from "./lib/blood-gateway.js";
 import { isRequestBodyAbort } from "./lib/client-abort.js";
 import {
 	CodedHTTPException,
@@ -63,6 +64,7 @@ import { ProviderKeyRateLimitError } from "./lib/provider-key-rate-limit.js";
 import { mcpHandler } from "./mcp/mcp.js";
 import { registerMcpOAuthRoutes } from "./mcp/oauth.js";
 import { abandonedResponseMiddleware } from "./middleware/abandoned-response.js";
+import { bloodGatewayMiddleware } from "./middleware/blood-gateway.js";
 import { corsMiddleware } from "./middleware/cors.js";
 import { euRegionMiddleware } from "./middleware/eu-region.js";
 import {
@@ -71,6 +73,10 @@ import {
 } from "./middleware/key-checks.js";
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
+import {
+	requestBodyAcceptedMiddleware,
+	requestBodyMetricsMiddleware,
+} from "./middleware/request-body-metrics.js";
 import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { storableTextMiddleware } from "./middleware/storable-text.js";
@@ -140,6 +146,15 @@ setInternalRequestHandler(async (path, init) => await app.request(path, init));
 
 // Outermost, so it sees the response that would be sent.
 app.use("*", abandonedResponseMiddleware);
+
+// Before anything looks at the request: the Blood gateway counts, limits, logs,
+// traces and answers CORS itself, and a request it passes on comes back through
+// everything below. Any later and one request would count twice, or have its
+// body read or its headers rewritten before it is passed on.
+if (bloodGateway) {
+	app.use("*", bloodGatewayMiddleware(bloodGateway));
+}
+
 app.use("*", async (_c, next) => await withManagedKeySelection(next));
 
 const honoRequestLogger = createHonoRequestLogger({ service: "gateway" });
@@ -211,7 +226,10 @@ app.use("*", async (c, next) => {
 
 // After the content-type check, which rejects without reading the body. Cap
 // request bodies and decode gzip/deflate/br/zstd before any route reads them.
+// The metrics on both sides of it only count: neither reads the body.
+app.use("*", requestBodyMetricsMiddleware);
 app.use("*", requestBodyMiddleware);
+app.use("*", requestBodyAcceptedMiddleware);
 app.use("*", storableTextMiddleware);
 
 app.onError((error, c) => {

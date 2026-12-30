@@ -1,0 +1,99 @@
+/// Holds gateway.zod against testdata/zod.json, which zod itself produced.
+namespace gateway.zod_tests
+
+priv fn refine(name: str, value: gateway.value.Value) -> bool {
+    match name {
+        "even" => value is .Number(x) && (x / 2.0).floor() * 2.0 == x,
+        "named" => is_set(value, "a") || is_set(value, "b"),
+        _ => false,
+    }
+}
+
+priv fn is_set(value: gateway.value.Value, key: str) -> bool { if gateway.value.get(value, key) is .Some(found) { gateway.value.is_truthy(found) } else { false } }
+
+priv fn change(name: str, mut value: gateway.value.Value, mut _issues: Vec<gateway.zod.Issue>) {
+    value = changed(name, value)
+}
+
+priv fn changed(name: str, value: gateway.value.Value) -> gateway.value.Value {
+    match name {
+        "gone" => if value is .Null { .Undefined } else { value.clone() },
+        "list" => if gateway.value.is_nullish(value) { .List([]) } else { value.clone() },
+        "doubled" => if value is .Number(x) { .Number(x * 2.0) } else { value.clone() },
+        "typed" => {
+            if value is .Object(fields) && gateway.value.find(fields, "type") is .None {
+                let more = fields.clone()
+                more.push(gateway.value.Field { key: "type", value: .Text("text") })
+                return .Object(move more)
+            }
+            // JavaScript spreads a list into an object too.
+            if value is .List(items) {
+                let more: Vec<gateway.value.Field> = []
+                for at in 0..items.len() { more.push(gateway.value.Field { key: "$at", value: items[at].clone() }) }
+                more.push(gateway.value.Field { key: "type", value: .Text("text") })
+                return .Object(move more)
+            }
+            value.clone()
+        },
+        _ => .Undefined,
+    }
+}
+
+priv fn hooks() -> gateway.zod.Hooks { gateway.zod.Hooks { refine: refine, change: change, ..gateway.zod.no_hooks() } }
+
+priv struct Missing { what: str }
+
+/// Tells about the first few differences instead of stopping at the first.
+priv fn compare(what: str, got: str, want: str, mut wrong: u64) needs { std.sys.Stdio } {
+    if got == want { return }
+    wrong += 1
+    if wrong <= 8 { std.sys.Stdio.eprintln("$what\n  got  $got\n  want $want") }
+}
+
+priv fn text(node: std.json.DocNode, at: u64) -> Option<str> { if node.at(at) is .Some(found) { found.as_str() } else { .None } }
+
+test "values are parsed and refused as by zod" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/zod.json")?)?
+        let .Some(cases) = doc.root().get("cases") else { fail Missing { what: "cases" } }
+        let each = cases.elems()
+        let count: u64 = 0
+        let wrong: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let .Some(rules) = case.get("rules") else { fail Missing { what: "rules" } }
+            let .Some(results) = case.get("results") else { fail Missing { what: "results" } }
+            let name = if case.get("name") is .Some(found) { found.as_str() ?? "" } else { "" }
+            let schema = gateway.zod.Schema.load(rules.as_str() ?? "")?
+            let items = results.elems()
+            while items.next(results) is .Some(item) {
+                let input = text(item, 0) ?? ""
+                let parsed = gateway.zod.parse(schema, gateway.value.parse(input)?, hooks())
+                if text(item, 1) is .Some(want) {
+                    compare("$name $input", gateway.zod.issues_json(parsed.issues).to_str()?, "[]", mut wrong)
+                    compare("$name $input", gateway.value.to_json(parsed.value).to_str()?, want, mut wrong)
+                } else {
+                    compare("$name $input", gateway.zod.issues_json(parsed.issues).to_str()?, text(item, 2) ?? "", mut wrong)
+                }
+                count += 1
+            }
+        }
+        assert count > 900 && wrong == 0
+    }
+}
+
+test "the message of an error is its issues as indented JSON" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/zod.json")?)?
+        let .Some(cases) = doc.root().get("cases") else { fail Missing { what: "cases" } }
+        let .Some(message) = doc.root().get("message") else { fail Missing { what: "message" } }
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            if case.get("name") is .Some(name) && name.as_str() is .Some("union") && case.get("rules") is .Some(rules) {
+                let schema = gateway.zod.Schema.load(rules.as_str() ?? "")?
+                let parsed = gateway.zod.parse(schema, gateway.value.parse(b"{\"stop\":1,\"part\":{},\"either\":\"\\\"a\"}")?, hooks())
+                std.test.assert_eq("message", gateway.zod.error_message(parsed.issues), message.as_str() ?? "")
+                std.test.assert_eq("path", parsed.issues[0].dotted(), "stop")
+            }
+        }
+    }
+}

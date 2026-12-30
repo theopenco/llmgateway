@@ -66,10 +66,20 @@
 			"import": "./dist/index.js",
 			"default": "./dist/index.js"
 		},
+		"./airside-audit-reports": {
+			"types": "./dist/airside-audit-reports.d.ts",
+			"import": "./dist/airside-audit-reports.js",
+			"default": "./dist/airside-audit-reports.js"
+		},
 		"./airside-billing": {
 			"types": "./dist/airside-billing.d.ts",
 			"import": "./dist/airside-billing.js",
 			"default": "./dist/airside-billing.js"
+		},
+		"./airside-fares": {
+			"types": "./dist/airside-fares.d.ts",
+			"import": "./dist/airside-fares.js",
+			"default": "./dist/airside-fares.js"
 		},
 		"./batch": {
 			"types": "./dist/batch.d.ts",
@@ -224,6 +234,11 @@
 			"types": "./dist/flagged-payload-crypto.d.ts",
 			"import": "./dist/flagged-payload-crypto.js",
 			"default": "./dist/flagged-payload-crypto.js"
+		},
+		"./channel-bots": {
+			"types": "./dist/channel-bots.d.ts",
+			"import": "./dist/channel-bots.js",
+			"default": "./dist/channel-bots.js"
 		},
 		"./provider-key-crypto": {
 			"types": "./dist/provider-key-crypto.d.ts",
@@ -474,6 +489,21 @@
 			"import": "./dist/provider-cache-settings.js",
 			"default": "./dist/provider-cache-settings.js"
 		},
+		"./analytics-proxy": {
+			"types": "./dist/analytics-proxy.d.ts",
+			"import": "./dist/analytics-proxy.js",
+			"default": "./dist/analytics-proxy.js"
+		},
+		"./page-address": {
+			"types": "./dist/page-address.d.ts",
+			"import": "./dist/page-address.js",
+			"default": "./dist/page-address.js"
+		},
+		"./posthog-page-address": {
+			"types": "./dist/posthog-page-address.d.ts",
+			"import": "./dist/posthog-page-address.js",
+			"default": "./dist/posthog-page-address.js"
+		},
 		"./posthog-lazy": {
 			"types": "./dist/posthog-lazy.d.ts",
 			"import": "./dist/posthog-lazy.js",
@@ -534,7 +564,7 @@
 		"ipaddr.js": "2.2.0",
 		"lucide-react": "0.561.0",
 		"motion": "12.23.24",
-		"next": "16.5.1",
+		"next": "16.5.3",
 		"next-themes": "^0.4.6",
 		"posthog-js": "1.372.1",
 		"pretty-bytes": "7.1.0",

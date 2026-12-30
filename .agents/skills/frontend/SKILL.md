@@ -17,6 +17,7 @@ description: Build and change LLM Gateway Next.js frontends — apps/ui, apps/pl
 - Store user settings that are not in the database in cookies so SSR sees them.
 - In `apps/playground`, call the function from `useRefreshCredits()` after a request that bills usage, whether or not what follows it succeeds, so the sidebar balance follows it. The history save hooks in `usePlaygroundHistory.ts` already do, from `onSettled`.
 - In `apps/playground`, send `playgroundProjectHeaders(selectedProject?.id)` on every request to a billable `/api` route, and read the key in the route with `resolvePlaygroundKey(req)` (`lib/playground-key.ts`). Browser cookies are shared by every tab, so without the header a request bills whichever project another tab used last.
+- Analytics gets a page's path and campaign parameters only (`@llmgateway/shared/page-address`, an allowlist). Start PostHog with `initPostHog`, or wrap a direct `posthog.init` config in `withCleanAddresses`.
 - Frontend gates are UX only; the API endpoint enforces auth, verification, and permissions itself.
 
 ## Navigation and layout

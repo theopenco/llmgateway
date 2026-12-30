@@ -67,6 +67,8 @@ import {
 	userOrganization as userOrganizationTable,
 	userProject as userProjectTable,
 	wallet as walletTable,
+	BLOOD_GATEWAY_CACHE_TAG,
+	BLOOD_GATEWAY_SETTING_ID,
 } from "@llmgateway/db";
 import { managedKeySelectionsTotal } from "@llmgateway/instrumentation/metrics";
 import { logger } from "@llmgateway/logger";
@@ -81,6 +83,7 @@ import {
 	isProviderBaseUrlOverrideAllowed,
 	parseContentFilterSettings,
 	parseEuContentFilterSettings,
+	RESPONSES_ARCHIVE_SETTING_ID,
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
@@ -542,6 +545,60 @@ export async function getContentFilterSettings(): Promise<ContentFilterSettings>
 	);
 	// Normalized on every read, whatever the cache holds.
 	return eu ? toEuContentFilterSettings(settings) : settings;
+}
+
+const BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS = 10;
+
+/**
+ * Ids of the organizations whose requests go to the Blood gateway; none while
+ * the master switch is off. The admin API evicts the tag on every change.
+ */
+export async function getBloodGatewayOrganizationIds(): Promise<string[]> {
+	// Without the stale copy others fall back to: the master switch has to win.
+	const rows = await db
+		.select({ id: organizationTable.id })
+		.from(organizationTable)
+		.where(
+			and(
+				eq(organizationTable.bloodGatewayEnabled, true),
+				sql`${organizationTable.status} is distinct from 'deleted'`,
+				sql`not exists (select 1 from ${systemSettingTable} where ${systemSettingTable.id} = ${BLOOD_GATEWAY_SETTING_ID} and not ${systemSettingTable.enabled})`,
+			),
+		)
+		.$withCache({
+			tag: BLOOD_GATEWAY_CACHE_TAG,
+			autoInvalidate: false,
+			config: { ex: BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS },
+		});
+	return rows.map((row) => row.id);
+}
+
+const RESPONSES_ARCHIVE_SETTING_TTL_SECONDS = 60;
+
+/** "never": the switch has not been used, so nothing was ever archived. */
+export type ResponsesArchiveSetting = "never" | "off" | "on";
+
+/**
+ * Whether stored responses move to object storage. Pinned to a fixed TTL like
+ * the content filter settings above, but without their stale fallback: a value
+ * hours old could hide archived responses or upload after a switch-off, so
+ * without the database this throws and the caller picks the safe side.
+ */
+export async function getResponsesArchiveSetting(): Promise<ResponsesArchiveSetting> {
+	const rows = await db
+		.select({ enabled: systemSettingTable.enabled })
+		.from(systemSettingTable)
+		.where(eq(systemSettingTable.id, RESPONSES_ARCHIVE_SETTING_ID))
+		.limit(1)
+		.$withCache({
+			tag: `system-setting:${RESPONSES_ARCHIVE_SETTING_ID}`,
+			autoInvalidate: false,
+			config: { ex: RESPONSES_ARCHIVE_SETTING_TTL_SECONDS },
+		});
+	if (!rows[0]) {
+		return "never";
+	}
+	return rows[0].enabled ? "on" : "off";
 }
 
 const UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS = 60;
@@ -1084,18 +1141,15 @@ function providerKeyUsable(key: ProviderKey): boolean {
 }
 
 /**
- * The organization's own keys for a provider that can serve this request, in
- * selection order (index 0 is the primary). This is exactly the candidate set
- * findProviderKey picks from, before health failover and per-attempt
- * exclusions narrow it — the "which of my keys could have been used" answer
- * surfaced in routing metadata.
+ * Every active own key of an organization for a provider, in selection order,
+ * including those policy keeps out of use. To pick a key for a request, use
+ * {@link listEligibleProviderKeys}.
  */
-export async function listEligibleProviderKeys(
+export async function listOrganizationProviderKeys(
 	organizationId: string,
 	provider: string,
-	filter?: (key: ProviderKey) => boolean,
 ): Promise<ProviderKey[]> {
-	const results = await swrWrap(
+	return await swrWrap(
 		`providerKey:${organizationId}:${provider}`,
 		[providerKeyTableName],
 		async () =>
@@ -1119,6 +1173,21 @@ export async function listEligibleProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
+}
+
+/**
+ * The organization's own keys for a provider that can serve this request, in
+ * selection order (index 0 is the primary). This is exactly the candidate set
+ * findProviderKey picks from, before health failover and per-attempt
+ * exclusions narrow it — the "which of my keys could have been used" answer
+ * surfaced in routing metadata.
+ */
+export async function listEligibleProviderKeys(
+	organizationId: string,
+	provider: string,
+	filter?: (key: ProviderKey) => boolean,
+): Promise<ProviderKey[]> {
+	const results = await listOrganizationProviderKeys(organizationId, provider);
 	const usable = results.filter(providerKeyUsable);
 	return filter ? usable.filter(filter) : usable;
 }
@@ -1266,6 +1335,11 @@ export interface FindManagedProviderKeyOptions {
 	 * mirroring `{ENV}__{REGION}` falling back to `{ENV}`.
 	 */
 	region?: string;
+	/**
+	 * Offer unpinned credentials after those pinned to `region`, not only without
+	 * any. Round-robin credentials of both kinds share one rotation.
+	 */
+	includeUnpinned?: boolean;
 	selectionScope?: string;
 	excludedKeyIds?: ReadonlySet<string>;
 	/** A new billable task bound to an existing credential must recheck the live fleet. */
@@ -1658,6 +1732,7 @@ export async function listManagedProviderKeyCandidates(
 		| "variant"
 		| "onBehalfOf"
 		| "region"
+		| "includeUnpinned"
 		| "filter"
 		| "organizationId"
 		| "pinnedKeyId"
@@ -1688,17 +1763,20 @@ export async function listManagedProviderKeyCandidates(
 		options.variant,
 		options.onBehalfOf,
 	);
+	const narrow = (tier: ProviderKey[]) => {
+		const matches = narrowManagedKeysToRegion(tier, provider, options.region);
+		return options.includeUnpinned
+			? [
+					...new Set([
+						...matches,
+						...narrowManagedKeysToRegion(tier, provider, undefined),
+					]),
+				]
+			: matches;
+	};
 	return [
-		...narrowManagedKeysToRegion(
-			byVariant.filter(isDedicatedManagedKey),
-			provider,
-			options.region,
-		),
-		...narrowManagedKeysToRegion(
-			byVariant.filter((key) => !isDedicatedManagedKey(key)),
-			provider,
-			options.region,
-		),
+		...narrow(byVariant.filter(isDedicatedManagedKey)),
+		...narrow(byVariant.filter((key) => !isDedicatedManagedKey(key))),
 	];
 }
 

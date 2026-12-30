@@ -264,8 +264,6 @@ describe("e2e", getConcurrentTestOptions(), () => {
 			expect(firstToolCall.function).toHaveProperty("name", "get_weather");
 
 			// All tool_call delta chunks should have an index for matching
-			// For Anthropic, we enrich all chunks with id/type/name
-			// For OpenAI, only the first chunk has these fields, subsequent ones use index for matching
 			for (const chunk of toolCallChunks) {
 				const toolCall = chunk.choices[0].delta.tool_calls[0];
 				// All chunks should have an index
@@ -273,6 +271,26 @@ describe("e2e", getConcurrentTestOptions(), () => {
 				expect(typeof toolCall.index).toBe("number");
 				// All chunks should have a function object with arguments
 				expect(toolCall).toHaveProperty("function");
+			}
+
+			// As with OpenAI, only a call's first chunk carries id, type and name;
+			// the rest match by index. Clients append what repeats. Checked for
+			// Claude only: OpenAI-compatible upstreams' chunks are passed through.
+			if (model.includes("claude")) {
+				const startedIndexes = new Set<number>();
+				for (const chunk of toolCallChunks) {
+					const toolCall = chunk.choices[0].delta.tool_calls[0];
+					if (startedIndexes.has(toolCall.index)) {
+						expect(toolCall).not.toHaveProperty("id");
+						expect(toolCall).not.toHaveProperty("type");
+						expect(toolCall.function).not.toHaveProperty("name");
+					} else {
+						startedIndexes.add(toolCall.index);
+						expect(toolCall.id).toBeTruthy();
+						expect(toolCall.type).toBe("function");
+						expect(toolCall.function.name).toBe("get_weather");
+					}
+				}
 			}
 
 			// Accumulate arguments per tool call: a model may emit several

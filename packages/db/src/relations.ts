@@ -815,6 +815,16 @@ export const relations = defineRelations(schema, (r) => ({
 			from: r.providerClaim.id,
 			to: r.providerCertification.providerClaimId,
 		}),
+		auditReports: r.many.providerAuditReport({
+			from: r.providerClaim.id,
+			to: r.providerAuditReport.providerClaimId,
+		}),
+	},
+	providerAuditReport: {
+		providerClaim: r.one.providerClaim({
+			from: r.providerAuditReport.providerClaimId,
+			to: r.providerClaim.id,
+		}),
 	},
 	providerCertification: {
 		providerClaim: r.one.providerClaim({

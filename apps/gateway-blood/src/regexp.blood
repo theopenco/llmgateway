@@ -1,0 +1,1023 @@
+/// Regular expressions as JavaScript reads them without the flags `u` and `v`: in UTF-16 units, with everything old web
+/// pages may write (Annex B), lookaround, references to groups and modifiers. Customers write such patterns for their
+/// guardrails, and what they match has to be what V8 matches. This file reads a pattern and turns it into a program,
+/// `regexp_run.blood` runs it.
+namespace gateway.regexp
+
+/// The pattern is none.
+@derive(Copy)
+pub struct Bad {}
+
+@derive(Copy)
+pub struct Flags {
+    /// `i`, `m` and `s`.
+    pub ignores_case: bool = false,
+    pub by_line: bool = false,
+    pub dot_is_all: bool = false,
+}
+
+/// `Infinity` as a number of repetitions: V8 takes every larger number for it.
+const FOREVER: u64 = 2_147_483_647
+
+const NOTHING: u32 = std.u32.MAX
+
+// Sets of UTF-16 units
+
+@derive(Copy)
+priv struct Range {
+    from: u32,
+    to: u32,
+}
+
+/// Units that may stand in one place: those of ASCII as bits, the others as ranges in order.
+struct Set {
+    low: u64 = 0,
+    high: u64 = 0,
+    ranges: Vec<Range> = [],
+}
+
+fn Set.has(s: Set, unit: u16) -> bool {
+    if unit < 64 { return (s.low >> unit.to_u64()) & 1 == 1 }
+    if unit < 128 { return (s.high >> (unit.to_u64() - 64)) & 1 == 1 }
+    let at = unit.to_u32()
+    for range in s.ranges {
+        if at < range.from { return false }
+        if at <= range.to { return true }
+    }
+    false
+}
+
+/// What can come next, to pass over places where nothing can match: units of ASCII as bits, all others as one, and
+/// whether nothing may come at all.
+@derive(Copy)
+struct Mask {
+    low: u64 = 0,
+    high: u64 = 0,
+    others: bool = false,
+    is_optional: bool = false,
+}
+
+priv const ANYTHING: Mask = Mask { low: std.u64.MAX, high: std.u64.MAX, others: true, is_optional: true }
+
+fn Mask.has(m: Mask, unit: u16) -> bool {
+    if unit < 64 { (m.low >> unit.to_u64()) & 1 == 1 } else if unit < 128 { (m.high >> (unit.to_u64() - 64)) & 1 == 1 } else { m.others }
+}
+
+fn Mask.or(a: Mask, b: Mask) -> Mask {
+    Mask { low: a.low | b.low, high: a.high | b.high, others: a.others || b.others, is_optional: a.is_optional || b.is_optional }
+}
+
+fn Mask.meets(a: Mask, b: Mask) -> bool { a.low & b.low != 0 || a.high & b.high != 0 || a.others && b.others }
+
+priv const DIGITS: [Range; 1] = [Range { from: '0', to: '9' }]
+priv const WORD: [Range; 4] = [Range { from: '0', to: '9' }, Range { from: 'A', to: 'Z' }, Range { from: '_', to: '_' }, Range { from: 'a', to: 'z' }]
+priv const SPACES: [Range; 10] = [
+    Range { from: 9, to: 13 }, Range { from: 32, to: 32 }, Range { from: 0xa0, to: 0xa0 }, Range { from: 0x1680, to: 0x1680 }, Range { from: 0x2000, to: 0x200a },
+    Range { from: 0x2028, to: 0x2029 }, Range { from: 0x202f, to: 0x202f }, Range { from: 0x205f, to: 0x205f }, Range { from: 0x3000, to: 0x3000 }, Range { from: 0xfeff, to: 0xfeff },
+]
+priv const LINE_ENDS: [Range; 3] = [Range { from: 10, to: 10 }, Range { from: 13, to: 13 }, Range { from: 0x2028, to: 0x2029 }]
+
+/// Whether `unit` is one of `\s`.
+pub fn is_space(unit: u16) -> bool { SPACES.any({ range => unit.to_u32() >= range.from && unit.to_u32() <= range.to }) }
+
+fn is_word(unit: u16) -> bool { unit >= 'a' && unit <= 'z' || unit >= 'A' && unit <= 'Z' || unit >= '0' && unit <= '9' || unit == '_' }
+
+fn ends_line(unit: u16) -> bool { unit == 10 || unit == 13 || unit == 0x2028 || unit == 0x2029 }
+
+/// What is in none of `ranges`, which are in order.
+priv fn others(ranges: [Range]) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let next: u32 = 0
+    for range in ranges {
+        if range.from > next { out.push(Range { from: next, to: range.from - 1 }) }
+        next = std.num.max(next, range.to + 1)
+    }
+    if next <= 0xffff { out.push(Range { from: next, to: 0xffff }) }
+    out
+}
+
+// Upper and lower case
+
+/// Units outside ASCII that are the same letter for the flag `i`.
+pub struct Folds { priv groups: Vec<Vec<u32>> }
+
+pub fn Folds.new() -> Folds {
+    let groups: Map<u32, Vec<u32>> = Map.new()
+    for unit in 0x80u32..0x10000 {
+        let to = canonical(unit)
+        if to == unit { continue }
+        let group = groups.lookup(to) ?? [to]
+        group.push(unit)
+        groups.insert(to, group)
+    }
+    Folds { groups: groups.into_entries().map { entry => entry.1.clone() } }
+}
+
+/// `Canonicalize`: the one unit `toUpperCase` makes of it. A letter that becomes several, or one of ASCII, stays as it is.
+fn canonical(unit: u32) -> u32 {
+    if unit < 128 { return if unit >= 'a' && unit <= 'z' { unit - 32 } else { unit } }
+    if unit >= 0xd800 && unit <= 0xdfff { return unit }
+    // Greek letters with an iota below become two.
+    if unit >= 0x1f80 && unit <= 0x1faf || unit == 0x1fb3 || unit == 0x1fc3 || unit == 0x1ff3 { return unit }
+    let upper: u32 = std.text.upper_char(std.text.Char(unit))
+    if upper < 128 || upper > 0xffff { unit } else { upper }
+}
+
+/// The set of `ranges`, in any order, with the other forms of their letters if the case does not count.
+priv fn set_of(move ranges: Vec<Range>, is_negated: bool, folds: Option<view Folds>) -> Set {
+    if folds is .Some(known) {
+        let count = ranges.len()
+        for at in 0..count {
+            let range = ranges[at]
+            add_case(mut ranges, range, 'a', 'A')
+            add_case(mut ranges, range, 'A', 'a')
+        }
+        if ranges.any({ range => range.to >= 128 }) {
+            for group in known.groups {
+                let is_in = group.any { unit => ranges.any { range => unit >= range.from && unit <= range.to } }
+                if is_in { for unit in group { ranges.push(Range { from: unit, to: unit }) } }
+            }
+        }
+    }
+    ranges.sort_by { a, b => a.from.cmp(b.from) }
+    let merged: Vec<Range> = []
+    for range in ranges {
+        let last = merged.len()
+        if last > 0 && range.from <= merged[last - 1].to + 1 {
+            merged[last - 1].to = std.num.max(merged[last - 1].to, range.to)
+        } else {
+            merged.push(range)
+        }
+    }
+    if is_negated { merged = others(merged) }
+    let set = Set {}
+    for range in merged {
+        for unit in range.from..std.num.min(range.to + 1, 128u32) {
+            if unit < 64 { set.low = set.low | (1u64 << unit.to_u64()) } else { set.high = set.high | (1u64 << (unit.to_u64() - 64)) }
+        }
+        if range.to >= 128 { set.ranges.push(Range { from: std.num.max(range.from, 128u32), to: range.to }) }
+    }
+    set
+}
+
+/// Adds what is in both `range` and the letters from `first` on, in the other case.
+priv fn add_case(mut ranges: Vec<Range>, range: Range, first: u32, other: u32) {
+    let from = std.num.max(range.from, first)
+    let to = std.num.min(range.to, first + 25)
+    if from <= to { ranges.push(Range { from: from - first + other, to: to - first + other }) }
+}
+
+priv fn mask_of(set: Set) -> Mask { Mask { low: set.low, high: set.high, others: !set.ranges.is_empty() } }
+
+// The pattern
+
+priv enum Node {
+    Empty,
+    Unit(u16),
+    Set(u32),
+    Seq(Vec<u32>),
+    Alt(Vec<u32>),
+    Group { index: u32, body: u32 },
+    Look { is_ahead: bool, is_negative: bool, body: u32 },
+    /// `groups` are those inside it, which each round begins without.
+    Repeat { body: u32, min: u64, max: u64, is_greedy: bool, groups: (u32, u32) },
+    Start { by_line: bool },
+    End { by_line: bool },
+    Edge { is_negative: bool },
+    Back { groups: Vec<u32>, ignores_case: bool },
+}
+
+@derive(Copy)
+priv enum Kind {
+    Whole,
+    Plain,
+    Numbered(u32),
+    Look { is_ahead: bool, is_negative: bool },
+}
+
+/// A group that is not closed yet, or the whole pattern.
+priv struct Frame {
+    kind: Kind,
+    /// Tells it from every other one.
+    number: u32,
+    /// The flags to go back to, and how many groups came before.
+    flags: Flags,
+    groups_before: u32,
+    branches: Vec<u32> = [],
+    terms: Vec<u32> = [],
+}
+
+/// A group with a name: in which branch of which groups it stands.
+priv struct Named {
+    name: str,
+    index: u32,
+    path: Vec<(u32, u64)>,
+}
+
+struct Reader {
+    text: [u16],
+    at: u64 = 0,
+    flags: Flags,
+    nodes: Vec<Node> = [],
+    sets: Vec<Set> = [],
+    /// Groups that catch something: all of them, and those that began.
+    all_groups: u64 = 0,
+    groups: u32 = 0,
+    names: Vec<Named> = [],
+    /// References by name, which can come before the group.
+    named_backs: Vec<(u32, str)> = [],
+    has_names: bool = false,
+    frames: Vec<Frame> = [],
+    frame_count: u32 = 1,
+}
+
+priv fn Reader.peek(p: Reader, ahead: u64 = 0) -> u16 { if p.at + ahead < p.text.len() { p.text[p.at + ahead] } else { 0xffff } }
+
+priv fn Reader.is_at(p: Reader, unit: u16, ahead: u64 = 0) -> bool { p.at + ahead < p.text.len() && p.text[p.at + ahead] == unit }
+
+priv fn Reader.node(mut p: Reader, move node: Node) -> u32 {
+    p.nodes.push(node)
+    (p.nodes.len() - 1).to_u32()
+}
+
+priv fn Reader.set(mut p: Reader, move ranges: Vec<Range>, is_negated: bool, folds: Folds) -> u32 {
+    let set = if p.flags.ignores_case { set_of(ranges, is_negated, .Some(folds)) } else { set_of(ranges, is_negated, .None) }
+    p.sets.push(set)
+    let index = (p.sets.len() - 1).to_u32()
+    p.node(.Set(index))
+}
+
+priv fn Reader.unit(mut p: Reader, unit: u32, folds: Folds) -> u32 {
+    let has_case = unit >= 128 || unit >= 'a' && unit <= 'z' || unit >= 'A' && unit <= 'Z'
+    if p.flags.ignores_case && has_case { return p.set([Range { from: unit, to: unit }], false, folds) }
+    p.node(.Unit(unit.to_u16()))
+}
+
+priv fn Reader.push_term(mut p: Reader, node: u32) {
+    let last = p.frames.len() - 1
+    p.frames[last].terms.push(node)
+}
+
+/// Counts the groups that catch something, as a number may refer to one that is still to come.
+priv fn Reader.count_groups(mut p: Reader) {
+    let at: u64 = 0
+    let is_in_class = false
+    while at < p.text.len() {
+        let c = p.text[at]
+        if c == '\\' {
+            at += 1
+        } else if is_in_class {
+            is_in_class = c != ']'
+        } else if c == '[' {
+            is_in_class = true
+        } else if c == '(' {
+            let rest = p.text[(at + 1)..]
+            let is_special = rest.len() > 0 && rest[0] == '?'
+            let is_named = is_special && rest.len() > 2 && rest[1] == '<' && rest[2] != '=' && rest[2] != '!'
+            if is_named { p.has_names = true }
+            if !is_special || is_named { p.all_groups += 1 }
+        }
+        at += 1
+    }
+}
+
+/// The UTF-16 units of a text, each stand-in for half a character ([[gateway.halves]]) as that half.
+pub fn units(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(text.len())
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 0x10000 {
+            out.push(code.to_u16())
+        } else if gateway.halves.meant_by(code) is .Some(half) {
+            out.push(half)
+        } else {
+            out.push((0xd800 + ((code - 0x10000) >> 10)).to_u16())
+            out.push((0xdc00 + ((code - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    out
+}
+
+/// The text of UTF-16 units, with stand-ins for halves that are alone.
+pub fn text_of(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    for i in 0..units.len() {
+        let unit = units[i].to_u32()
+        if unit < 0xd800 || unit > 0xdfff {
+            out.push_scalar(unit)
+        } else if unit < 0xdc00 && i + 1 < units.len() && units[i + 1] >= 0xdc00 && units[i + 1] <= 0xdfff {
+            out.push_scalar(0x10000 + (unit - 0xd800) * 0x400 + (units[i + 1].to_u32() - 0xdc00))
+        } else if unit < 0xdc00 || i == 0 || units[i - 1] < 0xd800 || units[i - 1] >= 0xdc00 {
+            out.push_scalar(gateway.halves.stand_in_for(unit))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// `new RegExp(pattern, flags)`.
+pub fn compile(pattern: str, flags: Flags, folds: Folds) -> Regexp fails { Bad } { compile_units(units(pattern), flags, folds)? }
+
+pub fn compile_units(pattern: [u16], flags: Flags, folds: Folds) -> Regexp fails { Bad } {
+    let p = Reader { text: pattern, flags }
+    p.count_groups()
+    p.frames.push(Frame { kind: .Whole, number: 0, flags, groups_before: 0 })
+    while p.at < p.text.len() {
+        match p.text[p.at] {
+            '*' | '+' | '?' => fail Bad {},
+            '|' => {
+                p.at += 1
+                p.end_branch()
+            },
+            '(' => p.open()?,
+            ')' => {
+                if p.frames.len() == 1 { fail Bad {} }
+                p.close()?
+            },
+            '^' => {
+                p.at += 1
+                let node = p.node(.Start { by_line: p.flags.by_line })
+                p.push_term(node)
+            },
+            '$' => {
+                p.at += 1
+                let node = p.node(.End { by_line: p.flags.by_line })
+                p.push_term(node)
+            },
+            '\\' if p.is_at('b', 1) || p.is_at('B', 1) => {
+                let node = p.node(.Edge { is_negative: p.is_at('B', 1) })
+                p.at += 2
+                p.push_term(node)
+            },
+            '{' if p.interval() is .Some(_) => fail Bad {},
+            _ => {
+                let groups = p.groups
+                let node = p.atom(folds)?
+                p.quantified(node, groups)?
+            },
+        }
+    }
+    if p.frames.len() != 1 { fail Bad {} }
+    p.end_branch()
+    let root = p.joined()
+    p.resolve_names()?
+    program_of(move p, root)
+}
+
+/// Ends the branch of the innermost group.
+priv fn Reader.end_branch(mut p: Reader) {
+    let last = p.frames.len() - 1
+    let terms = std.mem.replace(mut p.frames[last].terms, [])
+    let node = if terms.len() == 1 { terms[0] } else if terms.is_empty() { p.node(.Empty) } else { p.node(.Seq(terms)) }
+    p.frames[last].branches.push(node)
+}
+
+/// All branches of the innermost group as one.
+priv fn Reader.joined(mut p: Reader) -> u32 {
+    let last = p.frames.len() - 1
+    let branches = std.mem.replace(mut p.frames[last].branches, [])
+    if branches.len() == 1 { branches[0] } else { p.node(.Alt(branches)) }
+}
+
+priv fn Reader.open(mut p: Reader) fails { Bad } {
+    let flags = p.flags
+    let groups_before = p.groups
+    let kind: Kind = .Plain
+    if !p.is_at('?', 1) {
+        p.at += 1
+        p.groups += 1
+        kind = .Numbered(p.groups)
+    } else if p.is_at(':', 2) {
+        p.at += 3
+    } else if p.is_at('=', 2) || p.is_at('!', 2) {
+        kind = .Look { is_ahead: true, is_negative: p.is_at('!', 2) }
+        p.at += 3
+    } else if p.is_at('<', 2) && (p.is_at('=', 3) || p.is_at('!', 3)) {
+        kind = .Look { is_ahead: false, is_negative: p.is_at('!', 3) }
+        p.at += 4
+    } else if p.is_at('<', 2) {
+        p.at += 3
+        let name = p.group_name()?
+        p.groups += 1
+        kind = .Numbered(p.groups)
+        let path: Vec<(u32, u64)> = []
+        for frame in p.frames { path.push((frame.number, frame.branches.len())) }
+        // Two groups may have one name when never both of them take part.
+        let is_taken = p.names.any { other => other.name == name && !are_apart(other.path, path) }
+        if is_taken { fail Bad {} }
+        p.names.push(Named { name, index: p.groups, path })
+    } else {
+        p.at += 2
+        p.modifiers()?
+    }
+    p.frames.push(Frame { kind, number: p.frame_count, flags, groups_before })
+    p.frame_count += 1
+}
+
+/// Whether two groups stand in different branches of a third.
+priv fn are_apart(a: Vec<(u32, u64)>, b: Vec<(u32, u64)>) -> bool { a.any { one => b.any { other => one.0 == other.0 && one.1 != other.1 } } }
+
+/// `(?i-m:`, from behind the question mark.
+priv fn Reader.modifiers(mut p: Reader) fails { Bad } {
+    let is_off = false
+    let seen: Vec<u16> = []
+    loop {
+        if p.at >= p.text.len() { fail Bad {} }
+        let c = p.text[p.at]
+        p.at += 1
+        match c {
+            '-' => {
+                if is_off { fail Bad {} }
+                is_off = true
+            },
+            'i' | 'm' | 's' => {
+                if seen.contains(c) { fail Bad {} }
+                seen.push(c)
+                if c == 'i' { p.flags.ignores_case = !is_off } else if c == 'm' { p.flags.by_line = !is_off } else { p.flags.dot_is_all = !is_off }
+            },
+            ':' => {
+                if seen.is_empty() { fail Bad {} }
+                return
+            },
+            _ => fail Bad {},
+        }
+    }
+}
+
+priv fn Reader.close(mut p: Reader) fails { Bad } {
+    p.at += 1
+    p.end_branch()
+    let body = p.joined()
+    let frame = p.frames.pop() catch { NotFound { .. } => fail Bad {} }
+    p.flags = frame.flags
+    match frame.kind {
+        .Whole => fail Bad {},
+        .Plain => p.quantified(body, frame.groups_before)?,
+        .Numbered(index) => {
+            let node = p.node(.Group { index, body })
+            p.quantified(node, frame.groups_before)?
+        },
+        .Look { is_ahead, is_negative } => {
+            let node = p.node(.Look { is_ahead, is_negative, body })
+            // Old pages repeat a look ahead. Nobody may repeat one back.
+            if is_ahead { p.quantified(node, frame.groups_before)? } else { p.push_term(node) }
+        },
+    }
+}
+
+/// Puts `node` into its branch, repeated as what comes next says. `groups_before` came before it.
+priv fn Reader.quantified(mut p: Reader, node: u32, groups_before: u32) fails { Bad } {
+    let min: u64 = 0
+    let max = FOREVER
+    match p.peek() {
+        '*' => p.at += 1,
+        '+' => {
+            min = 1
+            p.at += 1
+        },
+        '?' => {
+            max = 1
+            p.at += 1
+        },
+        '{' => {
+            let .Some((least, most, len)) = p.interval() else {
+                p.push_term(node)
+                return
+            }
+            if most < least { fail Bad {} }
+            min = least
+            max = most
+            p.at += len
+        },
+        _ => {
+            p.push_term(node)
+            return
+        },
+    }
+    let is_greedy = !p.is_at('?')
+    if !is_greedy { p.at += 1 }
+    let repeat = p.node(.Repeat { body: node, min, max, is_greedy, groups: (groups_before + 1, p.groups + 1) })
+    p.push_term(repeat)
+}
+
+/// `{1}`, `{1,}` or `{1,2}` with its length. Anything else in braces is text.
+priv fn Reader.interval(p: Reader) -> Option<(u64, u64, u64)> {
+    let at = p.at + 1
+    let .Some((min, after_min)) = p.number(at) else { return .None }
+    at = after_min
+    let max = min
+    if at < p.text.len() && p.text[at] == ',' {
+        at += 1
+        max = FOREVER
+        if p.number(at) is .Some((most, after_max)) {
+            max = most
+            at = after_max
+        }
+    }
+    if at < p.text.len() && p.text[at] == '}' { .Some((min, max, at + 1 - p.at)) } else { .None }
+}
+
+priv fn Reader.number(p: Reader, from: u64) -> Option<(u64, u64)> {
+    let value: u64 = 0
+    let at = from
+    while at < p.text.len() && p.text[at] >= '0' && p.text[at] <= '9' {
+        value = std.num.min(value * 10 + (p.text[at] - '0').to_u64(), FOREVER)
+        at += 1
+    }
+    if at == from { .None } else { .Some((value, at)) }
+}
+
+fn Reader.atom(mut p: Reader, folds: Folds) -> u32 fails { Bad } {
+    let c = p.text[p.at]
+    if c == '.' {
+        p.at += 1
+        return if p.flags.dot_is_all { p.set([], true, folds) } else { p.set(listed(LINE_ENDS), true, folds) }
+    }
+    if c == '[' { return p.class(folds)? }
+    if c != '\\' {
+        p.at += 1
+        return p.unit(c.to_u32(), folds)
+    }
+    p.at += 1
+    if p.at >= p.text.len() { fail Bad {} }
+    let next = p.text[p.at]
+    if class_of(next) is .Some((ranges, is_negated)) {
+        p.at += 1
+        return p.set(ranges, is_negated, folds)
+    }
+    if next >= '1' && next <= '9' && p.number(p.at) is .Some((number, after)) && number <= p.all_groups {
+        p.at = after
+        return p.node(.Back { groups: [number.to_u32()], ignores_case: p.flags.ignores_case })
+    }
+    if next == 'k' && p.has_names {
+        p.at += 1
+        if !p.is_at('<') { fail Bad {} }
+        p.at += 1
+        let name = p.group_name()?
+        let node = p.node(.Back { groups: [], ignores_case: p.flags.ignores_case })
+        p.named_backs.push((node, name))
+        return node
+    }
+    let unit = p.escaped(false)?
+    p.unit(unit, folds)
+}
+
+priv fn listed(ranges: [Range]) -> Vec<Range> {
+    let out: Vec<Range> = []
+    for range in ranges { out.push(range) }
+    out
+}
+
+/// `\d`, `\s`, `\w` and what is none of them.
+priv fn class_of(letter: u16) -> Option<(Vec<Range>, bool)> {
+    match letter {
+        'd' | 'D' => .Some((listed(DIGITS), letter == 'D')),
+        's' | 'S' => .Some((listed(SPACES), letter == 'S')),
+        'w' | 'W' => .Some((listed(WORD), letter == 'W')),
+        _ => .None,
+    }
+}
+
+/// The unit an escape stands for, from behind its backslash.
+priv fn Reader.escaped(mut p: Reader, is_in_class: bool) -> u32 fails { Bad } {
+    let c = p.text[p.at]
+    match c {
+        'f' => p.one(12),
+        'n' => p.one(10),
+        'r' => p.one(13),
+        't' => p.one(9),
+        'v' => p.one(11),
+        'c' => {
+            let letter = p.peek(1)
+            let is_letter = letter >= 'a' && letter <= 'z' || letter >= 'A' && letter <= 'Z'
+            let is_other = is_in_class && (letter >= '0' && letter <= '9' || letter == '_')
+            // Without a letter the backslash is meant, and what follows it stands for itself.
+            if !is_letter && !is_other { return '\\' }
+            p.at += 2
+            (letter & 31).to_u32()
+        },
+        _ if c >= '0' && c <= '7' => {
+            let value = (c - '0').to_u32()
+            p.at += 1
+            for _i in 0..2 {
+                let digit = p.peek()
+                if digit < '0' || digit > '7' || value >= 32 { break }
+                value = value * 8 + (digit - '0').to_u32()
+                p.at += 1
+            }
+            value
+        },
+        'x' => p.hex(2),
+        'u' => p.hex(4),
+        'k' if p.has_names => fail Bad {},
+        _ => p.one(c.to_u32()),
+    }
+}
+
+/// Passes over one unit that stands for `meant`.
+priv fn Reader.one(mut p: Reader, meant: u32) -> u32 {
+    p.at += 1
+    meant
+}
+
+/// The unit whose number follows in `digits` digits. Without them the letter is meant.
+priv fn Reader.hex(mut p: Reader, digits: u64) -> u32 {
+    let value: u32 = 0
+    for i in 1..=digits {
+        let .Some(digit) = hex_digit(p.peek(i)) else { return p.one(p.text[p.at].to_u32()) }
+        value = value * 16 + digit
+    }
+    p.at += digits + 1
+    value
+}
+
+priv fn hex_digit(c: u16) -> Option<u32> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u32())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a').to_u32() + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A').to_u32() + 10)
+    } else {
+        .None
+    }
+}
+
+/// `[a-z]`.
+priv fn Reader.class(mut p: Reader, folds: Folds) -> u32 fails { Bad } {
+    p.at += 1
+    let is_negated = p.is_at('^')
+    if is_negated { p.at += 1 }
+    let ranges: Vec<Range> = []
+    loop {
+        if p.at >= p.text.len() { fail Bad {} }
+        if p.is_at(']') { break }
+        let first = p.class_atom(mut ranges)?
+        if !p.is_at('-') {
+            if first is .Some(unit) { ranges.push(Range { from: unit, to: unit }) }
+            continue
+        }
+        p.at += 1
+        if p.at >= p.text.len() { fail Bad {} }
+        // A hyphen before the end, or beside something like `\w`, is one.
+        let second: Option<u32> = if p.is_at(']') { .None } else { p.class_atom(mut ranges)? }
+        if first is .Some(from) && second is .Some(to) {
+            if from > to { fail Bad {} }
+            ranges.push(Range { from, to })
+            continue
+        }
+        ranges.push(Range { from: '-', to: '-' })
+        if first is .Some(unit) { ranges.push(Range { from: unit, to: unit }) }
+        if second is .Some(unit) { ranges.push(Range { from: unit, to: unit }) }
+    }
+    p.at += 1
+    p.set(ranges, is_negated, folds)
+}
+
+/// One unit of a class, or none after adding what something like `\w` stands for.
+priv fn Reader.class_atom(mut p: Reader, mut ranges: Vec<Range>) -> Option<u32> fails { Bad } {
+    let c = p.text[p.at]
+    p.at += 1
+    if c != '\\' { return .Some(c.to_u32()) }
+    if p.at >= p.text.len() { fail Bad {} }
+    let next = p.text[p.at]
+    if class_of(next) is .Some((found, is_negated)) {
+        p.at += 1
+        for range in if is_negated { others(found) } else { found } { ranges.push(range) }
+        return .None
+    }
+    if next == 'b' { return .Some(p.one(8)) }
+    .Some(p.escaped(true)?)
+}
+
+/// The name up to `>`, from behind `<`.
+priv fn Reader.group_name(mut p: Reader) -> str fails { Bad } {
+    let name = std.bytes.Bytes.new()
+    loop {
+        if p.at >= p.text.len() { fail Bad {} }
+        let code = p.text[p.at].to_u32()
+        p.at += 1
+        if code == '>' { break }
+        if code == '\\' {
+            if !p.is_at('u') { fail Bad {} }
+            code = p.name_escape()?
+        }
+        if code >= 0xd800 && code < 0xdc00 {
+            if p.is_at('\\') && p.is_at('u', 1) {
+                p.at += 1
+                code = pair(code, p.name_escape()?)
+            } else {
+                code = pair(code, p.peek().to_u32())
+                p.at += 1
+            }
+        }
+        if code > 0x10ffff || code >= 0xd800 && code <= 0xdfff { fail Bad {} }
+        let letter = std.text.Char(code)
+        let starts = code == '$' || code == '_' || std.text.is_alphabetic(letter)
+        if !starts && (name.is_empty() || !std.text.is_alphanumeric(letter) && code != 0x200c && code != 0x200d) { fail Bad {} }
+        let _ = name.push_scalar(code)
+    }
+    if name.is_empty() { fail Bad {} }
+    name.into_str_lossy()
+}
+
+/// The character of two halves, or none.
+priv fn pair(first: u32, second: u32) -> u32 { if second >= 0xdc00 && second <= 0xdfff { 0x10000 + (first - 0xd800) * 0x400 + (second - 0xdc00) } else { std.u32.MAX } }
+
+/// `\u0061` or `\u{61}` in a name, from the `u` on.
+priv fn Reader.name_escape(mut p: Reader) -> u32 fails { Bad } {
+    if !p.is_at('{', 1) {
+        let from = p.at
+        let code = p.hex(4)
+        if p.at != from + 5 { fail Bad {} }
+        return code
+    }
+    p.at += 2
+    let code: u32 = 0
+    let digits: u64 = 0
+    while hex_digit(p.peek()) is .Some(digit) {
+        code = code * 16 + digit
+        if code > 0x10ffff { fail Bad {} }
+        digits += 1
+        p.at += 1
+    }
+    if digits == 0 || !p.is_at('}') { fail Bad {} }
+    p.at += 1
+    code
+}
+
+priv fn Reader.resolve_names(mut p: Reader) fails { Bad } {
+    for (node, name) in std.mem.replace(mut p.named_backs, []) {
+        let meant: Vec<u32> = []
+        for named in p.names { if named.name == name { meant.push(named.index) } }
+        if meant.is_empty() { fail Bad {} }
+        let ignored = if p.nodes[node.to_u64()] is .Back { ignores_case, .. } { ignores_case } else { false }
+        p.nodes[node.to_u64()] = .Back { groups: meant, ignores_case: ignored }
+    }
+}
+
+// The program
+
+@derive(Copy)
+priv enum Op {
+    Unit(u16),
+    Set(u32),
+    /// The same for the unit before, in a look back.
+    UnitBefore(u16),
+    SetBefore(u32),
+    Start,
+    LineStart,
+    End,
+    LineEnd,
+    Edge { is_negative: bool },
+    /// Notes in a register where it is.
+    Mark(u32),
+    /// The group `index` is what lies between the mark and here.
+    Catch { index: u32, mark: u32, is_backward: bool },
+    Jump(u32),
+    /// Goes on with the next line, or with `other` if that fails. `first` says when the next line cannot match.
+    Choice { other: u32, first: u32 },
+    /// One unit again and again. `next` is what has to follow. `is_firm` says that giving some back never helps.
+    Run { set: u32, min: u64, max: u64, next: u32, is_firm: bool },
+    LazyRun { set: u32, min: u64, max: u64 },
+    /// A loop begins, and one of its rounds, see [[Loop]].
+    Enter(u32),
+    Round(u32),
+    /// A look around begins, whose state is in two registers from `at` on, and has found what it looks for.
+    Look { at: u32, is_negative: bool, after: u32 },
+    Seen { at: u32, is_negative: bool },
+    /// What one of the groups caught, see `backs`.
+    Back { groups: u32, ignores_case: bool, is_backward: bool },
+    Done,
+}
+
+priv struct Loop {
+    /// Registers: how many rounds there were, and where the last one began.
+    count: u32,
+    began: u32,
+    min: u64,
+    max: u64,
+    is_greedy: bool,
+    after: u32,
+    groups: (u32, u32),
+}
+
+pub struct Regexp {
+    ops: Vec<Op> = [],
+    sets: Vec<Set>,
+    masks: Vec<Mask> = [],
+    loops: Vec<Loop> = [],
+    backs: Vec<Vec<u32>> = [],
+    /// Groups with the whole match as the first, and all registers: two for each group, then marks.
+    groups: u64,
+    registers: u64,
+    /// What a match begins with, when it cannot be empty.
+    first: Option<Mask> = .None,
+    /// It can match only where the text begins.
+    is_anchored: bool = false,
+    /// The run every match begins with, if giving back does not help it: what fails there fails at once for every later
+    /// place within the run.
+    leading: u32 = NOTHING,
+}
+
+/// How many groups a match has, itself included.
+pub fn Regexp.group_count(re: Regexp) -> u64 { re.groups }
+
+priv fn Regexp.register(mut re: Regexp) -> u32 {
+    re.registers += 1
+    (re.registers - 1).to_u32()
+}
+
+priv fn Regexp.emit(mut re: Regexp, op: Op) -> u32 {
+    re.ops.push(op)
+    (re.ops.len() - 1).to_u32()
+}
+
+priv fn Regexp.here(re: Regexp) -> u32 { re.ops.len().to_u32() }
+
+priv fn program_of(move p: Reader, root: u32) -> Regexp {
+    let groups = p.groups.to_u64() + 1
+    let sets = std.mem.replace(mut p.sets, [])
+    let re = Regexp { sets, groups, registers: groups * 2 }
+    let first = first_of(p.nodes, re.sets, root)
+    if !first.is_optional { re.first = .Some(first) }
+    re.is_anchored = begins_with_start(p.nodes, root)
+    let at_start = re.is_anchored
+    re.write(p.nodes, root, false, ANYTHING)
+    let _ = re.emit(.Done)
+    if !at_start { re.leading = leading_run(re) }
+    re
+}
+
+priv fn begins_with_start(nodes: Vec<Node>, root: u32) -> bool {
+    match nodes[root.to_u64()] {
+        .Start { by_line } => !by_line,
+        .Seq(terms) => nodes[terms[0].to_u64()] is .Start { by_line: false },
+        _ => false,
+    }
+}
+
+/// Where the run is that comes first in every match, behind nothing but edges of words.
+priv fn leading_run(re: Regexp) -> u32 {
+    let at: u64 = 0
+    while re.ops[at] is .Edge { .. } { at += 1 }
+    if re.ops[at] is .Run { max, is_firm, .. } && is_firm && max == FOREVER { at.to_u32() } else { NOTHING }
+}
+
+/// What can stand first where `node` matches.
+priv fn first_of(nodes: Vec<Node>, sets: Vec<Set>, node: u32) -> Mask {
+    match nodes[node.to_u64()] {
+        .Empty | .Start { .. } | .End { .. } | .Edge { .. } | .Look { .. } => Mask { is_optional: true },
+        .Unit(unit) => if unit < 64 {
+            Mask { low: 1u64 << unit.to_u64() }
+        } else if unit < 128 {
+            Mask { high: 1u64 << (unit.to_u64() - 64) }
+        } else {
+            Mask { others: true }
+        },
+        .Set(index) => mask_of(sets[index.to_u64()]),
+        .Seq(terms) => first_of_all(nodes, sets, terms, Mask { is_optional: true }),
+        .Alt(branches) => {
+            let all = Mask {}
+            for branch in branches { all = all.or(first_of(nodes, sets, branch)) }
+            all
+        },
+        .Group { body, .. } => first_of(nodes, sets, body),
+        .Repeat { body, min, max, .. } => {
+            if max == 0 { return Mask { is_optional: true } }
+            let mask = first_of(nodes, sets, body)
+            if min == 0 { mask.is_optional = true }
+            mask
+        },
+        .Back { .. } => ANYTHING,
+    }
+}
+
+/// What can stand first where all of `terms` match one after the other and `after` follows them.
+priv fn first_of_all(nodes: Vec<Node>, sets: Vec<Set>, terms: [u32], after: Mask) -> Mask {
+    let all = Mask {}
+    for term in terms {
+        all = all.or(first_of(nodes, sets, term))
+        if !all.is_optional { return all }
+        all.is_optional = false
+    }
+    all.or(after)
+}
+
+/// Appends what matches `node`, after which `next` can come.
+priv fn Regexp.write(mut re: Regexp, nodes: Vec<Node>, node: u32, is_backward: bool, next: Mask) {
+    match nodes[node.to_u64()] {
+        .Empty => {},
+        .Unit(unit) => {
+            let _ = re.emit(if is_backward { .UnitBefore(unit) } else { .Unit(unit) })
+        },
+        .Set(set) => {
+            let _ = re.emit(if is_backward { .SetBefore(set) } else { .Set(set) })
+        },
+        .Start { by_line } => {
+            let _ = re.emit(if by_line { .LineStart } else { .Start })
+        },
+        .End { by_line } => {
+            let _ = re.emit(if by_line { .LineEnd } else { .End })
+        },
+        .Edge { is_negative } => {
+            let _ = re.emit(.Edge { is_negative })
+        },
+        .Seq(terms) => {
+            if is_backward {
+                let at = terms.len()
+                while at > 0 {
+                    at -= 1
+                    re.write(nodes, terms[at], true, ANYTHING)
+                }
+                return
+            }
+            for i in 0..terms.len() {
+                let after = first_of_all(nodes, re.sets, terms[(i + 1)..], next)
+                re.write(nodes, terms[i], false, after)
+            }
+        },
+        .Alt(branches) => {
+            let ends: Vec<u32> = []
+            for i in 0..branches.len() {
+                if i + 1 == branches.len() {
+                    re.write(nodes, branches[i], is_backward, next)
+                    break
+                }
+                let mask = first_of(nodes, re.sets, branches[i])
+                let first = NOTHING
+                if !is_backward && !mask.is_optional {
+                    re.masks.push(mask)
+                    first = (re.masks.len() - 1).to_u32()
+                }
+                let choice = re.emit(.Choice { other: 0, first })
+                re.write(nodes, branches[i], is_backward, next)
+                ends.push(re.emit(.Jump(0)))
+                re.ops[choice.to_u64()] = .Choice { other: re.here(), first }
+            }
+            for end in ends { re.ops[end.to_u64()] = .Jump(re.here()) }
+        },
+        .Group { index, body } => {
+            let mark = re.register()
+            let _ = re.emit(.Mark(mark))
+            re.write(nodes, body, is_backward, next)
+            let _ = re.emit(.Catch { index, mark, is_backward })
+        },
+        .Look { is_ahead, is_negative, body } => {
+            let at = re.register()
+            let _ = re.register()
+            let look = re.emit(.Look { at, is_negative, after: 0 })
+            re.write(nodes, body, !is_ahead, ANYTHING)
+            let _ = re.emit(.Seen { at, is_negative })
+            re.ops[look.to_u64()] = .Look { at, is_negative, after: re.here() }
+        },
+        .Back { groups, ignores_case } => {
+            re.backs.push(groups.clone())
+            let _ = re.emit(.Back { groups: (re.backs.len() - 1).to_u32(), ignores_case, is_backward })
+        },
+        .Repeat { body, min, max, is_greedy, groups } => {
+            if max == 0 { return }
+            if !is_backward && re.set_for(nodes, body) is .Some(set) {
+                re.write_run(set, min, max, is_greedy, next)
+                return
+            }
+            re.write_loop(nodes, body, is_backward, Loop { count: re.register(), began: re.register(), min, max, is_greedy, after: 0, groups })
+        },
+    }
+}
+
+/// The units that match `node`, if it always matches one.
+priv fn Regexp.set_for(mut re: Regexp, nodes: Vec<Node>, node: u32) -> Option<u32> {
+    match nodes[node.to_u64()] {
+        .Set(set) => .Some(set),
+        .Unit(unit) => {
+            re.sets.push(set_of([Range { from: unit.to_u32(), to: unit.to_u32() }], false, .None))
+            .Some((re.sets.len() - 1).to_u32())
+        },
+        _ => .None,
+    }
+}
+
+priv fn Regexp.write_run(mut re: Regexp, set: u32, min: u64, max: u64, is_greedy: bool, next: Mask) {
+    if !is_greedy {
+        let _ = re.emit(.LazyRun { set, min, max })
+        return
+    }
+    let is_known = !next.is_optional
+    let is_firm = is_known && !next.meets(mask_of(re.sets[set.to_u64()]))
+    let index = NOTHING
+    if is_known {
+        re.masks.push(next)
+        index = (re.masks.len() - 1).to_u32()
+    }
+    let _ = re.emit(.Run { set, min, max, next: index, is_firm })
+}
+
+priv fn Regexp.write_loop(mut re: Regexp, nodes: Vec<Node>, body: u32, is_backward: bool, move about: Loop) {
+    re.loops.push(about)
+    let index = re.loops.len() - 1
+    let _ = re.emit(.Enter(index.to_u32()))
+    let round = re.emit(.Round(index.to_u32()))
+    re.write(nodes, body, is_backward, ANYTHING)
+    let _ = re.emit(.Jump(round))
+    re.loops[index].after = re.here()
+}

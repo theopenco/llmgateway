@@ -1,0 +1,110 @@
+/// Makes the calls of dev/wire/check.mjs with gateway.desk.fetch and says how each one went.
+///   wire <calls.json> <authorities.pem>
+namespace wire
+
+priv fn text_of(item: std.json.DocNode, name: str) -> str { if item.get(name) is .Some(node) { node.as_str() ?? "" } else { "" } }
+
+priv fn number_of(item: std.json.DocNode, name: str) -> Option<u64> { if item.get(name) is .Some(node) { node.as_u64() } else { .None } }
+
+priv fn put(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(',')
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+    std.json.push_str(mut out, value)
+}
+
+priv fn put_failure(mut out: std.bytes.Bytes, failed: gateway.desk.Failed) {
+    let said = failed.as_failure()
+    put(mut out, "error", said.text)
+    put(mut out, "cause", said.why ?? "")
+    if failed.in_body { put(mut out, "in", "body") }
+}
+
+priv fn call(mut d: gateway.desk.Desk, item: std.json.DocNode) -> std.bytes.Bytes needs { gateway.desk.Host } {
+    let headers: Vec<gateway.desk.Header> = []
+    if item.get("headers") is .Some(list) {
+        let each = list.elems()
+        while each.next(list) is .Some(pair) {
+            headers.push(gateway.desk.Header {
+                name: if pair.at(0) is .Some(node) { node.as_str() ?? "" } else { "" },
+                value: if pair.at(1) is .Some(node) { node.as_str() ?? "" } else { "" },
+            })
+        }
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_str(text_of(item, "body"))
+    let request = gateway.desk.Request {
+        method: text_of(item, "method"),
+        url: text_of(item, "url"),
+        headers,
+        body: if body.is_empty() { .Empty } else { .Bytes(body) },
+        guard: if text_of(item, "guard") == "tenant" { .Tenant } else if text_of(item, "guard") == "content" { .Content } else { .Provider },
+        redirects: if text_of(item, "redirect") == "follow" { .Followed(20) } else if text_of(item, "redirect") == "manual" { .Shown } else { .Refused },
+        total_ms: number_of(item, "total_ms"),
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, text_of(item, "name"))
+    try {
+        let res = gateway.desk.fetch(mut d, move request)?
+        put(mut out, "status", "${res.status}")
+        put(mut out, "reason", res.reason)
+        put(mut out, "url", res.url)
+        let lines: str = ""
+        for header in res.headers { lines.push("${header.name}: ${header.value}\n") }
+        put(mut out, "headers", lines)
+        let all = std.bytes.Bytes.new()
+        let first: i64 = 0
+        while gateway.desk.read_some(mut d, mut res, mut all)? is .More { if first == 0 { first = gateway.desk.now_ms(d) } }
+        if first > 0 && gateway.desk.now_ms(d) > first + 250 { put(mut out, "early", "yes") }
+        put(mut out, "length", "${all.len()}")
+        put(mut out, "body", std.text.from_utf8_lossy(all.view_of()[..std.num.min(all.len(), 400)]))
+    } catch {
+        gateway.desk.Left {} => put(mut out, "error", "left"),
+        gateway.desk.Failed { cause, peer, in_body, is_too_large, refused } => put_failure(mut out, gateway.desk.Failed { cause, peer, in_body, is_too_large, refused }),
+    }
+    out.push_str("}\n")
+    out
+}
+
+priv struct Broken { what: str }
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, Broken } {
+    let args: Vec<str> = provide { std.sys.Host } { std.os.args() }
+    provide { gateway.desk.Host, std.os.Libc, std.tasks.PoolTasks, gateway.desk.Shelter.Direct } {
+        if args.len() < 2 { fail Broken { what: "too few arguments" } }
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(args[0])?)?
+        let cfg = gateway.config.Config {
+            log_queue: "log_queue_test",
+            catalogue_path: "",
+            plain_timeout_ms: 20_000,
+            streaming_timeout_ms: 20_000,
+            limits: gateway.limits.settings { _ => .None },
+            environment: gateway.credentials.Environment.new(),
+            same_key_retries: 1,
+            extra_authorities: std.bytes.of_str(std.sys.Fs.read_text(args[1])?),
+        }
+        let threads = gateway.desk.Threads { requests: 1, errands: 1, later: 1 }
+        let skipped: u64 = 0
+        let authorities = std.sync.Shared.new<tls.TrustStore>(gateway.secure.trusted(cfg.extra_authorities, mut skipped)?)
+        let world = gateway.desk.World.new(cfg, gateway.video_source.settings { _ => .None }, gateway.catalogue.Catalogue.of([], [], []), gateway.route.Table {}, threads, -1, -1, .Some(authorities))
+        let shared: std.sync.Shared<gateway.desk.World> = std.sync.Shared.new<gateway.desk.World>(world)
+        let said = std.bytes.Bytes.new()
+        std.sync.Shared.with(shared) { w =>
+            scope {
+                let naming = fork { gateway.desk.occupy(shared, .Names) }
+                if gateway.desk.Desk.open(w, 0) is .Some(desk) {
+                    let d = desk
+                    let calls = doc.root()
+                    let each = calls.elems()
+                    while each.next(calls) is .Some(item) { said.push_bytes(call(mut d, item)) }
+                }
+                w.finish()
+                w.names.close()
+                naming.join_ok()
+            }
+        }
+        std.sync.Shared.release_with(move shared) { move w => w.close() }
+        std.sys.Stdio.write_out(said)?
+    }
+}

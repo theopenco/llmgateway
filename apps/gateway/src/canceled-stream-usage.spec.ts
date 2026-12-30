@@ -219,6 +219,30 @@ describe("usage of a canceled stream", () => {
 			expect(log.cost).toBeCloseTo(0.06815 + outputCost, 10);
 		});
 
+		test.each([
+			["the thinking is counted", { thinking_tokens: 30 }, "30", false],
+			["the thinking is not counted", undefined, "1000", true],
+		])(
+			"marks the final usage as estimated unless %s",
+			async (_name, details, reasoningTokens, estimatedCost) => {
+				const usage = { output_tokens: 1040, output_tokens_details: details };
+				const log = await cancelAfter(
+					[
+						start,
+						block("thinking", { thinking: "" }),
+						delta({ type: "thinking_delta", thinking: longText }),
+						{ ...finalUsage, usage },
+					],
+					claude,
+				);
+				expect(log).toMatchObject({
+					completionTokens: "1040",
+					reasoningTokens,
+					estimatedCost,
+				});
+			},
+		);
+
 		test("bills received final usage while the client reads slowly", async () => {
 			const log = await cancelAfter(
 				[start, block("text", { text: "" }), text, 100, text, 100, finalUsage],
@@ -575,6 +599,30 @@ describe("usage of a canceled stream", () => {
 					: {}),
 			};
 		};
+
+		test.each([
+			["counted", [{ modality: "IMAGE", tokenCount: 258 }], false],
+			["not counted", undefined, true],
+		])(
+			"marks a sent image that is %s",
+			async (_name, promptTokensDetails, estimatedCost) => {
+				const usage = { ...imageUsage(1120), promptTokensDetails };
+				const url = `data:image/png;base64,${image.inlineData.data.slice(0, 400)}`;
+				const log = await cancelAfter([gemini([text, image], usage)], {
+					model: "google-ai-studio/gemini-3-pro-image",
+					messages: [
+						{
+							role: "user",
+							content: [
+								{ type: "text", text: "draw" },
+								{ type: "image_url", image_url: { url } },
+							],
+						},
+					],
+				});
+				expect(log).toMatchObject({ completionTokens: "1820", estimatedCost });
+			},
+		);
 
 		// One image in the details only.
 		const imageOnly = {

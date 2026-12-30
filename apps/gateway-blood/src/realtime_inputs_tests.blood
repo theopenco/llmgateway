@@ -1,0 +1,148 @@
+/// Tools and pictures in realtime events against the compiled TypeScript (golden/realtime-openai/inputs.mjs), and the
+/// errands that look for the rest.
+namespace gateway.realtime_inputs_tests
+
+priv struct Broken { what: str }
+
+priv fn child(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "no element $index" } }
+    found
+}
+
+priv fn words(node: std.json.DocNode, index: u64) -> str fails { Broken } { child(node, index)?.as_str() ?? "" }
+
+priv const RECORDED: str = "testdata/voices-inputs.json"
+
+priv fn list(root: std.json.DocNode, name: str) -> std.json.DocNode from { root } fails { Broken } {
+    let .Some(found) = root.get(name) else { fail Broken { what: name.clone() } }
+    found
+}
+
+/// The value under `key` of an object that was written down as text.
+priv fn given(text: str, key: str) -> gateway.value.Value fails { Broken } {
+    let whole = gateway.value.parse(text) catch { std.json.Bad { .. } => fail Broken { what: text.clone() } }
+    gateway.value.or_undefined(gateway.value.get(whole, key))
+}
+
+/// What an errand answers, in one line.
+priv fn told(answer: gateway.realtime.Answer) -> str {
+    match answer {
+        .Checked => "checked",
+        .Images(pictures) => std.text.join(pictures, " "),
+        .Refused { code, message, .. } => "$code: $message",
+        _ => "something else",
+    }
+}
+
+test "the errands for tools and pictures answer without a name server" {
+    provide { gateway.desk.Host, std.tasks.PoolTasks } {
+        let (_, said) = gateway.desk.exchange_with("HTTP/1.1 204 No Content\r\n\r\n") { mut d, url =>
+            // The server of the stage waits for somebody to call.
+            let _called: Option<gateway.desk.Response> = try gateway.desk.fetch(mut d, gateway.desk.Request { url: url.clone() })
+            let lines: Vec<str> = []
+            for tools in [
+                "[{\"type\":\"function\"}]",
+                "[{\"type\":\"mcp\",\"server_label\":\"s\",\"server_url\":\"https://8.8.8.8/x\"}]",
+                "[{\"type\":\"mcp\",\"server_label\":\"s\",\"server_url\":\"https://[2606:4700::1111]\"}]",
+                "[{\"type\":\"mcp\",\"server_label\":\"s\",\"server_url\":\"https://8.8.8.8/x\"},5]",
+            ] {
+                let value = gateway.value.parse(tools) catch { std.json.Bad { .. } => .Null }
+                lines.push(told(gateway.realtime_tools.run(mut d, value, "openai")))
+            }
+            let gif: Option<str> = .Some("data:image/gif;base64,R0lGODlh")
+            lines.push(told(gateway.realtime_images.run(mut d, [gif.clone(), gif.clone()], 1_000)))
+            lines.push(told(gateway.realtime_images.run(mut d, [gif.clone(), .Some("https://127.0.0.1/a.png")], 1_000)))
+            lines.push(told(gateway.realtime_images.run(mut d, [gif.clone(), .Some("http://a.example/a.png")], 1_000)))
+            lines.push(told(gateway.realtime_images.run(mut d, [gif.clone(), .None], 1_000)))
+            std.text.join(lines, "\n")
+        }
+        let wanted: Vec<str> = [
+            "checked",
+            "checked",
+            "invalid_mcp_url: ${gateway.refused_url.MESSAGE}",
+            "invalid_tools: Each tool must be an object.",
+            "data:image/gif;base64,R0lGODlh data:image/gif;base64,R0lGODlh",
+            "invalid_image_url: ${gateway.refused_url.MESSAGE}",
+            "invalid_image_url: ${gateway.refused_url.MESSAGE}",
+            "invalid_image_url: Realtime images require a public HTTPS URL or inline base64 PNG, JPEG, WebP or GIF.",
+        ]
+        std.test.assert_eq_str("errands", said, std.text.join(wanted, "\n"))
+    }
+}
+
+test "a time for pictures no timer can keep is the usual one" {
+    let read: fn(str) -> u64 = { text => gateway.realtime_settings.image_ms(.Some(text.clone())) }
+    assert gateway.realtime_settings.image_ms(.None) == 15_000
+    assert read(" 700 ") == 700
+    assert read("2147483647") == 2_147_483_647
+    for text in ["", "0", "-5", "1.5", "2147483648", "x", "Infinity"] { assert read(text) == 15_000 }
+}
+
+test "tools are looked at as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(RECORDED)?)?
+        let cases = list(doc.root(), "tools")?
+        assert cases.len() > 150
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let seen = gateway.realtime_tools.survey(given(words(case, 0)?, "tools")?, words(case, 1)?)
+            let hosts: str = ""
+            for host in seen.hosts { hosts.push("$host ") }
+            let want: str = ""
+            let names = child(case, 2)?
+            for at in 0..names.len() { want.push("${words(names, at)?} ") }
+            let wrong = child(case, 3)?
+            let refusal = if seen.refusal is .Some(refused) { "${refused.code}: ${refused.message}" } else { "fine" }
+            let expected = if wrong.is_null() { "fine" } else { "${words(wrong, 0)?}: ${words(wrong, 1)?}" }
+            std.test.assert_eq_str(words(case, 0)?, "$hosts$refusal", "$want$expected")
+        }
+    }
+}
+
+test "pictures are looked at as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(RECORDED)?)?
+        let cases = list(doc.root(), "pictures")?
+        assert cases.len() > 30
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let input = given(words(case, 0)?, "input")?
+            let want = child(case, 1)?
+            let got = try {
+                let allowance = gateway.realtime_images.Allowance.new()
+                let done: Vec<str> = []
+                for url in gateway.realtime_images.addresses_in(input) {
+                    gateway.realtime_images.check(url)?
+                    done.push(gateway.realtime_images.inline(url ?? "", mut allowance)?)
+                }
+                gateway.realtime_images.put_into(mut input, done)
+                gateway.value.to_json(.Object([gateway.value.named("input", input)])).to_str() ?? ""
+            } catch {
+                gateway.realtime_images.Refused { message } => "${gateway.realtime_images.CODE}: $message",
+            }
+            std.test.assert_eq_str(words(case, 0)?, got, if want.is_str() { want.as_str() ?? "" } else { "${words(want, 0)?}: ${words(want, 1)?}" })
+        }
+        let sizes = list(doc.root(), "sizes")?
+        assert sizes.len() > 10
+        let every = sizes.elems()
+        while every.next(sizes) is .Some(case) {
+            let pictures = child(case, 0)?
+            let allowance = gateway.realtime_images.Allowance.new()
+            let got = ""
+            for at in 0..pictures.len() {
+                let one = child(pictures, at)?
+                let url = std.bytes.Bytes.new()
+                url.push_str("data:image/png;base64,")
+                for _i in 0..(child(one, 0)?.as_u64() ?? 0) { url.push_byte('A') }
+                url.push_str(words(one, 1)?)
+                let _ = gateway.realtime_images.inline(url.into_str_lossy(), mut allowance) catch {
+                    gateway.realtime_images.Refused { message } => {
+                        got = message
+                        break
+                    },
+                }
+            }
+            std.test.assert_eq_str("${words(child(pictures, 0)?, 1)?} of ${child(child(pictures, 0)?, 0)?.as_u64() ?? 0}", got, child(case, 1)?.as_str() ?? "")
+        }
+    }
+}

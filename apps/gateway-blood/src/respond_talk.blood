@@ -1,0 +1,257 @@
+/// Conversations: a record with metadata and a list of items, both in the storage of responses. Mirrors
+/// `responses/tools/conversation-state.ts`.
+namespace gateway.respond_talk
+
+/// Every turn sends the whole conversation to a model, so this is far beyond any context window.
+pub const MOST_ITEMS: u64 = 1_000
+
+pub struct Talk {
+    pub id: str,
+    pub created_at: gateway.value.Value,
+    pub metadata: gateway.value.Value,
+}
+
+/// An item of a conversation and the id it has there.
+pub struct Said {
+    pub id: str,
+    pub item: gateway.value.Value,
+}
+
+/// An entry of the list: the id of an item in this conversation, and where it is stored.
+priv struct Listed {
+    raw: str,
+    id: str,
+    reference: str,
+}
+
+priv fn record_key(project_id: str, id: str) -> str { "responses:conv:$project_id:$id" }
+
+priv fn list_key(project_id: str, id: str) -> str { "responses:conv-items:$project_id:$id" }
+
+priv fn reservations_key(project_id: str, id: str) -> str { "responses:conv-reserved:$project_id:$id" }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+/// What the storage holds is not what a gateway writes.
+priv fn strange() -> gateway.respond_storage.Lost { gateway.respond_storage.Lost { what: "a conversation in the storage is broken" } }
+
+priv fn parse(text: str) -> gateway.value.Value fails { gateway.respond_storage.Lost } { gateway.value.parse(text) catch { std.json.Bad { .. } => fail strange() } }
+
+priv fn record(created_at: gateway.value.Value, metadata: gateway.value.Value) -> str {
+    json(.Object([gateway.value.named("created_at", created_at.clone()), gateway.value.named("metadata", metadata.clone())]))
+}
+
+/// A new conversation with its first items.
+pub fn create(mut d: gateway.desk.Desk, project_id: str, move metadata: gateway.value.Value, items: Vec<gateway.value.Value>) -> Talk needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let id = "conv_${gateway.desk.short_id(mut d, 24)}"
+    let created_at: gateway.value.Value = .Number((gateway.desk.now_ms(d) / 1_000).to_f64())
+    gateway.respond_storage.put(mut d, record_key(project_id, id), record(created_at, metadata), gateway.respond_state.TTL_SECONDS)?
+    let (came, _) = append(mut d, project_id, id, sent(items), "")?
+    if came != .Done { fail gateway.respond_storage.Lost { what: "the items of a new conversation were not taken" } }
+    Talk { id, created_at, metadata }
+}
+
+/// The conversation, or none. Reading it renews it and its items.
+pub fn get(mut d: gateway.desk.Desk, project_id: str, id: str) -> Option<Talk> needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let raw = gateway.respond_storage.read(mut d, record_key(project_id, id))? ?? ""
+    if raw.is_empty() { return .None }
+    let keys: Vec<str> = []
+    for entry in read_list(mut d, project_id, id)? { keys.push(gateway.respond_state.item_key(project_id, entry.reference)) }
+    renew(mut d, project_id, id, keys)?
+    let found = parse(raw)?
+    .Some(Talk {
+        id: id.clone(),
+        created_at: gateway.value.or_undefined(gateway.value.get(found, "created_at")),
+        metadata: gateway.value.or_undefined(gateway.value.get(found, "metadata")),
+    })
+}
+
+/// Gives a conversation other metadata. None when there is no such conversation.
+pub fn update(mut d: gateway.desk.Desk, project_id: str, id: str, move metadata: gateway.value.Value) -> Option<Talk> needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let .Some(talk) = get(mut d, project_id, id)? else { return .None }
+    // Only over the record that is there, so that a deletion at the same time holds.
+    let written = gateway.respond_storage.put_if_present(mut d, record_key(project_id, id), record(talk.created_at, metadata), gateway.respond_state.TTL_SECONDS)?
+    if !written { return .None }
+    .Some(Talk { id: id.clone(), created_at: talk.created_at.clone(), metadata })
+}
+
+/// Deletes a conversation and says whether there was one. Its items stay, because responses refer to them too.
+pub fn delete(mut d: gateway.desk.Desk, project_id: str, id: str) -> bool needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let key = record_key(project_id, id)
+    let there = gateway.respond_storage.read(mut d, key)? ?? ""
+    if there.is_empty() { return false }
+    gateway.respond_storage.drop_keys(mut d, [key, list_key(project_id, id), reservations_key(project_id, id)])?
+    true
+}
+
+priv fn read_list(mut d: gateway.desk.Desk, project_id: str, id: str) -> Vec<Listed> needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let out: Vec<Listed> = []
+    for raw in gateway.respond_storage.read_list(mut d, list_key(project_id, id))? {
+        let entry = parse(raw)?
+        let named: str = if gateway.value.text_at(entry, "id") is .Some(text) { text.to_owned() } else { "" }
+        let .Some(reference) = gateway.value.text_at(entry, "ref") else { fail strange() }
+        out.push(Listed { raw: raw.clone(), id: named, reference: reference.to_owned() })
+    }
+    out
+}
+
+/// The items, oldest first, or none when there is no such conversation. Reading them renews them.
+pub fn items(mut d: gateway.desk.Desk, project_id: str, id: str) -> Option<Vec<Said>> needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let there = gateway.respond_storage.read(mut d, record_key(project_id, id))? ?? ""
+    if there.is_empty() { return .None }
+    let entries = read_list(mut d, project_id, id)?
+    let places = gateway.places.Places {}
+    let keys: Vec<str> = []
+    for entry in entries {
+        if places.find(entry.reference) is .Some(_) { continue }
+        places.put(entry.reference.clone(), keys.len())
+        keys.push(gateway.respond_state.item_key(project_id, entry.reference))
+    }
+    let found: Vec<gateway.value.Value> = []
+    for value in gateway.respond_storage.read_many(mut d, keys)? { found.push(if value is .Some(text) { parse(text)? } else { .Undefined }) }
+    renew(mut d, project_id, id, keys)?
+    let out: Vec<Said> = []
+    for entry in entries {
+        let item = found[places.find(entry.reference) ?? 0].clone()
+        // Redis may have dropped it for want of memory.
+        if item is .Undefined {
+            gateway.desk.tell(d, gateway.journal.warn("Conversation item missing from storage").text("conversationId", id).text("projectId", project_id).text("ref", entry.reference))
+            continue
+        }
+        out.push(Said { id: entry.id.clone(), item })
+    }
+    .Some(out)
+}
+
+/// Something to append: what is stored, the id it wants, and what kind of id it gets else.
+pub struct New {
+    stored: gateway.respond_state.Item,
+    id: Option<str>,
+    is_message: bool,
+}
+
+priv fn new(item: gateway.value.Value, is_made: bool) -> New {
+    // An item without a type is a message, one whose type is null is none.
+    let kind = gateway.value.or_undefined(gateway.value.get(item, "type"))
+    New {
+        stored: if is_made { gateway.respond_state.Item.made(item) } else { gateway.respond_state.Item.sent(item) },
+        id: gateway.respond_state.own_id(item),
+        is_message: gateway.value.is_nullish(kind) || gateway.value.says(item, "type", "message"),
+    }
+}
+
+/// Items of the client.
+pub fn sent(items: [gateway.value.Value]) -> Vec<New> { items.to_vec().map({ item => new(item, false) }) }
+
+/// Items the gateway made.
+pub fn made(items: [gateway.value.Value]) -> Vec<New> { items.to_vec().map({ item => new(item, true) }) }
+
+priv fn fresh_id(mut d: gateway.desk.Desk, is_message: bool) -> str needs { gateway.desk.Host } {
+    let kind = if is_message { "msg" } else { "item" }
+    "${kind}_${gateway.desk.short_id(mut d, 24)}"
+}
+
+/// Appends items in one step and answers the ids they got. An item keeps its own id unless the conversation has it already.
+/// With the `reservation` its turn took it always fits, else it must fit beside what others have reserved.
+pub fn append(mut d: gateway.desk.Desk, project_id: str, id: str, move items: Vec<New>, reservation: str) -> (gateway.respond_storage.Came, Vec<str>)
+    needs { gateway.desk.Host }
+    fails { gateway.respond_storage.Lost }
+{
+    let stored: Vec<gateway.respond_state.Item> = Vec.with_capacity(items.len())
+    let wishes: Vec<(Option<str>, bool)> = Vec.with_capacity(items.len())
+    for item in move items {
+        let New { stored: one, id: wish, is_message } = move item
+        stored.push(one)
+        wishes.push((wish, is_message))
+    }
+    // First, so that a listed entry always has its item.
+    let references = gateway.respond_state.store_items(mut d, project_id, move stored)?
+    let entries: Vec<gateway.respond_storage.Listed> = Vec.with_capacity(wishes.len())
+    for at in 0..wishes.len() {
+        let own: str = if wishes[at].0 is .Some(text) { text.clone() } else { fresh_id(mut d, wishes[at].1) }
+        let other = fresh_id(mut d, wishes[at].1)
+        entries.push(gateway.respond_storage.Listed { value: entry_of(own, references[at]), id: own, fallback_value: entry_of(other, references[at]), fallback_id: other })
+    }
+    let guard = guard_of(d, project_id, id)
+    let (came, ids) = gateway.respond_storage.append(mut d, list_key(project_id, id), move entries, guard, reservation)?
+    if came == .Done {
+        // The append renewed the list. The items that were in it already must not go before it does.
+        try {
+            let keys: Vec<str> = []
+            for entry in read_list(mut d, project_id, id)? { keys.push(gateway.respond_state.item_key(project_id, entry.reference)) }
+            renew(mut d, project_id, id, keys)?
+        } catch { gateway.respond_storage.Lost { what } => gateway.desk.tell(d, gateway.journal.warn("Failed to refresh conversation items").text("conversationId", id).text("projectId", project_id).fault("error", what)) }
+    }
+    (came, ids)
+}
+
+priv fn entry_of(id: str, reference: str) -> str { json(.Object([gateway.value.named("id", .Text(id.clone())), gateway.value.named("ref", .Text(reference.clone()))])) }
+
+priv fn guard_of(d: gateway.desk.Desk, project_id: str, id: str) -> gateway.respond_storage.Guard needs { gateway.desk.Host } {
+    gateway.respond_storage.Guard {
+        key: record_key(project_id, id),
+        reservations: reservations_key(project_id, id),
+        most: MOST_ITEMS,
+        ttl_seconds: gateway.respond_state.TTL_SECONDS,
+        now_ms: gateway.desk.now_ms(d),
+    }
+}
+
+/// Keeps room for a turn of `count` items before it runs, so that a turn that was billed always fits. It lapses after `ttl_ms`.
+/// Answers the reservation.
+pub fn reserve(mut d: gateway.desk.Desk, project_id: str, id: str, count: u64, ttl_ms: i64) -> (gateway.respond_storage.Came, str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let guard = guard_of(d, project_id, id)
+    let member = "${gateway.desk.short_id(mut d, 24)}:$count"
+    let came = gateway.respond_storage.reserve(mut d, list_key(project_id, id), member, count, guard.now_ms + ttl_ms, guard)?
+    (came, member)
+}
+
+pub fn release(mut d: gateway.desk.Desk, project_id: str, id: str, reservation: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    gateway.respond_storage.release(mut d, reservations_key(project_id, id), reservation)?
+}
+
+/// A turn of a conversation for which room is kept. It ends with [[Turn.finish]] or [[Turn.give_up]].
+pub struct Turn {
+    pub project_id: str,
+    pub talk_id: str,
+    /// What the client said in it. Declarations of tools are not part of a conversation.
+    pub said: Vec<gateway.value.Value>,
+    pub reservation: str,
+}
+
+/// Appends a turn that ended well. It is billed already, so a failure is only noted: the conversation then lacks a turn.
+pub fn Turn.finish(t: Turn, mut d: gateway.desk.Desk, output: [gateway.value.Value]) needs { gateway.desk.Host } {
+    let items = sent(t.said)
+    items.append_move(made(output))
+    try {
+        let (came, _) = append(mut d, t.project_id, t.talk_id, move items, t.reservation)?
+        // It was deleted meanwhile, or the turn took longer than its room was kept.
+        if came != .Done { gateway.desk.tell(d, gateway.journal.error("Billed response not appended to its conversation").text("projectId", t.project_id).text("conversationId", t.talk_id).text("result", if came == .Missing { "missing" } else { "full" })) }
+    } catch {
+        gateway.respond_storage.Lost { what } => {
+            gateway.desk.tell(d, gateway.journal.error("Failed to append a billed response to its conversation").text("projectId", t.project_id).text("conversationId", t.talk_id).fault("error", what))
+            t.give_up(mut d)
+        },
+    }
+}
+
+/// Gives the room of a turn back that adds nothing. It lapses anyway, but later.
+pub fn Turn.give_up(t: Turn, mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    release(mut d, t.project_id, t.talk_id, t.reservation) catch { gateway.respond_storage.Lost { what } => gateway.desk.tell(d, gateway.journal.warn("Failed to release a conversation turn reservation").text("conversationId", t.talk_id).fault("error", what)) }
+}
+
+/// Takes an item out of a conversation and says whether it was there.
+pub fn delete_item(mut d: gateway.desk.Desk, project_id: str, id: str, item_id: str) -> bool needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    for entry in read_list(mut d, project_id, id)? {
+        if entry.id == item_id { return gateway.respond_storage.take_out(mut d, list_key(project_id, id), entry.raw)? }
+    }
+    false
+}
+
+/// Keeps a conversation and these items for another 30 days.
+priv fn renew(mut d: gateway.desk.Desk, project_id: str, id: str, keys: [str]) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let all: Vec<str> = [record_key(project_id, id), list_key(project_id, id)]
+    let known = gateway.places.Places {}
+    for key in keys { if known.adds(key.clone()) { all.push(key.clone()) } }
+    gateway.respond_storage.renew(mut d, all, gateway.respond_state.TTL_SECONDS)?
+}

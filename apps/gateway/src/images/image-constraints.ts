@@ -101,7 +101,7 @@ export function getImageMappingConstraintReasons(
 	return reasons;
 }
 
-function parseImageModel(model: string): {
+export function parseImageModel(model: string): {
 	providerId: string | undefined;
 	modelId: string;
 } {

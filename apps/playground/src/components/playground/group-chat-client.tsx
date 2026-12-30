@@ -12,6 +12,7 @@ import { GroupChatUI } from "@/components/playground/group-chat-ui";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import { readCouncil } from "@/lib/council-session";
@@ -111,6 +112,7 @@ function Council({
 	const [storageFailed, setStorageFailed] = useState(false);
 	const [isStreaming, setIsStreaming] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const refusalText = useRefusalText();
 	const [initialPrompt, setInitialPrompt] = useState(restored?.topic ?? "");
 	const turnsPerRound = 5;
 	const turnCounterRef = useRef(Math.max(0, messages.length - 1));
@@ -172,9 +174,10 @@ function Council({
 		// Batch stream chunks: unthrottled, every chunk re-renders the page.
 		throttle: 50,
 		onError: (e) => {
-			setError(e.message);
 			// A refusal before the reply arrives as the route's JSON answer.
-			reportRefusalMessage(getErrorMessage(e));
+			const message = getErrorMessage(e);
+			setError(refusalText(message));
+			reportRefusalMessage(message);
 			stoppedRef.current = true;
 		},
 		onFinish: ({ message, isAbort }) => {

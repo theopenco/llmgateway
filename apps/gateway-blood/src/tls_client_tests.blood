@@ -1,0 +1,160 @@
+/// Replays conversations with servers of OpenSSL that `dev/tls/check.mjs --record testdata/tls-sessions.json` wrote down.
+/// All that is random on our side comes from the seed, so the server's side fits again.
+namespace gateway.tls_client
+
+priv struct Case {
+    name: str,
+    server: str,
+    hybrids: bool,
+    seed: [u8; 32],
+    now: std.time.Timestamp,
+    heard: std.bytes.Bytes,
+    body: str,
+}
+
+priv struct Unreadable {}
+
+priv fn text_of(item: std.json.DocNode, name: str) -> str { if item.get(name) is .Some(node) { node.as_str() ?? "" } else { "" } }
+
+priv fn nibble(d: u8) -> u8 { if d >= 'a' { d - 'a' + 10 } else { d - '0' } }
+
+priv fn unhex(text: str) -> std.bytes.Bytes {
+    let digits = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    for i in 0..(digits.len() / 2) { out.push_byte((nibble(digits[2 * i]) << 4) | nibble(digits[2 * i + 1])) }
+    out
+}
+
+priv fn cases(mut store: tls.TrustStore) -> Vec<Case> needs { std.sys.Fs } fails { Unreadable } {
+    let found: Option<Vec<Case>> = try {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/tls-sessions.json")?)?
+        let root = doc.root()
+        store = tls.TrustStore.from_pem(std.bytes.of_str(text_of(root, "authority")))?
+        let all: Vec<Case> = []
+        if root.get("cases") is .Some(list) {
+            let each = list.elems()
+            while each.next(list) is .Some(item) {
+                let seed: [u8; 32] = [0; 32]
+                let _ = std.slice.copy_bytes(mut seed, unhex(text_of(item, "seed")))
+                let seconds = if item.get("now") is .Some(node) { node.as_u64() ?? 0 } else { 0 }
+                all.push(Case {
+                    name: text_of(item, "name"),
+                    server: text_of(item, "server"),
+                    hybrids: if item.get("hybrids") is .Some(node) { node.as_bool() ?? false } else { false },
+                    seed,
+                    now: std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 },
+                    heard: unhex(text_of(item, "heard")),
+                    body: text_of(item, "body"),
+                })
+            }
+        }
+        all
+    }
+    let .Some(all) = found else { fail Unreadable {} }
+    all
+}
+
+/// Lets a client hear `heard` in pieces of `size` bytes: what it has read in the end, and how that was.
+priv fn replay(one: Case, store: tls.TrustStore, heard: [u8], size: u64) -> (str, Option<Fault>, bool) {
+    let parsed = (try tls.ServerName.parse(one.server)).ok()
+    let .Some(name) = parsed else { return ("no name", .None, false) }
+    let c = Conn.new(name, one.seed, one.now, one.hybrids)
+    let plain = std.bytes.Bytes.new()
+    let is_open = false
+    let at: u64 = 0
+    while at < heard.len() {
+        let end = std.num.min(at + size, heard.len())
+        c.rx.push_bytes(heard[at..end])
+        at = end
+        if !is_open {
+            match c.step(store) {
+                .More => continue,
+                .Stopped(fault) => return ("", .Some(fault), false),
+                .Open => is_open = true,
+            }
+        }
+        match c.open(mut plain) {
+            .More => {},
+            .Ended => return (plain.into_str_lossy(), .None, true),
+            .Stopped(fault) => return (plain.into_str_lossy(), .Some(fault), false),
+        }
+    }
+    (plain.into_str_lossy(), .None, false)
+}
+
+test "conversations with OpenSSL are understood, however they arrive" {
+    provide { std.sys.Host } {
+        let store = tls.TrustStore.new()
+        let all = cases(mut store)?
+        assert all.len() == 15
+        for one in all {
+            for size in [1u64, 7, 1_000, 100_000] {
+                let (read, fault, has_ended) = replay(one, store, one.heard, size)
+                assert fault is .None
+                assert has_ended
+                assert read == one.body && read.ends_with("hello from the other side\n")
+            }
+        }
+    }
+}
+
+test "a changed byte is noticed, whatever it says" {
+    provide { std.sys.Host } {
+        let store = tls.TrustStore.new()
+        let all = cases(mut store)?
+        let from: u64 = 0
+        for one in all {
+            let heard = one.heard.view_of().to_vec()
+            let slipped: u64 = 0
+            // Another place in every conversation, because all of them would take minutes.
+            from += 7
+            let at = from
+            while at < heard.len() {
+                // The older half of a version in the head of a record means nothing.
+                let was = heard[at]
+                heard[at] = was ^ (1 << (at % 8).to_u8())
+                let (read, fault, has_ended) = replay(one, store, heard, 100_000)
+                if fault is .None && has_ended && read != one.body { slipped += 1 }
+                heard[at] = was
+                at += 101
+            }
+            assert slipped == 0
+        }
+    }
+}
+
+test "records of any shape are refused, and never read as something else" {
+    provide { std.sys.Host } {
+        let store = tls.TrustStore.new()
+        let all = cases(mut store)?
+        let m = gateway.robust.maker(60)
+        let refused: u64 = 0
+        while m.goes_on() {
+            let which = m.below(all.len())
+            let heard = if m.below(8) == 0 { m.sentence(40, ["\u{16}\u{3}\u{3}\0\u{4}", "\u{14}\u{3}\u{3}\0\u{1}\u{1}", "\u{15}\u{3}\u{3}\0\u{2}\u{1}\0", "\u{17}\u{3}\u{3}\0\u{10}", "\0", "\u{2}\0\0\0", "\u{b}\0\0\u{7f}"]) } else { m.torn(all[which].heard) }
+            let (read, fault, _) = replay(all[which], store, heard, 1 + m.below(3_000))
+            // A cut or doubled end can leave all that was sent, or a part of it.
+            assert all[which].body.starts_with(read)
+            if fault is .Some(_) { refused += 1 }
+        }
+        assert refused > m.rounds / 4
+    }
+}
+
+test "a certificate counts only for its name, its time and its authority" {
+    provide { std.sys.Host } {
+        let store = tls.TrustStore.new()
+        let all = cases(mut store)?
+        let one = all[0].clone()
+        one.server = "elsewhere.test"
+        let (_, name, _) = replay(one, store, one.heard, 100_000)
+        assert name == .Some(Fault.Broken(ILLEGAL)) || name == .Some(Fault.Broken(DECODE)) || name == .Some(Fault.Broken(BAD_MAC)) || name == .Some(Fault.Distrusted(tls.CertError.NameMismatch))
+        let late = all[0].clone()
+        late.now = std.time.Timestamp { ns: 4_000_000_000_000_000_000 }
+        let (_, time, _) = replay(late, store, late.heard, 100_000)
+        assert time == .Some(Fault.Distrusted(tls.CertError.Expired))
+        let nobody = tls.TrustStore.new()
+        let (_, authority, _) = replay(all[0], nobody, all[0].heard, 100_000)
+        assert authority == .Some(Fault.Distrusted(tls.CertError.UnknownIssuer))
+    }
+}

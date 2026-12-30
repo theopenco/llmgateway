@@ -38,12 +38,15 @@ async function proxy(request: Request) {
 	// Skip Fumadocs' buffering path; the override forwards the original stream.
 	const proxyHeaders = new Headers(request.headers);
 	proxyHeaders.delete("content-length");
+	// The docs site shares the auth cookie domain; never forward a visitor's
+	// own cookies upstream. An explicit `cookie` parameter still applies.
+	proxyHeaders.delete("cookie");
 	const proxyRequest = new Request(request.url, {
 		method: request.method,
 		headers: proxyHeaders,
 		signal: request.signal,
 	});
-	return await openapi
+	const response = await openapi
 		.createProxy({
 			allowedOrigins: [
 				"https://docs.llmgateway.io",
@@ -51,7 +54,6 @@ async function proxy(request: Request) {
 				...(process.env.NODE_ENV === "production"
 					? []
 					: ["http://localhost:3005", "http://localhost:3006"]),
-				...(process.env.API_URL ? [new URL(process.env.API_URL).origin] : []),
 			],
 			overrides: {
 				request(proxied) {
@@ -88,6 +90,11 @@ async function proxy(request: Request) {
 			},
 		})
 		.handle(proxyRequest);
+	// Let Fumadocs read the upstream URL for X-Forwarded-Host before
+	// stripping session headers from its response on the shared auth domain.
+	response.headers.delete("set-cookie");
+	response.headers.delete("set-auth-token");
+	return response;
 }
 
 export {

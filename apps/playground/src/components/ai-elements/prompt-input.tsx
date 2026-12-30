@@ -36,6 +36,7 @@ import {
 	useState,
 } from "react";
 
+import { bindDictation } from "@/components/ai-elements/dictation";
 import { Button } from "@/components/ui/button";
 import {
 	DropdownMenu,
@@ -64,6 +65,7 @@ import {
 import { cn } from "@/lib/utils";
 
 import type { ChatStatus, FileUIPart } from "ai";
+
 // ============================================================================
 // Provider Context & Types
 // ============================================================================
@@ -1034,6 +1036,7 @@ interface SpeechRecognition extends EventTarget {
 }
 
 interface SpeechRecognitionEvent extends Event {
+	readonly resultIndex: number;
 	results: SpeechRecognitionResultList;
 }
 
@@ -1083,9 +1086,16 @@ export const PromptInputSpeechButton = ({
 	const [recognition, setRecognition] = useState<SpeechRecognition | null>(
 		null,
 	);
-	const recognitionRef = useRef<SpeechRecognition | null>(null);
+	// Latest-ref so a new callback identity (parents pass inline setters that
+	// change on every render) does not tear down and rebuild the recognizer,
+	// which would also stop an in-progress dictation.
+	const onTranscriptionChangeRef = useRef(onTranscriptionChange);
 
 	useEffect(() => {
+		onTranscriptionChangeRef.current = onTranscriptionChange;
+	}, [onTranscriptionChange]);
+
+	useLayoutEffect(() => {
 		if (
 			typeof window !== "undefined" &&
 			("SpeechRecognition" in window || "webkitSpeechRecognition" in window)
@@ -1106,11 +1116,13 @@ export const PromptInputSpeechButton = ({
 				setIsListening(false);
 			};
 
-			speechRecognition.onresult = (event) => {
+			const dispose = bindDictation(speechRecognition, (event) => {
 				let finalTranscript = "";
 
-				// eslint-disable-next-line @typescript-eslint/prefer-for-of
-				for (let i = 0; i < event.results.length; i++) {
+				// Start at resultIndex: with a continuous session, earlier entries
+				// are results already appended by previous events.
+
+				for (let i = event.resultIndex; i < event.results.length; i++) {
 					if (event.results[i].isFinal) {
 						finalTranscript += event.results[i][0].transcript;
 					}
@@ -1124,25 +1136,20 @@ export const PromptInputSpeechButton = ({
 
 					textarea.value = newValue;
 					textarea.dispatchEvent(new Event("input", { bubbles: true }));
-					onTranscriptionChange?.(newValue);
+					onTranscriptionChangeRef.current?.(newValue);
 				}
-			};
+			});
 
 			speechRecognition.onerror = (event) => {
 				console.error("Speech recognition error:", event.error);
 				setIsListening(false);
 			};
 
-			recognitionRef.current = speechRecognition;
 			setRecognition(speechRecognition);
+			return dispose;
 		}
-
-		return () => {
-			if (recognitionRef.current) {
-				recognitionRef.current.stop();
-			}
-		};
-	}, [textareaRef, onTranscriptionChange]);
+		return undefined;
+	}, [textareaRef]);
 
 	const toggleListening = useCallback(() => {
 		if (!recognition) {

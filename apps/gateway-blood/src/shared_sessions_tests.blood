@@ -1,0 +1,82 @@
+/// Checks gateway.session_text and gateway.session_context against testdata/shared-sessions.json, which the compiled TypeScript
+/// produced (golden/sessions/generate.mjs).
+namespace gateway.shared_sessions_tests
+
+priv const SECRET: str = "golden-secret"
+
+priv fn field(value: gateway.value.Value, key: str) -> gateway.value.Value { if gateway.value.get(value, key) is .Some(found) { found.to_owned() } else { .Undefined } }
+
+priv fn text(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(found) { found.to_owned() } else { "" } }
+
+priv fn number(value: gateway.value.Value, key: str) -> f64 { if gateway.value.get(value, key) is .Some(.Number(x)) { x } else { 0.0 } }
+
+priv fn list(value: gateway.value.Value, key: str) -> Vec<gateway.value.Value> { if field(value, key) is .List(items) { items.clone() } else { [] } }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+priv fn texts(items: Vec<gateway.value.Value>) -> Vec<str> { items.map { item => if item is .Text(found) { found.clone() } else { "" } } }
+
+/// What went wrong, short enough to read.
+priv fn about(case: gateway.value.Value) -> str { gateway.halves.first_units(json(case), 600) }
+
+priv fn snapshot_json(found: Option<gateway.session_text.Snapshot>) -> str {
+    let .Some(s) = found else { return "null" }
+    json(.Object([
+        gateway.value.named("threadKey", .Text(s.thread_key.clone())), gateway.value.named("multiTurn", .Bool(s.has_more)),
+        gateway.value.named("firstPrompt", .Text(s.first_prompt.clone())), gateway.value.named("latestPrompt", .Text(s.latest_prompt.clone())),
+        gateway.value.named("promptKey", .Text(s.prompt_key.clone())),
+        gateway.value.named("workspace", if s.workspace is .Some(place) { gateway.value.Value.Text(place.clone()) } else { gateway.value.Value.Null }),
+    ]))
+}
+
+test "a conversation, the files in it and what is stored read like in TypeScript" {
+    provide { std.sys.Host } {
+        let golden = gateway.guards_tests.written_out("testdata/shared-sessions.json")?
+        let p = gateway.session_text.Patterns.new()?
+        let rules = gateway.guard.Rules.new()?
+        assert list(golden, "analyzed").len() >= 110
+        for case in list(golden, "analyzed") {
+            std.test.assert_eq(about(case), snapshot_json(gateway.session_text.analyze(p, SECRET, field(case, "messages"))?), json(field(case, "snapshot")))
+            if field(case, "injected") is .Text(injected) {
+                std.test.assert_eq("injected: ${about(case)}", json(gateway.session_context.injected(field(case, "messages"), "<shared_sessions>\nwords\n</shared_sessions>")), injected)
+            }
+        }
+        for case in list(golden, "touched") {
+            let files: Vec<gateway.value.Value> = gateway.session_text.touched(p, field(case, "calls"))?.map { file => gateway.value.Value.Text(file.clone()) }
+            std.test.assert_eq(about(case), json(.List(files)), json(field(case, "files")))
+        }
+        let m = gateway.regexp.Machine.new()
+        for case in list(golden, "kept") {
+            let bare = gateway.session_text.without_secrets(p, rules, gateway.regexp.units(text(case, "given")), mut m)?
+            std.test.assert_eq("prompt: ${about(case)}", gateway.regexp.text_of(gateway.session_text.shortened(bare, gateway.session_text.MOST_PROMPT)), text(case, "prompt"))
+            let line = gateway.session_text.on_one_line(p, bare, mut m)?
+            std.test.assert_eq("title: ${about(case)}", gateway.regexp.text_of(gateway.session_text.shortened(line, gateway.session_text.MOST_TITLE)), text(case, "title"))
+            std.test.assert_eq("answer: ${about(case)}", gateway.regexp.text_of(gateway.session_text.shortened_inside(bare, gateway.session_text.MOST_ANSWER)), text(case, "answer"))
+            std.test.assert_eq("digest: ${about(case)}", gateway.session_text.digest(SECRET, ["answer", "key", gateway.halves.first_units(text(case, "given"), 40)]), text(case, "digest"))
+        }
+    }
+}
+
+test "a session is told of others in the words of TypeScript" {
+    provide { std.sys.Host } {
+        let golden = gateway.guards_tests.written_out("testdata/shared-sessions.json")?
+        let p = gateway.session_text.Patterns.new()?
+        let labels = texts(list(golden, "labels"))
+        assert list(golden, "rendered").len() >= 50
+        for case in list(golden, "rendered") {
+            let sessions = list(case, "sessions").map { session => gateway.shared_sessions.Session {
+                id: text(session, "id"), owner_id: text(session, "ownerId"), agent: text(session, "agent"), model: text(session, "model"), workspace: text(session, "workspace"),
+                title: text(session, "title"), turn_count: number(session, "turnCount"), started_ms: number(session, "startedAt"), updated_ms: number(session, "updatedAt"),
+                turns: list(session, "turns").map { turn => gateway.shared_sessions.Turn { is_prompt: text(turn, "kind") == "prompt", text: text(turn, "text"), at_ms: number(turn, "at") } },
+                files: texts(list(session, "files")),
+            } }
+            let current = field(case, "current")
+            let workspace: Option<str> = if field(current, "workspace") is .Text(place) { .Some(place.clone()) } else { .None }
+            let chosen = gateway.session_context.chosen(sessions, text(current, "id"), workspace)
+            std.test.assert_eq("chosen: ${about(current)}", std.text.join(chosen.map { session => session.id.clone() }, " "), std.text.join(texts(list(case, "chosen")), " "))
+            let context = gateway.session_context.render(p, labels, chosen, "me")? ?? gateway.session_context.Context {}
+            std.test.assert_eq("words", context.text, text(field(case, "context"), "text"))
+            std.test.assert_eq("count", context.count, number(field(case, "context"), "sessionCount"))
+        }
+    }
+}

@@ -14,6 +14,17 @@ export function formatCompactNumber(value: number): string {
 	return compactNumberFormatter.format(value).replace("K", "k");
 }
 
+/** A file's size, e.g. "4.3 MB", in the decimal units our limits are set in. */
+export function formatBytes(bytes: number): string {
+	if (bytes < 1_000) {
+		return `${bytes} B`;
+	}
+	if (bytes < 1_000_000) {
+		return `${(bytes / 1_000).toFixed(1)} KB`;
+	}
+	return `${(bytes / 1_000_000).toFixed(1)} MB`;
+}
+
 export function formatChartValue(
 	value: number | string | (number | string)[],
 ): string {

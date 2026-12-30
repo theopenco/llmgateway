@@ -1,0 +1,104 @@
+/// What the client of another endpoint gets of a chat: a pure converter that hears what the chat answers, piece by piece,
+/// and says what its client is sent. A reactor runs it, see [[gateway.ride]], so no thread waits while a model talks.
+///
+/// To add one: a variant of [[Surface]] with a state of its own, and a line in [[Surface.hear]].
+namespace gateway.surface
+
+pub enum Surface {
+    /// Says nothing, whatever it hears.
+    Silent,
+    /// `POST /v1/messages`
+    Messages(gateway.messages_surface.State),
+    /// A chat for whose model the gateway searches the web.
+    SearchLoop(gateway.search_loop.State),
+    /// `POST /v4/ai/language-model`
+    AiSdk(gateway.aisdk_surface.State),
+    /// `POST /v1/responses` and `/v1/responses/compact`
+    Responses(gateway.respond_surface.State),
+}
+
+/// Whether it has something to keep when the chat is over, and so hears it out without a client.
+pub fn Surface.outlives_client(s: Surface) -> bool { s is .Responses(_) }
+
+/// What a surface hears: one [[Head]], pieces, and one [[Whole]] or [[Broken]]. Without a head there is only [[Broken]].
+pub enum News {
+    /// The chat's status and headers, names in lower case.
+    Head { status: u16, headers: Vec<gateway.desk.Header> },
+    /// The next bytes of its body.
+    Piece([u8]),
+    /// That was all of it.
+    Whole,
+    /// It broke off, with the words of JavaScript's error.
+    Broken(str),
+    /// The time a surface has asked for is over, see [[Out.wake_ms]].
+    Tick,
+    /// What came of its errand.
+    Errand(gateway.errands.Outcome),
+}
+
+/// How the answer to the client begins.
+pub struct Head {
+    pub status: u16,
+    /// Header lines, each with its line break, the content type among them.
+    pub lines: str,
+    /// Its body comes in chunks. Otherwise everything is in [[Out.body]] now, and goes out with its length.
+    pub is_stream: bool,
+}
+
+/// What a surface wants done after what it has heard, in this order.
+pub struct Out {
+    /// Once, before or with the first bytes.
+    pub head: Option<Head> = .None,
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Work for a thread of the desk, one at a time. [[News.Errand]] follows, whatever else is heard meanwhile.
+    pub errand: Option<gateway.errands.Job> = .None,
+    /// When to say [[News.Tick]], in milliseconds from now and up to a second later. It takes the place of an earlier wish.
+    pub wake_ms: Option<u64> = .None,
+    /// Another chat to ask for, once the one before has said everything. What it answers is heard like the first one.
+    pub next: Option<gateway.search_loop.Next> = .None,
+    /// Lines for the process log, about the request of the client.
+    pub notes: Vec<gateway.journal.Line> = [],
+    /// The surface gives up before the client has been told anything: the request goes on without it.
+    pub is_declined: bool = false,
+    /// The answer refuses the request, and no row in the log says so yet: the one who asked answers and writes it.
+    pub refusal: Option<gateway.auth.Refusal> = .None,
+    /// The id of the chat that was refused. The answer and the row name that one.
+    pub refused_as: str = "",
+    /// The client has everything. The chat goes on to its end by itself, but the surface hears no more of it.
+    pub is_over: bool = false,
+}
+
+/// Answers the whole request.
+pub fn Out.answer(mut out: Out, status: u16, lines: str, body: [u8]) {
+    out.head = .Some(Head { status, lines: "content-type: application/json\r\n$lines", is_stream: false })
+    out.body.push_bytes(body)
+    out.is_over = true
+}
+
+/// Tells the surface something. It answers with itself and what it wants done.
+pub fn Surface.hear(move s: Surface, news: News, mut entropy: gateway.ids.Entropy, mut out: Out) -> Surface needs { std.sys.Random } {
+    match move s {
+        .Silent => .Silent,
+        .Messages(state) => {
+            let live = state
+            live.hear(news, mut entropy, mut out)
+            .Messages(live)
+        },
+        .SearchLoop(state) => {
+            let live = state
+            live.hear(news, mut out)
+            .SearchLoop(live)
+        },
+        .AiSdk(state) => {
+            let live = state
+            live.hear(news, mut entropy, mut out)
+            .AiSdk(live)
+        },
+        .Responses(state) => {
+            let live = state
+            live.hear(news, mut entropy, mut out)
+            .Responses(live)
+        },
+    }
+}
+

@@ -1,0 +1,265 @@
+/// What the log keeps of a video nobody took: `insertVideoClientErrorLog` and the routing metadata of `videos.ts`. The row of a
+/// video that was taken is written by the worker.
+namespace gateway.videos_log
+
+/// The request the row is about.
+pub struct About {
+    pub request_id: str,
+    pub organization_id: str,
+    pub project_id: str,
+    /// `credits`, `hybrid` or `api-keys`.
+    pub mode: str,
+    pub key: gateway.account.Key,
+    /// Canonical id.
+    pub model: str,
+    /// The provider the client named.
+    pub named: Option<str> = .None,
+    pub prompt: str,
+    /// Whom the client says the request is for.
+    pub identifier: Option<str> = .None,
+    pub retains: bool,
+    pub began_ms: i64,
+}
+
+/// The credential in use when it ended.
+pub struct Used {
+    pub provider: str,
+    /// Its name for the model.
+    pub name: str,
+    pub stealth: bool,
+    /// Set for a key of the organization's own.
+    pub own_key: Option<OwnKey> = .None,
+}
+
+pub struct OwnKey {
+    pub id: str,
+    pub label: Option<str> = .None,
+}
+
+pub enum End {
+    /// The request is at fault.
+    Client,
+    /// The provider's own moderation refused it.
+    ProviderFilter,
+    /// The gateway's content filter did, before any provider was asked.
+    GatewayFilter,
+    /// The provider failed. The row keeps what it said and every attempt.
+    Upstream { reason: gateway.retry.Reason, status_text: str, text: str, attempts: Vec<gateway.value.Value> },
+}
+
+/// `videoCredentialSource`.
+priv fn source_of(used: Used) -> str { if used.own_key is .Some(_) { "byok" } else { "platform" } }
+
+/// `RoutingAttempt` of a video.
+pub fn attempt(used: Used, model: str, status: u64, error_type: str) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = [
+        gateway.value.named("provider", .Text(used.provider.clone())),
+        gateway.value.named("model", .Text(model.clone())),
+        gateway.value.named("credentialSource", .Text(source_of(used))),
+    ]
+    if used.own_key is .Some(key) {
+        fields.push(gateway.value.named("providerKeyId", .Text(key.id.clone())))
+        if key.label is .Some(label) { fields.push(gateway.value.named("providerKeyLabel", .Text(label.clone()))) }
+    }
+    fields.push(gateway.value.named("status_code", .Number(status.to_f64())))
+    fields.push(gateway.value.named("error_type", .Text(error_type.clone())))
+    fields.push(gateway.value.named("succeeded", .Bool(error_type == "none")))
+    .Object(move fields)
+}
+
+/// A provider that could make the video, and what it asks for it.
+pub struct Offer {
+    pub provider: str,
+    pub price: f64,
+    pub discount: f64,
+}
+
+/// How the provider was chosen when no ranking was needed or possible: the first of `offers`.
+pub struct Choice {
+    pub offers: Vec<Offer>,
+    pub is_named: bool,
+    /// The `x-no-fallback` header: whether it is `true`, and whether it is there.
+    pub no_fallback: bool,
+    pub no_fallback_header: bool,
+}
+
+/// The routing metadata before anybody was asked.
+pub fn routing(choice: Choice) -> Vec<gateway.value.Field> {
+    let names: Vec<gateway.value.Value> = []
+    let scores: Vec<gateway.value.Value> = []
+    for offer in choice.offers {
+        names.push(.Text(offer.provider.clone()))
+        scores.push(.Object([
+            gateway.value.named("providerId", .Text(offer.provider.clone())),
+            gateway.value.named("score", .Number(if scores.is_empty() { 0.0 } else { 1.0 })),
+            gateway.value.named("price", .Number(offer.price)),
+            gateway.value.named("discount", .Number(offer.discount)),
+        ]))
+    }
+    let reason: str = if choice.is_named { "direct-provider-specified" } else if choice.offers.len() == 1 { "single-provider-available" } else { "fallback-first-available" }
+    let first: str = if choice.offers.get_view(0) is .Some(offer) { offer.provider.clone() } else { "" }
+    let fields: Vec<gateway.value.Field> = [
+        gateway.value.named("availableProviders", .List(move names)),
+        gateway.value.named("selectedProvider", .Text(first)),
+        gateway.value.named("selectionReason", .Text(reason)),
+        gateway.value.named("providerScores", .List(move scores)),
+    ]
+    note_header(mut fields, choice.no_fallback, choice.no_fallback_header)
+    fields
+}
+
+/// The same after a ranking.
+pub fn ranked(picked: gateway.scores.Picked, provider: str, no_fallback: bool, no_fallback_header: bool) -> Vec<gateway.value.Field> {
+    let names: Vec<gateway.value.Value> = []
+    let scores: Vec<gateway.value.Value> = []
+    for entry in picked.entries {
+        names.push(.Text(entry.provider.clone()))
+        let json = std.bytes.Bytes.new()
+        entry.push_open(mut json)
+        json.push_byte('}')
+        scores.push(gateway.value.parse(json) ?? .Null)
+    }
+    let fields: Vec<gateway.value.Field> = [
+        gateway.value.named("availableProviders", .List(move names)),
+        gateway.value.named("selectedProvider", .Text(provider.clone())),
+        gateway.value.named("selectionReason", .Text(picked.reason.text())),
+        gateway.value.named("providerScores", .List(move scores)),
+    ]
+    note_header(mut fields, no_fallback, no_fallback_header)
+    fields
+}
+
+/// `getNoFallbackRoutingMetadata`.
+priv fn note_header(mut fields: Vec<gateway.value.Field>, no_fallback: bool, is_there: bool) {
+    if no_fallback { fields.push(gateway.value.named("noFallback", .Bool(true))) }
+    if is_there { fields.push(gateway.value.named("xNoFallbackHeaderSet", .Bool(true))) }
+}
+
+/// The metadata of a video that is being made: providers that failed on the way are marked with their last attempt.
+pub fn settled(routing: Vec<gateway.value.Field>, provider: str, attempts: Vec<gateway.value.Value>) -> gateway.value.Value {
+    let metadata = routed(routing, provider, attempts, .None)
+    let .Object(fields) = move metadata else { return .Null }
+    for attempt in attempts {
+        let .Some(name) = gateway.value.text_at(attempt, "provider") else { continue }
+        if name == provider { continue }
+        let status: u64 = if gateway.value.get(attempt, "status_code") is .Some(.Number(code)) { code.to_u64() } else { 0 }
+        mark_failed(mut fields, name, status, gateway.value.text_at(attempt, "error_type") ?? "")
+    }
+    .Object(move fields)
+}
+
+priv fn mark_failed(mut fields: Vec<gateway.value.Field>, provider: str, status: u64, error_type: str) {
+    let marked: Vec<gateway.value.Value> = []
+    if gateway.value.get_in(fields, "providerScores") is .Some(scores) && scores is .List(all) {
+        for score in all {
+            let .Object(known) = score else { continue }
+            let entry = known.clone()
+            if gateway.value.says(score, "providerId", provider) {
+                gateway.value.set(mut entry, "failed", .Bool(true))
+                gateway.value.set(mut entry, "status_code", .Number(status.to_f64()))
+                gateway.value.set(mut entry, "error_type", .Text(error_type.clone()))
+            }
+            marked.push(.Object(move entry))
+        }
+    }
+    gateway.value.set(mut fields, "providerScores", .List(move marked))
+}
+
+/// The routing metadata with what became of it. `failed` is the status and the kind of error the provider ended with.
+pub fn routed(routing: Vec<gateway.value.Field>, provider: str, attempts: Vec<gateway.value.Value>, failed: Option<(u64, str)>) -> gateway.value.Value {
+    let fields = routing.clone()
+    gateway.value.set(mut fields, "selectedProvider", .Text(provider.clone()))
+    gateway.value.set(mut fields, "routing", .List(attempts.clone()))
+    if failed is .Some((status, error_type)) { mark_failed(mut fields, provider, status, error_type) }
+    .Object(move fields)
+}
+
+priv fn text_or_null(text: Option<str>) -> gateway.value.Value { if text is .Some(found) { .Text(found.clone()) } else { .Null } }
+
+/// The row of a request that ended with `status` and `message` at `ended_ms`.
+pub fn row(about: About, used: Used, routing: Vec<gateway.value.Field>, status: u64, message: str, end: End, ended_ms: i64) -> Vec<gateway.value.Field> {
+    let status_text: str = "Bad Request"
+    let said = message.clone()
+    let reason: str = "client_error"
+    let meaning: str = "client_error"
+    let attempts: Vec<gateway.value.Value> = []
+    let error_type: str = "client_error"
+    match end {
+        .Client => {},
+        .ProviderFilter => {
+            reason = "content_filter"
+            meaning = "content_filter"
+        },
+        .GatewayFilter => {
+            reason = "llmgateway_content_filter"
+            meaning = "content_filter"
+        },
+        .Upstream { reason: why, status_text: phrase, text, attempts: all } => {
+            status_text = phrase.clone()
+            said = text.clone()
+            reason = why.name().to_owned()
+            meaning = gateway.log_entry.unified_finish_reason(why.name(), used.provider).to_owned()
+            attempts = all.clone()
+            error_type = gateway.retry.error_type(status).to_owned()
+        },
+    }
+    if attempts.is_empty() { attempts.push(attempt(used, about.model, status, error_type)) }
+    let is_upstream = end is .Upstream { .. }
+    let is_filtered = end is .GatewayFilter
+    let details = gateway.log_row.error_details(status.to_f64(), status_text, said)
+    let hides = is_upstream && used.stealth
+    let session: Option<str> = if about.key.session is .Some(known) { .Some(known.id.clone()) } else { .None }
+    let messages: gateway.value.Value = .Null
+    if about.retains { messages = .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(about.prompt.clone()))])]) }
+    let params: gateway.value.Value = .Null
+    if about.identifier is .Some(name) { params = .Object([gateway.value.named("safety_identifier", .Text(name.clone()))]) }
+    let fields: Vec<gateway.value.Field> = [
+        gateway.value.named("requestId", .Text(about.request_id.clone())),
+        gateway.value.named("apiOrigin", .Text("videos")),
+        gateway.value.named("params", move params),
+        gateway.value.named("organizationId", .Text(about.organization_id.clone())),
+        gateway.value.named("projectId", .Text(about.project_id.clone())),
+        gateway.value.named("apiKeyId", .Text(about.key.id.clone())),
+        gateway.value.named("endUserSessionId", text_or_null(session)),
+        gateway.value.named("endCustomerWalletId", text_or_null(about.key.end_customer_wallet_id)),
+        gateway.value.named("duration", .Number(std.num.max(ended_ms - about.began_ms, 0i64).to_f64())),
+        gateway.value.named("timeToFirstToken", .Null),
+        gateway.value.named("timeToFirstReasoningToken", .Null),
+        gateway.value.named("requestedModel", .Text(if about.named is .Some(provider) { "$provider/${about.model}" } else { about.model.clone() })),
+        gateway.value.named("requestedProvider", text_or_null(about.named)),
+        gateway.value.named("usedModel", .Text("${used.provider}/${about.model}")),
+        gateway.value.named("usedModelMapping", .Text(used.name.clone())),
+        gateway.value.named("usedProvider", .Text(used.provider.clone())),
+        gateway.value.named("responseSize", .Number(gateway.halves.len(said).to_f64())),
+        gateway.value.named("content", .Null),
+        gateway.value.named("reasoningContent", .Null),
+        gateway.value.named("finishReason", .Text(reason)),
+        gateway.value.named("unifiedFinishReason", .Text(meaning)),
+        gateway.value.named("internalContentFilter", if is_filtered { .Bool(true) } else { .Null }),
+        gateway.value.named("gatewayContentFilterEvaluation", .Null),
+    ]
+    for name in ["promptTokens", "completionTokens", "totalTokens", "reasoningTokens", "cachedTokens", "cacheWriteTokens"] { fields.push(gateway.value.named(name, .Null)) }
+    fields.push(gateway.value.named("messages", move messages))
+    fields.push(gateway.value.named("hasError", .Bool(end is .Client | .Upstream { .. })))
+    fields.push(gateway.value.named("errorDetails", details.clone()))
+    if is_upstream {
+        let category = gateway.log_row.category(fields)
+        fields.push(gateway.value.named("errorCategory", if category is .Some(name) { .Text(name) } else { .Undefined }))
+    }
+    if hides {
+        gateway.value.set(mut fields, "errorDetails", gateway.log_row.error_details(status.to_f64(), gateway.failure.status_text(status).to_owned(), gateway.failure.redacted(status)))
+        fields.push(gateway.value.named("internalErrorDetails", move details))
+    }
+    for name in ["cost", "inputCost", "outputCost", "cachedInputCost", "cacheWriteInputCost", "requestCost", "webSearchCost"] { fields.push(gateway.value.named(name, .Number(0.0))) }
+    for name in ["contentFilterCost", "imageInputTokens", "imageOutputTokens", "imageInputCost", "imageOutputCost", "audioInputTokens", "audioInputCost"] { fields.push(gateway.value.named(name, .Null)) }
+    fields.push(gateway.value.named("videoOutputCost", .Number(0.0)))
+    fields.push(gateway.value.named("estimatedCost", .Bool(false)))
+    for name in ["discount", "pricingTier", "requestedServiceTier", "usedServiceTier"] { fields.push(gateway.value.named(name, .Null)) }
+    for name in ["canceled", "streamed", "cached"] { fields.push(gateway.value.named(name, .Bool(false))) }
+    fields.push(gateway.value.named("mode", .Text(about.mode.clone())))
+    fields.push(gateway.value.named("usedMode", .Text(if used.own_key is .Some(_) { "api-keys" } else { "credits" })))
+    fields.push(gateway.value.named("routingMetadata", if is_filtered { .Object(routing.clone()) } else { routed(routing, used.provider, attempts, .Some((status, error_type))) }))
+    for name in ["processedAt", "rawRequest", "rawResponse", "upstreamRequest", "upstreamResponse"] { fields.push(gateway.value.named(name, .Null)) }
+    fields.push(gateway.value.named("dataStorageCost", .Text("0")))
+    fields
+}

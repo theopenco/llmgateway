@@ -1,0 +1,77 @@
+/// Whether a session may go on: `realtime/account-gate.ts`. A session can be open for an hour, so every piece of work that
+/// costs something looks at the key, the organization, its rules and its money again.
+namespace gateway.realtime_account
+
+priv fn unknown(d: gateway.desk.Desk, why: str) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    gateway.desk.tell(d, gateway.journal.error("Realtime authorization lookup failed").cause(why))
+    .Refused { code: "gate_unavailable", message: "Unable to verify account state; generation is temporarily unavailable.", severity: .Transient }
+}
+
+priv fn over(code: str, message: str) -> gateway.realtime.Answer { .Refused { code: code.clone(), message: message.clone(), severity: .Close } }
+
+priv fn denied(code: str, refusal: gateway.auth.Refusal) -> gateway.realtime.Answer { .Refused { code: code.clone(), message: refusal.message.clone() } }
+
+/// `authorizeAccount` for work on `which` of the session's models.
+pub fn authorize(mut d: gateway.desk.Desk, about: gateway.realtime.About, which: gateway.realtime.Which) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    judge(mut d, about, about.entry(which)) catch { gateway.desk.Unavailable {} => unknown(d, "no answer") }
+}
+
+priv fn judge(mut d: gateway.desk.Desk, about: gateway.realtime.About, entry: gateway.realtime_catalog.Entry) -> gateway.realtime.Answer needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let key = gateway.svc_account.find_api_key_by_token(mut d, about.token)?
+    let organization = gateway.svc_account.find_organization_by_id(mut d, about.organization_id)?
+    let project = gateway.svc_account.find_project_by_id(mut d, about.project_id)?
+    let .Some(k) = key else { return revoked() }
+    if k.status != "active" { return revoked() }
+    if d.cfg.hosted && !(d.world.held_back() is .Off) {
+        let was_noted = about.was_noted || d.world.has_noted(about.id)
+        let is_new = !was_noted
+        let judged = try gateway.unverified.assert_verified(mut d, about.token, "/v1/realtime", mut was_noted)
+        if is_new && was_noted { d.world.note_session(about.id) }
+        // The next check words a key that has expired.
+        if judged is .Err(refusal) && refusal.status != 401 { return over(gateway.unverified.CODE, refusal.message) }
+    }
+    if gateway.account.beyond_limits(k, false, gateway.desk.now_ms(d)) is .Some(refusal) {
+        // A key that has expired is refused like one that is used up, but unlike that it has no code.
+        return .Refused { code: "api_key_limit", message: refusal.message.clone(), key_expired: refusal.code is .None }
+    }
+    let .Some(o) = organization else { return over("organization_unavailable", "The organization for this session is no longer active.") }
+    if gateway.account.blocked(o) is .Some(block) { return over("organization_unavailable", block.message) }
+    let .Some(p) = project else { return archived() }
+    if p.status == "deleted" { return archived() }
+
+    let alias = gateway.realtime_preflight.requested_alias(d, about.requested_model, entry.model)
+    let access = gateway.realtime_preflight.model_access(mut d, k, about.organization_id, o, entry, alias, about.client_ip)?
+    if access is .Denied(reason) { return over("model_access_denied", reason) }
+    let choice = gateway.svc_account.Choice { provider: entry.provider_id.clone(), model: entry.model.clone(), requested: .Some(about.requested_model.clone()) }
+    gateway.svc_account.assert_provider_compliant(mut d, o, about.organization_id, k, choice) catch {
+        gateway.desk.Unavailable {} => fail gateway.desk.Unavailable {},
+        refusal => return over("compliance_blocked", refusal.message),
+    }
+    gateway.svc_account.assert_member_project_access(mut d, k, about.organization_id) catch {
+        refusal => return if refusal.status == 403 { over("project_access_revoked", refusal.message) } else { unknown(d, refusal.message) },
+    }
+    gateway.svc_account.assert_member_within_budget(mut d, k.created_by, about.organization_id) catch { refusal => return denied("member_budget_exceeded", refusal) }
+    gateway.svc_account.assert_project_within_budget(mut d, p, k) catch { refusal => return denied("project_usage_limit_exceeded", refusal) }
+    if about.uses_credits && k.end_customer_wallet_id.is_none() {
+        gateway.svc_purse.assert_spend_limit(mut d, o, false) catch {
+            gateway.desk.Unavailable {} => fail gateway.desk.Unavailable {},
+            refusal => return denied("spend_cap_reached", refusal),
+        }
+    }
+    .Allowed { credits: o.credits.clone() }
+}
+
+priv fn revoked() -> gateway.realtime.Answer { over("api_key_revoked", "The LLMGateway API key for this session is no longer active.") }
+
+priv fn archived() -> gateway.realtime.Answer { over("project_archived", "The project for this session has been archived.") }
+
+/// `availableCredits`: the balance without what sessions of the organization have used and the worker has not taken yet.
+pub fn available(mut d: gateway.desk.Desk, organization_id: str, credits: str) -> Option<gateway.scores.Num> needs { gateway.desk.Host } {
+    let unsettled = gateway.realtime_ledger.unsettled(mut d, organization_id) catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Failed to read unsettled realtime organization spend").cause("the database does not answer"))
+            return .None
+        },
+    }
+    .Some((gateway.scores.Num.parse(credits) ?? gateway.scores.ZERO).minus(unsettled))
+}

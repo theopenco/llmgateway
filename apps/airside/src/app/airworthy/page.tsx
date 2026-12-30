@@ -129,12 +129,12 @@ const STEPS = [
 	{
 		icon: PlaneTakeoff,
 		title: "File the profile",
-		body: "List as a carrier on Airside and complete the public profile: legal entity, headquarters, training, logging, retention and audits. These are the claims we inspect.",
+		body: "List as a carrier on Airside and complete the public profile: legal entity, headquarters, training, logging, retention and audits. Adding SOC 2 or ISO 27001 takes the auditor's document. These are the claims we inspect.",
 	},
 	{
 		icon: FileSearch,
 		title: "Inspection",
-		body: "Send the evidence: DPA, terms, registry extract, audit reports. An LLM Gateway reviewer checks every claim against it and records what was seen.",
+		body: "The reviewer opens the audit reports attached to your profile. Send the rest of the evidence: DPA, terms, registry extract, and any report not on file. Every claim is checked against it, and what was seen is recorded.",
 	},
 	{
 		icon: Stamp,
@@ -154,6 +154,14 @@ const COMPARISON = {
 		{
 			label: "Who checks it",
 			values: ["Nobody", "An independent auditor", "LLM Gateway reviewers"],
+		},
+		{
+			label: "Proof of SOC 2 or ISO 27001",
+			values: [
+				"Attached, not reviewed",
+				"The report itself",
+				"Checked against the document",
+			],
 		},
 		{
 			label: "Says whether prompts train models",
@@ -200,6 +208,10 @@ const FAQ = [
 		a: "No. Those audit a company's security controls. Airworthy checks the specific promises an inference API makes about your prompts and where it operates, and it confirms that any SOC 2 or ISO 27001 claim is backed by a current report or certificate.",
 	},
 	{
+		q: "Can a provider claim SOC 2 or ISO 27001 without proof?",
+		a: "Not anymore. Airside saves a new claim only with the auditor's report or certificate attached as a PDF, and a Type I report does not cover a Type II claim. Carriers that made the claim before December 29, 2026 are asked to attach theirs. Some established providers show a status LLM Gateway reviewed itself, which needs no attachment. Only the carrier's own team and LLM Gateway can open the file. An attached report is not a certificate: the Airworthy stamp appears once a reviewer has checked it.",
+	},
+	{
 		q: "Who can be certified?",
 		a: "Any carrier listed on Airside with a complete public profile. Catalogue providers and custom carriers go through the same inspection.",
 	},
@@ -213,7 +225,7 @@ const FAQ = [
 	},
 	{
 		q: "How do we apply?",
-		a: "List your carrier on Airside, complete your profile, then request an inspection. We will tell you which documents to send.",
+		a: "List your carrier on Airside, complete your profile with your audit reports attached, then request an inspection. We will tell you which other documents to send.",
 	},
 ];
 
@@ -326,7 +338,7 @@ export default async function AirworthyPage() {
 								The standard
 							</p>
 							<h2 className="font-display text-3xl font-black tracking-tight sm:text-4xl">
-								Eight claims. Each one checked against paper.
+								Nine claims. Each one checked against paper.
 							</h2>
 						</div>
 						<p className="text-muted-foreground max-w-2xl lg:justify-self-end">

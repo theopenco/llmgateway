@@ -28,6 +28,13 @@ function withRoutingDefaults<T>(value: T): T {
 	return value;
 }
 
+const contentImage = z.object({
+	src: z.string(),
+	alt: z.string(),
+	width: z.number(),
+	height: z.number(),
+	useAsSocialCard: z.boolean().optional(),
+});
 const changelog = defineCollection({
 	name: "changelog",
 	directory: "src/content/changelog",
@@ -40,12 +47,7 @@ const changelog = defineCollection({
 		summary: z.string(),
 		tags: z.array(z.enum(changelogTags)).min(1),
 		draft: z.boolean().optional(),
-		image: z.object({
-			src: z.string(),
-			alt: z.string(),
-			width: z.number(),
-			height: z.number(),
-		}),
+		image: contentImage,
 	}),
 });
 
@@ -83,15 +85,7 @@ const blog = defineCollection({
 				}),
 			)
 			.default([]),
-		image: z
-			.object({
-				src: z.string(),
-				alt: z.string(),
-				width: z.number(),
-				height: z.number(),
-				useAsSocialCard: z.boolean().optional(),
-			})
-			.optional(),
+		image: contentImage.optional(),
 	}),
 	transform: (document) => withRoutingDefaults(document),
 });

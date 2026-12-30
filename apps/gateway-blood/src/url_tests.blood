@@ -1,0 +1,42 @@
+/// Holds gateway.url against testdata/url.json, which `new URL` of Node.js produced.
+namespace gateway.url_tests
+
+test "over plain http only this machine is trusted" {
+    for host in ["localhost", "localhost.", "a.localhost", "127.0.0.1", "127.9.9.9", "::1", "[::1]"] { assert gateway.url.is_trustworthy(false, host) }
+    for host in ["", ".", "example.com", "localhost.example.com", "notlocalhost", "10.0.0.1", "128.0.0.1", "::2", "[fd00::1]"] {
+        assert !gateway.url.is_trustworthy(false, host)
+        assert gateway.url.is_trustworthy(true, host)
+    }
+}
+
+priv fn text(node: std.json.DocNode, at: u64) -> Option<str> { if node.at(at) is .Some(found) { found.as_str() } else { .None } }
+
+test "addresses are read as by new URL" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/url.json")?)?
+        let list = doc.root()
+        assert list.len() > 400
+        let wrong: u64 = 0
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let address = text(item, 0) ?? ""
+            let got: str = "none"
+            if gateway.url.parse(address) is .Some(parsed) {
+                let u = parsed.clone()
+                got = "${u.href()} ${u.hostname()} ${u.host_and_port()} ${u.origin()} ${u.path}"
+                u.set_search_param("state", "a b&é=+*~'")
+                u.set_search_param("f", "2")
+                got.push(" ${u.href()}")
+            }
+            let want: str = "none"
+            if text(item, 1) is .Some(href) {
+                want = href.clone()
+                for at in 2u64..7 { want.push(" ${text(item, at) ?? ""}") }
+            }
+            if got == want { continue }
+            wrong += 1
+            if wrong <= 30 { std.sys.Stdio.eprintln("$address\n  got  $got\n  want $want") }
+        }
+        assert wrong == 0
+    }
+}

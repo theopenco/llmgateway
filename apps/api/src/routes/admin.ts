@@ -30,6 +30,11 @@ import {
 	loadRefundOriginals,
 	sumRefundsByTransaction,
 } from "@/lib/admin-refund.js";
+import {
+	type AdminAuditReport,
+	adminAuditReportsByClaim,
+	adminAuditReportSchema,
+} from "@/lib/airside-audit-reports.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import {
 	contentFilterProviderEditsSchema,
@@ -259,6 +264,7 @@ import {
 	isValidSystemBannerLink,
 	LOG_ERROR_TYPES,
 	modelErrorRateAlertsSettingsSchema,
+	RESPONSES_ARCHIVE_SETTING_ID,
 	MODERATION_MODEL_ID,
 	MODERATION_PROVIDER_ID,
 	parseUsedModel,
@@ -700,6 +706,7 @@ const organizationSchema = z.object({
 	referralBonusPercent: z.number().optional(),
 	referralUnlocked: z.boolean().optional(),
 	dataStreamsEnabled: z.boolean().optional(),
+	bloodGatewayEnabled: z.boolean().optional(),
 	requestLogExportEnabled: z.boolean().optional(),
 	ownerUserId: z.string().nullable().optional(),
 	ownerName: z.string().nullable().optional(),
@@ -3817,6 +3824,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			referralBonusPercent: parseReferralBonusPercent(org.referralBonusPercent),
 			referralUnlocked: org.referralUnlocked,
 			dataStreamsEnabled: org.dataStreamsEnabled,
+			bloodGatewayEnabled: org.bloodGatewayEnabled,
 			requestLogExportEnabled: org.requestLogExportEnabled,
 		},
 		transactions: transactions.map((t) => ({
@@ -6777,6 +6785,61 @@ admin.openapi(updateDailyVerificationScope, async (c) => {
 	return c.json({
 		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
 	});
+});
+
+// --- Stored responses in object storage ---
+
+const responsesArchiveSchema = z.object({ enabled: z.boolean() }).openapi({});
+
+async function isResponsesArchiveEnabled(): Promise<boolean> {
+	const setting = await db.query.systemSetting.findFirst({
+		where: { id: RESPONSES_ARCHIVE_SETTING_ID },
+	});
+	return setting?.enabled ?? false;
+}
+
+const getResponsesArchive = createRoute({
+	method: "get",
+	path: "/settings/responses-archive",
+	request: {},
+	responses: {
+		200: {
+			content: { "application/json": { schema: responsesArchiveSchema } },
+			description: "Whether stored responses move to object storage.",
+		},
+	},
+});
+
+const updateResponsesArchive = createRoute({
+	method: "put",
+	path: "/settings/responses-archive",
+	request: {
+		body: {
+			content: { "application/json": { schema: responsesArchiveSchema } },
+		},
+	},
+	responses: {
+		200: {
+			content: { "application/json": { schema: responsesArchiveSchema } },
+			description: "Updated stored responses setting.",
+		},
+	},
+});
+
+admin.openapi(getResponsesArchive, async (c) => {
+	return c.json({ enabled: await isResponsesArchiveEnabled() });
+});
+
+admin.openapi(updateResponsesArchive, async (c) => {
+	const { enabled } = c.req.valid("json");
+	await db
+		.insert(tables.systemSetting)
+		.values({ id: RESPONSES_ARCHIVE_SETTING_ID, enabled })
+		.onConflictDoUpdate({
+			target: tables.systemSetting.id,
+			set: { enabled, updatedAt: new Date() },
+		});
+	return c.json({ enabled: await isResponsesArchiveEnabled() });
 });
 
 // --- Tiered gateway content filter ---
@@ -12212,6 +12275,8 @@ const providerDetailSchema = z.object({
 						verifiedAt: z.string().nullable(),
 					}),
 				),
+				// The auditor's documents behind the stated certifications.
+				auditReports: z.array(adminAuditReportSchema),
 				// Active listings, the models a fare override can target.
 				listedModels: z.array(z.string()),
 				modelOverrides: z.array(
@@ -12418,6 +12483,7 @@ admin.openapi(getProviderDetail, async (c) => {
 		carrierFilings,
 		carrierModels,
 		carrierMembers,
+		carrierReports,
 	] = carrier
 		? await Promise.all([
 				db.query.providerCompanyDomain.findMany({
@@ -12448,8 +12514,9 @@ admin.openapi(getProviderDetail, async (c) => {
 					with: { user: true },
 					orderBy: { createdAt: "asc" },
 				}),
+				adminAuditReportsByClaim([carrier.claim.id]),
 			])
-		: [[], [], [], [], []];
+		: [[], [], [], [], [], new Map<string, AdminAuditReport[]>()];
 	const fareFields = (row: {
 		discountPercent: string;
 		marginPercent: string;
@@ -12624,6 +12691,7 @@ admin.openapi(getProviderDetail, async (c) => {
 							verificationMethod: d.verificationMethod,
 							verifiedAt: d.verifiedAt?.toISOString() ?? null,
 						})),
+						auditReports: carrierReports.get(carrier.claim.id) ?? [],
 						listedModels: carrierModels.map((m) => m.modelName),
 						modelOverrides: carrierOverrides.flatMap((row) =>
 							row.modelId
@@ -16019,7 +16087,7 @@ async function sendAdminEmail(input: {
 		});
 		return {
 			success: false,
-			message: `Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.${noted ? "" : notRecorded("the Resend logs")}`,
+			message: `Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.${noted === "all" ? "" : notRecorded("the Resend logs", noted)}`,
 			warning: null,
 		};
 	}

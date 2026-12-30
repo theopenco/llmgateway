@@ -313,6 +313,22 @@ export default function Footer() {
 								</li>
 								<li>
 									<Link
+										href="/integrations/slack"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+									>
+										Slack bot
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/integrations/discord"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+									>
+										Discord app
+									</Link>
+								</li>
+								<li>
+									<Link
 										href="/use-cases"
 										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
 										prefetch

@@ -49,6 +49,17 @@ const least = (tokens: number) => Math.floor((tokens * 85) / 100);
 interface Turn {
 	role: "system" | "user" | "assistant";
 	text: string;
+	/** Base64 of a PNG sent along. */
+	images?: string[];
+}
+
+/** The start of a PNG, all that its size is read from. */
+function pngOf(width: number, height: number): string {
+	const bytes = Buffer.alloc(33);
+	bytes.write("89504e470d0a1a0a0000000d49484452", "hex");
+	bytes.writeUInt32BE(width, 16);
+	bytes.writeUInt32BE(height, 20);
+	return bytes.toString("base64");
 }
 
 // 6,400 words of one token each, and more that the provider adds. These models
@@ -151,9 +162,31 @@ export function describeCanceledRequestCost(path: Path) {
 							},
 						]
 					: turn.text;
+			const imagePart = (data: string) =>
+				path === "/v1/messages"
+					? {
+							type: "image",
+							source: { type: "base64", media_type: "image/png", data },
+						}
+					: path === "/v1/responses"
+						? {
+								type: "input_image",
+								image_url: `data:image/png;base64,${data}`,
+							}
+						: {
+								type: "image_url",
+								image_url: { url: `data:image/png;base64,${data}` },
+							};
+			const withImages = (turn: Turn) => [
+				...turn.images!.map(imagePart),
+				{
+					type: path === "/v1/responses" ? "input_text" : "text",
+					text: turn.text,
+				},
+			];
 			const messages = turns.map((turn, index) => ({
 				role: turn.role,
-				content: content(turn, index),
+				content: turn.images ? withImages(turn) : content(turn, index),
 			}));
 			const base = { model, stream, ...extra };
 			if (path === "/v1/responses") {
@@ -425,14 +458,60 @@ export function describeCanceledRequestCost(path: Path) {
 				},
 			);
 
-			test("another conversation is not used", async () => {
+			// The system message has 1,600 words.
+			const sharedInstructions = {
+				promptTokens: String(LATER_TOKENS),
+				cachedTokens: String(least(1600)),
+				cacheWriteTokens: String(LATER_TOKENS - least(1600)),
+				estimatedCost: true,
+			};
+
+			test("of another conversation only the same instructions are cached", async () => {
 				await complete(opening, FIRST_USAGE);
+				const other = (word: string) => ({
+					...call,
+					turns: LATER.map((turn, index) =>
+						index === 1 ? { ...turn, text: word.repeat(4800) } : turn,
+					),
+				});
+				const canceled = await cancel(other(" ward"), "opening");
+				expect(canceled).toMatchObject(sharedInstructions);
+				const completed = await complete(other(" wood"), {
+					prompt: 10_000,
+					cached: 1600,
+					written: 8390,
+				});
+				expect(canceled.cost!).toBeLessThanOrEqual(completed.cost!);
+
 				const turns = LATER.map((turn, index) =>
-					index === 1 ? { ...turn, text: " ward".repeat(4800) } : turn,
+					index === 0 ? { ...turn, text: " law".repeat(1600) } : turn,
 				);
 				expect(await cancel({ ...call, turns }, "opening")).toMatchObject(
 					fresh,
 				);
+			});
+
+			test("images added after the remembered turn are charged", async () => {
+				await complete(opening, FIRST_USAGE);
+				const turns = LATER.map((turn, index) =>
+					index === 3
+						? { ...turn, images: [pngOf(1024, 1024), pngOf(64, 64)] }
+						: turn,
+				);
+				const canceled = await cancel({ ...call, turns }, "opening");
+				// One token per 32 by 32 pixels. OpenAI counted 1.2 in a real request.
+				const images = 1024 + 4;
+				expect(canceled).toMatchObject({
+					promptTokens: String(15_000 + images),
+					cachedTokens: "11990",
+					cacheWriteTokens: String(3000 + images),
+					estimatedCost: true,
+				});
+				const usage = { prompt: 16_233, cached: 11_990, written: 4233 };
+				const completed = await complete({ ...call, turns }, usage);
+				expect(completed.cost).toBeCloseTo(await price(OPENAI, usage, 10), 10);
+				expect(completed.estimatedCost).toBe(false);
+				expect(canceled.cost!).toBeLessThanOrEqual(completed.cost!);
 			});
 
 			test("the same first turn canceled again is charged as cached", async () => {
@@ -493,11 +572,11 @@ export function describeCanceledRequestCost(path: Path) {
 				);
 			});
 
-			test("another session is not used", async () => {
+			test("of another session only the same instructions are cached", async () => {
 				await complete({ ...opening, session: "one" }, FIRST_USAGE);
 				expect(
 					await cancel({ ...call, session: "two" }, "opening"),
-				).toMatchObject(fresh);
+				).toMatchObject(sharedInstructions);
 				expect(
 					await cancel({ ...call, session: "one" }, "opening"),
 				).toMatchObject({ promptTokens: "15000", cachedTokens: "11990" });
@@ -560,18 +639,19 @@ export function describeCanceledRequestCost(path: Path) {
 				await complete(opening, FIRST_USAGE);
 				await cancel(call, "opening");
 				const keys = await redisClient.keys("prompt_usage:*");
-				expect(keys).toHaveLength(2);
+				// Two turns and the instructions they share.
+				expect(keys).toHaveLength(3);
 				for (const key of keys) {
 					expect(key).toMatch(/^prompt_usage:[0-9a-f]{64}$/);
 					expect(await redisClient.get(key)).toMatch(/^\d+:\d+$/);
 					const ttl = await redisClient.ttl(key);
 					expect(ttl).toBeGreaterThan(0);
-					expect(ttl).toBeLessThanOrEqual(1800);
+					expect(ttl).toBeLessThanOrEqual(3600);
 				}
 			});
 
 			test.each(["fails", "hangs"])(
-				"a Redis read that %s falls back to new input",
+				"when a Redis read %s, the provider may have the prompt cached",
 				async (failure) => {
 					await complete(opening, FIRST_USAGE);
 					let reads = 0;
@@ -592,8 +672,18 @@ export function describeCanceledRequestCost(path: Path) {
 						}) as typeof pipeline.mget;
 						return pipeline;
 					});
-					expect(await cancel(call, "opening")).toMatchObject(fresh);
+					const canceled = await cancel(call, "opening");
+					expect(canceled).toMatchObject({
+						promptTokens: String(LATER_TOKENS),
+						cachedTokens: String(LATER_TOKENS),
+						cacheWriteTokens: null,
+						estimatedCost: true,
+					});
 					expect(reads).toBe(1);
+					vi.restoreAllMocks();
+					const completed = await complete(call, LATER_USAGE);
+					expect(canceled.cost!).toBeGreaterThan(0);
+					expect(canceled.cost!).toBeLessThanOrEqual(completed.cost!);
 				},
 			);
 
@@ -750,6 +840,7 @@ export function describeCanceledRequestCost(path: Path) {
 				async () => {
 					const extra = { service_tier: "flex" };
 					const flex = await cancel({ ...call, extra }, "request");
+					await clearCache();
 					const standard = await cancel(
 						{ ...call, session: "other" },
 						"request",

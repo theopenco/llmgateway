@@ -1,0 +1,61 @@
+namespace gateway.js_tests
+
+priv fn number(x: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, x)
+    out.to_str() ?? "bad"
+}
+
+priv fn round_trip(text: str) -> str {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "bad" }
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_node(mut out, doc.root())
+    out.to_str() ?? "bad"
+}
+
+test "numbers print like String(x)" {
+    assert number(0.0) == "0"
+    assert number(-0.0) == "0"
+    assert number(43.0) == "43"
+    assert number(-1.5) == "-1.5"
+    assert number(0.000012285) == "0.000012285"
+    assert number(0.0000033750) == "0.000003375"
+    assert number(3.375e-7) == "3.375e-7"
+    assert number(4.3e-7) == "4.3e-7"
+    assert number(1e21) == "1e+21"
+    assert number(1e20) == "100000000000000000000"
+    assert number(123456789012345680000.0) == "123456789012345680000"
+    assert number(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert number(5e-324) == "5e-324"
+    assert number(0.1) == "0.1"
+    assert number(1766500000.0) == "1766500000"
+    assert number(std.f64.NAN) == "null"
+    assert round_trip("[1e999,1.50]") == "[null,1.5]"
+}
+
+test "amounts have two decimals like toFixed" {
+    let amounts: Vec<(f64, str)> = [
+        (0.125, "0.13"), (0.375, "0.38"), (0.625, "0.63"), (10.875, "10.88"), (1.005, "1.00"), (12.345, "12.35"), (0.5, "0.50"),
+        (0.0, "0.00"), (-0.0, "0.00"), (-0.125, "-0.13"), (-2.5, "-2.50"), (-0.001, "-0.00"), (158.0, "158.00"),
+    ]
+    for (x, text) in amounts { std.test.assert_eq("$x", gateway.js.cents(x), text) }
+}
+
+test "strings escape like JSON.stringify" {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_str(mut out, "a\"b\\c\nd\te\u{1}é😀/")
+    assert out.to_str()? == "\"a\\\"b\\\\c\\nd\\te\\u0001é😀/\""
+}
+
+test "documents survive a parse and stringify" {
+    assert round_trip("{\"a\": 1.0, \"b\":[true,null,\"x\"], \"c\":{\"d\":1e-7}}") == "{\"a\":1,\"b\":[true,null,\"x\"],\"c\":{\"d\":1e-7}}"
+    assert round_trip("[]") == "[]"
+    assert round_trip("{}") == "{}"
+}
+
+test "length counts UTF-16 units" {
+    assert gateway.js.utf16_len("abc") == 3
+    assert gateway.js.utf16_len("é") == 1
+    assert gateway.js.utf16_len("€") == 1
+    assert gateway.js.utf16_len("😀") == 2
+}

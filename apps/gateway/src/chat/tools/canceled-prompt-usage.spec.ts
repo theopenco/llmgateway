@@ -90,7 +90,7 @@ describe("canceled prompt usage", () => {
 		scope: PromptUsageScope,
 		messages: Messages,
 		reported: PromptUsage,
-		tools?: unknown[],
+		tools?: object[],
 		fields?: Fields,
 	) {
 		rememberPromptUsage(
@@ -107,7 +107,7 @@ describe("canceled prompt usage", () => {
 		scope: PromptUsageScope,
 		messages: Messages,
 		body: unknown = {},
-		tools?: unknown[],
+		tools?: object[],
 		searches = false,
 		fields?: Fields,
 	) {
@@ -638,11 +638,8 @@ describe("canceled prompt usage", () => {
 					},
 				},
 			];
-			const tokens = async (
-				messages: Messages,
-				scope = openai,
-				t?: unknown[],
-			) => (await estimate(scope, messages, {}, t)).promptTokens;
+			const tokens = async (messages: Messages, scope = openai, t?: object[]) =>
+				(await estimate(scope, messages, {}, t)).promptTokens;
 			// The names, descriptions and allowed values, each a token or more.
 			expect(await tokens([user(100)], openai, tools)).toBe(
 				100 + 1 + 50 + 1 + 2 + 1 + 40,
@@ -711,7 +708,12 @@ describe("canceled prompt usage", () => {
 			vi.spyOn(slow, "exec").mockReturnValue(new Promise(() => {}));
 			return slow;
 		});
-		expect((await estimate(openai, prompt)).fromEarlierTurn).toBe(false);
+		expect(await estimate(openai, prompt)).toMatchObject({
+			promptTokens: 5000,
+			cachedTokens: 5000,
+			cacheWriteTokens: 0,
+			fromEarlierTurn: true,
+		});
 		vi.restoreAllMocks();
 		expect(await estimate(openai, prompt)).toMatchObject({
 			promptTokens: 6000,
@@ -790,12 +792,189 @@ describe("canceled prompt usage", () => {
 		}
 	});
 
-	test("a prompt with a search stays new input", async () => {
-		for (let repeat = 0; repeat < 2; repeat++) {
+	test("a prompt with a search is cached when repeated, but searches again", async () => {
+		for (const cachedTokens of [0, 5000, 5000]) {
 			expect(
 				await estimate(openai, [user(5000)], {}, undefined, true),
-			).toMatchObject({ cachedTokens: 0, fromEarlierTurn: false });
+			).toMatchObject({ cachedTokens, fromEarlierTurn: false });
+			await new Promise((resolve) => setTimeout(resolve, 30));
 		}
+	});
+
+	test("free cached input does not make a canceled request free", async () => {
+		const scope = { ...implicit, mapping: mapping({ cachedInputPrice: "0" }) };
+		await estimate(scope, [user(5000)]);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		const repeat = { cachedTokens: least(5000) - 1, cacheWriteTokens: 0 };
+		expect(await estimate(scope, [user(5000)])).toMatchObject(repeat);
+		vi.spyOn(redisClient, "pipeline").mockImplementationOnce(() => {
+			throw new Error("redis down");
+		});
+		expect(await estimate(scope, [user(5000)])).toMatchObject(repeat);
+		vi.restoreAllMocks();
+	});
+
+	test("an entry is renewed when the provider reads its cache again", async () => {
+		const opening = [user(5000)];
+		await remember(openai, opening, usage(5000, 0, 4990));
+		const [key] = await redisClient.keys("prompt_usage:*");
+		expect(await redisClient.ttl(key)).toBeGreaterThan(3590);
+		await redisClient.expire(key, 100);
+		await estimate(openai, opening);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(await redisClient.ttl(key)).toBeGreaterThan(3590);
+	});
+
+	describe("instructions shared with another conversation", () => {
+		const system: Messages[number] = {
+			role: "system",
+			content: " rule".repeat(6000),
+		};
+		const marker = { cache_control: { type: "ephemeral" } };
+		const question = {
+			role: "user",
+			content: [{ type: "text", text: " b".repeat(2000), ...marker }],
+		};
+
+		test("are cached where the provider caches on its own", async () => {
+			await remember(implicit, [system, user(10)], usage(6010));
+			expect(await estimate(implicit, [system, user(2000, "b")])).toMatchObject(
+				{
+					promptTokens: least(8000),
+					cachedTokens: least(6000),
+					fromEarlierTurn: false,
+				},
+			);
+			// Too short for any cache.
+			const short = [{ ...system, content: " rule".repeat(100) }] as Messages;
+			await remember(implicit, [...short, user(5000)], usage(5100));
+			expect(
+				await estimate(implicit, [...short, user(5000, "b")]),
+			).toMatchObject({ cachedTokens: 0 });
+		});
+
+		test("are cached with the tools only", async () => {
+			const tools = [
+				{ function: { name: "a", description: " word".repeat(3000) } },
+			];
+			await remember(implicit, [user(10)], usage(3010), tools);
+			const { cachedTokens } = await estimate(
+				implicit,
+				[user(2000, "b")],
+				{},
+				tools,
+			);
+			expect(cachedTokens).toBeGreaterThanOrEqual(least(3000));
+			expect(cachedTokens).toBeLessThan(least(3050));
+		});
+
+		test("are cached only up to a marker where one is needed", async () => {
+			await remember(anthropic, [system, user(10)], usage(6010, 0, 6000));
+			const later = [system, user(2000, "b")];
+			const marked = [{ type: "text", text: system.content, ...marker }];
+			expect(
+				await estimate(anthropic, later, {
+					system: marked,
+					messages: [question],
+				}),
+			).toMatchObject({
+				promptTokens: least(8000),
+				cachedTokens: least(6000),
+				cacheWriteTokens: least(8000) - least(6000),
+			});
+			await redisClient.flushdb();
+			await remember(anthropic, [system, user(10)], usage(6010, 0, 6000));
+			expect(
+				await estimate(anthropic, later, {
+					system: system.content,
+					messages: [question],
+				}),
+			).toMatchObject({ cachedTokens: 0, cacheWriteTokens: least(8000) });
+		});
+	});
+
+	describe("images", () => {
+		const image = (
+			width: number,
+			height: number,
+			detail?: "low",
+		): Messages[number] => {
+			const bytes = Buffer.alloc(33);
+			bytes.write("89504e470d0a1a0a0000000d49484452", "hex");
+			bytes.writeUInt32BE(width, 16);
+			bytes.writeUInt32BE(height, 20);
+			const url = `data:image/png;base64,${bytes.toString("base64")}`;
+			return {
+				role: "user",
+				content: [{ type: "image_url", image_url: { url, detail } }],
+			};
+		};
+		const remote: Messages[number] = {
+			role: "user",
+			content: [{ type: "image_url", image_url: { url: "https://a/b.png" } }],
+		};
+		const older = { ...openai, model: "gpt-4o" };
+
+		// What the real models reported: 1,229 and 1,369 for 1024 by 1024, 5 and 9
+		// for 64 by 64, 4,915 and 4,761 for 2048 by 2048.
+		test.each([
+			["a square on GPT-6", openai, image(1024, 1024), 1024],
+			["a square on Claude", anthropic, image(1024, 1024), 1024],
+			["a tiny one", openai, image(64, 64), 4],
+			["a large one", openai, image(2048, 2048), 1500],
+			["a long one, which is scaled down", openai, image(15_680, 100), 15],
+			["one in low detail", openai, image(1024, 1024, "low"), 70],
+			["one counted in tiles", older, image(1024, 1024), 551],
+			["a large one counted in tiles", older, image(2048, 2048), 560],
+			["a remote one", openai, remote, 70],
+		])("%s added to a turn", async (_, scope, added, tokens) => {
+			const opening = [user(5000)];
+			await remember(scope, opening, usage(5000, 0, 4990));
+			expect(await estimate(scope, [...opening, added])).toMatchObject({
+				promptTokens: 5000 + tokens,
+				fromEarlierTurn: true,
+			});
+		});
+
+		test("after the last marker are not written", async () => {
+			const opening = [user(5000)];
+			await remember(anthropic, opening, usage(5000, 0, 4990));
+			const text = {
+				type: "text",
+				text: " b".repeat(1000),
+				cache_control: { type: "ephemeral" },
+			};
+			const body = {
+				messages: [
+					{ role: "user", content: [text] },
+					{ role: "user", content: [{ type: "image", source: {} }] },
+				],
+			};
+			const { promptTokens, cacheWriteTokens } = await estimate(
+				anthropic,
+				[...opening, user(1000, "b"), image(1024, 1024)],
+				body,
+			);
+			expect(promptTokens).toBe(5000 + least(1000) + 1024);
+			expect(cacheWriteTokens).toBeLessThanOrEqual(least(1000));
+			expect(cacheWriteTokens).toBeGreaterThan(least(1000) - 60);
+		});
+
+		test("the models price apart are not in the prompt", async () => {
+			const scope = {
+				...openai,
+				mapping: mapping({ imageInputPrice: "1e-6" }),
+			};
+			await remember(scope, [user(5000)], usage(5000));
+			expect(
+				await estimate(scope, [user(5000), image(1024, 1024)]),
+			).toMatchObject({ promptTokens: 5000 });
+		});
+
+		test("of a first turn are not charged for more than their size", async () => {
+			const { promptTokens } = await estimate(openai, [image(64, 64)]);
+			expect(promptTokens).toBe(4);
+		});
 	});
 
 	describe("the work after a response", () => {
@@ -916,6 +1095,33 @@ describe("canceled prompt usage", () => {
 			expect(turns).toBeGreaterThan(5);
 		});
 
+		test("reads large tools about as fast as they are written", async () => {
+			const schema = { default: new Array<number>(1_000_000).fill(1) };
+			const tools = [{ function: { name: "a", parameters: schema } }];
+			const digest = vi.spyOn(hmac, "digest");
+			const writing: number[] = [];
+			const reading: number[] = [];
+			for (let run = 1; run <= 5; run++) {
+				let start = performance.now();
+				JSON.stringify(tools);
+				writing.push(performance.now() - start);
+
+				rememberPromptUsage(
+					openai,
+					{ messages: [user(1)], tools },
+					usage(2000),
+					false,
+					false,
+				);
+				start = performance.now();
+				await vi.waitFor(() => expect(digest).toHaveBeenCalledTimes(run), {
+					interval: 1,
+				});
+				reading.push(performance.now() - start);
+			}
+			expect(Math.min(...reading)).toBeLessThan(Math.min(...writing) * 5);
+		});
+
 		test("counts no tokens after a completed request", async () => {
 			const counting = vi.spyOn(Worker.prototype, "postMessage");
 			await remember(openai, [user(5000)], usage(5000));
@@ -937,7 +1143,7 @@ describe("canceled prompt usage", () => {
 
 	describe("the earlier turn", () => {
 		const opening = [user(2000)];
-		const found = async (messages: Messages, tools?: unknown[]) =>
+		const found = async (messages: Messages, tools?: object[]) =>
 			(await estimate(openai, messages, {}, tools)).fromEarlierTurn;
 
 		test("is found when its cache marker moved on", async () => {
@@ -951,6 +1157,22 @@ describe("canceled prompt usage", () => {
 			expect(await found([{ role: "user", content: "a" }, marked("b")])).toBe(
 				true,
 			);
+		});
+
+		test("is found when the marker of its tools moved on", async () => {
+			const tool = { type: "function", function: { name: "a" } };
+			const marked = { ...tool, cache_control: { type: "ephemeral" } };
+			await remember(openai, opening, usage(2000), [tool, marked]);
+			expect(await found([...opening, user(1)], [marked, tool])).toBe(true);
+		});
+
+		test("is not found with another parameter named like a marker", async () => {
+			const tool = (type: string) => ({
+				function: { parameters: { properties: { cache_control: { type } } } },
+			});
+			await remember(openai, opening, usage(2000), [tool("string")]);
+			expect(await found([...opening, user(1)], [tool("string")])).toBe(true);
+			expect(await found([...opening, user(1)], [tool("number")])).toBe(false);
 		});
 
 		test("is not found with other tools or too many messages ago", async () => {
@@ -1059,7 +1281,7 @@ describe("canceled prompt usage", () => {
 			deep = { content: deep };
 		}
 		const { tools, body } = request(deep) as {
-			tools?: unknown[];
+			tools?: object[];
 			body?: unknown;
 		};
 		expect(await estimate(anthropic, [user(2000)], body, tools)).toMatchObject({

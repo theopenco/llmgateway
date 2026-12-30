@@ -1,26 +1,25 @@
 import { and, eq, inArray } from "drizzle-orm";
 
 import { db } from "./db.js";
-import { batchCredential, batchRequest } from "./schema.js";
+import { batchCredential, batchRequest, channelBotLink } from "./schema.js";
 
 const DELETE_CHUNK_SIZE = 5000;
 
 type BatchRequestStatus = (typeof batchRequest.$inferSelect)["status"];
 
-/**
- * Deletes the stored tokens of batches created by these keys, for a key that
- * was disabled, deleted or rolled. The worker then fails those batches'
- * remaining requests.
- */
-export async function deleteBatchCredentialsForApiKeys(
+export async function deleteStoredApiKeyCredentials(
 	apiKeyIds: readonly string[],
+	client: Pick<typeof db, "delete"> = db,
 ) {
-	if (apiKeyIds.length === 0) {
+	if (!apiKeyIds.length) {
 		return;
 	}
-	await db
+	await client
 		.delete(batchCredential)
 		.where(inArray(batchCredential.apiKeyId, [...apiKeyIds]));
+	await client
+		.delete(channelBotLink)
+		.where(inArray(channelBotLink.apiKeyId, [...apiKeyIds]));
 }
 
 /** Deletes a batch's request rows in chunks, keeping each statement short. */

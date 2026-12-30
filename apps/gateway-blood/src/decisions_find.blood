@@ -1,0 +1,291 @@
+/// Which deployment answers a request for a decision: one of the catalogue, or one a carrier has listed itself
+/// (`resolveDecisionMapping`).
+namespace gateway.decisions_find
+
+/// A deployment that may answer.
+pub struct Candidate {
+    pub provider: str,
+    /// The model's id.
+    pub model: str,
+    /// The deployment, where the provider has several.
+    pub location: Option<str> = .None,
+    pub facts: gateway.decisions_facts.Facts,
+    pub is_free: bool = false,
+    /// Set for a carrier's listing: its model as the listing describes it, which may be none of the catalogue.
+    pub listed: Option<gateway.types.Model> = .None,
+    /// Its regional deployments, and whether it is one itself besides them.
+    priv places: Vec<Place> = [],
+    priv is_place: bool = true,
+}
+
+/// A regional deployment, with the prices it has instead.
+priv struct Place {
+    location: str,
+    input_price: Option<str> = .None,
+    cached_input_price: Option<str> = .None,
+    cache_write_input_price: Option<str> = .None,
+    request_price: Option<str> = .None,
+    tiers: Vec<gateway.decisions_facts.Tier> = [],
+}
+
+pub struct Found {
+    pub candidate: Candidate,
+    /// The caller named the provider.
+    pub names_provider: bool,
+}
+
+pub enum Search {
+    Found(Found),
+    /// There is such a model, but the endpoint does not serve its provider.
+    Unsupported,
+    Nothing,
+}
+
+/// The provider a model is asked of, if any, and the model. A slash in front names no provider.
+pub fn split(requested: str) -> (Option<str>, str) {
+    let slash = std.text.find_byte_in(requested, 0, requested.len(), '/')
+    if slash == 0 || slash >= requested.len() { return (.None, requested.clone()) }
+    (.Some(requested[..slash].clone()), requested[(slash + 1)..].clone())
+}
+
+// Listings of carriers
+
+/// A row of `queries.airside_listings`.
+priv struct Row { cells: Vec<gateway.value.Value> }
+
+priv fn place_in(columns: [str], name: str) -> u64 {
+    for i in 0..columns.len() { if columns[i] == name { return i } }
+    std.u32.MAX.to_u64()
+}
+
+priv fn Row.model(row: Row, name: str) -> gateway.value.Value { row.cell(place_in(gateway.queries.MODEL_COLUMNS, name)) }
+
+priv fn Row.mapping(row: Row, name: str) -> gateway.value.Value { row.cell(gateway.queries.MODEL_COLUMNS.len() + place_in(gateway.queries.MAPPING_COLUMNS, name)) }
+
+priv fn Row.carrier(row: Row, name: str) -> gateway.value.Value {
+    row.cell(gateway.queries.MODEL_COLUMNS.len() + gateway.queries.MAPPING_COLUMNS.len() + place_in(gateway.queries.CLAIM_COLUMNS, name))
+}
+
+priv fn Row.cell(row: Row, at: u64) -> gateway.value.Value { row.cells.get_cloned(at) ?? .Undefined }
+
+priv fn text_of(value: gateway.value.Value) -> str { if value is .Text(text) { text.clone() } else { "" } }
+
+/// A price, which is text in the table.
+priv fn price_of(value: gateway.value.Value) -> Option<str> {
+    match value {
+        .Text(text) => .Some(text.clone()),
+        .Number(x) => .Some(gateway.limits.number_text(x)),
+        _ => .None,
+    }
+}
+
+priv fn is_over(value: gateway.value.Value, now_ms: i64) -> bool { if value is .Text(text) && gateway.rows.timestamp_ms(text) is .Some(ends) { ends <= now_ms } else { false } }
+
+/// What the listings for one name of a model come to.
+pub struct Owned {
+    pub candidates: Vec<Candidate> = [],
+    /// Model and provider of every deployment carriers have taken over, listed or withdrawn. The catalogue's own do not count.
+    pub pairs: Vec<(str, str)> = [],
+}
+
+/// Reads the rows (`groupAirsideRows`, `airsideListingToModelDefinition`). The cheapest listing comes first.
+pub fn owned(catalogue: gateway.catalogue.Catalogue, rows: std.json.DocNode, now_ms: i64) -> Owned {
+    let all: Vec<Row> = []
+    let list = rows.elems()
+    while list.next(rows) is .Some(node) {
+        let row = Row { cells: Vec.with_capacity(node.len()) }
+        let cells = node.elems()
+        while cells.next(node) is .Some(cell) { row.cells.push(gateway.value.from_node(cell)) }
+        all.push(row)
+    }
+    let found = Owned {}
+    let priced: Vec<(gateway.decimal.Decimal, str, u64)> = []
+    for i in 0..all.len() {
+        let row: view Row = all[i]
+        if !gateway.value.is_nullish(row.mapping("region")) { continue }
+        let provider = text_of(row.mapping("provider_id"))
+        found.pairs.push((text_of(row.mapping("model_id")), provider.clone()))
+        let has_door = text_of(row.carrier("status")) == "active" && !text_of(row.carrier("custom_base_url")).is_empty()
+        if text_of(row.mapping("status")) != "active" || (catalogue.provider(provider).is_none() && !has_door) { continue }
+        if !(row.mapping("decisions") is .Bool(true)) || is_over(row.mapping("deactivated_at"), now_ms) { continue }
+        priced.push((gateway.decimal.parse(price_of(row.mapping("input_price")) ?? "0") ?? gateway.decimal.zero(), provider, i))
+    }
+    priced.sort_by { a, b => {
+        let by_price = a.0.compare(b.0)
+        if !(by_price is .Equal) { by_price } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    } }
+    for entry in priced { found.candidates.push(candidate_of(catalogue, all, entry.2, now_ms)) }
+    found
+}
+
+priv fn candidate_of(catalogue: gateway.catalogue.Catalogue, all: Vec<Row>, at: u64, now_ms: i64) -> Candidate {
+    let row: view Row = all[at]
+    let provider = text_of(row.mapping("provider_id"))
+    let id = text_of(row.model("id"))
+    let external_id = text_of(row.mapping("external_id"))
+    let known: Option<gateway.decisions_facts.Facts> = static_facts(catalogue, id, provider)
+    let facts = gateway.decisions_facts.Facts {
+        wire: .OpenAi,
+        model: external_id.clone(),
+        input_price: price_of(row.mapping("input_price")),
+        cached_input_price: price_of(row.mapping("cached_input_price")),
+        // Where the listing says nothing, the catalogue counts.
+        cache_write_input_price: price_of(row.mapping("cache_write_input_price")),
+        request_price: price_of(row.mapping("request_price")),
+        sees_pictures: row.mapping("vision") is .Bool(true),
+        draws_boxes: if known is .Some(f) { f.draws_boxes } else { false },
+    }
+    if facts.cache_write_input_price.is_none() && known is .Some(f) { facts.cache_write_input_price = f.cache_write_input_price.clone() }
+
+    let places: Vec<Place> = []
+    for other in all {
+        let location = text_of(other.mapping("region"))
+        if location.is_empty() || text_of(other.mapping("status")) != "active" || is_over(other.mapping("deactivated_at"), now_ms) { continue }
+        if text_of(other.mapping("model_id")) != text_of(row.mapping("model_id")) || text_of(other.mapping("provider_id")) != provider { continue }
+        places.push(Place {
+            location,
+            input_price: price_of(other.mapping("input_price")),
+            cached_input_price: price_of(other.mapping("cached_input_price")),
+            cache_write_input_price: facts.cache_write_input_price.clone(),
+            request_price: price_of(other.mapping("request_price")),
+        })
+    }
+    if provider == "aws-bedrock" && places.any({ place => place.location == "global" }) {
+        for place in mut places {
+            if place.location == "global" { continue }
+            place.input_price = raised(place.input_price)
+            place.cached_input_price = raised(place.cached_input_price)
+            place.cache_write_input_price = raised(place.cache_write_input_price)
+        }
+    }
+
+    let is_free = row.model("free") is .Bool(true)
+    let outputs: Vec<str> = []
+    if row.model("output") is .List(items) { for item in items { outputs.push(text_of(item)) } }
+    let mapping = gateway.types.Mapping {
+        provider_id: provider.clone(),
+        external_id,
+        input_price: facts.input_price.clone(),
+        output_price: price_of(row.mapping("output_price")),
+        cached_input_price: facts.cached_input_price.clone(),
+        request_price: facts.request_price.clone(),
+    }
+    Candidate {
+        provider, facts, is_free, places,
+        model: id.clone(),
+        listed: .Some(gateway.types.Model {
+            id,
+            name: text_of(row.model("name")),
+            family: text_of(row.model("family")),
+            free: is_free,
+            free_of_charge: is_free && !(gateway.js.number_of(facts.request_price.clone() ?? "0") > 0.0),
+            providers: [mapping],
+            outputs: if outputs.is_empty() { ["text"] } else { outputs },
+        }),
+    }
+}
+
+/// `applyAwsBedrockRegionalPricing`: Amazon's regions cost a tenth more than its global deployment. Twelve places are kept.
+priv fn raised(price: Option<str>) -> Option<str> {
+    let .Some(text) = price else { return .None }
+    let number = gateway.js.number_of(text)
+    if !number.is_finite() { return price.clone() }
+    let shown = std.text.fmt_f64_fixed(number * 1.1, 12)
+    let end = shown.len()
+    while end > 0 && shown.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && shown.byte(end - 1) == '.' { end -= 1 }
+    .Some(shown[..end].clone())
+}
+
+/// What the catalogue says of this provider's deployment of a model it knows by this name, or by it as an alias.
+priv fn static_facts(catalogue: gateway.catalogue.Catalogue, id: str, provider: str) -> Option<gateway.decisions_facts.Facts> {
+    let canonical: str = if catalogue.model(id).is_some() { id.clone() } else { catalogue.model_of_alias(id) ?? id }
+    let .Some(model) = catalogue.model(canonical) else { return .None }
+    for root in gateway.calls.roots(model) { if model.providers[root].provider_id == provider { return model.providers[root].decides.clone() } }
+    .None
+}
+
+// The catalogue
+
+/// `staticDecisionCandidates`: every deployment of the model that carriers have not taken over.
+priv fn listed_here(catalogue: gateway.catalogue.Catalogue, name: str, taken: Vec<(str, str)>) -> Vec<Candidate> {
+    let found: Vec<Candidate> = []
+    for i in 0..catalogue.models.len() {
+        let model: view gateway.types.Model = catalogue.models[i]
+        if model.id != name && !catalogue.is_alias_of(name, model.id) { continue }
+        for root in gateway.calls.roots(model) {
+            let mapping: view gateway.types.Mapping = model.providers[root]
+            let .Some(facts) = mapping.decides else { continue }
+            if taken.any({ pair => pair.0 == model.id && pair.1 == mapping.provider_id }) { continue }
+            let places: Vec<Place> = []
+            for at in root + 1..std.num.min(root + 1 + mapping.regions, model.providers.len()) {
+                if model.providers[at].location is .Some(location) && model.providers[at].decides is .Some(own) {
+                    places.push(Place {
+                        location: location.clone(),
+                        input_price: own.input_price.clone(),
+                        cached_input_price: own.cached_input_price.clone(),
+                        cache_write_input_price: own.cache_write_input_price.clone(),
+                        request_price: own.request_price.clone(),
+                        tiers: own.tiers.clone(),
+                    })
+                }
+            }
+            found.push(Candidate { provider: mapping.provider_id.clone(), model: model.id.clone(), facts: facts.clone(), is_free: model.free, places, is_place: !mapping.is_aggregate })
+        }
+    }
+    found
+}
+
+/// What answers `requested`. `is_served` says whether the endpoint serves a provider in its format. In the EU a deployment that
+/// computes there goes before others, and without one the caller refuses what is found.
+pub fn find(catalogue: gateway.catalogue.Catalogue, requested: str, carriers: Owned, is_eu: bool, is_served: Candidate -> bool) -> Search {
+    let (provider, name) = split(requested)
+    let all = listed_here(catalogue, name, carriers.pairs)
+    all.append_cloned(carriers.candidates)
+    if is_eu {
+        let resident: Vec<Candidate> = []
+        for candidate in all {
+            for deployment in deployments(candidate) { if is_resident(catalogue, deployment) { resident.push(deployment.clone()) } }
+        }
+        let first = pick(resident, provider, is_served)
+        if first is .Found(_) { return first }
+    }
+    pick(all, provider, is_served)
+}
+
+priv fn is_resident(catalogue: gateway.catalogue.Catalogue, candidate: Candidate) -> bool {
+    if catalogue.provider(candidate.provider) is .Some(known) { gateway.eu.admits(known.eu, candidate.provider, candidate.location, false) } else { false }
+}
+
+/// One candidate for each deployment that can be reached (`expandDecisionCandidateRegions`).
+priv fn deployments(candidate: Candidate) -> Vec<Candidate> {
+    let root = candidate.clone()
+    root.places = []
+    if candidate.places.is_empty() { return [root] }
+    let found: Vec<Candidate> = if candidate.is_place { [root.clone()] } else { [] }
+    for place in candidate.places {
+        let own = root.clone()
+        own.location = .Some(place.location.clone())
+        own.facts.input_price = place.input_price.clone()
+        own.facts.cached_input_price = place.cached_input_price.clone()
+        own.facts.cache_write_input_price = place.cache_write_input_price.clone()
+        own.facts.request_price = place.request_price.clone()
+        own.facts.tiers = place.tiers.clone()
+        found.push(own)
+    }
+    found
+}
+
+/// `pickDecisionMatch`.
+priv fn pick(all: Vec<Candidate>, provider: Option<str>, is_served: Candidate -> bool) -> Search {
+    let is_unsupported = false
+    for candidate in all {
+        if provider is .Some(named) && candidate.provider != named { continue }
+        if !is_served(candidate) {
+            is_unsupported = true
+            continue
+        }
+        return .Found(Found { candidate: candidate.clone(), names_provider: provider.is_some() })
+    }
+    if is_unsupported { .Unsupported } else { .Nothing }
+}

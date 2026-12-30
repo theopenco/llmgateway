@@ -723,6 +723,7 @@ interface SignUpBody {
 	name?: string;
 	password?: string;
 	image?: string | null;
+	newsletterRequestedFor?: unknown;
 }
 
 /**
@@ -751,7 +752,8 @@ function signUpReply(
 
 /**
  * The checks Better Auth's sign-up endpoint makes before it looks up the
- * email: body shape, email format and password length.
+ * email: body shape, email format, password length and account fields no
+ * request may set (`input: false`).
  */
 function passesSignUpValidation(
 	body: SignUpBody | undefined,
@@ -762,7 +764,8 @@ function passesSignUpValidation(
 		z.email().safeParse(body.email).success &&
 		typeof body.password === "string" &&
 		body.password.length >= Math.max(1, config.minPasswordLength) &&
-		body.password.length <= config.maxPasswordLength
+		body.password.length <= config.maxPasswordLength &&
+		!body.newsletterRequestedFor
 	);
 }
 

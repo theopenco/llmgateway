@@ -1,0 +1,199 @@
+/// Sessions of coding agents that a project shares: who may read them and how they are read from the storage Redis
+/// (`ee/shared-sessions`). The tools of the MCP server hand them out.
+namespace gateway.shared_sessions
+
+/// Whose sessions a key may read.
+@derive(Copy, Eq, Show)
+pub enum Scope { Member, Project }
+
+pub fn Scope.name(s: Scope) -> str { if s is .Member { "member" } else { "project" } }
+
+/// `resolveSharedSessionsAccess`: the scope a project has set, or none where sharing is off, is not paid for, or no content may be kept.
+pub fn scope_for(d: gateway.desk.Desk, organization: gateway.account.Organization, project: gateway.account.Project, key: gateway.account.Key) -> Option<Scope> needs { gateway.desk.Host } {
+    if gateway.account.policies(organization, key).keeps_nothing() || d.cfg.is_eu || key.key_type != "user" || key.kind != "regular" { return .None }
+    let settings = read_settings(project.shared_sessions_json ?? "")?
+    if gateway.svc_account.has_organization_enterprise_feature(d, organization, "shared_sessions") { .Some(settings.scope) } else { .None }
+}
+
+/// What a project has set, where sharing is on.
+@derive(Copy)
+pub struct Settings {
+    pub scope: Scope,
+    /// New sessions start with what earlier ones found out. Otherwise only the tools of the MCP server show them.
+    pub injects: bool,
+    pub days: i64,
+}
+
+/// Settings that break their schema count as none.
+pub fn read_settings(json: str) -> Option<Settings> {
+    let value = gateway.value.parse(json) catch { std.json.Bad { .. } => return .None }
+    if !(gateway.value.get(value, "enabled") is .Some(.Bool(true))) { return .None }
+    let .Some(.Bool(injects)) = gateway.value.get(value, "injectContext") else { return .None }
+    let .Some(.Number(days)) = gateway.value.get(value, "retentionDays") else { return .None }
+    if !(days >= 1.0 && days <= 30.0) || days.floor() != days { return .None }
+    let scope: Scope = match gateway.value.text_at(value, "scope") {
+        .Some("member") => .Member,
+        .Some("project") => .Project,
+        _ => return .None,
+    }
+    .Some(Settings { scope, injects, days: days.to_i64() })
+}
+
+/// `confirmMemberProjectAccess`: whether a user reaches a project, in the words of Postgres itself. When that cannot be asked
+/// nobody gets to see a session.
+pub fn is_confirmed(mut d: gateway.desk.Desk, project_id: str, user_id: str, organization_id: str) -> bool needs { gateway.desk.Host } {
+    let doc = gateway.desk.sql(mut d, MEMBERSHIP, [.Text(project_id.clone()), .Text(user_id.clone()), .Text(organization_id.clone())]) catch {
+        gateway.desk.Unavailable {} => return unconfirmed(d, project_id, "Postgres is not there"),
+        gateway.desk.Rejected { message, .. } => return unconfirmed(d, project_id, message),
+    }
+    let .Some(row) = doc.root().at(0) else { return false }
+    let role = if row.at(0) is .Some(cell) { cell.as_str() ?? "" } else { "" }
+    if role != "developer" && role != "project_admin" { return true }
+    has(row, 2) && (!has(row, 1) || has(row, 3))
+}
+
+priv fn unconfirmed(d: gateway.desk.Desk, project_id: str, why: str) -> bool needs { gateway.desk.Host } {
+    gateway.desk.tell(d, gateway.journal.error("Project access check unavailable, not sharing sessions").cause(why).text("projectId", project_id))
+    false
+}
+
+priv fn has(row: std.json.DocNode, at: u64) -> bool { if row.at(at) is .Some(cell) { cell.as_str() is .Some(_) } else { false } }
+
+priv const MEMBERSHIP: str = "select m.role, m.team_id, p.id, t.id from user_organization m left join user_project p on p.user_organization_id = m.id and p.project_id = $$1 left join organization_team_project t on t.team_id = m.team_id and t.project_id = $$1 where m.user_id = $$2 and m.organization_id = $$3 limit 1"
+
+pub struct Turn {
+    /// Asked by the developer, or answered.
+    pub is_prompt: bool,
+    pub text: str,
+    pub at_ms: f64,
+}
+
+pub struct Session {
+    pub id: str,
+    pub owner_id: str,
+    pub agent: str,
+    pub model: str,
+    pub workspace: str,
+    pub title: str,
+    pub turn_count: f64,
+    pub started_ms: f64,
+    pub updated_ms: f64,
+    /// The latest ones, oldest first.
+    pub turns: Vec<Turn> = [],
+    pub files: Vec<str> = [],
+}
+
+/// The most turns that are kept of a session.
+pub const MOST_TURNS: u64 = 30
+
+priv fn base_of(project_id: str) -> str { "shared_sessions:s:$project_id:" }
+
+/// `getSharedSession`.
+pub fn find(mut d: gateway.desk.Desk, project_id: str, id: str) -> Option<Session> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let sessions = read(mut d, project_id, [id.clone()], MOST_TURNS)?
+    if sessions.is_empty() { .None } else { .Some(sessions[0].clone()) }
+}
+
+/// `listRecentSharedSessions`: newest first, those of `owner_id` only unless that is empty. Entries of the index whose session is
+/// gone are deleted on the way.
+pub fn recent(mut d: gateway.desk.Desk, project_id: str, owner_id: str, limit: u64, turns: u64) -> Vec<Session> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let index: str = if owner_id.is_empty() { "shared_sessions:idx:p:$project_id" } else { "shared_sessions:idx:m:$project_id:$owner_id" }
+    let ids = texts(whole(gateway.desk.storage(mut d, ["zrevrange", index.clone(), "0", "${limit - std.num.min(limit, 1u64)}"])?)?)
+    let sessions = read(mut d, project_id, ids, turns)?
+    let prune: Vec<str> = ["eval", PRUNE, "1", index, base_of(project_id)]
+    for id in ids { if !sessions.any({ session => session.id == id }) { prune.push(id.clone()) } }
+    if prune.len() > 5 { let _ = whole(gateway.desk.storage(mut d, prune)?)? }
+    sessions
+}
+
+/// A session that was stored again meanwhile keeps its entry.
+priv const PRUNE: str = """
+
+for i = 2, #ARGV do
+	if redis.call('EXISTS', ARGV[1] .. ARGV[i] .. ':meta') == 0 then
+		redis.call('ZREM', KEYS[1], ARGV[i])
+	end
+end
+return 1
+
+"""
+
+/// An error of Redis is as good as no Redis here.
+priv fn whole(move reply: gateway.desk.Reply) -> gateway.desk.Reply fails { gateway.desk.Unavailable } {
+    if reply is .Error(_) { fail gateway.desk.Unavailable {} }
+    reply
+}
+
+priv fn texts(reply: gateway.desk.Reply) -> Vec<str> {
+    let all: Vec<str> = []
+    if reply is .List(items) { for item in items { all.push(item.text() ?? "") } }
+    all
+}
+
+priv fn read(mut d: gateway.desk.Desk, project_id: str, ids: Vec<str>, turns: u64) -> Vec<Session> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    if ids.is_empty() { return [] }
+    let commands: Vec<Vec<str>> = []
+    for id in ids {
+        let key = "${base_of(project_id)}$id"
+        commands.push(["hgetall", "$key:meta"])
+        commands.push(["lrange", "$key:turns", "-$turns", "-1"])
+        commands.push(["zrevrange", "$key:files", "0", "-1"])
+    }
+    let replies = gateway.desk.storage_batch(mut d, commands)?
+    for reply in replies { if reply is .Error(_) { fail gateway.desk.Unavailable {} } }
+    if replies.len() != ids.len() * 3 { fail gateway.desk.Unavailable {} }
+    let sessions: Vec<Session> = []
+    for at in 0..ids.len() {
+        let .Some(session) = session_of(ids[at], texts(replies[at * 3])) else { continue }
+        for raw in texts(replies[at * 3 + 1]) { if turn_of(raw) is .Some(turn) { session.turns.push(turn) } }
+        session.files = texts(replies[at * 3 + 2])
+        sessions.push(session)
+    }
+    sessions
+}
+
+/// `toSummary`, from the names and values of a hash in turn.
+priv fn session_of(id: str, fields: Vec<str>) -> Option<Session> {
+    let session = Session {
+        id: id.clone(), owner_id: under(fields, "ownerId"), agent: under(fields, "agent"), model: under(fields, "model"),
+        workspace: under(fields, "workspace"), title: under(fields, "title"), turn_count: count(under(fields, "turns")),
+        started_ms: count(under(fields, "startedAt")), updated_ms: count(under(fields, "updatedAt")),
+    }
+    if under(fields, "sessionId").is_empty() || session.owner_id.is_empty() || session.title.is_empty() { .None } else { .Some(session) }
+}
+
+priv fn under(fields: Vec<str>, name: str) -> str {
+    let at: u64 = 0
+    while at + 1 < fields.len() {
+        if fields[at] == name { return fields[at + 1].clone() }
+        at += 2
+    }
+    ""
+}
+
+/// `Number(text) || 0`.
+priv fn count(text: str) -> f64 {
+    let n = gateway.js.number_of(text)
+    if n.is_nan() { 0.0 } else { n }
+}
+
+/// `parseTurn`.
+priv fn turn_of(raw: str) -> Option<Turn> {
+    let value = gateway.value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    let is_prompt = gateway.value.says(value, "k", "p")
+    if !is_prompt && !gateway.value.says(value, "k", "a") { return .None }
+    let .Some(text) = gateway.value.text_at(value, "t") else { return .None }
+    let .Some(.Number(at_ms)) = gateway.value.get(value, "at") else { return .None }
+    .Some(Turn { is_prompt, text: text.to_owned(), at_ms })
+}
+
+test "settings count only when they are whole and switched on" {
+    let member = "{\"enabled\":true,\"scope\":\"member\",\"injectContext\":false,\"retentionDays\":7}"
+    assert read_settings(member) is .Some(settings) && settings.scope == Scope.Member && !settings.injects && settings.days == 7
+    assert read_settings(member.replace("member", "project")) is .Some(settings) && settings.scope == Scope.Project
+    assert read_settings(member.replace(":false", ":true")) is .Some(settings) && settings.injects
+    assert read_settings(member.replace("true", "false")) is .None
+    assert read_settings(member.replace(":7", ":31")) is .None
+    assert read_settings(member.replace("member", "team")) is .None
+    assert read_settings("null") is .None && read_settings("") is .None
+}

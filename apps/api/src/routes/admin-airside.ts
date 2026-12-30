@@ -5,6 +5,12 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	adminAuditReportsByClaim,
+	adminAuditReportSchema,
+	auditReportKindSchema,
+	missingAuditReports,
+} from "@/lib/airside-audit-reports.js";
+import {
 	ICON_MAX_BYTES,
 	imageDataUrl,
 	LOGO_MAX_BYTES,
@@ -22,7 +28,10 @@ import {
 } from "@/lib/airside-metadata.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import { relistAirsideListing } from "@/lib/airside-relist.js";
-import { isEmailConfirmed } from "@/lib/email-confirmed.js";
+import {
+	isConfirmedByPasswordReset,
+	isEmailConfirmed,
+} from "@/lib/email-confirmed.js";
 import {
 	buildErrorMessageMatchExpr,
 	buildIgnoredErrorsClause,
@@ -855,6 +864,10 @@ const adminClaimSchema = z.object({
 	// replacement awaiting approval here.
 	providerKey: carrierKeySchema.nullable(),
 	pendingProviderKey: carrierKeySchema.nullable(),
+	// The auditor's documents behind the certifications the carrier states, and
+	// the ones missing.
+	auditReports: z.array(adminAuditReportSchema),
+	auditReportsMissing: z.array(auditReportKindSchema),
 	company: z.object({
 		id: z.string(),
 		name: z.string(),
@@ -885,7 +898,7 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 			),
 		),
 	];
-	const [claimers, domains, keys] = await Promise.all([
+	const [claimers, domains, keys, auditReports] = await Promise.all([
 		claimerIds.length > 0
 			? db.query.user.findMany({
 					where: { id: { in: claimerIds } },
@@ -907,6 +920,7 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 					columns: { id: true, tokenMasked: true, createdAt: true },
 				})
 			: [],
+		adminAuditReportsByClaim(rows.map((row) => row.id)),
 	]);
 	const emailByUser = new Map(claimers.map((user) => [user.id, user.email]));
 	const domainsByCompany = new Map<string, typeof domains>();
@@ -951,6 +965,11 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 		autoApproveFares: row.autoApproveFares,
 		providerKey: keySummary(row.providerKeyId),
 		pendingProviderKey: keySummary(row.pendingProviderKeyId),
+		auditReports: auditReports.get(row.id) ?? [],
+		auditReportsMissing: missingAuditReports(
+			row,
+			auditReports.get(row.id) ?? [],
+		),
 		company: {
 			id: row.providerCompany.id,
 			name: row.providerCompany.name,
@@ -2907,7 +2926,7 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	}
 	const nextOwner = await db.query.user.findFirst({
 		where: { email: { eq: email } },
-		columns: { id: true, email: true, emailVerified: true },
+		columns: { id: true, email: true, emailVerified: true, status: true },
 	});
 	if (!nextOwner) {
 		throw new HTTPException(404, {
@@ -2918,7 +2937,9 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	if (!isEmailConfirmed(nextOwner)) {
 		throw new HTTPException(409, {
 			message:
-				"The email address of that account is not verified. The person must verify it first; anyone who does not remember the account resets its password before that.",
+				process.env.HOSTED === "true"
+					? `The email address of that account is not verified. The person must verify it first${isConfirmedByPasswordReset(nextOwner) ? "; resetting the password does that too" : ""}.`
+					: "The email address of that account is on an admin list and not verified. The operator must verify it first.",
 		});
 	}
 	await db.transaction(async (tx) => {

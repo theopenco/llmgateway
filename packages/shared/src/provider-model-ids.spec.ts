@@ -32,4 +32,14 @@ describe("getModelIdsByProviderAndKind", () => {
 		expect(grouped.get("openai")?.text).not.toContain("gpt-4o-transcribe");
 		expect(grouped.get("openai")?.text).not.toContain("gpt-4o-mini-transcribe");
 	});
+
+	it("groups rerank models on their own", () => {
+		const grouped = getModelIdsByProviderAndKind(new Date("2026-12-27"));
+
+		expect(grouped.get("aws-bedrock")?.rerank).toEqual(["rerank-v1"]);
+		for (const { rerank, ...others } of grouped.values()) {
+			const ids = Object.values(others).flat();
+			expect(rerank.filter((id) => ids.includes(id))).toEqual([]);
+		}
+	});
 });

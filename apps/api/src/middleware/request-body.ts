@@ -9,6 +9,7 @@ import {
 
 import type { ServerTypes } from "@/vars.js";
 import type { MiddlewareHandler } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 /**
  * Most a signed-in user, or an identity provider with a SCIM token, may send to
@@ -21,6 +22,13 @@ export const MAX_BODY_BYTES = 100 * 1024 * 1024;
  * take a key. They read the body before they know who sent it.
  */
 export const MAX_BODY_BYTES_SIGNED_OUT = 1024 * 1024;
+
+/**
+ * A body that ends later than this after its request has its sender signed in
+ * again. One second is more than an ordinary request needs, so it costs no
+ * second lookup, and little enough that the first one is still current.
+ */
+const SLOW_BODY_MS = 1000;
 
 /**
  * Fails the read of a refused body. Better Auth reads the body itself and logs
@@ -101,7 +109,7 @@ async function readChunk(
  * Rejects a body that is too large or holds text that cannot be stored. It is
  * checked while the route reads it, so sign-in and the route's own limit still
  * come first: the read of a refused body fails, whatever the route makes of
- * that.
+ * that. So does the read of a slow body whose sender may no longer act.
  */
 export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	c,
@@ -130,13 +138,38 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	const completesNul = type && createNulScanner(type);
 	const reader = raw.body.getReader();
 	let bytes = 0;
-	let refusal: BodyRefusal | undefined;
+	const startedAt = performance.now();
+	let failure: Error | undefined;
+
+	/** Why the sender of a slow body may no longer act, or undefined. */
+	async function recheckSender(): Promise<Error | undefined> {
+		try {
+			const refusal = (await c.get("recheckSignIn")?.())?.refusal;
+			return (
+				refusal &&
+				new BodyRefusal(refusal.status as ContentfulStatusCode, {
+					res: refusal,
+				})
+			);
+		} catch (error) {
+			// A lookup that fails must not let the body through.
+			return error instanceof Error ? error : new Error(String(error));
+		}
+	}
+
 	const body = new ReadableStream<Uint8Array>(
 		{
 			async pull(controller) {
 				const chunk = await readChunk(reader);
 				if (!chunk) {
-					controller.close();
+					if (performance.now() - startedAt > SLOW_BODY_MS) {
+						failure = await recheckSender();
+					}
+					if (failure) {
+						controller.error(failure);
+					} else {
+						controller.close();
+					}
 					return;
 				}
 				bytes += chunk.byteLength;
@@ -145,12 +178,12 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 						? MAX_BODY_BYTES
 						: MAX_BODY_BYTES_SIGNED_OUT;
 				if (bytes > maxBytes) {
-					refusal = bodyTooLarge(maxBytes);
+					failure = bodyTooLarge(maxBytes);
 				} else if (completesNul?.(chunk)) {
-					refusal = new BodyRefusal(400, { message: NUL_CHARACTER_MESSAGE });
+					failure = new BodyRefusal(400, { message: NUL_CHARACTER_MESSAGE });
 				}
-				if (refusal) {
-					controller.error(refusal);
+				if (failure) {
+					controller.error(failure);
 				} else {
 					controller.enqueue(chunk);
 				}
@@ -160,7 +193,10 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	);
 	c.req.raw = new Request(raw, { body, duplex: "half" } as RequestInit);
 	await next();
-	if (refusal) {
-		throw refusal;
+	// Whatever the route made of the failed read.
+	if (failure instanceof BodyRefusal && failure.res) {
+		c.res = failure.res;
+	} else if (failure && failure !== c.error) {
+		throw failure;
 	}
 };

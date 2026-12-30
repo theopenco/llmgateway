@@ -1,0 +1,32 @@
+/// The reads behind features of the enterprise plan, for [[gateway.features]].
+namespace gateway.queries
+
+pub const GUARDRAIL_CONFIG_COLUMNS: [str; 12] = [
+    "id", "organization_id", "project_id", "inherit_organization", "enabled", "system_rules", "max_file_size_mb",
+    "allowed_file_types", "pii_action", "classifier_model", "created_at", "updated_at",
+]
+
+pub const GUARDRAIL_RULE_COLUMNS: [str; 11] = [
+    "id", "organization_id", "project_id", "name", "type", "config", "priority", "enabled", "action", "created_at", "updated_at",
+]
+
+pub const ROUTING_CONFIG_COLUMNS: [str; 13] = [
+    "id", "project_id", "enabled", "weights", "thresholds", "retry", "timeouts", "history", "sticky", "session",
+    "provider_priorities", "created_at", "updated_at",
+]
+
+const PROJECT_GUARDRAILS_SQL: Statement = prepared(select(GUARDRAIL_CONFIG_COLUMNS, r#"from "guardrail_config" where "guardrail_config"."project_id" = $1 limit $2"#))
+const ORGANIZATION_GUARDRAILS_SQL: Statement = prepared(select(GUARDRAIL_CONFIG_COLUMNS, r#"from "guardrail_config" where (("guardrail_config"."organization_id" = $1) and (("guardrail_config"."project_id" is null))) limit $2"#))
+const PROJECT_GUARDRAIL_RULES_SQL: Statement = prepared(select(GUARDRAIL_RULE_COLUMNS, r#"from "guardrail_rule" where "guardrail_rule"."project_id" = $1 order by "guardrail_rule"."priority" desc"#))
+const ORGANIZATION_GUARDRAIL_RULES_SQL: Statement = prepared(select(GUARDRAIL_RULE_COLUMNS, r#"from "guardrail_rule" where (("guardrail_rule"."organization_id" = $1) and (("guardrail_rule"."project_id" is null))) order by "guardrail_rule"."priority" desc"#))
+const ROUTING_CONFIG_SQL: Statement = prepared(select(ROUTING_CONFIG_COLUMNS, r#"from "routing_config" where "routing_config"."project_id" = $1 limit $2"#))
+
+pub fn project_guardrails(project_id: str) -> Query { hashed(PROJECT_GUARDRAILS_SQL, [t(project_id), .Int(1)], ["guardrail_config"], "guardrailConfig:project:$project_id") }
+
+pub fn organization_guardrails(organization_id: str) -> Query { hashed(ORGANIZATION_GUARDRAILS_SQL, [t(organization_id), .Int(1)], ["guardrail_config"], "guardrailConfig:org:$organization_id") }
+
+pub fn project_guardrail_rules(project_id: str) -> Query { hashed(PROJECT_GUARDRAIL_RULES_SQL, [t(project_id)], ["guardrail_rule"], "guardrailRules:project:$project_id") }
+
+pub fn organization_guardrail_rules(organization_id: str) -> Query { hashed(ORGANIZATION_GUARDRAIL_RULES_SQL, [t(organization_id)], ["guardrail_rule"], "guardrailRules:org:$organization_id") }
+
+pub fn routing_config(project_id: str) -> Query { hashed(ROUTING_CONFIG_SQL, [t(project_id), .Int(1)], ["routing_config"], "routingConfig:$project_id") }

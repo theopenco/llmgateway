@@ -14,6 +14,7 @@ import {
 } from "@/lib/unverified-account-gate.js";
 import { MAX_BODY_BYTES } from "@/middleware/request-body.js";
 import { routes } from "@/routes/index.js";
+import { heldBackBody } from "@/testing-slow-body.js";
 import {
 	codeOf,
 	createUnverifiedUser as createUser,
@@ -227,6 +228,48 @@ describe("account actions before the email is verified", () => {
 		);
 	});
 
+	test("a slow body is checked again at its end, also when it decides the exemption", async () => {
+		const sendSlowly = async (
+			method: string,
+			path: string,
+			json: object,
+			meanwhile?: () => Promise<unknown>,
+		) =>
+			await app.request(path, {
+				method,
+				headers: { "Content-Type": "application/json", Cookie: cookie },
+				body: heldBackBody(JSON.stringify(json), { meanwhile }),
+				duplex: "half",
+			} as RequestInit);
+		const enforce = () => setSignInProtection({ unverifiedActions: "all" });
+
+		// Monitored from the end of the first body on, then from the start.
+		const monitor = () => setSignInProtection({ unverifiedActions: "monitor" });
+		const warn = vi.spyOn(logger, "warn");
+		for (const meanwhile of [monitor, undefined]) {
+			warn.mockClear();
+			await sendSlowly("POST", "/projects", { name: "Two" }, meanwhile);
+			const logged = warn.mock.calls.filter(
+				([message]) => message === "Action of an unverified account",
+			);
+			expect(logged).toHaveLength(1);
+		}
+		warn.mockRestore();
+
+		await expectRefused(
+			await sendSlowly("POST", "/projects", { name: "New project" }, enforce),
+		);
+		const stop = { autoTopUpEnabled: false };
+		expect((await sendSlowly("PATCH", "/orgs/none", stop)).status).toBe(404);
+		await expectRefused(
+			await sendSlowly("PATCH", "/orgs/none", { name: "Two" }),
+		);
+		const ended = await sendSlowly("PATCH", "/orgs/none", stop, () =>
+			db.delete(tables.session),
+		);
+		expect(ended.status).toBe(401);
+	});
+
 	test("`new` covers only accounts created after it was switched on", async () => {
 		await setSignInProtection({ unverifiedActions: "new" });
 		expect((await createProject()).status).toBe(201);
@@ -259,7 +302,8 @@ describe("account actions before the email is verified", () => {
 		expect(resend.status).toBe(200);
 		const text = vi.mocked(sendTransactionalEmail).mock.calls.at(-1)![0].text!;
 		const link = new URL(/https?:\/\/\S+verify-email\S+/.exec(text)![0]);
-		await app.request(`${link.pathname}${link.search}`);
+		const opened = await app.request(`${link.pathname}${link.search}`);
+		cookie = opened.headers.get("set-cookie")!;
 
 		const project = await request("POST", "/projects", {
 			name: "New project",

@@ -1,0 +1,169 @@
+namespace gateway.purse_tests
+
+/// Written by golden/services/purse.mjs from the compiled TypeScript.
+const GOLDEN: str = "testdata/services-purse.json"
+
+priv struct Broken { what: str }
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn at(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "missing element $index" } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn time(node: std.json.DocNode, key: str) -> Option<i64> { if node.get(key) is .Some(found) { found.as_i64() } else { .None } }
+
+priv fn number(node: std.json.DocNode, key: str) -> f64 { if node.get(key) is .Some(found) { found.as_f64() ?? -1.0 } else { -1.0 } }
+
+priv fn is_on(node: std.json.DocNode, key: str) -> bool { gateway.completion.is_truthy(node.get(key)) }
+
+/// Lua without its indentation, blank lines and comments.
+priv fn lua(script: str) -> str {
+    let lines: Vec<str> = []
+    for line in script.split("\n") {
+        let bare = line.trim()
+        if !bare.is_empty() && !bare.starts_with("--") { lines.push(bare) }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The arguments of an `EVAL`, a line each.
+priv fn told(command: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    for i in 0..command.len() { lines.push(if i == 1 { lua(command[i]) } else { command[i].clone() }) }
+    std.text.join(lines, "\n")
+}
+
+priv fn wanted(list: std.json.DocNode) -> str {
+    let lines: Vec<str> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) { lines.push(item.as_str() ?? "") }
+    std.text.join(lines, "\n")
+}
+
+test "credits and what is said without any are TypeScript's" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let cases = field(doc.root(), "credits")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(golden) {
+            let given = field(golden, "organization")?
+            let o = gateway.account.Organization {
+                id: "org",
+                credits: text(given, "credits") ?? "",
+                dev_plan: text(given, "devPlan") ?? "",
+                dev_plan_payg_enabled: is_on(given, "devPlanPaygEnabled"),
+                dev_plan_credits_limit: text(given, "devPlanCreditsLimit") ?? "",
+                dev_plan_credits_used: text(given, "devPlanCreditsUsed") ?? "",
+                dev_plan_expires_at_ms: time(given, "devPlanExpiresAt"),
+                chat_plan: text(given, "chatPlan") ?? "",
+                chat_plan_credits_limit: text(given, "chatPlanCreditsLimit") ?? "",
+                chat_plan_credits_used: text(given, "chatPlanCreditsUsed") ?? "",
+                chat_plan_expires_at_ms: time(given, "chatPlanExpiresAt"),
+            }
+            let left = gateway.credit_gates.available_credits(o)
+            let want = field(golden, "left")?
+            let i: u64 = 0
+            for got in [left.regular, left.dev_plan, left.chat_plan, left.total] {
+                std.test.assert_eq("credits $i", gateway.limits.number_text(got), gateway.limits.number_text(at(want, i)?.as_f64() ?? -9.0))
+                i += 1
+            }
+            let said = field(golden, "said")?
+            let pairs = said.elems()
+            while pairs.next(said) is .Some(pair) {
+                let name = at(pair, 0)?.as_str() ?? ""
+                let gate: gateway.credit_gates.Gate = if name.starts_with("DevFirst") { .DevFirst } else if name.starts_with("DevOnly") { .DevOnly } else if name.starts_with("ChatFirst") { .ChatFirst } else if name.starts_with("Hinted") { .Hinted } else { .Plain }
+                let got: str = if gateway.credit_gates.refusal(o, gate, name.ends_with("true")) is .Some(refusal) { "${refusal.status} ${refusal.message}" } else { "" }
+                std.test.assert_eq(name, got, at(pair, 1)?.as_str() ?? "")
+            }
+        }
+    }
+}
+
+test "commands about a wallet's holds are TypeScript's" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let owner = gateway.spend.Owner { wallet_id: "w1", organization_id: "o1" }
+        let cases = field(doc.root(), "changes")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(golden) {
+            let given = field(golden, "change")?
+            let change = gateway.spend.Change {}
+            if given.get("wallet") is .Some(wallet) { change.balance = .Some(gateway.spend.Balance { usd: text(wallet, "balance") ?? "", version: time(wallet, "version") ?? 0 }) }
+            if given.get("end") is .Some(list) {
+                let ends = list.elems()
+                while ends.next(list) is .Some(end) { change.ends.push(end.as_str() ?? "") }
+            }
+            if given.get("hold") is .Some(hold) {
+                change.hold = .Some(gateway.spend.Amount { field: text(hold, "field") ?? "", usd: gateway.decimal.of(number(hold, "usd")), keep_ms: time(hold, "keepMs"), part_of: text(hold, "partOf") })
+            }
+            std.test.assert_eq("change", told(gateway.spend.change_command(owner, change)), wanted(field(golden, "command")?))
+        }
+        let now = time(doc.root(), "now") ?? 0
+        let reservations = field(doc.root(), "reservations")?
+        items = reservations.elems()
+        while items.next(reservations) is .Some(golden) {
+            let s = gateway.limits.settings { _ => .None }
+            s.hold_mode = if is_on(golden, "enforce") { .Enforce } else { .Shadow }
+            let tier = gateway.limits.tier(s, 0, .Some(0), 0.0, now)
+            tier.daily_cap_usd = 50.0
+            tier.monthly_cap_usd = 200.5
+            let balance = gateway.spend.Balance { usd: text(golden, "balance") ?? "", version: time(golden, "version") ?? 0 }
+            let command = gateway.spend.reserve_wallet_command(s, tier, owner, balance, text(golden, "field") ?? "", number(golden, "estimateUsd"), is_on(golden, "again"), now)
+            std.test.assert_eq("reservation", told(command), wanted(field(golden, "command")?))
+            assert gateway.spend.shortfall([1, 0, 0, 0, 0, 1, 1_234_567]) == .Some(number(golden, "shortfall"))
+        }
+        assert gateway.spend.shortfall([1, 0, 0, 0, 0, 1]).is_none()
+    }
+}
+
+test "what a wallet has left is TypeScript's" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let now = time(doc.root(), "now") ?? 0
+        let cases = field(doc.root(), "lefts")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(golden) {
+            let fields: Vec<(str, str)> = []
+            let holds = field(golden, "holds")?
+            let pairs = holds.elems()
+            while pairs.next(holds) is .Some(pair) { fields.push((at(pair, 0)?.as_str() ?? "", at(pair, 1)?.as_str() ?? "")) }
+            let wallet: Option<gateway.spend.Balance> = .None
+            if golden.get("wallet") is .Some(given) { wallet = .Some(gateway.spend.Balance { usd: text(given, "balance") ?? "", version: time(given, "version") ?? 0 }) }
+            let found = gateway.spend.holdings(fields, true, now)
+            let held = field(golden, "held")?
+            std.test.assert_eq("held", found.held.to_text(), at(held, 0)?.as_str() ?? "")
+            std.test.assert_eq("held but for videos", gateway.spend.holdings(fields, false, now).held.to_text(), at(held, 1)?.as_str() ?? "")
+            let got: str = match gateway.spend.left_of(wallet, found, gateway.decimal.of(number(golden, "needed")), time(golden, "leftMs") ?? 0, now) {
+                .Usd(left) => left.to_text(),
+                .Again => "again",
+            }
+            std.test.assert_eq("left", got, text(golden, "left") ?? "")
+        }
+    }
+}
+
+test "an answer says what it cost" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let cases = field(doc.root(), "usages")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(golden) {
+            let .Object(body) = gateway.value.from_node(field(golden, "body")?) else { fail Broken { what: "body" } }
+            let .Object(quantities) = gateway.value.from_node(field(golden, "quantities")?) else { fail Broken { what: "quantities" } }
+            let details: Vec<(str, f64)> = []
+            let list = field(golden, "details")?
+            let pairs = list.elems()
+            while pairs.next(list) is .Some(pair) { details.push((at(pair, 0)?.as_str() ?? "", at(pair, 1)?.as_f64() ?? 0.0)) }
+            let answer = body.clone()
+            gateway.usage_cost.with_usage_cost(mut answer, number(golden, "cost"), details, quantities)
+            std.test.assert_eq("answer", gateway.value.to_json(.Object(move answer)).to_str()?, text(golden, "answer") ?? "")
+        }
+    }
+}

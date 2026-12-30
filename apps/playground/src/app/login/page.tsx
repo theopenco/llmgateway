@@ -218,6 +218,7 @@ function Login() {
 					<div className="mt-8 space-y-4">
 						<Form {...form}>
 							<form
+								method="post"
 								onSubmit={form.handleSubmit(onSubmit)}
 								className="space-y-4"
 							>

@@ -66,6 +66,7 @@ import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
 import { rememberChatPlanChoice } from "@/lib/billing-context";
 import { registry } from "@/lib/canvas/registry-web";
@@ -405,6 +406,7 @@ export default function CanvasPageClient({
 	const isMobile = useIsMobile();
 
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 	const refreshCredits = useRefreshCredits();
 	const pathname = usePathname();
 	const router = useRouter();
@@ -633,7 +635,10 @@ export default function CanvasPageClient({
 					return;
 				}
 				setFailure({
-					message: err instanceof Error ? err.message : "Generation failed",
+					message:
+						err instanceof Error
+							? refusalText(err.message)
+							: "Generation failed",
 					prompt,
 				});
 			} finally {
@@ -650,6 +655,7 @@ export default function CanvasPageClient({
 			selectedModel,
 			generationReady,
 			refreshCredits,
+			refusalText,
 			selectedProject?.id,
 		],
 	);

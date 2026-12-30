@@ -1,0 +1,55 @@
+/// What `parity/observe.mjs` cannot show: secrets in addresses, broken calls, and what happens when nobody takes the spans.
+namespace gateway.spans
+
+priv fn some(n: u64) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    for _i in 0..n { spans.push(Span { trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", id: "00f067aa0ba902b7", parent: "", name: "GET /", kind: .Server, began_ns: 0, ended_ns: 1 }) }
+    spans
+}
+
+priv const ALWAYS: u64 = 0x1_0000_0000
+
+test "keys and signatures in an address are blotted out" {
+    let trace = gateway.trace.Trace { id: "4bf92f3577b34da6a3ce929d0e0e4736", span: "00f067aa0ba902b7", is_sampled: true }
+    let span = of_call(Outward { method: "POST", url: "https://a.example/v1?alt=sse&key=sk-secret&X-Goog-Signature=abc" }, trace, "1", 0, 1)
+    let facts = span.facts.into_str_lossy()
+    assert facts.contains("https://a.example/v1?alt=sse&key=REDACTED&X-Goog-Signature=REDACTED")
+    assert !facts.contains("sk-secret") && !facts.contains("abc")
+    assert facts.contains("\"server.port\":{\"intValue\":\"443\"}")
+}
+
+test "a broken call has the code and the words of Node.js" {
+    let failed = gateway.failure.unconnected(.Reset, gateway.failure.Peer {})
+    let (name, words) = flaw_of(failed)
+    assert name == "ECONNRESET"
+    assert !words.is_empty() && !words.contains("code:")
+}
+
+test "no more spans wait than there is room for, and one sends them at a time" {
+    let s = Settings { well_below: ALWAYS, errors_below: ALWAYS }
+    let tray = Tray.new()
+    assert !tray.take(some(10), s, 0)
+    assert !tray.is_due(REST_NS - 1) && tray.is_due(REST_NS) && !tray.is_due(REST_NS)
+    assert !tray.take(some(5_000), s, REST_NS)
+    let sent: u64 = 0
+    let is_first = true
+    loop {
+        let batch = tray.next(REST_NS, is_first, true)
+        if batch.is_empty() { break }
+        assert batch.len() <= MOST_AT_ONCE
+        is_first = false
+        sent += batch.len()
+    }
+    assert sent == MOST_WAITING
+    assert tray.take(some(MOST_AT_ONCE), s, REST_NS)
+    tray.shut()
+    assert !tray.take(some(MOST_AT_ONCE), s, REST_NS) && !tray.is_due(std.u64.MAX)
+}
+
+test "errors have a rate of their own" {
+    let s = Settings { well_below: 0, errors_below: ALWAYS, settles_late: true }
+    let spans = some(3)
+    spans[1].is_refusal = true
+    spans[2].verdict = .Bad("")
+    assert !s.keeps(spans[0]) && s.keeps(spans[1]) && s.keeps(spans[2])
+}

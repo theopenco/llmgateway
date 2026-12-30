@@ -110,11 +110,12 @@ import {
 } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider, getMaxBufferedBytes } from "@/lib/fetch-provider.js";
+import { getMaxBufferedBytes } from "@/lib/fetch-provider.js";
 import {
 	getVertexAnthropicProjectId,
 	usesServiceAccountAccessToken,
 } from "@/lib/gcp-token.js";
+import { fetchChatProvider } from "@/lib/google-interactions.js";
 import { trackHopLogWrite } from "@/lib/hop-log.js";
 import {
 	evaluateProviderAccessRestriction,
@@ -260,6 +261,7 @@ import {
 	routeProjectlessVertexEndpoint,
 	usesAwsBedrockConverse as isAwsBedrockConverse,
 	isPremiumServiceTier,
+	requestLoadsTools,
 	resolveServedServiceTier,
 	googleProviderSupportsAudioFormat,
 	InvalidFileContentError,
@@ -282,6 +284,8 @@ import {
 	ProviderConfigError,
 	reportedWebSearchCount,
 	billedServerToolUseCount,
+	googleInteractionsCover,
+	mappingAddsToolsInPlace,
 	mappingSupportsToolChoice,
 	EuResidencyError,
 } from "@llmgateway/actions";
@@ -484,6 +488,7 @@ import {
 	webSearchAnnotations,
 	webSearchLogFields,
 } from "./tools/internal-web-search.js";
+import { isAnthropicMessagesProvider } from "./tools/is-anthropic-messages-provider.js";
 import {
 	isModelTrulyFree,
 	isZeroCostModel,
@@ -515,6 +520,10 @@ import {
 	isUpstreamTermination,
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
+import {
+	createToolCallNumbering,
+	numberToolCalls,
+} from "./tools/number-tool-calls.js";
 import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
 import {
 	buildOpenAIContentFilterImageInputs,
@@ -538,6 +547,7 @@ import {
 import {
 	exclusionReason,
 	getProviderFilterReasons,
+	preferInPlaceToolProviders,
 	mergeFilteredProvider,
 	preferDeclaredReasoningEffortProviders,
 	preferToolChoiceCapableProviders,
@@ -1083,6 +1093,8 @@ function filterEligibleModelProviders(
 		audioFormats?: string[];
 		hasDocuments: boolean;
 		hasAssistantPrefill?: boolean;
+		loadsTools?: boolean;
+		googleInteractions?: boolean;
 		toolChoice?: ToolChoiceType;
 		maxTokens?: number;
 		reasoningEffort?: string;
@@ -1096,7 +1108,7 @@ function filterEligibleModelProviders(
 	/** Collects mappings the reasoning-effort ranking demoted (retry targets). */
 	effortDemoted?: ProviderModelMapping[],
 ): ProviderModelMapping[] {
-	const eligible = availableModelProviders.filter((provider) => {
+	const suitable = availableModelProviders.filter((provider) => {
 		if (!isEuResidentCandidate(provider)) {
 			if (filteredOut) {
 				recordFilteredProvider(filteredOut, provider.providerId, [
@@ -1184,6 +1196,8 @@ function filterEligibleModelProviders(
 
 		return true;
 	});
+
+	const eligible = preferInPlaceToolProviders(suitable, options, filteredOut);
 
 	// The model is pinned here, so an unsupported tool_choice only narrows the
 	// candidates when another mapping of the same model can honour it — dropping
@@ -1368,19 +1382,6 @@ function resolveImageEditUrl(
 
 function isVertexCompatibleProvider(provider: string): boolean {
 	return provider === "google-vertex" || provider === "quartz";
-}
-
-/**
- * Providers that speak Anthropic's Messages API wire format (request body,
- * streaming events and response shape), whether first-party or fronted by a
- * cloud vendor.
- */
-function isAnthropicMessagesProvider(provider: string): boolean {
-	return (
-		provider === "anthropic" ||
-		provider === "vertex-anthropic" ||
-		provider === "azure-anthropic"
-	);
 }
 
 /**
@@ -1594,12 +1595,12 @@ const STREAM_PREAMBLE_EVENT_TYPES = new Set([
 ]);
 
 function findLastStreamingToolCall<T>(
-	calls: readonly (T | null | undefined)[],
+	calls: readonly T[],
 	predicate: (call: T) => boolean,
 ): T | null {
 	for (let i = calls.length - 1; i >= 0; i--) {
 		const call = calls[i];
-		if (call && predicate(call)) {
+		if (predicate(call)) {
 			return call;
 		}
 	}
@@ -2796,6 +2797,11 @@ chat.openapi(completions, async (c) => {
 	const hasAssistantPrefill = messagesEndWithAssistant(
 		messages as BaseMessage[],
 	);
+	const loadsTools = requestLoadsTools(
+		messages as BaseMessage[],
+		tools,
+		tool_choice,
+	);
 
 	// Extract web_search tool from tools array if present
 	// The web_search tool is a special tool that enables native web search for providers that support it
@@ -3080,6 +3086,16 @@ chat.openapi(completions, async (c) => {
 	const noFallback =
 		c.req.raw.headers.get("x-no-fallback") === "true" ||
 		c.req.raw.headers.get("X-No-Fallback") === "true";
+	const googleInteractions =
+		c.req.raw.headers.get("x-google-interactions") === "true";
+	const routesGoogleInteractions =
+		googleInteractions &&
+		googleInteractionsCover({
+			webSearchTool,
+			image_config,
+			n,
+			reasoning_max_tokens,
+		});
 
 	// Store the original llmgateway model ID for logging purposes
 	const initialRequestedModel = modelInput;
@@ -5406,6 +5422,8 @@ chat.openapi(completions, async (c) => {
 			audioFormats,
 			hasDocuments,
 			hasAssistantPrefill,
+			loadsTools,
+			googleInteractions: routesGoogleInteractions,
 			// web_search is extracted from tools above and can leave an empty
 			// array; an empty tools list must not require function-tool support.
 			hasTools:
@@ -5883,9 +5901,26 @@ chat.openapi(completions, async (c) => {
 					},
 				);
 			}
+			const inPlaceToolProviders = preferInPlaceToolProviders(
+				rateLimitEligibleProviders,
+				autoFilterOpts,
+				filteredOutForModel,
+			);
+			if (inPlaceToolProviders !== rateLimitEligibleProviders) {
+				effortDemotedByModel.set(
+					modelDef.id,
+					preferInPlaceToolProviders(
+						[
+							...inPlaceToolProviders,
+							...(effortDemotedByModel.get(modelDef.id) ?? []),
+						],
+						autoFilterOpts,
+					).filter((provider) => !inPlaceToolProviders.includes(provider)),
+				);
+			}
 			const preferredSuitableProviders = preferProvidersWithKeys(
 				project.mode,
-				rateLimitEligibleProviders,
+				inPlaceToolProviders,
 				providersWithKeys,
 			);
 
@@ -5959,8 +5994,19 @@ chat.openapi(completions, async (c) => {
 						routingCfg.session.ttlSeconds,
 					)
 				: undefined;
+		// Among the models too, one that adds tools in place wins over the others.
+		const inPlaceToolCandidates = loadsTools
+			? smartRoutingCandidates.filter((candidate) =>
+					candidate.providers.every((provider) =>
+						mappingAddsToolsInPlace(provider, routesGoogleInteractions),
+					),
+				)
+			: [];
 		const smartRoutingSelection = await selectSmartRoutingModel({
-			candidates: smartRoutingCandidates,
+			candidates:
+				inPlaceToolCandidates.length > 0
+					? inPlaceToolCandidates
+					: smartRoutingCandidates,
 			configuredModels: configuredSmartModels,
 			classifier: smartRoutingClassifier,
 			fallbackModel: configuredSmartModels
@@ -6472,6 +6518,8 @@ chat.openapi(completions, async (c) => {
 					audioFormats,
 					hasDocuments,
 					hasAssistantPrefill,
+					loadsTools,
+					googleInteractions: routesGoogleInteractions,
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,
@@ -6880,7 +6928,15 @@ chat.openapi(completions, async (c) => {
 				const candidatesForRouting = await pickNonRateLimitedCandidates(
 					project.organizationId,
 					baseModelId,
-					availableModelProviders,
+					preferInPlaceToolProviders(
+						availableModelProviders,
+						{
+							loadsTools,
+							googleInteractions: routesGoogleInteractions,
+							reasoningPinnedProvider: reasoningPin?.provider,
+						},
+						preRoutingFilteredProviders,
+					),
 				);
 				const preferredCandidatesForRouting = preferProvidersWithKeys(
 					project.mode,
@@ -7075,6 +7131,8 @@ chat.openapi(completions, async (c) => {
 						audioFormats,
 						hasDocuments,
 						hasAssistantPrefill,
+						loadsTools,
+						googleInteractions: routesGoogleInteractions,
 						toolChoice: tool_choice,
 						maxTokens: max_tokens,
 						reasoningEffort: reasoning_effort,
@@ -7544,13 +7602,27 @@ chat.openapi(completions, async (c) => {
 				sessionExemptible.has(existingSessionProvider)
 					? existingSessionProvider
 					: undefined;
+			const uncappedProviders = contentFilterPreferredProviders.filter(
+				(candidate) =>
+					!enforcedLimits.has(candidate.providerId) ||
+					candidate.providerId === sessionExemptProvider,
+			);
+			// After the caps, so a capped in-place provider does not fail a request
+			// that another provider can serve.
+			const inPlaceToolOptions = {
+				loadsTools,
+				googleInteractions: routesGoogleInteractions,
+				reasoningPinnedProvider: reasoningPin?.provider,
+			};
+			const inPlaceToolProviders = preferInPlaceToolProviders(
+				uncappedProviders,
+				inPlaceToolOptions,
+				filteredOutProvidersDirect,
+			);
+			const narrowedToInPlaceTools = inPlaceToolProviders !== uncappedProviders;
 			const routingCandidates = getRoutingCandidatesForProjectMode(
 				project.mode,
-				contentFilterPreferredProviders.filter(
-					(candidate) =>
-						!enforcedLimits.has(candidate.providerId) ||
-						candidate.providerId === sessionExemptProvider,
-				),
+				inPlaceToolProviders,
 				new Set(
 					[...rateLimitedProviderIds].filter(
 						(providerId) => providerId !== sessionExemptProvider,
@@ -7801,13 +7873,22 @@ chat.openapi(completions, async (c) => {
 							contentFilterPreferredProviders.filter(
 								(candidate) =>
 									!routingCandidateProviderIds.has(candidate.providerId) &&
-									!rateLimitedProviderIds.has(candidate.providerId),
+									!rateLimitedProviderIds.has(candidate.providerId) &&
+									(!narrowedToInPlaceTools ||
+										inPlaceToolProviders.includes(candidate)),
 							),
 							modelWithPricing.id,
 						);
 						await appendDemotedProviderScores(
 							routingMetadata,
-							effortDemotedProviders,
+							narrowedToInPlaceTools
+								? preferInPlaceToolProviders(
+										[...inPlaceToolProviders, ...effortDemotedProviders],
+										inPlaceToolOptions,
+									).filter(
+										(candidate) => !inPlaceToolProviders.includes(candidate),
+									)
+								: effortDemotedProviders,
 							modelWithPricing.id,
 							false,
 						);
@@ -7922,6 +8003,8 @@ chat.openapi(completions, async (c) => {
 					audioFormats,
 					hasDocuments,
 					hasAssistantPrefill,
+					loadsTools,
+					googleInteractions: routesGoogleInteractions,
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,
@@ -10782,6 +10865,7 @@ chat.openapi(completions, async (c) => {
 			apiOrigin === "responses",
 			stop,
 			seed,
+			googleInteractions,
 		);
 	} catch (e) {
 		// Surface typed pre-upstream input errors in the activity feed as a
@@ -11057,6 +11141,7 @@ chat.openapi(completions, async (c) => {
 				keepUnsetToolStrict: apiOrigin === "responses",
 				stop,
 				seed,
+				googleInteractions,
 			},
 		);
 		if (replay.stripped) {
@@ -11411,7 +11496,7 @@ chat.openapi(completions, async (c) => {
 		return await streamModelAttempt(
 			modelChain,
 			c,
-			async (stream) => {
+			async (stream, onEnd) => {
 				let eventId = 0;
 				let canceled = false;
 				let streamingError: unknown = null;
@@ -11444,6 +11529,7 @@ chat.openapi(completions, async (c) => {
 					});
 				}, KEEPALIVE_INTERVAL_MS);
 				const clearKeepalive = () => clearInterval(keepaliveInterval);
+				onEnd(clearKeepalive);
 
 				// Timing tracking variables
 				let timeToFirstToken: number | null = null;
@@ -11649,6 +11735,7 @@ chat.openapi(completions, async (c) => {
 						controller.abort();
 					}
 				};
+				onEnd(() => c.req.raw.signal.removeEventListener("abort", onAbort));
 
 				// Hands an uncommitted stream to the next model of a chain.
 				function handOffStream(advance: boolean) {
@@ -12009,7 +12096,9 @@ chat.openapi(completions, async (c) => {
 							modelChain.deadline.throwIfAborted();
 						}
 						providerCalled = !fetchSignal.aborted;
-						res = await fetchProvider(
+						res = await fetchChatProvider(
+							transportProvider,
+							requestBody,
 							url,
 							{
 								method: "POST",
@@ -13368,15 +13457,10 @@ chat.openapi(completions, async (c) => {
 				let cachedAudioInputTokens: number | null = null;
 				let imageInputTokens: number | null = null;
 				let imageOutputTokens: number | null = null;
-				let streamingToolCalls:
-					| (ToolCall & { index?: number; _contentBlockIndex?: number })[]
-					| null = null;
-				// Bedrock tool deltas carry only contentBlockIndex; map it to the
-				// call started by the matching contentBlockStart.
-				const bedrockToolCallsByBlockIndex = new Map<
-					number,
-					{ function: { arguments?: string } }
-				>();
+				let streamingToolCalls: (ToolCall & { index?: number })[] | null = null;
+				// Anthropic and Bedrock tool deltas carry only the content block
+				// index; map it to the call started by the matching block start.
+				const toolCallsByBlockIndex = new Map<unknown, ToolCall>();
 				let imageByteSize = 0; // Track total image data size for token estimation
 				let outputImageCount = 0; // Track number of output images for cost calculation
 				// Track web search calls for cost calculation. Providers that report
@@ -13395,6 +13479,7 @@ chat.openapi(completions, async (c) => {
 				// arrives, so the pair can be forwarded to native clients intact.
 				const toolSearchState: AnthropicToolSearchState = new Map();
 				const toolCallChoiceIndices = new Set<number>();
+				const toolCallNumbering = createToolCallNumbering();
 				const googleToolCallIndices = new Map<number, number>();
 				const googleThoughtSignatureState = new Map<
 					number,
@@ -14395,52 +14480,51 @@ chat.openapi(completions, async (c) => {
 									}
 								}
 
-								// For Anthropic streaming tool calls, enrich delta chunks with id/type/name
-								// from the initial content_block_start event. This ensures OpenAI SDK compatibility.
-								if (isAnthropicMessagesProvider(transportProvider)) {
-									const toolCalls =
-										transformedData.choices?.[0]?.delta?.tool_calls;
-									if (toolCalls && toolCalls.length > 0) {
-										// First, extract tool calls to update our tracking
-										const rawToolCalls = extractToolCalls(
+								const toolCallDeltas =
+									transformedData.choices?.[0]?.delta?.tool_calls;
+								if (toolCallDeltas?.length > 0) {
+									// OpenAI sends a call's id, type and name once, and clients
+									// append what repeats. A block start that comes twice
+									// therefore goes out as an ordinary delta.
+									const startedCall = toolCallsByBlockIndex.get(
+										data.index ?? data.contentBlockIndex,
+									);
+									if (startedCall) {
+										for (const toolCall of toolCallDeltas) {
+											if (toolCall.id === startedCall.id) {
+												delete toolCall.id;
+												delete toolCall.type;
+												delete toolCall.function.name;
+											}
+										}
+									}
+
+									if (isAnthropicMessagesProvider(transportProvider)) {
+										const startedCalls = extractToolCalls(
 											data,
 											streamFormatProvider,
-										);
-										if (rawToolCalls && rawToolCalls.length > 0) {
+										)?.filter((call) => call.id);
+										for (const newCall of startedCalls ?? []) {
 											streamingToolCalls ??= [];
-											for (const newCall of rawToolCalls) {
-												// For content_block_start events (have id), add to tracking
-												if (newCall.id) {
-													const contentBlockIndex: number =
-														typeof data.index === "number"
-															? data.index
-															: streamingToolCalls.length;
-													// Store at the content block index position
-													streamingToolCalls[contentBlockIndex] = {
-														...newCall,
-														_contentBlockIndex: contentBlockIndex,
-													};
-												}
-												// For content_block_delta events, enrich with stored id/type/name
-												else if (newCall._contentBlockIndex !== undefined) {
-													const existingCall =
-														streamingToolCalls[newCall._contentBlockIndex];
-													if (existingCall) {
-														// Enrich the transformed data with id, type, and function.name
-														for (const tc of toolCalls) {
-															if (tc.index === newCall._contentBlockIndex) {
-																tc.id = existingCall.id;
-																tc.type = "function";
-																tc.function ??= {};
-																tc.function.name = existingCall.function.name;
-															}
-														}
-													}
-												}
+											const blockIndex =
+												data.index ?? streamingToolCalls.length;
+											const knownCall = toolCallsByBlockIndex.get(blockIndex);
+											if (knownCall && knownCall.id === newCall.id) {
+												// A repeated start begins the same call again
+												knownCall.function = newCall.function;
+											} else {
+												toolCallsByBlockIndex.set(blockIndex, newCall);
+												streamingToolCalls.push(newCall);
 											}
 										}
 									}
 								}
+
+								numberToolCalls(
+									streamFormatProvider,
+									transformedData.choices?.[0]?.delta?.tool_calls,
+									toolCallNumbering,
+								);
 
 								// When buffering for healing, strip content from chunks and buffer it
 								// We still send metadata (usage, finish_reason, tool_calls) but buffer text content
@@ -14709,21 +14793,13 @@ chat.openapi(completions, async (c) => {
 									for (const newCall of toolCallsChunk) {
 										let existingCall = null;
 
-										// For Anthropic content_block_delta events, match by content block index
-										if (
-											isAnthropicMessagesProvider(transportProvider) &&
-											newCall._contentBlockIndex !== undefined
-										) {
-											existingCall =
-												streamingToolCalls[newCall._contentBlockIndex];
-										} else if (newCall.id) {
+										if (newCall.id) {
 											// Match by ID when the chunk carries one
-											// Note: Array may have sparse entries due to index-based assignment, so check for null/undefined
 											existingCall = streamingToolCalls.find(
-												(call) => call && call.id === newCall.id,
+												(call) => call.id === newCall.id,
 											);
 										} else if (newCall._contentBlockIndex !== undefined) {
-											existingCall = bedrockToolCallsByBlockIndex.get(
+											existingCall = toolCallsByBlockIndex.get(
 												newCall._contentBlockIndex,
 											);
 										} else if (newCall.index !== undefined) {
@@ -14752,14 +14828,13 @@ chat.openapi(completions, async (c) => {
 											const cleanCall = { ...newCall };
 											delete cleanCall._contentBlockIndex;
 											streamingToolCalls.push(cleanCall);
-											if (
-												streamFormatProvider === "aws-bedrock" &&
-												typeof data.contentBlockIndex === "number"
-											) {
-												bedrockToolCallsByBlockIndex.set(
-													data.contentBlockIndex,
-													cleanCall,
-												);
+											const blockIndex = isAnthropicMessagesProvider(
+												streamFormatProvider,
+											)
+												? data.index
+												: data.contentBlockIndex;
+											if (blockIndex !== undefined) {
+												toolCallsByBlockIndex.set(blockIndex, cleanCall);
 											}
 										}
 									}
@@ -16256,7 +16331,15 @@ chat.openapi(completions, async (c) => {
 						cost: costs.totalCost,
 						estimatedCost:
 							costs.estimatedCost ||
-							(canceledUsageEstimated && billCancelledRequests),
+							(canceled &&
+								billCancelledRequests &&
+								(canceledUsageEstimated ||
+									calculatedReasoningTokens !== reasoningTokens ||
+									// The number for an image the provider did not count.
+									(costs.imageInputTokens ?? imageInputTokens) !==
+										imageInputTokens ||
+									(costs.imageOutputTokens ?? imageOutputTokens) !==
+										imageOutputTokens)),
 						discount: costs.discount,
 						pricingTier: costs.pricingTier,
 						pricingPeriod: costs.pricingPeriod,
@@ -16382,15 +16465,11 @@ chat.openapi(completions, async (c) => {
 
 	// Handle non-streaming response
 	const controller = new AbortController();
-	// Set up a listener for the request being aborted
 	const onAbort = () => {
 		if (requestCanBeCanceled) {
 			controller.abort();
 		}
 	};
-
-	// Add event listener for the 'close' event on the connection
-	c.req.raw.signal.addEventListener("abort", onAbort);
 
 	// Build and persist the canceled-request log, then return the 400 "request
 	// canceled" response. Shared by the in-loop fetch-cancellation path and the
@@ -16546,13 +16625,6 @@ chat.openapi(completions, async (c) => {
 			throw new Error("Provider context not initialized");
 		}
 
-		// Re-add abort listener every attempt (finally block removes it); re-run
-		// onAbort if the client left between attempts.
-		c.req.raw.signal.addEventListener("abort", onAbort);
-		if (c.req.raw.signal.aborted) {
-			onAbort();
-		}
-
 		if (retryAttempt > 0) {
 			const nextProvider = selectNextProvider(
 				retryProviderScores(),
@@ -16645,6 +16717,12 @@ chat.openapi(completions, async (c) => {
 		});
 
 		perAttemptStartTime = Date.now();
+		// Only from here, where the finally block below removes it on every way
+		// out. Runs onAbort if the client left before or between attempts.
+		c.req.raw.signal.addEventListener("abort", onAbort);
+		if (c.req.raw.signal.aborted) {
+			onAbort();
+		}
 		try {
 			const headers = getProviderHeaders(transportProvider, usedToken, {
 				requestId,
@@ -16719,7 +16797,9 @@ chat.openapi(completions, async (c) => {
 				modelChain.deadline.throwIfAborted();
 			}
 			providerCalled = !fetchSignal.aborted;
-			res = await fetchProvider(
+			res = await fetchChatProvider(
+				transportProvider,
+				requestBody,
 				url,
 				{
 					method: "POST",
