@@ -1083,13 +1083,21 @@ describe("admin provider credentials", () => {
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
 				body: JSON.stringify(body),
 			});
-		const stored = async () =>
-			(
-				await db.query.providerKey.findFirst({
-					where: { id: { eq: credential.id } },
-				})
-			)?.excludeFromErrorAlerts;
+		const row = async () =>
+			await db.query.providerKey.findFirst({
+				where: { id: { eq: credential.id } },
+			});
+		const stored = async () => (await row())?.excludeFromErrorAlerts;
+		const from = expect.any(String);
+		expect((await row())?.errorAlertExclusions).toBeNull();
+		expect((await patch({ excludeFromErrorAlerts: false })).status).toBe(200);
+		expect((await row())?.errorAlertExclusions).toBeNull();
 		expect((await patch({ excludeFromErrorAlerts: true })).status).toBe(200);
+		const started = (await row())?.errorAlertExclusions;
+		expect(started).toEqual([{ from, until: null }]);
+		// The dialog sends the value with every save.
+		expect((await patch({ excludeFromErrorAlerts: true })).status).toBe(200);
+		expect((await row())?.errorAlertExclusions).toEqual(started);
 		expect((await patch({ comment: "unrelated edit" })).status).toBe(200);
 		expect((await list())[0].excludeFromErrorAlerts).toBe(true);
 		expect(await stored()).toBe(true);
@@ -1109,6 +1117,11 @@ describe("admin provider credentials", () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
 		expect((await patch({ excludeFromErrorAlerts: false })).status).toBe(200);
 		expect(await stored()).toBe(false);
+		// The closed period stays, for minutes replayed later.
+		expect((await row())?.errorAlertExclusions).toEqual([
+			{ from: started?.[0].from, until: expect.any(String) },
+		]);
+		expect((await list())[0]).not.toHaveProperty("errorAlertExclusions");
 
 		const excluded = await create({
 			provider: "openai",
@@ -1117,10 +1130,17 @@ describe("admin provider credentials", () => {
 			skipValidation: true,
 		});
 		expect(excluded.status).toBe(201);
+		const { credential: created } = (await excluded.json()) as {
+			credential: Credential;
+		};
+		expect(created.excludeFromErrorAlerts).toBe(true);
 		expect(
-			((await excluded.json()) as { credential: Credential }).credential
-				.excludeFromErrorAlerts,
-		).toBe(true);
+			(
+				await db.query.providerKey.findFirst({
+					where: { id: { eq: created.id } },
+				})
+			)?.errorAlertExclusions,
+		).toEqual([{ from, until: null }]);
 	});
 
 	test("dedicates a credential to organizations found by name or email", async () => {

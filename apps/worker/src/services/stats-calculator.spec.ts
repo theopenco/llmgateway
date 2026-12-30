@@ -28,9 +28,11 @@ import {
 	countMappingHistoryOnce,
 	MAPPING_HISTORY_CUTOVER_SETTING_ID,
 } from "@llmgateway/db";
+import { withErrorAlertExclusion } from "@llmgateway/shared";
 import * as logRetention from "@llmgateway/shared/log-retention";
 
 import * as contentFilterStats from "./content-filter-stats-aggregator.js";
+import { queryMappingErrorCounts } from "./model-error-rate-alerts.js";
 import * as routingTelemetry from "./routing-telemetry-aggregator.js";
 import {
 	getModelHistoryRetentionCutoff,
@@ -1231,29 +1233,21 @@ describe("stats-calculator", () => {
 			expect(setting?.value).toBe("2024-01-01T15:00:00.000Z");
 		});
 
-		it("counts the share served by credentials excluded from error alerts", async () => {
+		describe("alert exclusions", () => {
 			const minute = new Date("2024-01-01T12:29:00.000Z");
-			const keyIds = ["alert-counted", "alert-excluded"];
-			// Before the cutover its traffic is merged into the root row as well.
-			await db.insert(modelProviderMapping).values({
-				id: "mapping-1-eu",
-				modelId: "gpt-4",
-				providerId: "openai",
-				externalId: "gpt-4",
-				region: "eu",
-				status: "active",
-			});
-			await db.insert(providerKey).values(
-				keyIds.map((id) => ({
-					id,
-					provider: "openai",
-					managed: true,
-					tokenCiphertext: "test",
-					tokenMasked: "test",
-					tokenHash: id,
-					excludeFromErrorAlerts: id === "alert-excluded",
-				})),
-			);
+			const at = (time: string) => new Date(`2024-01-01T12:${time}Z`);
+			const keyIds = ["alert-counted", "alert-toggled"];
+
+			async function toggle(exclude: boolean, when: Date) {
+				const key = await db.query.providerKey.findFirst({
+					where: { id: { eq: "alert-toggled" } },
+				});
+				await db
+					.update(providerKey)
+					.set(withErrorAlertExclusion(key!, exclude, when))
+					.where(eq(providerKey.id, "alert-toggled"));
+			}
+
 			const entry = (
 				id: string,
 				providerKeyId: string | null,
@@ -1277,33 +1271,11 @@ describe("stats-calculator", () => {
 				unifiedFinishReason: "completed",
 				mode: "credits" as const,
 				usedMode: "credits" as const,
-				createdAt: new Date(minute.getTime() + 5000),
+				createdAt: at("29:05.000"),
 				...fields,
 			});
-			await db.insert(log).values([
-				entry("env-ok", null),
-				entry("counted-ok", "alert-counted"),
-				entry("counted-failed", "alert-counted", {
-					unifiedFinishReason: "upstream_error",
-				}),
-				entry("excluded-ok", "alert-excluded"),
-				entry("excluded-regional", "alert-excluded", {
-					usedModel: "openai/gpt-4:eu",
-				}),
-				entry("excluded-client", "alert-excluded", {
-					unifiedFinishReason: "client_error",
-				}),
-				entry("excluded-gateway", "alert-excluded", {
-					unifiedFinishReason: "gateway_error",
-				}),
-				entry("excluded-retried", "alert-excluded", {
-					unifiedFinishReason: "upstream_error",
-					retried: true,
-					retriedByLogId: "elsewhere",
-				}),
-			]);
-			const history = async () => {
-				await calculateMinutelyHistory();
+
+			async function rootRow(minuteTimestamp = minute) {
 				const [row] = await db
 					.select()
 					.from(modelProviderMappingHistory)
@@ -1313,13 +1285,71 @@ describe("stats-calculator", () => {
 								modelProviderMappingHistory.modelProviderMappingId,
 								"mapping-1",
 							),
-							eq(modelProviderMappingHistory.minuteTimestamp, minute),
+							eq(modelProviderMappingHistory.minuteTimestamp, minuteTimestamp),
 							eq(modelProviderMappingHistory.usedMode, "credits"),
 						),
 					);
 				return row;
-			};
-			// The full counts, which every dashboard and routing read, stay.
+			}
+
+			/** What the admin error-rate alerts judge. */
+			async function alertCounts() {
+				const rows = await queryMappingErrorCounts(5, {
+					withoutExcludedCredentials: true,
+				});
+				const row = rows.find(({ mappingId }) => mappingId === "mapping-1");
+				return [row?.logsCount, row?.upstreamErrorsCount];
+			}
+
+			beforeEach(async () => {
+				// Before the cutover its traffic is merged into the root row as well.
+				await db.insert(modelProviderMapping).values({
+					id: "mapping-1-eu",
+					modelId: "gpt-4",
+					providerId: "openai",
+					externalId: "gpt-4",
+					region: "eu",
+					status: "active",
+				});
+				await db.insert(providerKey).values(
+					keyIds.map((id) => ({
+						id,
+						provider: "openai",
+						managed: true,
+						tokenCiphertext: "test",
+						tokenMasked: "test",
+						tokenHash: id,
+					})),
+				);
+				await db.insert(log).values([
+					entry("env-ok", null),
+					entry("counted-ok", "alert-counted"),
+					entry("counted-failed", "alert-counted", {
+						unifiedFinishReason: "upstream_error",
+					}),
+					entry("toggled-ok", "alert-toggled"),
+					entry("toggled-regional", "alert-toggled", {
+						usedModel: "openai/gpt-4:eu",
+					}),
+					entry("toggled-client", "alert-toggled", {
+						unifiedFinishReason: "client_error",
+					}),
+					entry("toggled-gateway", "alert-toggled", {
+						unifiedFinishReason: "gateway_error",
+					}),
+					entry("toggled-retried", "alert-toggled", {
+						unifiedFinishReason: "upstream_error",
+						retried: true,
+						retriedByLogId: "elsewhere",
+					}),
+				]);
+			});
+
+			afterEach(async () => {
+				await db.delete(providerKey).where(inArray(providerKey.id, keyIds));
+			});
+
+			// The full counts, which every dashboard and routing read.
 			const totals = {
 				logsCount: 8,
 				errorsCount: 4,
@@ -1328,28 +1358,107 @@ describe("stats-calculator", () => {
 				upstreamErrorsCount: 2,
 				retriedUpstreamErrorsCount: 1,
 			};
-			try {
-				expect(await history()).toMatchObject({
-					...totals,
-					alertExcludedLogsCount: 5,
-					alertExcludedClientErrorsCount: 1,
-					alertExcludedGatewayErrorsCount: 1,
-					alertExcludedUpstreamErrorsCount: 1,
-					alertExcludedRetriedGatewayErrorsCount: 0,
-					alertExcludedRetriedUpstreamErrorsCount: 1,
-				});
-				await db
-					.update(providerKey)
-					.set({ excludeFromErrorAlerts: false })
-					.where(eq(providerKey.id, "alert-excluded"));
-				expect(await history()).toMatchObject({
-					...totals,
-					alertExcludedLogsCount: 0,
-					alertExcludedUpstreamErrorsCount: 0,
-				});
-			} finally {
-				await db.delete(providerKey).where(inArray(providerKey.id, keyIds));
-			}
+			const nothingExcluded = {
+				alertExcludedLogsCount: 0,
+				alertExcludedClientErrorsCount: 0,
+				alertExcludedGatewayErrorsCount: 0,
+				alertExcludedUpstreamErrorsCount: 0,
+				alertExcludedRetriedGatewayErrorsCount: 0,
+				alertExcludedRetriedUpstreamErrorsCount: 0,
+			};
+			const toggledExcluded = {
+				...nothingExcluded,
+				alertExcludedLogsCount: 5,
+				alertExcludedClientErrorsCount: 1,
+				alertExcludedGatewayErrorsCount: 1,
+				alertExcludedUpstreamErrorsCount: 1,
+				alertExcludedRetriedUpstreamErrorsCount: 1,
+			};
+
+			it.each([{ excluded: true }, { excluded: false }])(
+				"keeps a closed minute's decision when the setting changes from $excluded and the worker restarts",
+				async ({ excluded }) => {
+					if (excluded) {
+						await toggle(true, at("00:00.000"));
+					}
+					const decided = excluded ? toggledExcluded : nothingExcluded;
+					await calculateMinutelyHistory();
+					expect(await rootRow()).toMatchObject({ ...totals, ...decided });
+					expect(await alertCounts()).toEqual(excluded ? [3, 1] : [8, 2]);
+
+					await toggle(!excluded, at("30:10.000"));
+					vi.setSystemTime(at("30:20.000"));
+					resetMinuteWriteCache();
+					// The first thing a started worker does.
+					await calculateMinutelyHistory();
+					expect(await rootRow()).toMatchObject({ ...totals, ...decided });
+					expect(await alertCounts()).toEqual(excluded ? [3, 1] : [8, 2]);
+
+					// Rows that show up later still count, on the side of their time.
+					await db.insert(log).values([
+						entry("late-counted", "alert-counted"),
+						entry("late-toggled", "alert-toggled", {
+							unifiedFinishReason: "upstream_error",
+							createdAt: at("29:59.999"),
+						}),
+					]);
+					// Recovered on the same mapping since: the attempt leaves the totals.
+					await db
+						.update(log)
+						.set({ retriedByLogId: "toggled-ok" })
+						.where(eq(log.id, "toggled-retried"));
+					const replayed = {
+						...totals,
+						logsCount: 9,
+						retriedUpstreamErrorsCount: 0,
+						...decided,
+						...(excluded ? { alertExcludedRetriedUpstreamErrorsCount: 0 } : {}),
+					};
+					await calculateMinutelyHistory();
+					expect(await rootRow()).toMatchObject(replayed);
+					expect(await alertCounts()).toEqual(excluded ? [4, 1] : [9, 2]);
+
+					// Recovery of a minute that was left open decides the same.
+					await db
+						.update(aggregationProgress)
+						.set({ finalizedAt: null })
+						.where(eq(aggregationProgress.bucketTimestamp, minute));
+					await db.delete(modelProviderMappingHistory);
+					expect(await backfillHistoryIfNeeded()).toBe(true);
+					expect(await rootRow()).toMatchObject(replayed);
+				},
+			);
+
+			it("splits the minute of a change by each request's time", async () => {
+				const current = at("30:00.000");
+				await toggle(true, at("30:10.000"));
+				await toggle(false, at("30:20.000"));
+				await toggle(true, at("30:30.000"));
+				// Saving the same value again starts no new period.
+				await toggle(true, at("30:35.000"));
+				await db.insert(log).values(
+					["09.999", "10.000", "19.999", "20.000", "29.999", "30.000"].map(
+						(second) =>
+							entry(`at-${second}`, "alert-toggled", {
+								unifiedFinishReason: "upstream_error",
+								createdAt: at(`30:${second}`),
+							}),
+					),
+				);
+				vi.setSystemTime(at("30:40.000"));
+				const expected = {
+					logsCount: 6,
+					upstreamErrorsCount: 6,
+					alertExcludedLogsCount: 3,
+					alertExcludedUpstreamErrorsCount: 3,
+				};
+				await calculateCurrentMinuteHistory();
+				expect(await rootRow(current)).toMatchObject(expected);
+				await toggle(false, at("31:05.000"));
+				vi.setSystemTime(at("31:10.000"));
+				await calculateMinutelyHistory();
+				expect(await rootRow(current)).toMatchObject(expected);
+			});
 		});
 
 		it("should exclude same-provider recovered retries from health stats", async () => {

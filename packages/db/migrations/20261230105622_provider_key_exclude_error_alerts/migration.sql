@@ -6,4 +6,5 @@ ALTER TABLE "model_provider_mapping_history" ADD COLUMN "alert_excluded_gateway_
 ALTER TABLE "model_provider_mapping_history" ADD COLUMN "alert_excluded_upstream_errors_count" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "model_provider_mapping_history" ADD COLUMN "alert_excluded_retried_gateway_errors_count" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "model_provider_mapping_history" ADD COLUMN "alert_excluded_retried_upstream_errors_count" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
-ALTER TABLE "provider_key" ADD COLUMN "exclude_from_error_alerts" boolean DEFAULT false NOT NULL;
+ALTER TABLE "provider_key" ADD COLUMN "exclude_from_error_alerts" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+ALTER TABLE "provider_key" ADD COLUMN "error_alert_exclusions" jsonb;

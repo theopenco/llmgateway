@@ -40,6 +40,7 @@ import type {
 	ProviderComplianceAttestation,
 	ProviderCompliancePolicy,
 } from "@llmgateway/models";
+import type { ErrorAlertExclusion } from "@llmgateway/shared";
 import type {
 	AbuseReportCategory,
 	AbuseReportStatus,
@@ -2811,6 +2812,11 @@ export const providerKey = snakeCase.table(
 		// neither the failing-credential notices nor the model error-rate alerts.
 		// Metrics, routing and billing ignore it.
 		excludeFromErrorAlerts: boolean().notNull().default(false),
+		// When the flag above was on, oldest period first. The minute rollup
+		// decides per log row from these, so replaying a minute after the flag
+		// changed gives the same answer. NULL = never on. Write both through
+		// `withErrorAlertExclusion`.
+		errorAlertExclusions: jsonb().$type<ErrorAlertExclusion[]>(),
 		// Managed only: filed by an Airside carrier itself rather than added by
 		// an admin. Carrier keys bill the carrier's own upstream account.
 		carrierSubmitted: boolean().notNull().default(false),
@@ -4588,9 +4594,9 @@ export const modelProviderMappingHistory = snakeCase.table(
 		// elsewhere, so error-rate alerts can ignore failures callers never saw.
 		retriedGatewayErrorsCount: integer().notNull().default(0),
 		retriedUpstreamErrorsCount: integer().notNull().default(0),
-		// The part of the counts above that credentials with
-		// `excludeFromErrorAlerts` served when the minute was rolled up. Only the
-		// admin error-rate alerts read these, to subtract them.
+		// The part of the counts above that was logged while the credential that
+		// served it was excluded from error alerts (`errorAlertExclusions`). Only
+		// the admin error-rate alerts read these, to subtract them.
 		alertExcludedLogsCount: integer().notNull().default(0),
 		alertExcludedClientErrorsCount: integer().notNull().default(0),
 		alertExcludedGatewayErrorsCount: integer().notNull().default(0),

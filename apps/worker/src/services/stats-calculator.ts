@@ -212,21 +212,41 @@ const ALERT_EXCLUDED_COLUMNS = [
 ] as const;
 type AlertExcludedColumn = (typeof ALERT_EXCLUDED_COLUMNS)[number];
 
-/** The counts served by credentials an admin excluded from error alerts. */
-async function alertExcludedCountsSql(): Promise<
-	Record<AlertExcludedColumn, SQL.Aliased<number>>
-> {
-	// Any status: a key turned off mid-minute keeps its requests excluded.
+/**
+ * The counts logged from `start` until `end` while the credential serving them
+ * was excluded from error alerts. Decided by each row's own time rather than by
+ * the current setting, so a minute can be replayed at any later point.
+ */
+async function alertExcludedCountsSql(
+	start: Date,
+	end: Date,
+): Promise<Record<AlertExcludedColumn, SQL.Aliased<number>>> {
+	// Any status: a key turned off since keeps its requests excluded.
 	const keys = await db.query.providerKey.findMany({
-		where: { managed: { eq: true }, excludeFromErrorAlerts: { eq: true } },
-		columns: { id: true },
+		where: {
+			managed: { eq: true },
+			errorAlertExclusions: { isNotNull: true },
+		},
+		columns: { id: true, errorAlertExclusions: true },
 	});
-	const served = keys.length
-		? inArray(
-				log.providerKeyId,
-				keys.map((key) => key.id),
-			)
-		: undefined;
+	const served = or(
+		...keys.flatMap(({ id, errorAlertExclusions }) =>
+			(errorAlertExclusions ?? []).flatMap((period) => {
+				const from = new Date(period.from);
+				const until = period.until ? new Date(period.until) : null;
+				if (from >= end || (until && until <= start)) {
+					return [];
+				}
+				return [
+					and(
+						eq(log.providerKeyId, id),
+						gte(log.createdAt, from),
+						until ? lt(log.createdAt, until) : undefined,
+					),
+				];
+			}),
+		),
+	);
 	const count = (column: AlertExcludedColumn, condition?: SQL) =>
 		(served
 			? sql<number>`(count(*) filter (where ${and(served, condition)}))::int`
@@ -1231,7 +1251,7 @@ async function calculateHistoryForMinute(
 					"serviceTierUnconfirmedCount",
 				),
 			...performanceSamplesSql(),
-			...(await alertExcludedCountsSql()),
+			...(await alertExcludedCountsSql(roundedTargetMinute, minuteEnd)),
 			...tierRoutingMetricsSql(),
 		})
 		.from(log)

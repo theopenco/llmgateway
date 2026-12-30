@@ -18,6 +18,43 @@ export function failingCredentialWindowStart(now: Date = new Date()): Date {
 	return new Date(currentHour - offsetMs);
 }
 
+/** A period in which a credential's requests were left out of error alerts. */
+export interface ErrorAlertExclusion {
+	/** ISO-8601, inclusive. */
+	from: string;
+	/** ISO-8601, exclusive; null while the exclusion is still on. */
+	until: string | null;
+}
+
+interface ErrorAlertExclusionState {
+	excludeFromErrorAlerts: boolean;
+	errorAlertExclusions: ErrorAlertExclusion[] | null;
+}
+
+/** Turns the exclusion on or off at `at`, keeping the earlier periods. */
+export function withErrorAlertExclusion(
+	current: ErrorAlertExclusionState,
+	exclude: boolean,
+	at: Date,
+): ErrorAlertExclusionState {
+	if (current.excludeFromErrorAlerts === exclude) {
+		return {
+			excludeFromErrorAlerts: exclude,
+			errorAlertExclusions: current.errorAlertExclusions,
+		};
+	}
+	const now = at.toISOString();
+	const periods = current.errorAlertExclusions ?? [];
+	return {
+		excludeFromErrorAlerts: exclude,
+		errorAlertExclusions: exclude
+			? [...periods, { from: now, until: null }]
+			: periods.map((period) =>
+					period.until === null ? { ...period, until: now } : period,
+				),
+	};
+}
+
 /** The credential's stability metrics when it is failing, otherwise null. */
 export function getFailingCredentialRate(counts: StabilityCounts) {
 	const { requestCount, errorsCount, errorRate } =

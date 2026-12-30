@@ -128,6 +128,7 @@ import {
 	getFailingCredentialRate,
 	getModelIdsByProvider,
 	getModelIdsByProviderAndKind,
+	withErrorAlertExclusion,
 	CLOUDFLARE_ACCOUNT_ID_MESSAGE,
 	CLOUDFLARE_ACCOUNT_ID_REGEX,
 	PROVIDER_HOSTNAME_LABEL_MESSAGE,
@@ -2840,7 +2841,11 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				allowedModels,
 				modelSyncEnabled: body.modelSyncEnabled ?? true,
 				forwardSafetyIdentifier: body.forwardSafetyIdentifier ?? true,
-				excludeFromErrorAlerts: body.excludeFromErrorAlerts ?? false,
+				...withErrorAlertExclusion(
+					{ excludeFromErrorAlerts: false, errorAlertExclusions: null },
+					body.excludeFromErrorAlerts ?? false,
+					new Date(),
+				),
 				...providerKeyRateLimitUpdates(body),
 			})
 			.returning();
@@ -3160,6 +3165,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		updates.forwardSafetyIdentifier = body.forwardSafetyIdentifier;
 	}
 	if (body.excludeFromErrorAlerts !== undefined) {
+		// Its period is added on the locked row below.
 		updates.excludeFromErrorAlerts = body.excludeFromErrorAlerts;
 	}
 
@@ -3205,6 +3211,16 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			.for("update");
 		// Kinds, dedicated organizations and internal checks only exclude each
 		// other: judge them on the locked row, another save may have changed it.
+		if (body.excludeFromErrorAlerts !== undefined) {
+			Object.assign(
+				updates,
+				withErrorAlertExclusion(
+					current,
+					body.excludeFromErrorAlerts,
+					new Date(),
+				),
+			);
+		}
 		const next = { ...current, ...updates };
 		const takesKinds = takesAudience(next);
 		refuseRetiredKinds(body, takesKinds ? current : null);
