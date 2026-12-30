@@ -20,45 +20,9 @@ For anything larger than a small fix, open an issue first so we can agree on the
 
 ## Set up the repo
 
-You need [Node.js and pnpm](.tool-versions) at the pinned versions (Node.js 26.15.1, pnpm 10.28.1), and Docker with Compose v2.
+Follow [Develop locally](README.md#develop-locally) for the [Node.js and pnpm versions](.tool-versions), local database settings, setup and smoke checks. **Setup deletes existing Compose data.** See [Local services](README.md#local-services) for ports and the [repository map](README.md#repository-map) for source directories.
 
-```bash
-cp -n .env.example .env   # production template; apply the local overrides below
-```
-
-`.env.example` is written for deployments. The local compose stack runs Postgres as `postgres/pw` on `localhost:5432/db` and Redis without a password, so set these three lines in `.env` before starting the dev servers (otherwise `pnpm dev` answers `503 Starting: waiting for Postgres and Redis` and the worker logs `getaddrinfo ENOTFOUND postgres`):
-
-```dotenv
-DATABASE_URL=postgres://postgres:pw@localhost:5432/db
-REDIS_PASSWORD=
-STORAGE_REDIS_PASSWORD=
-```
-
-Leave `DEV_PLAN_CREDITS_MULTIPLIER` **commented out** unless you are intentionally changing plan maths: `.env.example` ships `=3`, while the code default is `2` (`packages/shared/src/dev-plans.ts`), and `apps/api/src/stripe.spec.ts` expects the code default.
-
-```bash
-pnpm install               # first install downloads the mobile app's native assets (RaTeX XCFramework, tree-sitter grammars) from GitHub
-pnpm run setup             # runs docker compose down -v first! Then starts Postgres/Redis, pushes schema, seeds the DB
-pnpm dev                   # starts every app and service
-```
-
-> **`pnpm run setup` deletes data.** It runs `docker compose down -v` before starting Postgres and Redis, which removes the volumes of the `llmgateway` compose project. To run an isolated stack beside other worktrees, see `.agents/skills/local-stack/SKILL.md`.
-
-| Service   | Port | Service | Port |
-| --------- | ---- | ------- | ---- |
-| Dashboard | 3002 | Admin   | 3006 |
-| Lounge    | 3003 | Airside | 3007 |
-| DevPass   | 3004 | Gateway | 4001 |
-| Docs      | 3005 | API     | 4002 |
-
-See the [repository map](README.md#repository-map) for what lives where.
-
-Smoke check after `pnpm dev`:
-
-```bash
-curl http://localhost:4001/                                  # {"message":"OK",...}
-curl -s http://localhost:4001/v1/models | head -c 120        # model catalogue JSON
-```
+Keep `DEV_PLAN_CREDITS_MULTIPLIER=3` active in `.env.example` for self-hosters. Comment it out only in your local `.env` and unset any shell override: [the Stripe tests](apps/api/src/stripe.spec.ts) expect [the code default](packages/shared/src/dev-plans.ts) of 2.
 
 ## Make your change
 
@@ -72,20 +36,13 @@ curl -s http://localhost:4001/v1/models | head -c 120        # model catalogue J
 Run these from the repository root:
 
 ```bash
-pnpm format       # auto-fixes formatting and lint issues (tabs, prettier, eslint --fix)
-pnpm lint         # catches what format cannot fix; warnings do not fail
-pnpm build        # builds everything, including the Next.js apps and docs
-pnpm test:unit    # builds core, clones the `test` database per worker, runs all *.spec.ts
+pnpm format       # fix formatting and lint issues
+pnpm lint         # catch what format cannot fix
+pnpm build        # build the workspace
+pnpm test:unit    # build core packages and run Vitest with the local services running
 ```
 
-`pnpm test:unit` runs the whole unit suite and needs the Docker services from `pnpm run setup`. To run a single file or package while iterating, use vitest from the repo root:
-
-```bash
-pnpm exec vitest run packages/models
-pnpm exec vitest run apps/gateway/src/airside-models.spec.ts
-```
-
-See `.agents/skills/testing/SKILL.md` for test setup and e2e rules.
+For a focused check after setup, run `pnpm exec vitest run apps/api/src/stripe.spec.ts`. Use an [isolated stack](.agents/skills/local-stack/SKILL.md) and follow the [testing guide](.agents/skills/testing/SKILL.md) for database-backed tests.
 
 ## Open a pull request
 
