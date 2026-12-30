@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
-import { airsideInferenceUsage } from "@/internal/airside-inference.js";
+import { extractSseEventData } from "@/chat/tools/extract-sse-event-data.js";
+import {
+	airsideInferenceUsage,
+	dispatchProofAttempt,
+} from "@/internal/airside-inference.js";
+import * as logs from "@/lib/logs.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
@@ -15,9 +20,10 @@ import {
 	AirsideGatewayInfrastructureError,
 	createAirsideGatewayFetch,
 	sealAirsideInference,
+	providerVerificationCredentialFingerprint,
 } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
-import { resolvePathRateLimit } from "@llmgateway/shared";
+import { REFUSED_URL_MESSAGE, resolvePathRateLimit } from "@llmgateway/shared";
 import {
 	hashApiKeyForStorage,
 	getApiKeyFingerprint,
@@ -68,8 +74,10 @@ const payload: AirsideInferencePayload = {
 function request(
 	envelope = sealAirsideInference(payload, operatorToken),
 	token = operatorToken,
+	signal?: AbortSignal,
 ) {
 	return app.request(AIRSIDE_INFERENCE_PATH, {
+		signal,
 		method: "POST",
 		headers: {
 			authorization: `Bearer ${token}`,
@@ -126,6 +134,303 @@ describe("signed exact Airside inference", () => {
 		await waitForPendingWork(5000);
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
+	});
+
+	test("relays only a safe proof handle on explicit seeded inference probes", async () => {
+		const cutoff = new AbortController();
+		const upstream = installUpstream((req) => {
+			const body = { choices: [{ token_ids: [101, 102, 2] }] };
+			const headers = {
+				"x-fixture-proof-id": "batch_2",
+				"x-private": "secret",
+				"content-type": "application/json",
+			};
+			if (req.headers.get("x-llmgateway-proof-index") !== "0") {
+				return Response.json(body, { headers });
+			}
+			return new Response(
+				new ReadableStream(
+					{
+						async pull(sink) {
+							cutoff.abort();
+							await new Promise<void>((resolve) => setImmediate(resolve));
+							expect(req.signal.aborted).toBe(false);
+							sink.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+							sink.close();
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+				{ headers },
+			);
+		});
+		const normal = await request();
+		expect(normal.headers.has("x-llmgateway-proof-id")).toBe(false);
+		const headers = {
+			...payload.headers,
+			"x-llmgateway-prove": "1",
+			"x-llmgateway-proof-seed": "a".repeat(64),
+			"x-llmgateway-proof-index": "0",
+		};
+		const [company] = await db
+			.insert(tables.providerCompany)
+			.values({ name: "Pilot fixture" })
+			.returning();
+		const [carrier] = await db
+			.insert(tables.providerClaim)
+			.values({
+				providerCompanyId: company.id,
+				providerId: payload.target.providerId,
+				status: "active",
+				matchedDomain: "example.com",
+				claimedBy: "user-id",
+				providerKeyId: payload.providerKeyId,
+			})
+			.returning();
+		const [draft] = await db
+			.insert(tables.providerDraftModel)
+			.values({
+				providerCompanyId: company.id,
+				providerId: payload.target.providerId,
+				modelName: payload.target.modelName,
+				externalId: payload.target.externalId,
+				status: "active",
+			})
+			.returning();
+		await db.insert(tables.providerInferenceProof).values({
+			id: payload.runId,
+			draftModelId: draft.id,
+			checkpoint: "fixture",
+			commitment: "a".repeat(64),
+			probeCount: 0,
+		});
+		await db
+			.update(tables.providerKey)
+			.set({ status: "active" })
+			.where(eq(tables.providerKey.id, payload.providerKeyId!));
+		await db
+			.insert(tables.provider)
+			.values({
+				id: payload.target.providerId,
+				name: "Test provider",
+				description: "Test provider",
+			})
+			.onConflictDoNothing();
+		await db.insert(tables.model).values({
+			id: payload.target.modelName,
+			name: "Proof fixture",
+			family: "test",
+		});
+		try {
+			const [mapping] = await db
+				.insert(tables.modelProviderMapping)
+				.values({
+					providerId: payload.target.providerId,
+					modelId: payload.target.modelName,
+					externalId: payload.target.externalId,
+					source: "airside",
+				})
+				.returning();
+			const [servingKey] = await db
+				.select()
+				.from(tables.providerKey)
+				.where(eq(tables.providerKey.id, payload.providerKeyId!));
+			const target = {
+				...payload.target,
+				credentialFingerprint: providerVerificationCredentialFingerprint(
+					servingKey,
+					carrier.customBaseUrl,
+				),
+			};
+			const probe = (versioned = true, signal?: AbortSignal) =>
+				request(
+					sealAirsideInference(
+						{
+							...payload,
+							target,
+							headers,
+							proofMappingId: mapping.id,
+							responseFormat: versioned ? "airside-proof-token-ids" : undefined,
+							body: JSON.stringify({
+								model: payload.target.externalId,
+								prompt: Array<number>(1200).fill(7),
+								return_token_ids: true,
+								temperature: 0,
+								max_tokens: 128,
+							}),
+						},
+						operatorToken,
+					),
+					operatorToken,
+					signal,
+				);
+			const cancelledSend = vi.fn<() => Promise<Response>>();
+			expect(
+				await dispatchProofAttempt(
+					{
+						runId: payload.runId,
+						providerKeyId: payload.providerKeyId,
+						target,
+						headers,
+						proofMappingId: mapping.id,
+					},
+					AbortSignal.abort(),
+					cancelledSend,
+				),
+			).toBeNull();
+			expect(cancelledSend).not.toHaveBeenCalled();
+			expect((await probe(false)).status).toBe(409);
+			const keyWhere = eq(tables.providerKey.id, servingKey.id);
+			await db
+				.update(tables.providerKey)
+				.set({
+					tokenCiphertext: encryptProviderKey(
+						"replacement",
+						servingKey.id,
+						"managed",
+					),
+				})
+				.where(keyWhere);
+			expect((await probe()).status).toBe(409);
+			await db
+				.update(tables.providerKey)
+				.set({
+					tokenCiphertext: servingKey.tokenCiphertext,
+					allowedModels: [target.modelName],
+				})
+				.where(keyWhere);
+			expect((await probe()).status).toBe(409);
+			const [restricted] = await db
+				.update(tables.providerKey)
+				.set({ allowedModels: ["another-model"] })
+				.where(keyWhere)
+				.returning();
+			target.credentialFingerprint = providerVerificationCredentialFingerprint(
+				restricted,
+				carrier.customBaseUrl,
+			);
+			expect((await probe()).status).toBe(409);
+			await db
+				.update(tables.providerKey)
+				.set({ allowedModels: servingKey.allowedModels })
+				.where(keyWhere);
+			target.credentialFingerprint = providerVerificationCredentialFingerprint(
+				servingKey,
+				carrier.customBaseUrl,
+			);
+			expect(upstream).toHaveLength(1);
+			const result = await probe(true, cutoff.signal);
+			expect(cutoff.signal.aborted).toBe(true);
+			expect(upstream[1].headers.get("x-llmgateway-proof-seed")).toBe(
+				"a".repeat(64),
+			);
+			expect(result.headers.get("x-llmgateway-proof-id")).toBe("batch_2");
+			expect(result.headers.has("x-private")).toBe(false);
+			const log = await waitForLogByRequestId(
+				result.headers.get("x-request-id")!,
+			);
+			expect(log.promptTokens).toBe("1200");
+			expect(log.completionTokens).toBe("3");
+			expect(log.estimatedCost).toBe(false);
+			expect(log.cost).toBeCloseTo(0.002206, 8);
+			const proof = tables.providerInferenceProof;
+			const where = eq(proof.id, payload.runId);
+			const count = async () =>
+				(
+					await db.query.providerInferenceProof.findFirst({
+						where: { id: payload.runId },
+					})
+				)?.probeCount;
+			expect(await count()).toBe(1);
+			expect((await probe()).status).toBe(409);
+			headers["x-llmgateway-proof-index"] = "1";
+			await db
+				.update(proof)
+				.set({ createdAt: new Date(Date.now() - 86400000) })
+				.where(where);
+			expect((await probe()).status).toBe(409);
+			await db.update(proof).set({ createdAt: new Date() }).where(where);
+			vi.spyOn(logs, "insertLog").mockRejectedValueOnce(
+				new Error("fixture queue failure"),
+			);
+			expect((await probe()).ok).toBe(false);
+			expect(await count()).toBe(2);
+			const transaction = db.transaction.bind(db);
+			const retryProof = async (index: number) => {
+				headers["x-llmgateway-proof-index"] = String(index);
+				const start = vi.fn(async () => Response.json({}));
+				const sent = await dispatchProofAttempt(
+					{
+						runId: payload.runId,
+						providerKeyId: payload.providerKeyId,
+						target,
+						headers,
+						proofMappingId: mapping.id,
+					},
+					new AbortController().signal,
+					start,
+				);
+				expect(start).toHaveBeenCalledTimes(1);
+				expect(sent?.recorded).toBe(true);
+				expect(await count()).toBe(index + 1);
+			};
+			const pauseCandidates = async () => {
+				const listing = tables.providerDraftModel;
+				const route = tables.modelProviderMapping;
+				const listings = await db
+					.select({ id: listing.id })
+					.from(listing)
+					.where(eq(listing.id, draft.id))
+					.for("update", { skipLocked: true });
+				const mappings = await db
+					.select({ id: route.id })
+					.from(route)
+					.where(eq(route.id, mapping.id))
+					.for("update", { skipLocked: true });
+				return [...listings, ...mappings].map((row) => row.id);
+			};
+			let unlockedAtDispatch: string[] | undefined;
+			vi.spyOn(db, "transaction").mockImplementationOnce(
+				async (fn) =>
+					await transaction(async (tx) => {
+						await fn(tx);
+						unlockedAtDispatch = await pauseCandidates();
+						throw new Error("fixture rollback after dispatch");
+					}),
+			);
+			await retryProof(2);
+			expect(unlockedAtDispatch).toEqual([]);
+			expect(await pauseCandidates()).toEqual([draft.id, mapping.id]);
+			vi.spyOn(db, "transaction").mockImplementationOnce(async (fn) => {
+				await transaction(fn);
+				throw new Error("fixture lost commit acknowledgement");
+			});
+			await retryProof(3);
+			headers["x-llmgateway-proof-index"] = "4";
+			await db
+				.update(tables.providerClaim)
+				.set({ providerKeyId: null })
+				.where(eq(tables.providerClaim.id, carrier.id));
+			expect((await probe()).status).toBe(409);
+			await db
+				.update(tables.providerClaim)
+				.set({ providerKeyId: payload.providerKeyId })
+				.where(eq(tables.providerClaim.id, carrier.id));
+			await db
+				.update(tables.providerDraftModel)
+				.set({ pausedAt: new Date() })
+				.where(eq(tables.providerDraftModel.id, draft.id));
+			expect((await probe()).status).toBe(409);
+			expect(await count()).toBe(4);
+			expect(upstream).toHaveLength(3);
+		} finally {
+			await db
+				.delete(tables.providerCompany)
+				.where(eq(tables.providerCompany.id, company.id));
+			await db
+				.delete(tables.model)
+				.where(eq(tables.model.id, payload.target.modelName));
+		}
 	});
 
 	test("logs and bills the operator project with exact pending target and credential, no cache", async () => {
@@ -452,7 +757,7 @@ describe("signed exact Airside inference", () => {
 		});
 	});
 
-	test("rejects private upstream destinations without a provider marker", async () => {
+	test("signs the refusal of an upstream URL, without a request", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
 		const calls = installUpstream(() => Response.json({}));
 		const response = await request(
@@ -462,7 +767,10 @@ describe("signed exact Airside inference", () => {
 			),
 		);
 		expect(response.status).toBe(502);
-		expect(response.headers.has("x-airside-inference")).toBe(false);
+		expect(response.headers.has("x-airside-inference")).toBe(true);
+		expect(await response.json()).toEqual({
+			error: { message: REFUSED_URL_MESSAGE },
+		});
 		expect(calls).toHaveLength(0);
 	});
 
@@ -678,6 +986,75 @@ describe("signed exact Airside inference", () => {
 			expect(calls).toHaveLength(1);
 		},
 	);
+
+	test("numbers Claude tool calls from 0 after a text block", async () => {
+		await db
+			.update(tables.providerKey)
+			.set({ provider: "anthropic" })
+			.where(eq(tables.providerKey.id, payload.providerKeyId!));
+		const toolUse = (index: number) => [
+			{
+				type: "content_block_start",
+				index,
+				content_block: { type: "tool_use", id: `toolu_${index}`, name: "look" },
+			},
+			{
+				type: "content_block_delta",
+				index,
+				delta: { type: "input_json_delta", partial_json: "{}" },
+			},
+		];
+		const frames = [
+			{
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "text_delta", text: "Let me look." },
+			},
+			...toolUse(1),
+			...toolUse(2),
+			{
+				type: "message_delta",
+				delta: { stop_reason: "tool_use" },
+				usage: { input_tokens: 12, output_tokens: 4 },
+			},
+		];
+		installUpstream(
+			() =>
+				new Response(
+					frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		const response = await createAirsideGatewayFetch({
+			...payload,
+			target: {
+				...payload.target,
+				providerId: "anthropic",
+				apiFormat: "provider-native",
+			},
+			responseFormat: "openai-chat-completions",
+		})(payload.endpoint, {
+			method: "POST",
+			headers: payload.headers,
+			body: payload.body,
+		});
+		const toolCalls = extractSseEventData(await response.text())
+			.filter((data) => data !== "[DONE]")
+			.flatMap(
+				(data) => JSON.parse(data).choices?.[0]?.delta?.tool_calls ?? [],
+			);
+		expect(
+			toolCalls.map(({ index, id }: { index: number; id?: string }) => [
+				index,
+				id,
+			]),
+		).toEqual([
+			[0, "toolu_1"],
+			[0, undefined],
+			[1, "toolu_2"],
+			[1, undefined],
+		]);
+	});
 
 	test("bills unbounded context tier and peak rates from the signed snapshot", async () => {
 		installUpstream(() =>

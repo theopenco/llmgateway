@@ -921,7 +921,15 @@ export const elevenLabsRealtimeTranscriptionModels = realtimeTestCases(
 // protocol and are not covered there.
 export const realtimeModels = realtimeTestCases(
 	(provider) =>
-		provider.realtime === true && provider.providerId !== "google-ai-studio",
+		provider.realtime === true &&
+		provider.realtimeProtocol === undefined &&
+		provider.providerId !== "google-ai-studio",
+);
+
+// OpenAI Live mappings, served by /v1/live/sessions, for live.e2e.ts.
+export const liveModels = realtimeTestCases(
+	(provider) =>
+		provider.realtime === true && provider.realtimeProtocol === "live",
 );
 
 function realtimeTestCases(
@@ -1486,7 +1494,7 @@ export async function validateLogByRequestId(requestId: string) {
 }
 
 export async function beforeAllHook() {
-	await clearCache();
+	await clearCache({ keepLogQueue: true });
 
 	// Set up shared test data that all tests can use - use ON CONFLICT DO NOTHING to avoid duplicate key errors
 	await db
@@ -1615,7 +1623,7 @@ function providerEnvOptionsForTests(
 }
 
 export async function beforeEachHook() {
-	await clearCache();
+	await clearCache({ keepLogQueue: true });
 }
 
 describe("e2e", getConcurrentTestOptions(), () => {

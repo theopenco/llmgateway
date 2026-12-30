@@ -19,7 +19,11 @@ import {
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
-import { DAILY_KEY_CHECK_PREFIX, mappingTarget } from "@llmgateway/actions";
+import {
+	DAILY_KEY_CHECK_PREFIX,
+	isFullVerification,
+	mappingTarget,
+} from "@llmgateway/actions";
 import {
 	db,
 	desc,
@@ -352,6 +356,7 @@ adminModelVerifications.openapi(listLatestVerifications, async (c) => {
 				and(
 					isNotNull(tables.providerModelVerification.draftModelId),
 					inArray(tables.providerModelVerification.draftModelId, draftIds),
+					isFullVerification(tables.providerModelVerification.target),
 				),
 			)
 			.orderBy(

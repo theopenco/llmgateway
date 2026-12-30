@@ -1,0 +1,49 @@
+namespace gateway.realtime_catalog_tests
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { std.NotFound } {
+    let .Some(found) = node.get(key) else { fail std.NotFound {} }
+    found
+}
+
+priv fn place(found: Option<u64>) -> i64 { if found is .Some(i) { i.to_i64() } else { -1 } }
+
+test "a name finds the mapping TypeScript finds" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/realtime-catalog.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let entries = gateway.realtime_catalog.parse(field(doc.root(), "realtime")?)?
+        let providers = gateway.catalogue.texts(doc.root(), "providers")?
+        let cases = field(doc.root(), "cases")?
+        assert cases.len() > 100
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let now = field(case, "now")?.as_i64() ?? 0
+            let name = field(case, "name")?.as_str() ?? ""
+            let seen: Vec<i64> = [
+                place(gateway.realtime_catalog.find(entries, name, .Realtime, now)),
+                place(gateway.realtime_catalog.find(entries, name, .Live, now)),
+                place(gateway.realtime_catalog.find_transcription_session(entries, name, now)),
+            ]
+            for provider in providers { seen.push(place(gateway.realtime_catalog.find_transcriber(entries, name, provider, now))) }
+            let wanted: Vec<i64> = []
+            let list = field(case, "found")?
+            let numbers = list.elems()
+            while numbers.next(list) is .Some(number) { wanted.push(number.as_i64() ?? -2) }
+            assert seen == wanted
+        }
+        let lists = field(doc.root(), "lists")?
+        let rows = lists.elems()
+        while rows.next(lists) is .Some(row) {
+            let labels: Vec<str> = []
+            for e in gateway.realtime_catalog.transcribers(entries, field(row, "provider")?.as_str() ?? "", field(row, "now")?.as_i64() ?? 0) { labels.push(e.label()) }
+            assert labels == gateway.catalogue.texts(row, "labels")?
+        }
+    }
+}
+
+test "reasons are cut like JavaScript cuts them" {
+    assert gateway.realtime.head("abc", 2) == "ab"
+    assert gateway.realtime.head("aé€", 3) == "aé€"
+    assert gateway.realtime.head("a😀b", 2) == "a\u{fffd}"
+    assert gateway.realtime.head("a😀b", 3) == "a😀"
+}

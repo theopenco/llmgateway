@@ -238,6 +238,7 @@ export function selectNextProvider(
 		score: number;
 		region?: string;
 		excludedByContentFilter?: boolean;
+		meetsPerformanceTargets?: boolean;
 	}>,
 	failedProviders: Set<string>,
 	modelProviders: Array<{
@@ -250,8 +251,13 @@ export function selectNextProvider(
 ): { providerId: string; externalId: string; region?: string } | null {
 	const sorted = [...providerScores].sort(
 		(a, b) =>
-			compareProviderOrder(a.providerId, b.providerId, providerOrder) ||
-			a.score - b.score,
+			compareProviderOrder(
+				a.providerId,
+				b.providerId,
+				providerOrder,
+				a.meetsPerformanceTargets,
+				b.meetsPerformanceTargets,
+			) || a.score - b.score,
 	);
 	for (const score of sorted) {
 		if (score.excludedByContentFilter) {

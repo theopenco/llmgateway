@@ -33,6 +33,12 @@ function openStream() {
 	});
 	return {
 		requested,
+		beginTool: () =>
+			controller?.enqueue(
+				encoder.encode(
+					'data: {"type":"tool-input-start","toolCallId":"call","toolName":"gmail__search_messages","dynamic":true}\n\n',
+				),
+			),
 		finish: (text: string) => {
 			for (const chunk of [
 				{ type: "start" },
@@ -72,6 +78,34 @@ function view(session: LoungeSession) {
 	});
 	return { ended: ended.promise, onIdle, save: () => saved.resolve(null) };
 }
+
+it("restores the original when a retry stops during incomplete tool input", async () => {
+	const stream = openStream();
+	const session = createLoungeSession();
+	session.chat.messages = [
+		{
+			id: "question",
+			role: "user",
+			parts: [{ type: "text", text: "Get mail" }],
+		},
+		{
+			id: "answer",
+			role: "assistant",
+			parts: [{ type: "text", text: "Original" }],
+		},
+	];
+	const pending = session.regenerate();
+	await vi.waitFor(() => expect(stream.requested).toHaveBeenCalled());
+	stream.beginTool();
+	await vi.waitFor(() =>
+		expect(session.chat.messages.at(-1)?.parts).toContainEqual(
+			expect.objectContaining({ state: "input-streaming" }),
+		),
+	);
+	session.stop();
+	await pending;
+	expect(session.chat.messages.at(-1)?.id).toBe("answer");
+});
 
 afterEach(() => {
 	discardReplies();
@@ -164,6 +198,31 @@ describe("lounge sessions", () => {
 		expect(findLiveReply("chat-left", userId)).toBeUndefined();
 		// A send begun after the stop is not affected.
 		expect(session.sending()()).toBe(true);
+	});
+
+	it("never retries a failed save after its chat is discarded", async () => {
+		const stream = openStream();
+		const session = createLoungeSession();
+		const write = vi.fn().mockRejectedValue(new Error("unavailable"));
+		session.bind({ onIdle: vi.fn(), onEnd: ({ save }) => save(write) });
+		session.track({ chatId: "chat-unsaved", isNewChat: false }, userId);
+		ask(session);
+		stream.finish("Hello");
+		const retry = await vi.waitFor(() => {
+			const action = session.getRetrySave();
+			if (typeof action !== "function") {
+				throw new Error("Expected a retryable save");
+			}
+			return action;
+		});
+		session.stop();
+		expect(findLiveReply("chat-unsaved", userId)).toBe(session);
+		expect(findLiveReply("chat-unsaved", "someone-else")).toBeUndefined();
+		discardReply("chat-unsaved");
+		retry();
+		expect(write).toHaveBeenCalledOnce();
+		expect(session.getRetrySave()).toBeNull();
+		expect(findLiveReply("chat-unsaved", userId)).toBeUndefined();
 	});
 
 	it("keep a reply being saved when stopped", async () => {

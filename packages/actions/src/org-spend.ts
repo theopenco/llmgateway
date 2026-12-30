@@ -1,3 +1,5 @@
+import { Decimal } from "decimal.js";
+
 import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 import {
@@ -6,9 +8,31 @@ import {
 	spendMonthlyKey,
 } from "@llmgateway/shared";
 
+import {
+	unbilledField,
+	videoField,
+	walletHoldArgs,
+	type WalletBalance,
+	type WalletOwner,
+} from "./wallet-holds.js";
+
 // Comfortably outlive their UTC buckets so a counter never vanishes mid-period.
 const DAILY_TTL_SECONDS = 2 * 24 * 60 * 60;
 const MONTHLY_TTL_SECONDS = 35 * 24 * 60 * 60;
+
+function addSpend(
+	pipeline: ReturnType<typeof redisClient.pipeline>,
+	organizationId: string,
+	cost: number,
+): void {
+	const now = Date.now();
+	const dKey = spendDailyKey(organizationId, now);
+	const mKey = spendMonthlyKey(organizationId, now);
+	pipeline.incrbyfloat(dKey, cost);
+	pipeline.expire(dKey, DAILY_TTL_SECONDS);
+	pipeline.incrbyfloat(mKey, cost);
+	pipeline.expire(mKey, MONTHLY_TTL_SECONDS);
+}
 
 /**
  * Add billed cost to an organization's daily/monthly spend-cap counters.
@@ -26,18 +50,91 @@ export async function recordOrgSpend(
 	}
 
 	try {
-		const now = Date.now();
-		const dKey = spendDailyKey(organizationId, now);
-		const mKey = spendMonthlyKey(organizationId, now);
-
 		const pipeline = redisClient.pipeline();
-		pipeline.incrbyfloat(dKey, cost);
-		pipeline.expire(dKey, DAILY_TTL_SECONDS);
-		pipeline.incrbyfloat(mKey, cost);
-		pipeline.expire(mKey, MONTHLY_TTL_SECONDS);
+		addSpend(pipeline, organizationId, cost);
 		await pipeline.exec();
 	} catch (error) {
 		logger.error("Error recording org spend:", error as Error);
+	}
+}
+
+/**
+ * Call once per wallet after its debit has committed: counts what the
+ * organization paid as its spend, ends the holds of the billed logs and videos
+ * and leaves the new balance for requests that still read a cached one.
+ */
+export async function settleWalletSpend(
+	owner: WalletOwner,
+	{ logIds, videoIds = [] }: { logIds: string[]; videoIds?: string[] },
+	shortfallUsd: Decimal,
+	wallet: WalletBalance,
+): Promise<void> {
+	if (!isSpendCapEnabled()) {
+		return;
+	}
+	const end = [...logIds.map(unbilledField), ...videoIds.map(videoField)];
+	try {
+		const settle = redisClient.multi();
+		settle.eval(...walletHoldArgs(owner, { wallet, end }));
+		if (shortfallUsd.greaterThan(0)) {
+			addSpend(settle, owner.organizationId, shortfallUsd.toNumber());
+		}
+		const results = await settle.exec();
+		const failure = results?.find(([error]) => error)?.[0];
+		if (failure) {
+			throw failure;
+		}
+	} catch (error) {
+		logger.error("Error settling wallet spend:", error as Error);
+	}
+}
+
+const VIDEO_SPEND = `
+local previous = redis.call('GET', KEYS[3])
+if previous == 'settled' or previous == ARGV[1] then return 0 end
+local change = previous == 'reserved' and ARGV[3] or ARGV[2]
+for i = 1, 2 do
+  if tonumber(change) > 0 then
+    redis.call('INCRBYFLOAT', KEYS[i], change)
+    redis.call('EXPIRE', KEYS[i], ARGV[3+i])
+  elseif tonumber(change) < 0 and redis.call('EXISTS', KEYS[i]) == 1 then
+    if tonumber(redis.call('INCRBYFLOAT', KEYS[i], change)) < 0 then
+      redis.call('SET', KEYS[i], '0', 'KEEPTTL')
+    end
+  end
+end
+redis.call('SET', KEYS[3], ARGV[1], 'EX', ARGV[5])
+return 1
+`;
+
+export async function recordVideoJobSpend(
+	job: { id: string; organizationId: string; createdAt: Date },
+	estimate: number,
+	finalCost?: number,
+): Promise<void> {
+	if (!isSpendCapEnabled()) {
+		return;
+	}
+	const cost = finalCost ?? estimate;
+	if (!Number.isFinite(cost) || !Number.isFinite(estimate)) {
+		return;
+	}
+	try {
+		const time = job.createdAt.getTime();
+		await redisClient.eval(
+			VIDEO_SPEND,
+			3,
+			spendDailyKey(job.organizationId, time),
+			spendMonthlyKey(job.organizationId, time),
+			`spend_cap:video:${job.organizationId}:${job.id}`,
+			finalCost === undefined ? "reserved" : "settled",
+			cost,
+			new Decimal(cost).minus(estimate).toFixed(6),
+			DAILY_TTL_SECONDS,
+			MONTHLY_TTL_SECONDS,
+		);
+	} catch (error) {
+		logger.error("Error recording video job spend:", error as Error);
 	}
 }
 

@@ -6,7 +6,10 @@ import { createTestUser, deleteAll } from "@/testing.js";
 import { db, eq, tables } from "@llmgateway/db";
 import { DEV_PLAN_RESET_PASS_PRICES } from "@llmgateway/shared";
 
-import { computeSelfRefundEligibility } from "./self-refund.js";
+import {
+	computeSelfRefundEligibility,
+	hasRefundAction,
+} from "./self-refund.js";
 
 import type * as PaymentsModule from "@/routes/payments.js";
 
@@ -246,6 +249,33 @@ describe("computeSelfRefundEligibility", () => {
 			amount: "100",
 			creditAmount: "-100",
 			stripeRefundId: "re_test_1",
+			relatedTransactionId: tx.id,
+			stripePaymentIntentId: null,
+		});
+
+		expect(await getEligibility(tx.id)).toEqual({
+			eligible: false,
+			reason: "already_refunded",
+		});
+	});
+
+	test("plan payments refunded as subscription_refund are not eligible", async () => {
+		await seedOrg({
+			devPlan: "pro",
+			devPlanStripeSubscriptionId: "sub_test_1",
+		});
+		const tx = await seedTransaction({
+			type: "dev_plan_start",
+			amount: "79",
+			creditAmount: "0",
+			stripePaymentIntentId: null,
+			stripeInvoiceId: "in_test_1",
+		});
+		await seedTransaction({
+			type: "subscription_refund",
+			amount: "79",
+			creditAmount: "0",
+			stripeRefundId: "re_test_2",
 			relatedTransactionId: tx.id,
 			stripePaymentIntentId: null,
 		});
@@ -696,8 +726,9 @@ describe("computeSelfRefundEligibility", () => {
 			createdAt: daysAgo(1),
 			stripePaymentIntentId: "pi_test_newer",
 		});
+		// Reset Pass refunds are recorded as subscription_refund by the webhook.
 		await seedTransaction({
-			type: "credit_refund",
+			type: "subscription_refund",
 			amount: String(DEV_PLAN_RESET_PASS_PRICES.pro),
 			creditAmount: "0",
 			stripeRefundId: "re_test_newer",
@@ -822,6 +853,72 @@ describe("computeSelfRefundEligibility", () => {
 	});
 });
 
+describe("hasRefundAction", () => {
+	const row = (type: string, amount: string | null) =>
+		({ type, amount }) as Parameters<typeof hasRefundAction>[0];
+
+	test("refund rows never get a refund control", () => {
+		expect(hasRefundAction(row("credit_refund", "10"))).toBe(false);
+		expect(hasRefundAction(row("subscription_refund", "29"))).toBe(false);
+	});
+
+	test("paid charges get a refund control", () => {
+		expect(hasRefundAction(row("dev_plan_start", "29"))).toBe(true);
+		expect(hasRefundAction(row("credit_topup", "10"))).toBe(true);
+		expect(hasRefundAction(row("dev_plan_cancel", null))).toBe(false);
+	});
+});
+
+describe("failed refunds and eligibility", () => {
+	beforeEach(async () => {
+		await createTestUser();
+	});
+
+	afterEach(async () => {
+		await deleteAll();
+	});
+
+	test("a failed top-up refund does not block a new request", async () => {
+		await seedOrg({ credits: "100" });
+		const tx = await seedTransaction();
+		await seedTransaction({
+			type: "credit_refund",
+			amount: "100",
+			creditAmount: "-100",
+			status: "failed",
+			relatedTransactionId: tx.id,
+		});
+
+		expect(await getEligibility(tx.id)).toEqual({ eligible: true });
+	});
+
+	test("a failed Reset Pass refund still blocks: its pass clawback stands", async () => {
+		await seedOrg({
+			kind: "devpass",
+			devPlan: "pro",
+			devPlanResetPassesPro: 1,
+		});
+		const pass = await seedTransaction({
+			type: "dev_plan_reset_pass",
+			amount: String(DEV_PLAN_RESET_PASS_PRICES.pro),
+			creditAmount: null,
+		});
+		await seedTransaction({
+			type: "credit_refund",
+			amount: String(DEV_PLAN_RESET_PASS_PRICES.pro),
+			creditAmount: "0",
+			status: "failed",
+			relatedTransactionId: pass.id,
+			stripePaymentIntentId: null,
+		});
+
+		expect(await getEligibility(pass.id)).toMatchObject({
+			eligible: false,
+			reason: "already_refunded",
+		});
+	});
+});
+
 describe("self-refund endpoints", () => {
 	let token: string;
 
@@ -832,11 +929,44 @@ describe("self-refund endpoints", () => {
 		stripeMock.invoices.retrieve.mockReset();
 		stripeMock.invoicePayments.list.mockReset();
 		stripeMock.refunds.create.mockResolvedValue({ id: "re_new_1" });
+		stripeMock.refunds.list.mockResolvedValue({ data: [] });
 		stripeMock.subscriptions.cancel.mockResolvedValue({});
 	});
 
 	afterEach(async () => {
 		await deleteAll();
+	});
+
+	test("a top-up whose earlier refund failed can be refunded again", async () => {
+		await seedOrg({ credits: "100" });
+		const tx = await seedTransaction();
+		await seedTransaction({
+			type: "credit_refund",
+			amount: "100",
+			creditAmount: "-100",
+			status: "failed",
+			stripeRefundId: "re_test_failed",
+			relatedTransactionId: tx.id,
+		});
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [{ id: "re_test_failed", status: "failed" }],
+		});
+
+		const response = await app.request(
+			`/orgs/${ORG_ID}/transactions/${tx.id}/refund`,
+			{
+				method: "POST",
+				headers: { Cookie: token, "Content-Type": "application/json" },
+				body: JSON.stringify({ reason: "too_expensive", comments: "retry" }),
+			},
+		);
+
+		expect(response.status).toBe(200);
+		// Its own key, so Stripe doesn't replay the failed refund.
+		expect(stripeMock.refunds.create).toHaveBeenCalledWith(
+			{ payment_intent: "pi_test_1", reason: "requested_by_customer" },
+			{ idempotencyKey: `self-refund-${tx.id}-f1` },
+		);
 	});
 
 	test("refunds an eligible credit top-up without touching subscriptions", async () => {

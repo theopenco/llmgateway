@@ -1,6 +1,12 @@
 import { createHmac } from "node:crypto";
 
-import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
+import {
+	isProviderUrlGuardEnabled,
+	REFUSED_URL_MESSAGE,
+	RefusedUrlError,
+} from "@llmgateway/shared";
+import { customerAuditMetadata } from "@llmgateway/shared/account-block";
+import { cutResponseBody } from "@llmgateway/shared/limit-response";
 import {
 	decryptProviderKey,
 	encryptProviderKey,
@@ -8,6 +14,7 @@ import {
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
 import { fetchNoRedirect } from "./fetch-no-redirect.js";
+import { logRefusedUrl } from "./refused-url-log.js";
 
 import type {
 	DataStreamConfig,
@@ -80,7 +87,7 @@ export function formatAuditEvent(row: AuditLogRow): DataStreamEvent {
 		action: row.action,
 		resourceType: row.resourceType,
 		resourceId: row.resourceId,
-		metadata: row.metadata ?? null,
+		metadata: customerAuditMetadata(row.metadata) ?? null,
 	};
 }
 
@@ -170,7 +177,15 @@ export function validateDataStreamConfig(
 		throw new DataStreamConfigError("Webhook URL is required");
 	}
 	if (isProviderUrlGuardEnabled() && !config.url.startsWith("https://")) {
-		throw new DataStreamConfigError("Webhook URL must use https");
+		logRefusedUrl(
+			new RefusedUrlError({
+				reason: "not https",
+				host: URL.canParse(config.url)
+					? new URL(config.url).hostname
+					: undefined,
+			}),
+		);
+		throw new DataStreamConfigError(REFUSED_URL_MESSAGE);
 	}
 	if (!secret.signingSecret || secret.signingSecret.length < 16) {
 		throw new DataStreamConfigError(
@@ -251,11 +266,20 @@ export async function deliverDataStreamBatch(
 		signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
 	};
 	const url = stream.config.url!;
-	const res = isProviderUrlGuardEnabled()
-		? await fetchSafeUserUrl(url, init)
-		: await fetchNoRedirect(url, init);
+	let res: Response;
+	try {
+		res = isProviderUrlGuardEnabled()
+			? await fetchSafeUserUrl(url, init)
+			: await fetchNoRedirect(url, init);
+	} catch (error) {
+		logRefusedUrl(error, {
+			organizationId: stream.organizationId,
+			route: "data stream",
+		});
+		throw error;
+	}
 	if (!res.ok) {
-		const text = (await res.text()).slice(0, 300);
+		const text = (await cutResponseBody(res, 1200).text()).slice(0, 300);
 		throw new DataStreamDeliveryError(
 			`Destination responded ${res.status}: ${text}`,
 			res.status,

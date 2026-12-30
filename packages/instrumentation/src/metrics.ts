@@ -72,6 +72,35 @@ export const gatewayInflightRequests = new Gauge({
 	registers: [metricsRegistry],
 });
 
+const MIB = 1024 * 1024;
+
+// Request bodies the gateway started to read, by decoded size, once each when
+// both the response closed and its handler returned. result is answered,
+// canceled (the connection closed before the whole answer was sent) or refused
+// (too large, or not valid in its content encoding; its size is the one sent).
+export const gatewayRequestBodyBytes = new Histogram({
+	name: "gateway_request_body_bytes",
+	help: "Size of request bodies in bytes, by endpoint and result",
+	labelNames: ["endpoint", "result"] as const,
+	buckets: [64 * 1024, ...[1, 5, 10, 20, 50, 100].map((mib) => mib * MIB)],
+	registers: [metricsRegistry],
+});
+
+export const gatewayRequestBodyInflightBytes = new Gauge({
+	name: "gateway_request_body_inflight_bytes",
+	help: "Bytes of request bodies this gateway pod is working on",
+	registers: [metricsRegistry],
+});
+
+// Bodies of 1 MiB and more whose handler returned while the request object that
+// holds them is still in the heap: garbage until the next major collection, or
+// kept by a reference when it stays high after one.
+export const gatewayRequestBodyUncollectedBytes = new Gauge({
+	name: "gateway_request_body_uncollected_bytes",
+	help: "Bytes of handled request bodies (1 MiB and more) not garbage collected yet",
+	registers: [metricsRegistry],
+});
+
 // Counter for requests shed by a concurrency limit. scope="pod" is the
 export const managedKeySelectionsTotal = new Counter({
 	name: "managed_key_selections_total",
@@ -86,10 +115,30 @@ export const managedKeySelectionDegradedTotal = new Counter({
 	registers: [metricsRegistry],
 });
 
+// Stored responses in Cloud Storage. result is ok, missing (reads), error, or
+// skipped: an upload not started because too many were running.
+export const responsesArchiveTotal = new Counter({
+	name: "responses_archive_total",
+	help: "Stored-response object storage operations by result",
+	labelNames: ["operation", "result"] as const,
+	registers: [metricsRegistry],
+});
+
 export const contentFilterModerationCacheTotal = new Counter({
 	name: "content_filter_moderation_cache_total",
 	help: "Moderation text chunks by cache result (hit, miss, error)",
 	labelNames: ["result"] as const,
+	registers: [metricsRegistry],
+});
+
+// Content checks skipped because the classifier has no credential for the
+// organization: the request goes out unchecked. check is the part skipped: the
+// deciding classifier or the images delegated to OpenAI; organization_kind is
+// default, enterprise, plans or unknown.
+export const contentFilterChecksSkippedTotal = new Counter({
+	name: "content_filter_checks_skipped_total",
+	help: "Content checks skipped for lack of a credential, by organization kind",
+	labelNames: ["classifier", "check", "organization_kind"] as const,
 	registers: [metricsRegistry],
 });
 // pod-wide backpressure cap (HTTP 529); scope="org" is a per-organization
@@ -102,6 +151,54 @@ export const gatewayRequestsShedTotal = new Counter({
 	registers: [metricsRegistry],
 });
 
+// Requests of organizations opted in to the Blood gateway
+// (apps/gateway/src/lib/blood-gateway.ts). transport is http or websocket;
+// outcome is answered, client_closed or failed (once sent, never retried), or
+// unreachable or paused (circuit open), which this gateway served itself.
+export const gatewayBloodForwardsTotal = new Counter({
+	name: "gateway_blood_forwards_total",
+	help: "Requests of organizations opted in to the Blood gateway, by outcome",
+	labelNames: ["transport", "outcome"] as const,
+	registers: [metricsRegistry],
+});
+
+// In-flight spend holds (apps/gateway/src/lib/spend-reservation.ts). result is
+// admitted, rejected, shadow_rejected (shadow mode would have rejected),
+// shadow_cap_reached (it would have because the cap in reason was already
+// reached and the end-user wallet did not cover the request; also without a
+// hold), fail_open (Redis error or timeout) or skipped (unpriced model); reason
+// is the headroom that did not fit (balance, daily, monthly) or "". A wallet's
+// request counts under one of the two shadow results at most, and once.
+export const gatewaySpendHoldsTotal = new Counter({
+	name: "gateway_spend_holds_total",
+	help: "In-flight spend hold reservations by result and limiting headroom",
+	labelNames: ["result", "reason"] as const,
+	registers: [metricsRegistry],
+});
+
+// Hold releases: ok, retried (succeeded after a retry), gave_up (left to the
+// lease to expire). A rise in gave_up means holds are lingering for a lease.
+export const gatewaySpendHoldReleasesTotal = new Counter({
+	name: "gateway_spend_hold_releases_total",
+	help: "In-flight spend hold releases by result",
+	labelNames: ["result"] as const,
+	registers: [metricsRegistry],
+});
+
+// Holds dropped because their lease expired without a release: each one is a
+// request whose pod died or whose release and heartbeat both failed.
+export const gatewaySpendHoldsExpiredTotal = new Counter({
+	name: "gateway_spend_holds_expired_total",
+	help: "In-flight spend holds pruned after their lease expired",
+	registers: [metricsRegistry],
+});
+
+export const gatewaySpendHoldsActive = new Gauge({
+	name: "gateway_spend_holds_active",
+	help: "In-flight spend holds this pod currently keeps alive",
+	registers: [metricsRegistry],
+});
+
 // Requests whose client IP could not be read from CLIENT_IP_HEADER. Only
 // in-cluster probes should ever land here, so a rise means a route stopped
 // stamping the header or its name no longer matches the load balancer — the
@@ -110,6 +207,41 @@ export const clientIpMissingTotal = new Counter({
 	name: "client_ip_missing_total",
 	help: "Total number of requests with no resolvable client IP",
 	labelNames: ["service"] as const,
+	registers: [metricsRegistry],
+});
+
+// Images seen with "store image hashes" on, by outcome: hashed (SHA-256,
+// MD5 and PDQ) or why a hash is missing (remote, too_large, skipped_busy,
+// pdq_busy, decode_failed).
+export const imageHashImagesTotal = new Counter({
+	name: "image_hash_images_total",
+	help: "Images recorded for the image hash store, by outcome",
+	labelNames: ["outcome"] as const,
+	registers: [metricsRegistry],
+});
+
+// Videos seen by the video hash store, by outcome: hashed (SHA-256, SHA-1 and
+// MD5) or why the hashes are missing (too_large, skipped_busy, fetch_failed,
+// decode_failed).
+export const videoHashVideosTotal = new Counter({
+	name: "video_hash_videos_total",
+	help: "Videos recorded for the video hash store, by outcome",
+	labelNames: ["outcome"] as const,
+	registers: [metricsRegistry],
+});
+
+// Image and video hash rows by result: written, dropped (buffer full) or write_failed.
+export const imageHashRowsTotal = new Counter({
+	name: "image_hash_rows_total",
+	help: "Image hash store rows by write result",
+	labelNames: ["result"] as const,
+	registers: [metricsRegistry],
+});
+
+// Requests waiting to be hashed for the image hash store.
+export const imageHashQueueDepth = new Gauge({
+	name: "image_hash_queue_depth",
+	help: "Requests waiting to be hashed for the image hash store",
 	registers: [metricsRegistry],
 });
 

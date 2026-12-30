@@ -1,0 +1,159 @@
+/// Models that cost nothing: which limits do not count for them, and the allowance they have instead
+/// (`is-model-truly-free.ts`, `validate-free-model-usage.ts` and `lib/rate-limit.ts` of apps/gateway).
+namespace gateway.free_models
+
+/// What an organization without credits may ask in ten minutes, and one with credits in a minute.
+priv const BASE_SECONDS: f64 = 600.0
+priv const ELEVATED_SECONDS: f64 = 60.0
+
+pub struct State {
+    ask: Option<gateway.limits.Admission> = .None,
+    has_credits: bool = false,
+    looks_again: bool = false,
+}
+
+/// Whether a request can never cost money: no deployment that could serve it has a price. The one that does,
+/// `served`, counts even if it was retired meanwhile.
+pub fn costs_nothing(model: gateway.types.Model, place: Option<str>, served: Option<u64>, now_ms: i64) -> bool {
+    let any = false
+    for i in 0..model.providers.len() {
+        let mapping = model.providers[i]
+        if mapping.is_stray || (place is .Some(_) && mapping.location != place) { continue }
+        if gateway.choose.is_retired(mapping, now_ms) && served != .Some(i) { continue }
+        if mapping.charges { return false }
+        any = true
+    }
+    any
+}
+
+priv fn is_free(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { r.catalogue.models[c.choice.model].free_of_charge }
+
+/// Whether a balance of zero is enough. A project that pays with credits alone trusts the catalogue's word;
+/// others do not for a model with a price per request or picture.
+pub fn needs_no_credits(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    if c.mode is .Credits { r.catalogue.models[c.choice.model].free } else { is_free(r, c) }
+}
+
+/// Whether nothing is held for the request: it is never billed.
+pub fn needs_no_hold(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { c.is_sponsored || is_free(r, c) }
+
+/// Looks at the allowance before the request goes out with a key of the platform's. False when it needs none.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if !is_free(r, c) || gateway.purse.is_own(c.purse) { return false }
+    gateway.chat.to(r, mut c, .FreeUser)
+    gateway.chat.read(mut r, f, gateway.queries.organization_user(c.organization_id), gateway.chat.FREE_USER)
+    true
+}
+
+pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, rows: std.json.DocNode) {
+    if kind == gateway.chat.FREE_CREDITS {
+        let found = gateway.rows.organization(rows)
+        c.free.has_credits = if found is .Plain(organization) { organization.credits > 0.0 } else { false }
+        c.free.looks_again = if found is .Plain(organization) { gateway.spend.needs_fresh_credits(organization) } else { false }
+        return
+    }
+    let .Some(row) = rows.at(0) else {
+        gateway.chat.refuse(mut c, gateway.auth.Refusal { status: 500, message: "User not found" })
+        return
+    }
+    let verified = if row.at(gateway.queries.EMAIL_VERIFIED) is .Some(cell) { cell.as_bool() ?? false } else { false }
+    if !verified && !c.is_sponsored {
+        gateway.chat.refuse(mut c, gateway.auth.Refusal { status: 403, message: "Email verification required to use free models. Please verify your email address." })
+    }
+}
+
+/// True while something is still asked for.
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Random } {
+    match c.step {
+        .FreeUser => {
+            if c.refusal is .Some(_) { return false }
+            gateway.chat.to(r, mut c, .FreeCredits)
+            gateway.chat.read(mut r, f, gateway.queries.organization(c.organization_id), gateway.chat.FREE_CREDITS)
+            true
+        },
+        .FreeCredits => {
+            if c.free.looks_again {
+                gateway.chat.to(r, mut c, .FreeCreditsAgain)
+                gateway.chat.read(mut r, f, gateway.queries.organization_fresh(c.organization_id), gateway.chat.FREE_CREDITS)
+                return true
+            }
+            ask(mut r, mut c, f)
+            true
+        },
+        .FreeCreditsAgain => {
+            ask(mut r, mut c, f)
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn ask(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Random } {
+    let model = gateway.attempt.model_of(r, c)
+    let id = gateway.ids.uuid(mut r.entropy)
+    let ask = admission(c.organization_id, model, r.catalogue.models[c.choice.model].has_high_allowance, c.free.has_credits, r.now_ms, id)
+    // What TypeScript tells when Redis says nothing useful.
+    allow(mut c, 0.0, 0.0)
+    gateway.chat.to(r, mut c, .FreeWindow)
+    reserve(mut r, mut c, f, ask)
+}
+
+priv fn reserve(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move ask: gateway.limits.Admission) {
+    gateway.chat.reserve(mut r, mut c, f, gateway.limits.admit_command(ask), gateway.chat.FREE_REPLY)
+    c.free.ask = .Some(ask)
+}
+
+/// One request for `model` in the organization's window.
+pub fn admission(organization_id: str, model: str, is_high: bool, has_credits: bool, now_ms: i64, id: str) -> gateway.limits.Admission {
+    let seconds: f64 = if has_credits { ELEVATED_SECONDS } else { BASE_SECONDS }
+    let limit: f64 = if is_high { if has_credits { 100.0 } else { 50.0 } } else if has_credits { 20.0 } else { 5.0 }
+    gateway.limits.Admission {
+        key: "rate_limit:free_model:$organization_id:$model",
+        trim_before: now_ms.to_f64() - seconds * 1000.0,
+        limit,
+        now_ms,
+        member: "$now_ms:$id",
+        ttl_seconds: seconds * 2.0,
+    }
+}
+
+/// Takes word of the window. `oldest` is the score of its oldest request.
+pub fn take_reply(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, reply: gateway.limits.Admitted, oldest: Option<[u8]>) {
+    let .Some(ask) = c.free.ask.clone() else { return }
+    if reply.allowed {
+        allow(mut c, ask.limit, std.num.max(0.0, ask.limit - reply.count.to_f64() - 1.0))
+    } else if gateway.chat.ran_twice(r, c) {
+        gateway.chat.send(mut r, gateway.limits.release_command(ask))
+        reserve(mut r, mut c, f, ask)
+    } else {
+        let refused = refusal(ask, oldest, r.now_ms)
+        let line = gateway.journal.info("Rate limit exceeded for free model").text("organizationId", c.organization_id).text("model", gateway.attempt.model_of(r, c))
+        line = line.number("currentCount", reply.count.to_f64()).number("limit", ask.limit).flag("hasElevated", c.free.has_credits)
+        line = line.text("rateLimitKind", if r.catalogue.models[c.choice.model].has_high_allowance { "high" } else { "low" })
+        gateway.chat_journal.tell(mut r, c, line.number("retryAfter", gateway.limits.seconds_until_room(ask, oldest)))
+        gateway.chat.refuse(mut c, refused)
+    }
+}
+
+priv fn allow(mut c: gateway.chat.Chat, limit: f64, remaining: f64) {
+    let told = c.headers ?? gateway.limits.RateHeaders { limit, remaining, window: 0.0, reset_at: 0.0, has_window: false }
+    told.allowance = .Some((limit, remaining))
+    c.headers = .Some(told)
+}
+
+pub fn refusal(ask: gateway.limits.Admission, oldest: Option<[u8]>, now_ms: i64) -> gateway.auth.Refusal {
+    let left = gateway.limits.seconds_until_room(ask, oldest)
+    gateway.auth.Refusal {
+        status: 429,
+        message: "Rate limit exceeded for free models. Please try again later or use paid models.",
+        limited: .Some(gateway.limits.Limited {
+            limit: .Some(ask.limit),
+            remaining: .Some(0.0),
+            reset: .Some(left),
+            retry_after: .Some(left),
+            x_limit: .Some(ask.limit),
+            x_remaining: .Some(0.0),
+            x_reset_at: .Some((now_ms / 1000).to_f64() + left),
+        }),
+    }
+}

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-import { logger, createLogger, toError } from "@/index.js";
+import { logger, createLogger, toError, type Logger } from "@/index.js";
 
 describe("LLMGateway Logger", () => {
 	beforeEach(() => {
@@ -41,6 +41,24 @@ describe("LLMGateway Logger", () => {
 		// But we can verify the method doesn't throw
 		expect(true).toBe(true);
 	});
+
+	it.each(["info", "warn", "error"] as const)(
+		"writes the beginning of a long field at level %s",
+		(level) => {
+			const customLogger = createLogger({ level: "info", prettyPrint: false });
+			const output: Logger = Reflect.get(customLogger, "logger");
+			const write = vi.spyOn(output, level).mockReturnValue(undefined);
+			const fields = { model: "m".repeat(1_000_000), status: 400 };
+
+			customLogger[level]("Rejected", fields);
+
+			expect(write).toHaveBeenCalledWith(
+				{ model: "m".repeat(10_000), status: 400 },
+				"Rejected",
+			);
+			expect(fields.model).toHaveLength(1_000_000);
+		},
+	);
 
 	it("should create child logger with additional context", () => {
 		const childLogger = logger.child({ component: "test" });

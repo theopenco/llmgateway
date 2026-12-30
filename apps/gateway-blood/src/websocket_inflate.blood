@@ -1,0 +1,261 @@
+/// Opens the messages of a provider that agreed to `permessage-deflate` (RFC 7692). A message may refer back to the 32 KiB
+/// before it, which `std.compress.deflate` has no way to say. Messages are looked at whole, once their last frame is
+/// there. Faults read as zlib's do.
+namespace gateway.websocket_inflate
+
+pub enum Fault {
+    /// It holds more than the limit.
+    TooLarge,
+    Invalid(str),
+}
+
+pub struct Inflater {
+    is_fresh: bool,
+    /// The end of what earlier messages held.
+    past: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// `is_fresh`: every message stands for itself (`server_no_context_takeover`).
+pub fn Inflater.new(is_fresh: bool) -> Inflater { Inflater { is_fresh } }
+
+priv const WINDOW: u64 = 32_768
+
+priv const TOO_SHORT: str = "unexpected end of file"
+
+/// What the sender leaves out at the end of each message.
+priv const TAIL: [u8; 4] = [0, 0, 0xff, 0xff]
+
+priv struct Input {
+    data: std.bytes.Bytes,
+    at: u64 = 0,
+    bits: u64 = 0,
+    count: u64 = 0,
+}
+
+/// The bits a code is looked up with at once. Longer ones are found one bit at a time.
+priv const QUICK: u64 = 10
+
+/// A set of prefix codes.
+priv struct Codes {
+    /// By the next [[QUICK]] bits: the symbol shifted by 4, and the length of its code. 0 if that is longer.
+    quick: [u16; 1024] = [0; 1024],
+    /// How many codes there are of each length, and the symbols in the order of their codes.
+    counts: [u16; 16] = [0; 16],
+    symbols: [u16; 288] = [0; 288],
+}
+
+priv const LENGTHS: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DISTANCES: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const DISTANCE_BITS: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The message whose frames together held `data`.
+pub fn message(mut i: Inflater, move data: std.bytes.Bytes, most: u64) -> std.bytes.Bytes fails { Fault } {
+    if data.len() == 0 { return data }
+    data.push_bytes(TAIL)
+    let input = Input { data }
+    let out = std.mem.replace(mut i.past, std.bytes.Bytes.new())
+    let start = out.len()
+    let limit = if most > std.u64.MAX - start { std.u64.MAX } else { start + most }
+    let is_ended = false
+    // Kept from block to block: a message can be a million of them that say nothing.
+    let usual: Vec<(Codes, Codes)> = []
+    while !is_ended && !(input.at == input.data.len() && input.count == 0) {
+        is_ended = take(mut input, 1)? == 1
+        let kind = take(mut input, 2)?
+        if kind == 0 {
+            stored(mut input, mut out, limit)?
+        } else if kind == 1 {
+            if usual.is_empty() { usual.push(usual_codes()) }
+            packed(mut input, mut out, limit, usual[0].0, usual[0].1)?
+        } else if kind == 2 {
+            let (literals, distances) = read_codes(mut input)?
+            packed(mut input, mut out, limit, literals, distances)?
+        } else {
+            fail .Invalid("invalid block type")
+        }
+    }
+    let result = std.bytes.Bytes.with_capacity(out.len() - start)
+    result.push_bytes(out.view_of()[start..])
+    // A stream that says it ends is followed by a new one, which knows nothing of it.
+    if !i.is_fresh && !is_ended {
+        if out.len() > WINDOW { out.consume(out.len() - WINDOW) }
+        i.past = out
+    }
+    result
+}
+
+/// Makes `n` bits available, or as many as there are.
+priv fn fill(mut input: Input, n: u64) {
+    while input.count < n && input.at < input.data.len() {
+        input.bits |= input.data.byte(input.at).to_u64() << input.count
+        input.at += 1
+        input.count += 8
+    }
+}
+
+priv fn take(mut input: Input, n: u64) -> u64 fails { Fault } {
+    fill(mut input, n)
+    if input.count < n { fail .Invalid(TOO_SHORT.clone()) }
+    let value = input.bits & ((1u64 << n) - 1)
+    input.bits = input.bits >> n
+    input.count -= n
+    value
+}
+
+priv fn stored(mut input: Input, mut out: std.bytes.Bytes, limit: u64) fails { Fault } {
+    // The rest of the byte is padding.
+    let odd = input.count & 7
+    let _ = take(mut input, odd)?
+    let length = take(mut input, 16)?
+    let check = take(mut input, 16)?
+    if length != (check ^ 0xffff) { fail .Invalid("invalid stored block lengths") }
+    while input.count > 0 && length > 0 {
+        push(mut out, take(mut input, 8)?.to_u8(), limit)?
+        length -= 1
+    }
+    if length > input.data.len() - input.at { fail .Invalid(TOO_SHORT.clone()) }
+    if length > limit - out.len() { fail .TooLarge }
+    out.push_bytes(input.data.view_of()[input.at..(input.at + length)])
+    input.at += length
+}
+
+priv fn push(mut out: std.bytes.Bytes, byte: u8, limit: u64) fails { Fault } {
+    if out.len() >= limit { fail .TooLarge }
+    out.push_byte(byte)
+}
+
+/// A block of literals and of references to what came before.
+priv fn packed(mut input: Input, mut out: std.bytes.Bytes, limit: u64, literals: Codes, distances: Codes) fails { Fault } { while !symbol(mut input, mut out, 0, limit, literals, distances)? {} }
+
+/// One of them. Nothing before `base` in `out` can be referred to. True at the end of the block.
+priv fn symbol(mut input: Input, mut out: std.bytes.Bytes, base: u64, limit: u64, literals: Codes, distances: Codes) -> bool fails { Fault } {
+    let symbol = next_symbol(mut input, literals, "invalid literal/length code")?
+    if symbol < 256 {
+        push(mut out, symbol.to_u8(), limit)?
+        return false
+    }
+    if symbol == 256 { return true }
+    if symbol > 285 { fail .Invalid("invalid literal/length code") }
+    let length = LENGTHS[symbol - 257].to_u64() + take(mut input, LENGTH_BITS[symbol - 257].to_u64())?
+    let place = next_symbol(mut input, distances, "invalid distance code")?
+    if place > 29 { fail .Invalid("invalid distance code") }
+    let distance = DISTANCES[place].to_u64() + take(mut input, DISTANCE_BITS[place].to_u64())?
+    if distance > out.len() - base { fail .Invalid("invalid distance too far back") }
+    if length > limit - out.len() { fail .TooLarge }
+    for _i in 0..length { out.push_byte(out.byte(out.len() - distance)) }
+    false
+}
+
+priv fn next_symbol(mut input: Input, codes: Codes, fault: str) -> u64 fails { Fault } {
+    fill(mut input, 15)
+    let known = codes.quick[input.bits & 1023].to_u64()
+    if known != 0 {
+        let _ = take(mut input, known & 15)?
+        return known >> 4
+    }
+    // Codes of one length are consecutive numbers, and so are the first ones of each length.
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    for length in 1u64..16 {
+        if length > input.count { fail .Invalid(TOO_SHORT.clone()) }
+        code |= (input.bits >> (length - 1)) & 1
+        let count = codes.counts[length].to_u64()
+        if code < first + count {
+            let _ = take(mut input, length)?
+            return codes.symbols[index + (code - first)].to_u64()
+        }
+        index += count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    fail .Invalid(fault.clone())
+}
+
+/// The codes whose lengths are `lengths`. With `may_lack` a set of no code, or of a single one of one bit, will do.
+priv fn codes_of(lengths: [u8], may_lack: bool) -> Option<Codes> {
+    let codes = Codes {}
+    for length in lengths { codes.counts[length & 15] += 1 }
+    codes.counts[0] = 0
+    let left: u64 = 1
+    let longest: u64 = 0
+    let starts: [u64; 17] = [0; 17]
+    let nexts: [u64; 17] = [0; 17]
+    for length in 1u64..16 {
+        let count = codes.counts[length].to_u64()
+        left = left << 1
+        if count > left { return .None }
+        left -= count
+        if count > 0 { longest = length }
+        starts[length + 1] = starts[length] + count
+        nexts[length + 1] = (nexts[length] + count) << 1
+    }
+    if left > 0 && !(may_lack && longest <= 1) { return .None }
+    for symbol in 0..lengths.len() {
+        let length = (lengths[symbol] & 15).to_u64()
+        if length == 0 { continue }
+        codes.symbols[starts[length]] = symbol.to_u16()
+        starts[length] += 1
+        let code = nexts[length]
+        nexts[length] += 1
+        if length > QUICK { continue }
+        // The first bit of a code is the lowest one that is read.
+        let at = code.reverse_bits() >> (64 - length)
+        while at < 1024 {
+            codes.quick[at] = ((symbol << 4) | length).to_u16()
+            at += 1u64 << length
+        }
+    }
+    .Some(codes)
+}
+
+priv fn usual_codes() -> (Codes, Codes) {
+    let lengths: [u8; 288] = [8; 288]
+    for i in 144u64..256 { lengths[i] = 9 }
+    for i in 256u64..280 { lengths[i] = 7 }
+    let distances: [u8; 32] = [5; 32]
+    (codes_of(lengths, false) ?? Codes {}, codes_of(distances, false) ?? Codes {})
+}
+
+/// The codes at the start of a block that brings its own.
+priv fn read_codes(mut input: Input) -> (Codes, Codes) fails { Fault } {
+    let literals = take(mut input, 5)? + 257
+    let distances = take(mut input, 5)? + 1
+    let named = take(mut input, 4)? + 4
+    if literals > 286 || distances > 30 { fail .Invalid("too many length or distance symbols") }
+    let lengths: [u8; 320] = [0; 320]
+    for i in 0..named { lengths[ORDER[i]] = take(mut input, 3)?.to_u8() }
+    let .Some(coded) = codes_of(lengths[0..19], false) else { fail .Invalid("invalid code lengths set") }
+    lengths = [0; 320]
+    let at: u64 = 0
+    while at < literals + distances {
+        let symbol = next_symbol(mut input, coded, "invalid code lengths set")?
+        if symbol < 16 {
+            lengths[at] = symbol.to_u8()
+            at += 1
+            continue
+        }
+        let value: u8 = 0
+        let times: u64 = 0
+        if symbol == 16 {
+            if at == 0 { fail .Invalid("invalid bit length repeat") }
+            value = lengths[at - 1]
+            times = 3 + take(mut input, 2)?
+        } else if symbol == 17 {
+            times = 3 + take(mut input, 3)?
+        } else {
+            times = 11 + take(mut input, 7)?
+        }
+        if at + times > literals + distances { fail .Invalid("invalid bit length repeat") }
+        for _i in 0..times {
+            lengths[at] = value
+            at += 1
+        }
+    }
+    if lengths[256] == 0 { fail .Invalid("invalid code -- missing end-of-block") }
+    let .Some(first) = codes_of(lengths[0..literals], true) else { fail .Invalid("invalid literal/lengths set") }
+    let .Some(second) = codes_of(lengths[literals..(literals + distances)], true) else { fail .Invalid("invalid distances set") }
+    (first, second)
+}

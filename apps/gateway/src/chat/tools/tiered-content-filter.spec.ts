@@ -1,11 +1,21 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import { providers } from "@llmgateway/models";
+import {
+	defaultChildSafetyReviewSettings,
+	DEFAULT_CONTENT_FILTER_SETTINGS,
+	parseContentFilterSettings,
+	parseEuContentFilterSettings,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	GATEWAY_CONTENT_FILTER_MESSAGE,
+	type ContentFilterSettings,
+} from "@llmgateway/shared";
 
 import {
 	buildContentFilterShadowVerdict,
 	buildGatewayContentFilterEvaluation,
 	evaluateTieredContentFilter,
+	getContentFilterBlockMessage,
 	getLenientContentFilterScoreThreshold,
 	getStrictContentFilterScoreThreshold,
 	isContentFilterSampled,
@@ -33,6 +43,7 @@ function org(
 		trustTierOverride: null,
 		contentFilterTierOverride: null,
 		contentFilterLogOnly: false,
+		contentFilterExempt: false,
 		...overrides,
 	};
 }
@@ -87,19 +98,63 @@ describe("resolveTieredContentFilterPlan", () => {
 		).toBeNull();
 	});
 
+	test("checks exactly the stored providers, in the catalogue or not", async () => {
+		const stored = {
+			enabled: true,
+			sampleRatePercent: 100,
+			providerIds: ["openai", "example-gone"],
+			enforceProviderIds: ["anthropic", "example-carrier"],
+			devPassEnforceProviderIds: ["mistral"],
+		};
+		const ids = [
+			...providers.map((provider) => provider.id),
+			"example-gone",
+			"example-carrier",
+			"example-unlisted",
+		];
+		const checkedIds = async (
+			settings: ContentFilterSettings,
+			kind: "default" | "devpass",
+		) => {
+			const checked: string[] = [];
+			for (const id of ids) {
+				if (await resolveTieredContentFilterPlan(org({ kind }), id, settings)) {
+					checked.push(id);
+				}
+			}
+			return checked.sort();
+		};
+		const general = ["anthropic", "example-carrier", "example-gone", "openai"];
+
+		const settings = parseContentFilterSettings(JSON.stringify(stored));
+		expect(await checkedIds(settings, "default")).toEqual(general);
+		expect(await checkedIds(settings, "devpass")).toEqual(
+			[...general, "mistral"].sort(),
+		);
+
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		try {
+			const euSettings = parseEuContentFilterSettings(JSON.stringify(stored));
+			expect(await checkedIds(euSettings, "default")).toEqual(general);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	test("EU mode plans only the internal classifier, whatever the settings say", async () => {
 		vi.stubEnv("GATEWAY_REGION", "eu");
 		try {
-			expect(
-				await resolveTieredContentFilterPlan(org(), "aws-bedrock", {
-					...enabledSettings,
-					classifier: "openai",
-					shadowClassifiers: ["jev", "internal"],
-					moderateImages: true,
-					preserveFlaggedPayloads: true,
-					enforceProviderIds: ["aws-bedrock"],
-				}),
-			).toMatchObject({
+			const plan = await resolveTieredContentFilterPlan(org(), "aws-bedrock", {
+				...enabledSettings,
+				classifier: "openai",
+				shadowClassifiers: ["jev", "internal"],
+				decidingFailureFallback: "enforce",
+				moderateImages: true,
+				preserveFlaggedPayloads: true,
+				enforceProviderIds: ["aws-bedrock"],
+			});
+			expect(plan).not.toHaveProperty("fallback");
+			expect(plan).toMatchObject({
 				enforce: true,
 				classifier: "internal",
 				shadowClassifiers: [],
@@ -144,8 +199,13 @@ describe("resolveTieredContentFilterPlan", () => {
 			moderateImages: true,
 			blockGroups: null,
 			csamScoreThreshold: 0.01,
+			csamBlockScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
+			childSafetyReview: defaultChildSafetyReviewSettings(),
 		});
 	});
 
@@ -204,6 +264,33 @@ describe("resolveTieredContentFilterPlan", () => {
 				enforcing,
 			),
 		).toMatchObject({ enforce: false, exemptReason: "org_log_only" });
+	});
+
+	test("skips exempt organizations entirely, the low-trust image gate included", async () => {
+		const enforcing = {
+			...enabledSettings,
+			enforce: true,
+			enforceProviderIds: ["openai"],
+		};
+		expect(
+			await resolveTieredContentFilterPlan(
+				org({ contentFilterExempt: true }),
+				"openai",
+				enforcing,
+			),
+		).toBeNull();
+		expect(
+			await resolveTieredContentFilterPlan(
+				org({ contentFilterExempt: true }),
+				"openai",
+				enforcing,
+				undefined,
+				{ hasImageInput: true, generatesImages: true },
+			),
+		).toBeNull();
+		expect(
+			await resolveTieredContentFilterPlan(org(), "openai", enforcing),
+		).not.toBeNull();
 	});
 
 	test("blocks on enforced providers while the rest stay log-only", async () => {
@@ -417,6 +504,7 @@ describe("evaluateTieredContentFilter", () => {
 			flagged: false,
 			matchedCategories: ["violence", "harassment"],
 			matchedGroups: [],
+			matchedAdditionalGroups: ["violence", "hate_harassment"],
 			categoryScores: { violence: 0.6, hate: 0.1, harassment: 0.55 },
 			matchedInputTypes: ["text"],
 			categoryInputTypes: { violence: ["text"], harassment: ["text"] },
@@ -567,6 +655,8 @@ describe("buildGatewayContentFilterEvaluation", () => {
 		csamScoreThreshold: 0.01,
 		preserveFlaggedPayloads: true,
 		preserveFlaggedGroups: ["csam" as const, "sexual" as const],
+		preserveFlaggedImages: true,
+		preserveImagesMinorsThreshold: 0.9,
 	};
 	const violation = {
 		violation: true,
@@ -684,5 +774,201 @@ describe("buildGatewayContentFilterEvaluation", () => {
 		expect(
 			buildContentFilterShadowVerdict(plan, "openai", violation, false, 3),
 		).not.toHaveProperty("internalScope");
+	});
+});
+
+describe("getContentFilterBlockMessage", () => {
+	test("names child safety when it authorized the block", () => {
+		expect(getContentFilterBlockMessage({ blockGroups: null }, ["csam"])).toBe(
+			GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+		);
+		expect(
+			getContentFilterBlockMessage({ blockGroups: ["csam", "sexual"] }, [
+				"sexual",
+				"csam",
+			]),
+		).toBe(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE);
+	});
+
+	test("keeps the generic message when another group authorized the block", () => {
+		expect(
+			getContentFilterBlockMessage({ blockGroups: ["sexual"] }, [
+				"sexual",
+				"csam",
+			]),
+		).toBe(GATEWAY_CONTENT_FILTER_MESSAGE);
+		expect(getContentFilterBlockMessage({ blockGroups: null }, ["cyber"])).toBe(
+			GATEWAY_CONTENT_FILTER_MESSAGE,
+		);
+	});
+});
+
+describe("child-safety block bar", () => {
+	const minors = (score: number): OpenAIModerationResult => ({
+		flagged: false,
+		category_scores: { "sexual/minors": score, sexual: 0.01 },
+	});
+	const openaiFlagged = (score: number): OpenAIModerationResult => ({
+		flagged: true,
+		categories: { "sexual/minors": true },
+		category_scores: { "sexual/minors": score, sexual: 0.01 },
+	});
+
+	async function decide(
+		settings: ReturnType<typeof parseContentFilterSettings>,
+		results: OpenAIModerationResult[],
+	) {
+		const plan = await resolveTieredContentFilterPlan(
+			org(),
+			"openai",
+			{ ...settings, enabled: true, providerIds: ["openai"], enforce: true },
+			() => 0,
+		);
+		if (!plan) {
+			throw new Error("expected a plan");
+		}
+		return buildGatewayContentFilterEvaluation(
+			plan,
+			evaluateTieredContentFilter(
+				results,
+				plan.level,
+				plan.csamScoreThreshold,
+				plan.csamBlockScoreThreshold,
+			),
+			false,
+			1,
+		);
+	}
+
+	// The previous release: no block bar, so every violation blocks.
+	async function previousRelease(
+		settings: ReturnType<typeof parseContentFilterSettings>,
+		results: OpenAIModerationResult[],
+	) {
+		const plan = await resolveTieredContentFilterPlan(
+			org(),
+			"openai",
+			{ ...settings, enabled: true, providerIds: ["openai"], enforce: true },
+			() => 0,
+		);
+		if (!plan) {
+			throw new Error("expected a plan");
+		}
+		const { csamBlockScoreThreshold: _bar, ...legacyPlan } = plan;
+		return buildGatewayContentFilterEvaluation(
+			legacyPlan,
+			evaluateTieredContentFilter(results, plan.level, plan.csamScoreThreshold),
+			false,
+			1,
+		);
+	}
+
+	const cases = [
+		["0.04", [minors(0.04)]],
+		["0.06", [minors(0.06)]],
+		["0.2", [minors(0.2)]],
+		["0.6", [minors(0.6)]],
+		["OpenAI flagged", [openaiFlagged(0.03)]],
+	] as const;
+
+	test("stored settings without the new fields decide exactly as before", async () => {
+		const stored = parseContentFilterSettings(
+			JSON.stringify({ csamScoreThreshold: 0.05 }),
+		);
+		expect(stored).not.toHaveProperty("csamBlockScoreThreshold");
+		const expected = {
+			"0.04": "passed",
+			"0.06": "blocked",
+			"0.2": "blocked",
+			"0.6": "blocked",
+			"OpenAI flagged": "blocked",
+		};
+		for (const [name, results] of cases) {
+			const evaluation = await decide(stored, [...results]);
+			expect(evaluation).toEqual(await previousRelease(stored, [...results]));
+			expect(evaluation.action, name).toBe(expected[name]);
+			expect(evaluation).not.toHaveProperty("belowCsamBlockBar");
+		}
+	});
+
+	test("EU settings without the new fields decide exactly as before", async () => {
+		const stored = parseEuContentFilterSettings(
+			JSON.stringify({ enabled: true, csamScoreThreshold: 0.01 }),
+		);
+		expect(stored).not.toHaveProperty("csamBlockScoreThreshold");
+		for (const [name, results] of [
+			["0.005", [minors(0.005)]],
+			...cases,
+		] as const) {
+			const evaluation = await decide(stored, [...results]);
+			expect(evaluation).toEqual(await previousRelease(stored, [...results]));
+			expect(evaluation.action, name).toBe(
+				name === "0.005" ? "passed" : "blocked",
+			);
+			expect(evaluation).not.toHaveProperty("belowCsamBlockBar");
+		}
+	});
+
+	describe("with a block bar of 0.2 over a flag bar of 0.05", () => {
+		const stored = parseContentFilterSettings(
+			JSON.stringify({
+				csamScoreThreshold: 0.05,
+				csamBlockScoreThreshold: 0.2,
+			}),
+		);
+
+		test("a score under it is a logged violation with the reason recorded", async () => {
+			expect(await decide(stored, [minors(0.1)])).toMatchObject({
+				violation: true,
+				action: "logged",
+				belowCsamBlockBar: true,
+				matchedCategories: ["sexual/minors"],
+				matchedGroups: ["csam"],
+			});
+			expect(await decide(stored, [minors(0.2)])).toMatchObject({
+				action: "logged",
+				belowCsamBlockBar: true,
+			});
+		});
+
+		test("a score above it blocks", async () => {
+			const evaluation = await decide(stored, [minors(0.3)]);
+			expect(evaluation.action).toBe("blocked");
+			expect(evaluation).not.toHaveProperty("belowCsamBlockBar");
+		});
+
+		test("OpenAI's flagged bit blocks under strict", async () => {
+			const evaluation = await decide(stored, [openaiFlagged(0.1)]);
+			expect(evaluation.level).toBe("strict");
+			expect(evaluation.action).toBe("blocked");
+			expect(evaluation).not.toHaveProperty("belowCsamBlockBar");
+		});
+
+		test("a tier-threshold match blocks", async () => {
+			const evaluation = await decide(stored, [
+				{
+					flagged: false,
+					category_scores: { "sexual/minors": 0.1, violence: 0.6 },
+				},
+			]);
+			expect(evaluation.action).toBe("blocked");
+			expect(evaluation).not.toHaveProperty("belowCsamBlockBar");
+		});
+
+		test("one blocking result among several blocks", async () => {
+			expect((await decide(stored, [minors(0.1), minors(0.3)])).action).toBe(
+				"blocked",
+			);
+		});
+
+		test("a sexual/minors score past the tier threshold blocks under a higher bar", async () => {
+			const high = parseContentFilterSettings(
+				JSON.stringify({
+					csamScoreThreshold: 0.05,
+					csamBlockScoreThreshold: 0.9,
+				}),
+			);
+			expect((await decide(high, [minors(0.6)])).action).toBe("blocked");
+		});
 	});
 });

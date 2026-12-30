@@ -676,6 +676,49 @@ test("brand page preview reflects a typed name before saving", async ({
 	await expect(preview).not.toContainText("Preview Carrier Name");
 });
 
+test("a certification is saved only with the auditor's report", async ({
+	page,
+}) => {
+	await login(page, "ops@moonshot.ai");
+	await page.goto("/dashboard/brand");
+	const save = page.getByTestId("brand-save");
+	const report = page.getByTestId("report-soc2");
+	await page.getByTestId("profile-soc2-type2").click();
+	await expect(report).toContainText("Attach it to save this certification.");
+	await expect(save).toBeDisabled();
+
+	const pdf = [
+		"%PDF-1.4",
+		"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+		"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+		"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj",
+		"trailer << /Root 1 0 R >>",
+		"%%EOF",
+	].join("\n");
+	await page.getByTestId("report-soc2-input").setInputFiles({
+		name: "soc2-type-2.pdf",
+		mimeType: "application/pdf",
+		buffer: Buffer.from(pdf),
+	});
+	await save.click();
+	const open = page.getByTestId("report-soc2-open");
+	await expect(open).toContainText("soc2-type-2.pdf");
+	await page.reload();
+	await expect(page.getByTestId("profile-soc2-type2")).toBeChecked();
+	const stored = await page.request.get((await open.getAttribute("href"))!);
+	expect(await stored.text()).toBe(pdf);
+
+	await page.getByTestId("profile-soc2-unknown").click();
+	await expect(page.getByTestId("report-soc2-withdrawn")).toContainText(
+		"soc2-type-2.pdf",
+	);
+	await save.click();
+	await expect(save).toHaveCount(0);
+	await page.reload();
+	await expect(page.getByTestId("profile-soc2-unknown")).toBeChecked();
+	await expect(report).toHaveCount(0);
+});
+
 test("model ID field suggests the catalogue-style id", async ({ page }) => {
 	await login(page);
 	await page.goto("/dashboard/fleet");

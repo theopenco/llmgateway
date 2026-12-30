@@ -121,6 +121,10 @@ async function gateway(input: string | URL | Request, init?: RequestInit) {
 			return json(403, {
 				error: { message: "budget", code: "member_budget_exceeded" },
 			});
+		case "unverified":
+			return json(403, {
+				error: { message: "verify", code: "email_not_verified" },
+			});
 		case "forbidden":
 			return json(403, {
 				error: { message: "denied", code: "permission_denied" },
@@ -149,7 +153,11 @@ async function cleanup() {
 
 async function createBatch(
 	lines: string[],
-	options: { expiresAt?: Date; status?: "validating" | "cancelling" } = {},
+	options: {
+		expiresAt?: Date;
+		status?: "validating" | "cancelling";
+		endpoint?: "/v1/chat/completions" | "/v1/embeddings";
+	} = {},
 ) {
 	await db.insert(tables.batchFile).values({
 		id: fileId,
@@ -167,7 +175,7 @@ async function createBatch(
 		organizationId,
 		projectId,
 		apiKeyId,
-		endpoint: "/v1/chat/completions",
+		endpoint: options.endpoint ?? "/v1/chat/completions",
 		inputFileId: fileId,
 		status: options.status ?? "validating",
 		clientIp: "203.0.113.7",
@@ -361,6 +369,85 @@ describe("batch worker", () => {
 		expect(errors?.bytes).toBe(bytes(["failed"]));
 	});
 
+	describe("embeddings while the provider refuses", () => {
+		// The gateway's answer to a provider account error on /v1/embeddings.
+		function providerError(headers: Record<string, string>) {
+			return new Response(
+				JSON.stringify({
+					error: {
+						message: "The upstream provider could not complete this request.",
+						type: "upstream_error",
+						param: null,
+						code: "upstream_error",
+					},
+				}),
+				{
+					status: 502,
+					headers: { "content-type": "application/json", ...headers },
+				},
+			);
+		}
+
+		async function startEmbeddingBatch() {
+			await createBatch(
+				[
+					JSON.stringify({
+						custom_id: "e",
+						method: "POST",
+						url: "/v1/embeddings",
+						body: { model: "text-embedding-3-small", input: "hi" },
+					}),
+				],
+				{ endpoint: "/v1/embeddings" },
+			);
+			await runBatchHousekeeping();
+		}
+
+		test("a provider rate limit waits without using up attempts", async () => {
+			await startEmbeddingBatch();
+			fetchMock.mockImplementation(async () =>
+				providerError({ "retry-after": "5" }),
+			);
+
+			for (let round = 0; round < 5; round++) {
+				await makeRetriesDue();
+				expect(await processOnce()).toBe(1);
+				const { e } = await requestsByCustomId();
+				expect(e).toMatchObject({ status: "pending", attempts: 0 });
+				expect(e.nextAttemptAt.getTime()).toBeGreaterThan(Date.now() + 55_000);
+			}
+
+			fetchMock.mockImplementation(async () =>
+				Response.json({ object: "list", data: [] }),
+			);
+			await makeRetriesDue();
+			await processOnce();
+			expect((await requestsByCustomId()).e).toMatchObject({
+				status: "completed",
+				attempts: 1,
+			});
+		});
+
+		test("a rejected provider key fails the line but keeps the credential", async () => {
+			await startEmbeddingBatch();
+			fetchMock.mockImplementation(async () =>
+				providerError({ "x-should-retry": "false" }),
+			);
+
+			for (let round = 0; round < 3; round++) {
+				await makeRetriesDue();
+				expect(await processOnce()).toBe(1);
+			}
+
+			expect((await requestsByCustomId()).e).toMatchObject({
+				status: "failed",
+				attempts: 3,
+				responseStatus: 502,
+			});
+			expect(await credentialExists()).toBe(true);
+		});
+	});
+
 	test("the worker loop bounds in-flight requests and finishes the batch", async () => {
 		const total = BATCH_REQUEST_CONCURRENCY_PER_BATCH + 2;
 		await createBatch(
@@ -500,8 +587,8 @@ describe("batch worker", () => {
 		expect(rows.every((row) => row.error?.code === "batch_expired")).toBe(true);
 	});
 
-	test.each(["limited", "budget"])(
-		"waits when the gateway reports a spend limit (%s)",
+	test.each(["limited", "budget", "unverified"])(
+		"waits when the gateway refuses the key for now (%s)",
 		async (content) => {
 			await createBatch([line("a", content), line("b", "ok")]);
 			await runBatchHousekeeping();
@@ -1140,6 +1227,37 @@ describe("batch worker", () => {
 			.from(tables.batchFile)
 			.where(eq(tables.batchFile.id, fileId));
 		expect(files).toEqual([]);
+	});
+
+	test("keeps expired data of an organization on legal hold", async () => {
+		await createBatch([line("a", "ok")]);
+		await db
+			.update(tables.organization)
+			.set({ legalHoldUntil: new Date(Date.now() + 86_400_000) })
+			.where(eq(tables.organization.id, organizationId));
+		await db
+			.update(tables.batchFile)
+			.set({ expiresAt: new Date(Date.now() - 1000) })
+			.where(eq(tables.batchFile.id, fileId));
+		await db
+			.update(tables.batch)
+			.set({ status: "completed" })
+			.where(eq(tables.batch.id, batchId));
+		await db.execute(
+			sql`update batch set updated_at = now() - interval '31 days' where id = ${batchId}`,
+		);
+
+		expect(await cleanupExpiredBatchData()).toMatchObject({
+			files: 0,
+			batches: 0,
+		});
+
+		expect(await loadBatch()).toBeDefined();
+		const files = await db
+			.select({ id: tables.batchFile.id })
+			.from(tables.batchFile)
+			.where(eq(tables.batchFile.id, fileId));
+		expect(files).toHaveLength(1);
 	});
 
 	test("cleans up in chunks until no expired data is left", async () => {

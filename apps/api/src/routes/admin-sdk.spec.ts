@@ -433,6 +433,27 @@ describe("admin /sdk", () => {
 			expect(orgB?.topUps).toBe(1);
 		});
 
+		test("leaves out a refund that failed and was undone", async () => {
+			await db.insert(tables.walletLedger).values([
+				partialReversal("re_sdk_b_1", 0.25),
+				partialReversal("re_sdk_b_2", 0.5),
+				{
+					...topUp,
+					type: "adjustment",
+					amount: "50",
+					stripeRefundId: "re_sdk_b_2",
+				},
+			]);
+
+			const body = await getSdk(cookie);
+			const orgB = body.organizations.find((o) => o.organizationId === ORG_B);
+
+			expect(orgB?.grossPaidRefunded).toBeCloseTo(26.25, 2);
+			expect(orgB?.netCreditedRefunded).toBeCloseTo(25, 2);
+			// The undo is no developer grant.
+			expect(orgB?.adjustmentsCredited).toBeCloseTo(3, 2);
+		});
+
 		test("counts a legacy full reversal next to refund rows in full", async () => {
 			await db.insert(tables.walletLedger).values([
 				partialReversal("re_sdk_b_1", 0.25),

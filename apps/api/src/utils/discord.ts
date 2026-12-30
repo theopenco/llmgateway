@@ -1,3 +1,5 @@
+import { errorForLog } from "@/utils/error-for-log.js";
+
 import { logger } from "@llmgateway/logger";
 import { postDiscordWebhook } from "@llmgateway/shared";
 
@@ -10,6 +12,8 @@ async function sendDiscordNotification(
 	payload: DiscordWebhookPayload,
 	webhookUrl: string | undefined = discordWebhookUrl,
 	timeoutMs?: number,
+	// The answer of a refused webhook can quote the payload.
+	logSafe = false,
 ): Promise<void> {
 	if (!webhookUrl) {
 		logger.debug(
@@ -24,7 +28,11 @@ async function sendDiscordNotification(
 	} catch (error) {
 		logger.error(
 			"Failed to send Discord notification",
-			error instanceof Error ? error : new Error(String(error)),
+			logSafe
+				? errorForLog(error)
+				: error instanceof Error
+					? error
+					: new Error(String(error)),
 		);
 	}
 }
@@ -536,6 +544,8 @@ export async function notifyEnterpriseContact(args: {
 		},
 		process.env.DISCORD_ENTERPRISE_NOTIFICATION_URL ??
 			process.env.DISCORD_NOTIFICATION_URL,
+		undefined,
+		true,
 	);
 }
 
@@ -912,10 +922,13 @@ export async function notifyAirsideFiling(args: {
 		| "update"
 		| "metadata"
 		| "routing"
-		| "relist";
+		| "relist"
+		| "audit-report";
 	id: string;
 	providerId: string;
 	modelName?: string | null;
+	/** Where in admin the filing is reviewed. */
+	page?: "airside-filings" | "airside-certification";
 }): Promise<void> {
 	const webhookUrl = process.env.DISCORD_AIRSIDE_NOTIFICATION_URL;
 	if (!webhookUrl) {
@@ -930,6 +943,7 @@ export async function notifyAirsideFiling(args: {
 		metadata: "Listing change",
 		routing: "Fare change",
 		relist: "Relist request",
+		"audit-report": "Audit report",
 	};
 	await sendDiscordNotification(
 		{
@@ -937,7 +951,7 @@ export async function notifyAirsideFiling(args: {
 				{
 					title: `Airside filing: ${labels[args.kind]}`,
 					url: process.env.ADMIN_URL
-						? `${process.env.ADMIN_URL.replace(/\/$/, "")}/airside-filings`
+						? `${process.env.ADMIN_URL.replace(/\/$/, "")}/${args.page ?? "airside-filings"}`
 						: undefined,
 					color: 0xf5a623,
 					fields: [

@@ -17,7 +17,7 @@ function hoursAgo(hours: number): Date {
 
 function row(overrides: {
 	classifier: string;
-	role: "deciding" | "shadow";
+	role: "deciding" | "shadow" | "fallback";
 	category?: string;
 	internalScope?: string;
 	organizationId?: string;
@@ -128,6 +128,57 @@ describe("admin content filter classifier comparison", () => {
 			process.env.ADMIN_FULL_ACCESS_EMAILS = originalAdminEmails;
 		}
 		await deleteAll();
+	});
+
+	test("lists fallback decisions apart and changes no other count", async () => {
+		const read = async () =>
+			await (
+				await app.request("/admin/content-filter/classifiers?window=7d", {
+					headers: { Cookie: cookie },
+				})
+			).json();
+		const before = await read();
+		expect(before.fallback).toEqual([]);
+
+		await db.insert(tables.contentFilterHourlyStats).values([
+			row({
+				classifier: "internal",
+				role: "fallback",
+				internalScope: "full",
+				sampledCount: 10,
+				violationCount: 3,
+				blockedCount: 2,
+			}),
+			row({
+				classifier: "internal",
+				role: "fallback",
+				internalScope: "full",
+				organizationId: "org-b",
+				sampledCount: 5,
+				violationCount: 0,
+			}),
+			row({
+				classifier: "internal",
+				role: "fallback",
+				internalScope: "full",
+				category: "blocked",
+				violationCount: 3,
+			}),
+		]);
+
+		expect(await read()).toEqual({
+			...before,
+			fallback: [
+				{
+					classifier: "internal",
+					internalScope: "full",
+					decidedCount: 15,
+					violationCount: 3,
+					blockedCount: 2,
+					organizationCount: 2,
+				},
+			],
+		});
 	});
 
 	test("groups by classifier across roles and setups", async () => {

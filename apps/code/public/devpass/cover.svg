@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 850 1200" width="850" height="1200">
+<defs>
+  <linearGradient id="hide" x1=".2" y1="0" x2=".8" y2="1">
+    <stop stop-color="#0c594a"/><stop offset=".38" stop-color="#064234"/><stop offset=".8" stop-color="#04332d"/><stop offset="1" stop-color="#03271f"/>
+  </linearGradient>
+  <linearGradient id="binding">
+    <stop stop-color="#001c15"/><stop offset=".021" stop-color="#99ddbb" stop-opacity=".2"/><stop offset=".045" stop-color="#0c271e" stop-opacity=".2"/><stop offset=".064" stop-color="#00160f" stop-opacity=".77"/><stop offset=".075" stop-color="#89c6a9" stop-opacity=".14"/><stop offset=".1" stop-opacity="0"/><stop offset=".97" stop-opacity="0"/><stop offset="1" stop-color="#00160e" stop-opacity=".55"/>
+  </linearGradient>
+  <linearGradient id="foil" x1="0" y1="0" x2=".88" y2="1">
+    <stop stop-color="#ffd997"/><stop offset=".21" stop-color="#fff5c3"/><stop offset=".46" stop-color="#dfae61"/><stop offset=".69" stop-color="#fff4bc"/><stop offset="1" stop-color="#c39042"/>
+  </linearGradient>
+  <filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".56" numOctaves="3" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter>
+  <pattern id="mesh" width="72" height="36" patternUnits="userSpaceOnUse"><path d="M0 18Q18 0 36 18T72 18M0 24Q18 6 36 24T72 24" stroke="#bfffe4" stroke-width="1" fill="none"/></pattern>
+  <g id="star"><path d="M0-15 3-4 14 0 3 4 0 15-3 4-14 0-3-4Z"/></g>
+  <g id="ray"><path d="M0-181V-195 M10-181V-188 M-10-181V-188"/></g>
+  <g id="rays"><use xlink:href="#ray"/><use xlink:href="#ray" transform="rotate(10)"/><use xlink:href="#ray" transform="rotate(20)"/></g>
+  <g id="quadrant"><use xlink:href="#rays"/><use xlink:href="#rays" transform="rotate(30)"/><use xlink:href="#rays" transform="rotate(60)"/></g>
+  <g id="wing"><path d="M0 0h132l-14 13H0zm3 25h102L91 38H6zm10 25h66L65 63H19z"/></g>
+  <g id="corner" stroke-width="2.5"><path d="M0 62Q0 0 62 0M0 32Q0 0 32 0"/><circle cx="14" cy="14" r="3"/></g>
+</defs>
+<rect width="850" height="1200" fill="url(#hide)"/><rect width="850" height="1200" fill="url(#mesh)" opacity=".055"/><rect width="850" height="1200" fill="url(#binding)"/>
+<rect width="850" height="1200" filter="url(#grain)" opacity=".24" style="mix-blend-mode:overlay"/>
+<g stroke="url(#foil)" fill="none" opacity=".85">
+  <rect x="90" y="42" width="718" height="1116" rx="25" stroke-width="2.2"/><rect x="100" y="52" width="698" height="1096" rx="16" stroke-width="1"/>
+  <use xlink:href="#corner" transform="translate(100 52)"/><use xlink:href="#corner" transform="translate(798 52) scale(-1 1)"/>
+  <use xlink:href="#corner" transform="translate(100 1148) scale(1 -1)"/><use xlink:href="#corner" transform="translate(798 1148) scale(-1)"/>
+</g>
+<g fill="url(#foil)" font-family="Arial, sans-serif" text-anchor="middle">
+  <text x="452" y="193" font-weight="bold" font-size="86" letter-spacing="-4">DevPass</text>
+  <text x="455" y="257" font-weight="bold" font-size="24" letter-spacing="10">LLM GATEWAY</text>
+  <text x="458" y="974" font-weight="bold" font-size="48" letter-spacing="15">PASSPORT</text>
+</g>
+<g transform="translate(449 587)">
+  <g fill="none" stroke="url(#foil)">
+    <circle r="211" stroke-width="4"/><circle r="202" stroke-width="1.6"/>
+    <g stroke="#dfbd79" stroke-width="2.7"><use xlink:href="#quadrant"/><use xlink:href="#quadrant" transform="rotate(90)"/><use xlink:href="#quadrant" transform="rotate(180)"/><use xlink:href="#quadrant" transform="rotate(270)"/></g>
+    <circle r="166" stroke-width="6"/><g stroke-width="4.6"><ellipse rx="117" ry="166"/><ellipse rx="53" ry="166"/><path d="M-144-82Q0-13 144-82 M-144 82Q0 13 144 82 M-103-130Q0-92 103-130 M-103 130Q0 92 103 130"/></g>
+    <rect x="-176" y="-55" width="352" height="110" fill="#073e32" stroke-width="5" rx="54"/>
+    <path d="M-41-28 -93 0-41 28 M41-28 93 0 41 28 M13-32 -13 32" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g fill="url(#foil)"><use xlink:href="#wing" transform="translate(228 -32) scale(.8)"/><use xlink:href="#wing" transform="translate(-228 -32) scale(-.8 .8)"/><use xlink:href="#star" y="-255"/><use xlink:href="#star" y="255"/><use xlink:href="#star" transform="translate(-64 -248) scale(.6)"/><use xlink:href="#star" transform="translate(64 -248) scale(.6)"/><use xlink:href="#star" transform="translate(-64 248) scale(.6)"/><use xlink:href="#star" transform="translate(64 248) scale(.6)"/></g>
+</g>
+<g fill="url(#foil)" transform="translate(449 1065)"><rect x="-52" y="-31" width="104" height="62" rx="6"/><path stroke="#003729" stroke-width="6" d="M-53 0H53"/><circle stroke="#003729" stroke-width="6" r="20"/></g>
+</svg>

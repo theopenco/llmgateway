@@ -1,37 +1,18 @@
 import {
-	getOrganizationEnvVariant,
-	type ModelDefinition,
-} from "@llmgateway/models";
-import {
 	effectivePlanWithoutEnterpriseAccess,
+	getLicensedOrganizationEnvVariant,
 	hasOrganizationEnterpriseAccess,
 	hasOrganizationEnterpriseFeature,
 	type EnterpriseFeatureOrganization,
 } from "@llmgateway/shared/enterprise-license";
 
-type OrganizationForVariant =
-	| (Exclude<Parameters<typeof getOrganizationEnvVariant>[0], undefined> & {
-			id: string;
-	  })
-	| undefined;
+import type { ModelDefinition } from "@llmgateway/models";
 
-export { hasOrganizationEnterpriseAccess, hasOrganizationEnterpriseFeature };
-
-export function getLicensedOrganizationEnvVariant(
-	organization: OrganizationForVariant,
-): ReturnType<typeof getOrganizationEnvVariant> {
-	if (!organization) {
-		return undefined;
-	}
-
-	return getOrganizationEnvVariant({
-		...organization,
-		plan: effectivePlanWithoutEnterpriseAccess(
-			organization.id,
-			organization.plan as "free" | "pro" | "enterprise",
-		),
-	});
-}
+export {
+	getLicensedOrganizationEnvVariant,
+	hasOrganizationEnterpriseAccess,
+	hasOrganizationEnterpriseFeature,
+};
 
 export function getLicensedOrganizationPlan(
 	organizationId: string | null | undefined,

@@ -14,6 +14,7 @@ import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { redisClient } from "@llmgateway/cache";
 import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
+import { toStorableRow } from "@llmgateway/shared";
 
 import type { ApiOrigin, LogErrorCategory } from "@llmgateway/db";
 import type { Context } from "hono";
@@ -59,6 +60,7 @@ interface ClientErrorLogOptions {
 	cause: string;
 	statusCode?: number;
 	errorCategory?: LogErrorCategory;
+	modelChain?: { finalLogId: string; model: string };
 }
 
 interface LogGatewayClientErrorOptions extends ClientErrorLogOptions {
@@ -176,15 +178,17 @@ async function writeClientErrorLog(
 			: undefined;
 
 	await insertLog(
-		{
+		toStorableRow({
 			...createLogEntry({
 				requestId: request.requestId,
 				project: logContext.project,
 				apiKey: logContext.apiKey,
-				usedModel: request.requestedModel,
+				usedModel: options.modelChain ? "" : request.requestedModel,
 				usedProvider: "llmgateway",
-				requestedModel: request.requestedModel,
-				messages: request.messages,
+				requestedModel: options.modelChain?.model ?? request.requestedModel,
+				// insertLog drops them otherwise; do not serialize them before.
+				messages:
+					logContext.retentionLevel === "retain" ? request.messages : [],
 				source: request.source,
 				apiOrigin: options.apiOrigin,
 				customHeaders: request.customHeaders,
@@ -192,6 +196,7 @@ async function writeClientErrorLog(
 				rawRequest: request.clientSafetyParams,
 				userAgent: request.userAgent,
 			}),
+			...(options.modelChain && { id: options.modelChain.finalLogId }),
 			duration: 0,
 			timeToFirstToken: null,
 			timeToFirstReasoningToken: null,
@@ -239,7 +244,7 @@ async function writeClientErrorLog(
 			tools: null,
 			toolResults: null,
 			toolChoice: null,
-		},
+		}),
 		{ retentionLevel: logContext.retentionLevel },
 	);
 }

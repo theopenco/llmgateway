@@ -1,0 +1,684 @@
+/// A session of OpenAI Live: the port of apps/gateway/src/realtime/live-session.ts. The provider's protocol goes both ways as
+/// it is, except that the start is held to the model of the connection and that no work is started which the gateway cannot
+/// bill. Live bills the time a session is open. The provider reports it as a running total, and each increase is charged before
+/// the event with it is delivered.
+namespace gateway.realtime_live
+
+/// How often the account is looked at without any report, and how long it may stay unread.
+priv const GATE_MS: i64 = 5000
+priv const UNREAD_MS: i64 = 30_000
+/// Content waits for a new look at the account once the last one is so old.
+priv const REAUTHORIZE_MS: i64 = 5000
+/// What a waiting message counts at least.
+priv const LEAST_BYTES: u64 = 1024
+
+/// An event of the client's that waits for the account.
+priv struct Work {
+    ask: u64,
+    data: std.bytes.Bytes,
+    event_id: Option<str>,
+    checked_at: i64,
+    waiting: u64,
+}
+
+@derive(Copy, Eq)
+priv enum Check { Account, Credits, Rate }
+
+@derive(Copy)
+priv struct Gate {
+    ask: u64,
+    check: Check,
+    checked_at: i64 = 0,
+}
+
+priv enum Then {
+    /// Deliver the report. `ends` for the provider's last one.
+    Deliver { data: std.bytes.Bytes, ends: bool },
+    Shut { code: u16, reason: str },
+}
+
+priv struct Bill {
+    ask: u64,
+    then: Then,
+    usage: gateway.realtime_live_pricing.Usage,
+    more: gateway.realtime_live_pricing.Increment,
+    is_estimate: bool,
+    /// Before the discount until the row is being written, then after it.
+    total: gateway.scores.Num,
+    is_recording: bool = false,
+}
+
+priv struct Ending { code: u16, reason: str }
+
+pub struct Session {
+    priv base: gateway.realtime_voice.Base,
+    priv started: bool = false,
+    /// When the provider said the session runs.
+    priv runs_since: Option<i64> = .None,
+    priv billed: gateway.realtime_live_pricing.Usage = gateway.realtime_live_pricing.Usage {},
+    priv closed_seen: bool = false,
+    /// How to close once the provider's last report is billed. Nothing of the client's goes on from then on.
+    priv ending: Option<Ending> = .None,
+    priv close_until: Option<i64> = .None,
+    /// Charges the rate limit has not counted yet.
+    priv unchecked: u64 = 0,
+    priv account_read_at: i64,
+    priv authorized_at: i64,
+    /// The account itself may not go on: it gets no more of the model's output.
+    priv cut_off: bool = false,
+    priv client_gone: bool = false,
+    priv queued_closes: u64 = 0,
+    /// Size of the client's messages that are not handled yet.
+    priv waiting: u64 = 0,
+    priv client_queue: gateway.realtime_voice.Queue,
+    priv work: Option<Work> = .None,
+    priv provider_queue: gateway.realtime_voice.Queue,
+    priv bill: Option<Bill> = .None,
+    priv gate: Option<Gate> = .None,
+    priv gate_at: i64,
+}
+
+pub fn open(about: gateway.realtime.About, turn: gateway.realtime.Turn) -> Session {
+    Session {
+        base: gateway.realtime_voice.Base.start(about, turn.now_ms),
+        account_read_at: turn.now_ms,
+        authorized_at: about.authorized_at_ms,
+        gate_at: turn.now_ms + GATE_MS,
+        client_queue: gateway.realtime_voice.Queue.new(),
+        provider_queue: gateway.realtime_voice.Queue.new(),
+    }
+}
+
+impl gateway.realtime.Kind for Session {
+    fn on(mut s: Session, about: gateway.realtime.About, move event: gateway.realtime.Event, mut turn: gateway.realtime.Turn) {
+        match move event {
+            .Message { side: .Client, data, is_binary } => client_message(mut s, about, data, is_binary, mut turn),
+            .Message { side: .Provider, data, is_binary } => s.provider_queue.push(.Frame { data, is_binary }),
+            .Leaving { .. } => (),
+            .Closed { side: .Client, .. } => {
+                s.client_gone = true
+                if s.work.is_some() { end(mut s, about, mut turn, 1000, "client_disconnected", .None) } else { s.client_queue.push(.Gone { code: 1000, reason: "" }) }
+            },
+            .Closed { side: .Provider, code, reason, .. } => s.provider_queue.push(.Gone { code, reason }),
+            .Pong { side } => { if side == .Client { s.base.client_alive = true } else { s.base.provider_alive = true } },
+            .Wake => wake(mut s, about, mut turn),
+            .Answered { id, answer } => answered(mut s, about, id, answer, mut turn),
+            .HangUp { code, reason } => end(mut s, about, mut turn, code, reason, .None),
+            .Buffered { client, provider } => s.base.buffered(about, mut turn, client, provider, true),
+        }
+        run(mut s, about, mut turn)
+        if s.base.finalized { return }
+        s.base.bound(mut turn, .Provider, s.provider_queue.bytes, std.num.max(about.limits.max_buffered, gateway.realtime_voice.LEAST_ROOM))
+    }
+
+    fn wakes_at(s: Session) -> Option<i64> {
+        if s.base.finalized { return .None }
+        let first = std.num.min(s.base.wakes_at(), s.gate_at)
+        .Some(if s.close_until is .Some(at) { std.num.min(first, at) } else { first })
+    }
+}
+
+/// Handles what waits, each socket's messages one after the other.
+priv fn run(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    while s.work.is_none() {
+        let .Some(item) = s.client_queue.take() else { break }
+        match move item {
+            .Frame { data, is_binary, .. } => handle(mut s, about, data, is_binary, mut turn),
+            _ => end(mut s, about, mut turn, 1000, "client_disconnected", .None),
+        }
+    }
+    while s.bill.is_none() {
+        let .Some(item) = s.provider_queue.take() else { break }
+        match move item {
+            .Frame { data, .. } => provider_message(mut s, about, data, mut turn),
+            .Gone { code, reason, .. } => provider_gone(mut s, code, reason),
+            .Settle { code, reason } => settle(mut s, about, mut turn, code, reason),
+        }
+    }
+}
+
+priv fn wake(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    let now = turn.now_ms
+    if s.base.finalized { return }
+    if s.base.ends_at <= now {
+        s.base.ends_at = std.i64.MAX
+        tell(mut s, mut turn, "session_duration_limit", gateway.realtime_voice.TOO_LONG, .None, .None)
+        end(mut s, about, mut turn, 1000, "session_duration_limit", .None)
+        run(mut s, about, mut turn)
+    }
+    if !s.base.finalized && s.base.ping_at <= now && !s.base.ping(about, mut turn, true) {
+        end(mut s, about, mut turn, 1011, "ping_timeout", .None)
+        run(mut s, about, mut turn)
+    }
+    if !s.base.finalized && s.base.renew_at <= now { s.base.renew(mut turn) }
+    if !s.base.finalized && s.gate_at <= now {
+        s.gate_at = gateway.realtime_voice.after(s.gate_at, GATE_MS, now)
+        // Looked at here, because a check that hangs never comes to its end.
+        if now - s.account_read_at > UNREAD_MS {
+            refuse(mut s, about, mut turn, "gate_unavailable", "Unable to verify account state. Reconnect to start a new session.")
+        } else {
+            start_gate(mut s, about, mut turn)
+        }
+        run(mut s, about, mut turn)
+    }
+    if !s.base.finalized && s.base.look_at_jams(about, mut turn) {
+        end(mut s, about, mut turn, 1011, "backpressure_timeout", .None)
+        run(mut s, about, mut turn)
+    }
+    if !s.base.finalized && s.close_until is .Some(until) && until <= now {
+        s.close_until = .None
+        if s.ending is .Some(ending) { s.provider_queue.push(.Settle { code: ending.code, reason: "${ending.reason}_close_timeout" }) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+priv fn tell(
+    mut s: Session,
+    mut turn: gateway.realtime.Turn,
+    code: str,
+    message: str,
+    event_id: Option<str>,
+    param: Option<str>,
+) {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 160)
+    out.push_str("{\"type\":\"error\",\"event_id\":\"llmgw_${turn.short_id(16)}\"")
+    push_event_id(mut out, event_id)
+    out.push_str(",\"error\":{\"type\":\"invalid_request_error\",\"code\":")
+    gateway.js.push_str(mut out, code)
+    out.push_str(",\"message\":")
+    gateway.js.push_str(mut out, message)
+    if param is .Some(name) {
+        out.push_str(",\"param\":")
+        gateway.js.push_str(mut out, name)
+    }
+    push_event_id(mut out, event_id)
+    out.push_str("}}")
+    gateway.value.settle(mut out, 0)
+    s.base.to_client(mut turn, out)
+}
+
+priv fn push_event_id(mut out: std.bytes.Bytes, event_id: Option<str>) {
+    if event_id is .Some(id) {
+        out.push_str(",\"client_event_id\":")
+        gateway.js.push_str(mut out, id)
+    }
+}
+
+/// Ends a session that may not go on and logs it like a refused HTTP request.
+priv fn refuse(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, code: str, message: str) {
+    if is_ending(s) { return }
+    tell(mut s, mut turn, code, message, .None, .None)
+    turn.start(.Denied { code: code.clone(), message: message.clone() })
+    end(mut s, about, mut turn, 1008, code, .None)
+}
+
+priv fn is_ending(s: Session) -> bool { s.base.finalized || s.ending.is_some() }
+
+// ---------------------------------------------------------------------------
+// From the client
+// ---------------------------------------------------------------------------
+
+priv fn may_wait(about: gateway.realtime.About) -> u64 { 2 * std.num.max(about.limits.max_message, LEAST_BYTES) }
+
+priv fn weight(data: [u8], is_binary: bool) -> u64 {
+    // As text, in which every byte that is none counts for three.
+    if is_binary && !std.bytes.is_valid_utf8(data) { std.text.from_utf8_lossy(data).len() } else { data.len() }
+}
+
+priv fn client_message(mut s: Session, about: gateway.realtime.About, move data: std.bytes.Bytes, is_binary: bool, mut turn: gateway.realtime.Turn) {
+    let size = weight(data, is_binary)
+    s.base.bytes_in += size
+    if is_ending(s) { return }
+    let is_close = !is_binary && is_session_close(data)
+    // The wish to close overtakes what waits for the account, so that a check that hangs keeps no session open.
+    if is_close && s.work.is_some() {
+        end(mut s, about, mut turn, 1000, "client_closed", .Some(data))
+        return
+    }
+    s.waiting += std.num.max(size, LEAST_BYTES)
+    if s.work.is_some() && s.waiting > may_wait(about) {
+        end(mut s, about, mut turn, 1011, "backpressure_limit", .None)
+        return
+    }
+    if is_close { s.queued_closes += 1 }
+    s.client_queue.push(.Frame { data, is_binary })
+}
+
+priv fn is_session_close(data: [u8]) -> bool {
+    // Spares reading audio twice. An escaped type has a backslash.
+    if std.bytes.find(data, 0, data.len(), "session.close") == data.len() && std.bytes.find(data, 0, data.len(), "\\u") == data.len() { return false }
+    let doc = std.json.Doc.parse_bytes_with(data, std.json.ParseOptions { max_depth: data.len() }) catch { std.json.Bad { .. } => return false }
+    if doc.root().get("type") is .Some(kind) && kind.as_str_bytes() is .Some(name) { name.eq("session.close") } else { false }
+}
+
+priv struct Wrong {
+    code: str,
+    message: str,
+    param: Option<str> = .None,
+}
+
+priv fn wrong(code: str, message: str) -> Wrong { Wrong { code: code.clone(), message: message.clone() } }
+
+priv fn wrong_at(code: str, message: str, param: str) -> Wrong { Wrong { code: code.clone(), message: message.clone(), param: .Some(param.clone()) } }
+
+/// Handles one message. When it has to wait for the account it is kept in `work`.
+priv fn handle(mut s: Session, about: gateway.realtime.About, move data: std.bytes.Bytes, is_binary: bool, mut turn: gateway.realtime.Turn) {
+    let waiting = std.num.max(weight(data, is_binary), LEAST_BYTES)
+    let is_close = !is_ending(s) && !is_binary && is_session_close(data)
+    handle_one(mut s, about, data, is_binary, waiting, mut turn)
+    if s.work.is_some() { return }
+    s.waiting = s.waiting.saturating_sub(waiting)
+    if is_close { s.queued_closes = s.queued_closes.saturating_sub(1) }
+}
+
+priv fn handle_one(
+    mut s: Session,
+    about: gateway.realtime.About,
+    move data: std.bytes.Bytes,
+    is_binary: bool,
+    waiting: u64,
+    mut turn: gateway.realtime.Turn,
+) {
+    if is_ending(s) { return }
+    if is_binary {
+        tell(mut s, mut turn, "invalid_frame", "Binary frames are not supported; send JSON events.", .None, .None)
+        return
+    }
+    let event = match move gateway.realtime_voice.read(data) {
+        .Object(value) => value,
+        .Broken => {
+            tell(mut s, mut turn, "invalid_json", "Client event is not a JSON object.", .None, .None)
+            return
+        },
+        .TooDeep => {
+            end(mut s, about, mut turn, 1011, "internal_error", .None)
+            return
+        },
+    }
+    let event_id: Option<str> = if gateway.value.text_at(event, "event_id") is .Some(id) { .Some(id.to_owned()) } else { .None }
+    if gateway.value.says(event, "type", "session.close") {
+        end(mut s, about, mut turn, 1000, "client_closed", .Some(data))
+        return
+    }
+    // The session that would start is closed again already.
+    if !s.started && close_is_queued(s) { return }
+    let checked = check(s, about, event) catch {
+        Wrong { code, message, param } => {
+            tell(mut s, mut turn, code, message, event_id, param)
+            return
+        },
+    }
+    let sent = if checked is .Some(changed) { changed.clone() } else { data.clone() }
+    if turn.now_ms - s.authorized_at < REAUTHORIZE_MS {
+        s.started = true
+        forward(mut s, mut turn, sent)
+        return
+    }
+    if close_is_queued(s) { return }
+    if s.waiting > may_wait(about) {
+        end(mut s, about, mut turn, 1011, "backpressure_limit", .None)
+        return
+    }
+    let ask = s.base.ask(mut turn, .Authorize { model: .Own })
+    s.work = .Some(Work { ask, data: sent, event_id, checked_at: turn.now_ms, waiting })
+}
+
+/// Whether the end of the session waits behind the event that is handled, which is dropped then.
+priv fn close_is_queued(s: Session) -> bool { s.client_gone || s.queued_closes > 0 }
+
+priv fn forward(mut s: Session, mut turn: gateway.realtime.Turn, move data: std.bytes.Bytes) {
+    if !s.base.to_provider(mut turn, data) {
+        tell(mut s, mut turn, "upstream_unavailable", "The upstream Live connection is no longer available.", .None, .None)
+    }
+}
+
+/// Checks an event. Gives the start of a session as the provider gets it, and none for an event that goes on as it is.
+priv fn check(s: Session, about: gateway.realtime.About, event: gateway.value.Value) -> Option<std.bytes.Bytes> fails { Wrong } {
+    if gateway.value.says(event, "type", "session.start") { return .Some(check_start(s, about, event)?) }
+    if !s.started { fail wrong("session_not_started", "Send session.start as the first event.") }
+    let name: str = if gateway.value.text_at(event, "type") is .Some(text) { text.to_owned() } else { "(missing type)" }
+    let is_known = match name {
+        "session.update"
+        | "session.input_audio.append"
+        | "session.input_audio.mute"
+        | "session.input_audio.unmute"
+        | "session.output_audio.fixture.play"
+        | "session.instructions.append"
+        | "session.thinking.append"
+        | "session.commentary.append" => true,
+        _ => false,
+    }
+    if !is_known { fail wrong("unsupported_event", "Client event $name is not supported through LLM Gateway.") }
+    if name == "session.update" && gateway.value.get(event, "session") is .Some(session) && session is .Object(_) { check_config(session)? }
+    .None
+}
+
+priv fn check_start(s: Session, about: gateway.realtime.About, event: gateway.value.Value) -> std.bytes.Bytes fails { Wrong } {
+    if s.started { fail wrong("session_already_started", "session.start may only be sent once.") }
+    let session: Vec<gateway.value.Field> = []
+    if gateway.value.get(event, "session") is .Some(given) && !(given is .Null) {
+        let .Object(fields) = given else { fail wrong_at("invalid_session", "session.start requires a session object.", "session") }
+        session = fields.clone()
+        if gateway.value.get(given, "model") is .Some(model) && !is_pinned(about, model) {
+            fail wrong_at("model_mismatch", "session.model must match the connection's model (${about.requested_model}).", "session.model")
+        }
+        check_config(given)?
+    }
+    let .Object(outer) = event else { fail wrong("invalid_json", "Client event is not a JSON object.") }
+    let whole = outer.clone()
+    gateway.value.set(mut session, "model", .Text(about.provider_model.clone()))
+    gateway.value.set(mut whole, "session", .Object(session))
+    gateway.value.to_json(.Object(whole))
+}
+
+priv fn is_pinned(about: gateway.realtime.About, model: gateway.value.Value) -> bool {
+    let .Text(name) = model else { return false }
+    if name == about.requested_model { return true }
+    let prefix = "${about.own.provider_id}/"
+    let bare: view str = if name.starts_with(prefix) { name[prefix.len()..] } else { name }
+    about.own.is_called(bare) || about.own.external_id == bare
+}
+
+/// `unsupportedLiveSessionConfig`: settings that would start work nobody bills, or keep recordings the caller cannot reach.
+priv fn check_config(session: gateway.value.Value) fails { Wrong } {
+    if gateway.value.get(session, "delegation") is .Some(delegation) && !(delegation is .Null) && !gateway.value.says(delegation, "type", "client") {
+        fail wrong_at(
+            "unsupported_delegation",
+            "Only client delegation is supported through LLM Gateway. Handle delegated tasks in your application.",
+            "session.delegation",
+        )
+    }
+    if gateway.value.get(session, "triggers") is .Some(triggers) && !(triggers is .Null) {
+        let is_empty = if triggers is .List(list) { list.is_empty() } else { false }
+        if !is_empty { fail wrong_at("unsupported_triggers", "Decisions triggers are not supported through LLM Gateway.", "session.triggers") }
+    }
+    if gateway.value.get(session, "store") is .Some(store) {
+        let is_off = if store is .Bool(on) { !on } else { false }
+        if !is_off { fail wrong_at("unsupported_store", "Stored Live sessions are not supported through LLM Gateway.", "session.store") }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The account
+// ---------------------------------------------------------------------------
+
+/// `authorize`: takes in what a look at the account found. True when the session may go on.
+priv fn looked(
+    mut s: Session,
+    about: gateway.realtime.About,
+    checked_at: i64,
+    answer: gateway.realtime.Answer,
+    mut turn: gateway.realtime.Turn,
+) -> bool {
+    if answer is .Allowed { .. } {
+        s.authorized_at = std.num.max(s.authorized_at, checked_at)
+        return true
+    }
+    if answer is .Refused { code, message, severity, key_expired } {
+        if severity != .Transient { s.authorized_at = std.num.max(s.authorized_at, checked_at) }
+        if severity == .Close || key_expired { s.cut_off = true }
+        if severity != .Transient { refuse(mut s, about, mut turn, code, message) }
+    }
+    false
+}
+
+/// The look at the account for an event of the client's is done.
+priv fn work_answered(mut s: Session, about: gateway.realtime.About, answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    let .Some(work) = std.mem.replace(mut s.work, .None) else { return }
+    let allowed = looked(mut s, about, work.checked_at, answer, mut turn)
+    if !is_ending(s) {
+        if allowed {
+            s.started = true
+            forward(mut s, mut turn, work.data)
+        } else if answer is .Refused { code, message, .. } {
+            // Only an account that could not be read leads here. The next event asks again.
+            tell(mut s, mut turn, code, message, work.event_id, .None)
+        } else {
+            tell(mut s, mut turn, "gate_unavailable", "Unable to verify account state; try again.", work.event_id, .None)
+        }
+    }
+    s.waiting = s.waiting.saturating_sub(work.waiting)
+}
+
+/// Looks at the account again, unless that is being done.
+priv fn start_gate(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    if s.gate.is_some() || is_ending(s) { return }
+    let .Some(is_spent) = s.base.is_spent(about) else {
+        end(mut s, about, mut turn, 1011, "internal_error", .None)
+        return
+    }
+    if is_spent {
+        refuse(mut s, about, mut turn, "session_spend_limit", gateway.realtime_voice.spent_message(about))
+        return
+    }
+    let ask = s.base.ask(mut turn, .Authorize { model: .Own })
+    s.gate = .Some(Gate { ask, check: .Account, checked_at: turn.now_ms })
+}
+
+priv fn gate_answered(mut s: Session, about: gateway.realtime.About, gate: Gate, answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    s.gate = .None
+    if answer is .Failed { .. } {
+        end(mut s, about, mut turn, 1011, "internal_error", .None)
+        return
+    }
+    if gate.check == .Rate {
+        if answer is .Rate { allowed, retry_after } && !allowed {
+            refuse(mut s, about, mut turn, "rate_limit_exceeded", gateway.realtime_voice.rate_message(retry_after))
+            return
+        }
+        count_charges(mut s, mut turn)
+        return
+    }
+    let left = Option<gateway.scores.Num>.None
+    if gate.check == .Account {
+        if !looked(mut s, about, gate.checked_at, answer, mut turn) { return }
+        if about.uses_credits {
+            let .Allowed { credits } = answer else { return }
+            if s.unchecked > 0 {
+                let ask = s.base.ask(mut turn, .Credits { credits: credits.clone() })
+                s.gate = .Some(Gate { ask, check: .Credits })
+                return
+            }
+            // Between charges the balance is enough: it follows within seconds.
+            left = gateway.scores.Num.parse(credits)
+        }
+    } else if answer is .Left(credits) {
+        // Without an answer nothing was checked.
+        let .Some(found) = credits else { return }
+        left = .Some(found)
+    }
+    if left is .Some(n) && !n.is_positive() {
+        refuse(mut s, about, mut turn, "insufficient_credits", gateway.realtime_voice.NO_CREDITS)
+        return
+    }
+    s.account_read_at = turn.now_ms
+    count_charges(mut s, mut turn)
+}
+
+/// Each charge counts as one request against the provider's rate limit.
+priv fn count_charges(mut s: Session, mut turn: gateway.realtime.Turn) {
+    if s.unchecked == 0 || is_ending(s) { return }
+    s.unchecked -= 1
+    let ask = s.base.ask(mut turn, .RateLimit { model: .Own })
+    s.gate = .Some(Gate { ask, check: .Rate })
+}
+
+priv fn answered(mut s: Session, about: gateway.realtime.About, id: u64, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    if s.work is .Some(work) && work.ask == id {
+        work_answered(mut s, about, answer, mut turn)
+        return
+    }
+    if s.bill is .Some(bill) && bill.ask == id {
+        bill_answered(mut s, about, answer, mut turn)
+        return
+    }
+    if s.gate is .Some(gate) && gate.ask == id {
+        let found = gate
+        gate_answered(mut s, about, found, answer, mut turn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// From the provider
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Said { Other, Report, Last }
+
+priv fn provider_message(mut s: Session, about: gateway.realtime.About, move data: std.bytes.Bytes, mut turn: gateway.realtime.Turn) {
+    if s.base.finalized { return }
+    s.base.bytes_out += data.len()
+    let said = Said.Other
+    let usage = gateway.realtime_live_pricing.Usage {}
+    {
+        let doc = std.json.Doc.parse_bytes_with(data, std.json.ParseOptions { max_depth: data.len() }) catch { std.json.Bad { .. } => std.json.Doc.new() }
+        if doc.is_empty() || !doc.root().is_object() {
+            shut(mut s, mut turn, 1011, "upstream_protocol_error")
+            return
+        }
+        let event = doc.root()
+        let kind: str = if event.get("type") is .Some(node) { node.as_str() ?? "" } else { "" }
+        if kind == "session.started" {
+            if s.runs_since.is_none() { s.runs_since = .Some(turn.now_ms) }
+            if event.get("session") is .Some(session) && session.get("id") is .Some(id) && id.as_str() is .Some(name) {
+                turn.start(.Mark { provider_session: name })
+            }
+        } else if kind == "session.usage.updated" || kind == "session.closed" {
+            said = if kind == "session.closed" { .Last } else { .Report }
+            usage = gateway.realtime_live_pricing.normalize(event.get("usage")) catch {
+                gateway.realtime_pricing.Unpriceable { reason } => {
+                    shut(mut s, mut turn, 1011, "unpriceable_usage:$reason")
+                    return
+                },
+            }
+        }
+    }
+    if said == .Other {
+        if !s.cut_off { s.base.to_client(mut turn, data) }
+        return
+    }
+    charge(mut s, about, mut turn, usage, false, .Deliver { data, ends: said == .Last })
+}
+
+/// Charges what a running total has over what is billed already.
+priv fn charge(
+    mut s: Session,
+    about: gateway.realtime.About,
+    mut turn: gateway.realtime.Turn,
+    usage: gateway.realtime_live_pricing.Usage,
+    is_estimate: bool,
+    move then: Then,
+) {
+    let more = usage.beyond(s.billed)
+    if more.active + more.paused == 0.0 {
+        billed(mut s, about, mut turn, then)
+        return
+    }
+    let total = gateway.realtime_live_pricing.price(more, prices(about)) catch {
+        gateway.realtime_pricing.Unpriceable { reason } => {
+            shut(mut s, mut turn, 1011, "unpriceable_usage:$reason")
+            return
+        },
+    }
+    let ask = s.base.ask(mut turn, .Discount { model: .Own })
+    s.bill = .Some(Bill { ask, then, usage, more, is_estimate, total })
+}
+
+priv fn prices(about: gateway.realtime.About) -> gateway.realtime_live_pricing.Prices {
+    gateway.realtime_live_pricing.Prices { active_hour: about.own.prices.input_audio_hour.clone(), standby_hour: about.own.prices.standby_audio_hour.clone() }
+}
+
+priv fn bill_answered(mut s: Session, about: gateway.realtime.About, answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    let .Some(bill) = std.mem.replace(mut s.bill, .None) else { return }
+    if bill.is_recording {
+        let .Recorded { inserted } = answer else {
+            shut(mut s, mut turn, 1011, "billing_unavailable")
+            return
+        }
+        if inserted { s.base.spend = s.base.spend.plus(bill.total) }
+        s.billed = gateway.realtime_live_pricing.Usage {
+            seconds: std.num.max(s.billed.seconds, bill.usage.seconds),
+            active: s.billed.active + bill.more.active,
+            paused: s.billed.paused + bill.more.paused,
+        }
+        billed(mut s, about, mut turn, bill.then)
+        return
+    }
+    let .Discount(text) = answer else {
+        shut(mut s, mut turn, 1011, "billing_unavailable")
+        return
+    }
+    let discount = gateway.realtime_voice.share(text)
+    let total = bill.total.times(gateway.scores.ONE.minus(discount))
+    let status = if bill.is_estimate { "estimated" } else { "reported" }
+    let ask = s.base.ask(mut turn, .Record(gateway.realtime_billing.live_time(about, bill.usage, bill.more, status, total, prices(about), discount)))
+    s.bill = .Some(Bill { ask, total, is_recording: true, ..bill })
+}
+
+priv fn billed(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, move then: Then) {
+    match move then {
+        .Shut { code, reason } => shut(mut s, mut turn, code, reason),
+        .Deliver { data, ends } => {
+            if ends { s.closed_seen = true }
+            s.base.to_client(mut turn, data)
+            if !ends {
+                s.unchecked += 1
+                start_gate(mut s, about, mut turn)
+                return
+            }
+            let code: u16 = if s.ending is .Some(ending) { ending.code } else { 1000 }
+            let reason: str = if s.ending is .Some(ending) { ending.reason.clone() } else { "upstream_closed" }
+            shut(mut s, mut turn, code, reason)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The end
+// ---------------------------------------------------------------------------
+
+/// Asks the provider to close and waits for its last report. A session that does not run has nothing left to bill.
+priv fn end(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, code: u16, reason: str, move wish: Option<std.bytes.Bytes>) {
+    if is_ending(s) { return }
+    s.ending = .Some(Ending { code, reason: reason.clone() })
+    if !s.started || s.closed_seen || turn.provider != .Open {
+        s.provider_queue.push(.Settle { code, reason: reason.clone() })
+        return
+    }
+    let words = std.bytes.Bytes.new()
+    if wish is .Some(own) { words.push_bytes(own) } else { words.push_str("{\"type\":\"session.close\",\"event_id\":\"llmgw_${turn.short_id(16)}\"}") }
+    turn.send(.Provider, words)
+    s.close_until = .Some(turn.now_ms + about.limits.live_close_ms)
+}
+
+/// Closes after charging time the provider bills but never reported: what the clock says since the start.
+priv fn settle(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, code: u16, reason: str) {
+    if !s.base.finalized && !s.closed_seen && s.runs_since is .Some(since) {
+        let elapsed = ((turn.now_ms - since + 999) / 1000).to_f64()
+        if elapsed > s.billed.seconds {
+            let usage = gateway.realtime_live_pricing.Usage { seconds: elapsed, active: elapsed - s.billed.paused, paused: s.billed.paused }
+            charge(mut s, about, mut turn, usage, true, .Shut { code, reason: reason.clone() })
+            return
+        }
+    }
+    shut(mut s, mut turn, code, reason)
+}
+
+priv fn provider_gone(mut s: Session, code: u16, reason: str) {
+    if s.base.finalized { return }
+    if s.ending is .Some(ending) {
+        s.provider_queue.push(.Settle { code: ending.code, reason: ending.reason.clone() })
+    } else if code == 1000 {
+        s.provider_queue.push(.Settle { code: 1000, reason: "upstream_closed" })
+    } else {
+        s.provider_queue.push(.Settle { code: 1011, reason: gateway.realtime_voice.closed_reason(code, reason) })
+    }
+}
+
+priv fn shut(mut s: Session, mut turn: gateway.realtime.Turn, code: u16, reason: str) {
+    let failed = reason.starts_with("unpriceable_usage") || reason == "billing_unavailable" || reason == "upstream_protocol_error"
+    s.base.shut(mut turn, code, reason, failed)
+}

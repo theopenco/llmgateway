@@ -4,10 +4,12 @@ import Link from "next/link";
 import { Button } from "@/lib/components/button";
 import { NumberTicker } from "@/lib/components/number-ticker";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 interface StatProps {
 	value: number;
 	suffix?: string;
-	prefix?: string;
+
 	label: string;
 	delay?: number;
 	decimalPlaces?: number;
@@ -16,7 +18,7 @@ interface StatProps {
 function Stat({
 	value,
 	suffix = "",
-	prefix = "",
+
 	label,
 	delay,
 	decimalPlaces,
@@ -24,7 +26,6 @@ function Stat({
 	return (
 		<div className="flex flex-col items-center rounded-2xl border border-border bg-card/50 p-6 backdrop-blur-sm transition-all duration-300 hover:border-primary/50">
 			<div className="flex items-baseline justify-center whitespace-nowrap text-xl font-bold text-primary sm:text-2xl lg:text-3xl">
-				{prefix}
 				<NumberTicker
 					value={value}
 					delay={delay}
@@ -54,16 +55,16 @@ export function ReliabilityHero() {
 							RELIABILITY
 						</span>
 						<span className="text-xs text-muted-foreground">
-							99.9999% effective uptime
+							Provider failover
 						</span>
 					</div>
 					<h1 className="mb-6 text-4xl font-bold tracking-tight text-balance sm:text-6xl lg:text-7xl">
 						Your AI app can&apos;t afford to go down.
 					</h1>
 					<p className="mx-auto mb-10 max-w-3xl text-lg leading-relaxed text-balance text-muted-foreground sm:text-xl">
-						LLM Gateway automatically routes requests to healthy providers in
-						real time. When one goes down, your traffic seamlessly fails over —
-						your users never notice.
+						When a request fails, LLM Gateway can retry it with another eligible
+						provider. Your routing settings determine which alternatives it can
+						use.
 					</p>
 					<div className="flex flex-col items-center justify-center gap-4 sm:flex-row">
 						<Button size="lg" className="w-full sm:w-auto" asChild>
@@ -87,20 +88,24 @@ export function ReliabilityHero() {
 
 					<div className="mt-16 grid grid-cols-2 gap-4 sm:grid-cols-4 lg:gap-6">
 						<Stat
-							value={99.9999}
+							value={Number.parseFloat(MARKETING_STATS.uptimeSla)}
 							suffix="%"
-							label="Effective uptime"
-							decimalPlaces={4}
+							label="Enterprise Cloud uptime SLA"
+							decimalPlaces={1}
 						/>
 						<Stat
-							value={32}
-							prefix="<"
-							suffix="s"
-							label="Downtime per year"
+							value={Number.parseInt(MARKETING_STATS.models, 10)}
+							suffix="+"
+							label="Models"
 							delay={0.1}
 						/>
-						<Stat value={25} suffix="+" label="Providers" delay={0.2} />
-						<Stat value={0} suffix="ms" label="Failover overhead" delay={0.3} />
+						<Stat
+							value={Number.parseInt(MARKETING_STATS.providers, 10)}
+							suffix="+"
+							label="Providers"
+							delay={0.2}
+						/>
+						<Stat value={1} label="Unified API" delay={0.3} />
 					</div>
 				</div>
 			</div>

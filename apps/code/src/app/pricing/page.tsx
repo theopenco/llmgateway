@@ -32,18 +32,17 @@ import {
 	SELF_REFUND_WINDOW_DAYS,
 	type DevPlanTier,
 } from "@llmgateway/shared";
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
 	title: "Pricing — Flat-Rate AI Coding Plans",
-	description:
-		"Flat-rate AI coding plans. Lite, Pro, and Max — every plan includes 100+ models metered at provider rates.",
+	description: `Compare DevPass Lite, Pro, and Max. Each plan covers ${MARKETING_STATS.codingModels} coding models metered at provider rates.`,
 	alternates: { canonical: "/pricing" },
 	openGraph: {
 		title: "DevPass Pricing — Flat-Rate AI Coding Plans",
-		description:
-			"Flat-rate AI coding plans. Every plan includes 100+ models — Claude Opus 4.8, GPT-5.5, Gemini 3.1 Pro, GLM-4.7, and more.",
+		description: `Flat-rate AI coding plans with ${MARKETING_STATS.codingModels} coding models. Compare monthly credits and usage limits.`,
 		type: "website",
 		url: "https://devpass.llmgateway.io/pricing",
 	},
@@ -76,7 +75,7 @@ function resetPassCell(tier: DevPlanTier): string {
 	const price = DEV_PLAN_RESET_PASS_PRICES[tier];
 	return included > 0
 		? `${included}/month · extras $${price}`
-		: `Buy anytime · $${price}`;
+		: `$${price} each`;
 }
 
 const usageRows: UsageRow[] = [
@@ -126,14 +125,14 @@ const usageRows: UsageRow[] = [
 ];
 
 const includedInEveryPlan = [
-	"All 100+ models — flagships land day one",
+	`${MARKETING_STATS.codingModels} coding models`,
 	"Claude Opus 4.8, GPT-5.5, Gemini 3.1 Pro",
 	"Open-weight coders — GLM-4.7, Qwen3, Kimi K2.6",
 	"DevPass Code, Claude Code, OpenCode, Empryo, SoulForge",
 	"Any OpenAI/Anthropic-compatible tool",
 	"Real-time dashboard with per-request cost & latency",
 	"Switch tiers anytime — no lock-in, no cancellation fee",
-	`${SELF_REFUND_WINDOW_DAYS}-day self-serve refund on your first month`,
+	`${SELF_REFUND_WINDOW_DAYS}-day self-serve refund on eligible plan payments`,
 ];
 
 function Cell({
@@ -204,7 +203,7 @@ export default function PricingPage() {
 								Pricing &amp; plans
 							</div>
 							<h1 className="mb-5 text-4xl font-bold tracking-tight sm:text-5xl">
-								Flat rate. Every model.
+								Flat rate. One coding catalog.
 								<br />
 								<span className="text-muted-foreground">No token math.</span>
 							</h1>
@@ -243,9 +242,9 @@ export default function PricingPage() {
 								Where the plans differ
 							</h2>
 							<p className="mt-3 text-muted-foreground">
-								Every tier ships with the full model catalog. Four dials change:
-								your monthly usage allowance, its daily pacing, the weekly
-								premium-model fair-use, and support.
+								Every tier includes the DevPass coding catalog. Compare monthly
+								usage, daily pacing, weekly premium limits, Reset Passes, and
+								support.
 							</p>
 						</div>
 

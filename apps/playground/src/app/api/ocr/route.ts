@@ -1,7 +1,5 @@
-import { cookies } from "next/headers";
-
-import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
+import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
@@ -65,11 +63,12 @@ export async function POST(req: Request) {
 	const headerApiKey = nonEmpty(req.headers.get("x-llmgateway-key"));
 	const noFallbackHeader = nonEmpty(req.headers.get("x-no-fallback"));
 
-	const cookieStore = await cookies();
-	const cookieApiKey = nonEmpty(getPlaygroundKeyForRequest(cookieStore));
-	const finalApiKey = nonEmpty(apiKey) ?? headerApiKey ?? cookieApiKey;
+	const finalApiKey =
+		nonEmpty(apiKey) ??
+		headerApiKey ??
+		nonEmpty(await resolvePlaygroundKey(req));
 	if (!finalApiKey) {
-		return jsonResponse({ error: "Missing API key" }, 400);
+		return jsonResponse({ error: missingKeyMessage(req) }, 400);
 	}
 
 	let upstream: Response;

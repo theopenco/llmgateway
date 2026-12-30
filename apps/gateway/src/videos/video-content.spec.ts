@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import {
 	inlineVideoResponse,
@@ -66,6 +66,24 @@ describe("video byte ranges", () => {
 				}),
 			),
 		).toEqual({ Range: "bytes=0-1", "If-Range": '"version"' });
+	});
+
+	test("locks the upstream body before the first read and forwards cancellation", async () => {
+		const cancel = vi.fn();
+		const source = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(bytes);
+			},
+			cancel,
+		});
+		const response = videoProxyResponse(new Response(source));
+		expect(source.locked).toBe(true);
+		const reader = response.body!.getReader();
+		expect(await reader.read()).toEqual({ value: bytes, done: false });
+		await reader.cancel("client disconnected");
+		await vi.waitFor(() =>
+			expect(cancel).toHaveBeenCalledWith("client disconnected"),
+		);
 	});
 
 	test("preserves partial content and range headers from upstream", async () => {

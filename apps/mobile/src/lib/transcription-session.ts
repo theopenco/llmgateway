@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { readableMessage } from "@/api/errors";
+
 import type { Microphone } from "@/lib/microphone";
 
 export type TranscriptionStatus =
@@ -32,17 +34,31 @@ export interface TranscriptionState {
 		outputTokens: number;
 	};
 }
+export interface SocketClose {
+	code?: number;
+	reason?: string;
+}
+
+/** Why a session ended, when the company behind the model refused it. */
+export function closedMessage(event: SocketClose | undefined, usual: string) {
+	return event?.reason?.startsWith("upstream_closed") || event?.code === 1011
+		? "This model is not available right now. Choose another one and try again."
+		: usual;
+}
+
 export interface RealtimeSocket {
 	readyState: number;
 	bufferedAmount?: number;
 	onopen: (() => void) | null;
 	onmessage: ((event: { data: unknown }) => void) | null;
 	onerror: (() => void) | null;
-	onclose: (() => void) | null;
+	onclose: ((event?: SocketClose) => void) | null;
 	send: (data: string) => void;
 	close: () => void;
 }
-interface SessionDependencies {
+export interface SessionDependencies {
+	/** How long the last words may take after Stop, in milliseconds. */
+	patience?: number;
 	microphone: () => Microphone;
 	mint: (
 		model: string,
@@ -138,9 +154,11 @@ export class TranscriptionSession {
 			this.socket.onmessage = ({ data }) => this.message(data);
 			this.socket.onerror = () =>
 				this.fail("The transcription connection failed. Try again.");
-			this.socket.onclose = () => {
+			this.socket.onclose = (event) => {
 				if (this.state.status !== "ending") {
-					this.update({ error: "The transcription connection closed." });
+					this.update({
+						error: closedMessage(event, "The transcription connection closed."),
+					});
 				} else if (this.pending.size || this.awaitingCommit) {
 					this.update({
 						error: "The connection closed before the final transcript arrived.",
@@ -304,9 +322,10 @@ export class TranscriptionSession {
 					status: complete ? "complete" : failed ? "failed" : "partial",
 					...(failed
 						? {
-								error:
+								error: readableMessage(
 									event.error?.message ??
-									"This segment could not be transcribed.",
+										"This segment could not be transcribed.",
+								),
 							}
 						: {}),
 				};
@@ -336,9 +355,10 @@ export class TranscriptionSession {
 			}
 			case "error":
 				this.update({
-					error:
+					error: readableMessage(
 						event.error?.message ??
-						"The transcription server reported an error.",
+							"The transcription server reported an error.",
+					),
 				});
 				this.awaitingCommit = false;
 				break;
@@ -403,7 +423,7 @@ export class TranscriptionSession {
 					"Stopped waiting for the final transcript. Partial text has been kept.",
 			});
 			void this.finish();
-		}, 5000);
+		}, this.dependencies.patience ?? 5000);
 	}
 	public reset() {
 		if (this.state.status === "idle") {

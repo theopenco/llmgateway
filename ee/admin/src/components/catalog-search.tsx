@@ -73,7 +73,7 @@ export function CatalogSearch({
 	const $api = useApi();
 	const { data, isLoading } = $api.useQuery(
 		"get",
-		"/admin/rate-limits/options",
+		"/admin/discounts/options",
 		{},
 		{ enabled: open },
 	);

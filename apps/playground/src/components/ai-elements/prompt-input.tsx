@@ -36,6 +36,7 @@ import {
 	useState,
 } from "react";
 
+import { bindDictation } from "@/components/ai-elements/dictation";
 import { Button } from "@/components/ui/button";
 import {
 	DropdownMenu,
@@ -64,6 +65,7 @@ import {
 import { cn } from "@/lib/utils";
 
 import type { ChatStatus, FileUIPart } from "ai";
+
 // ============================================================================
 // Provider Context & Types
 // ============================================================================
@@ -492,8 +494,24 @@ export const PromptInput = ({
 	}, []);
 
 	// ----- Local attachments (only used when no provider)
-	const [items, setItems] = useState<(FileUIPart & { id: string })[]>([]);
-	const files = usingProvider ? controller.attachments.files : items;
+	const [uploads, setUploads] = useState<{ id: string; file: File }[]>([]);
+	const [previews, setPreviews] = useState<(FileUIPart & { id: string })[]>([]);
+	useEffect(() => {
+		const next = uploads.map(({ id, file }) => ({
+			id,
+			type: "file" as const,
+			mediaType: file.type,
+			filename: file.name,
+			url: URL.createObjectURL(file),
+		}));
+		setPreviews(next);
+		return () => {
+			for (const preview of next) {
+				URL.revokeObjectURL(preview.url);
+			}
+		};
+	}, [uploads]);
+	const files = usingProvider ? controller.attachments.files : previews;
 
 	const openFileDialogLocal = useCallback(() => {
 		inputRef.current?.click();
@@ -547,7 +565,7 @@ export const PromptInput = ({
 				return;
 			}
 
-			setItems((prev) => {
+			setUploads((prev) => {
 				const capacity =
 					typeof maxFiles === "number"
 						? Math.max(0, maxFiles - prev.length)
@@ -560,17 +578,7 @@ export const PromptInput = ({
 						message: "Too many files. Some were not added.",
 					});
 				}
-				const next: (FileUIPart & { id: string })[] = [];
-				for (const file of capped) {
-					next.push({
-						id: nanoid(),
-						type: "file",
-						url: URL.createObjectURL(file),
-						mediaType: file.type,
-						filename: file.name,
-					});
-				}
-				return prev.concat(next);
+				return prev.concat(capped.map((file) => ({ id: nanoid(), file })));
 			});
 		},
 		[matchesAccept, maxFiles, maxFileSize, onError],
@@ -593,13 +601,7 @@ export const PromptInput = ({
 				controller.attachments.remove(id);
 				return;
 			}
-			setItems((prev) => {
-				const found = prev.find((file) => file.id === id);
-				if (found?.url) {
-					URL.revokeObjectURL(found.url);
-				}
-				return prev.filter((file) => file.id !== id);
-			});
+			setUploads((prev) => prev.filter((file) => file.id !== id));
 		},
 		[controller, usingProvider],
 	);
@@ -609,14 +611,7 @@ export const PromptInput = ({
 			controller.attachments.clear();
 			return;
 		}
-		setItems((prev) => {
-			for (const file of prev) {
-				if (file.url) {
-					URL.revokeObjectURL(file.url);
-				}
-			}
-			return [];
-		});
+		setUploads([]);
 	}, [controller, usingProvider]);
 
 	const openFileDialog = useCallback(() => {
@@ -689,21 +684,6 @@ export const PromptInput = ({
 		};
 	}, [add, globalDrop]);
 
-	const filesRef = useRef(files);
-	filesRef.current = files;
-
-	useEffect(() => {
-		return () => {
-			if (!usingProvider) {
-				for (const f of filesRef.current) {
-					if (f.url) {
-						URL.revokeObjectURL(f.url);
-					}
-				}
-			}
-		};
-	}, [usingProvider]);
-
 	const handleChange: ChangeEventHandler<HTMLInputElement> = (event) => {
 		if (event.currentTarget.files) {
 			add(event.currentTarget.files);
@@ -711,9 +691,11 @@ export const PromptInput = ({
 		event.currentTarget.value = "";
 	};
 
-	const convertBlobUrlToDataUrl = async (url: string): Promise<string> => {
-		const response = await fetch(url);
-		const blob = await response.blob();
+	const convertBlobUrlToDataUrl = async (
+		url: string,
+		file?: File,
+	): Promise<string> => {
+		const blob = file ?? (await (await fetch(url)).blob());
 		return await new Promise((resolve, reject) => {
 			const reader = new FileReader();
 			reader.onloadend = () => resolve(reader.result as string);
@@ -753,11 +735,14 @@ export const PromptInput = ({
 
 		// Convert blob URLs to data URLs asynchronously
 		void Promise.all(
-			files.map(async ({ id: _id, ...item }) => {
+			files.map(async ({ id, ...item }) => {
 				if (item.url && item.url.startsWith("blob:")) {
 					return {
 						...item,
-						url: await convertBlobUrlToDataUrl(item.url),
+						url: await convertBlobUrlToDataUrl(
+							item.url,
+							uploads.find((upload) => upload.id === id)?.file,
+						),
 					};
 				}
 				return item;
@@ -895,6 +880,7 @@ export const PromptInputTextarea = ({
 
 	return (
 		<InputGroupTextarea
+			aria-label={placeholder}
 			className={cn("field-sizing-content max-h-48 min-h-16", className)}
 			name="message"
 			onKeyDown={handleKeyDown}
@@ -966,8 +952,12 @@ export const PromptInputActionMenuTrigger = ({
 	...props
 }: PromptInputActionMenuTriggerProps) => (
 	<DropdownMenuTrigger asChild>
-		<PromptInputButton className={className} {...props}>
-			{children ?? <PlusIcon className="size-4" />}
+		<PromptInputButton
+			aria-label={children ? undefined : "Add files and tools"}
+			className={className}
+			{...props}
+		>
+			{children ?? <PlusIcon aria-hidden className="size-4" />}
 		</PromptInputButton>
 	</DropdownMenuTrigger>
 );
@@ -1046,6 +1036,7 @@ interface SpeechRecognition extends EventTarget {
 }
 
 interface SpeechRecognitionEvent extends Event {
+	readonly resultIndex: number;
 	results: SpeechRecognitionResultList;
 }
 
@@ -1095,9 +1086,16 @@ export const PromptInputSpeechButton = ({
 	const [recognition, setRecognition] = useState<SpeechRecognition | null>(
 		null,
 	);
-	const recognitionRef = useRef<SpeechRecognition | null>(null);
+	// Latest-ref so a new callback identity (parents pass inline setters that
+	// change on every render) does not tear down and rebuild the recognizer,
+	// which would also stop an in-progress dictation.
+	const onTranscriptionChangeRef = useRef(onTranscriptionChange);
 
 	useEffect(() => {
+		onTranscriptionChangeRef.current = onTranscriptionChange;
+	}, [onTranscriptionChange]);
+
+	useLayoutEffect(() => {
 		if (
 			typeof window !== "undefined" &&
 			("SpeechRecognition" in window || "webkitSpeechRecognition" in window)
@@ -1118,11 +1116,13 @@ export const PromptInputSpeechButton = ({
 				setIsListening(false);
 			};
 
-			speechRecognition.onresult = (event) => {
+			const dispose = bindDictation(speechRecognition, (event) => {
 				let finalTranscript = "";
 
-				// eslint-disable-next-line @typescript-eslint/prefer-for-of
-				for (let i = 0; i < event.results.length; i++) {
+				// Start at resultIndex: with a continuous session, earlier entries
+				// are results already appended by previous events.
+
+				for (let i = event.resultIndex; i < event.results.length; i++) {
 					if (event.results[i].isFinal) {
 						finalTranscript += event.results[i][0].transcript;
 					}
@@ -1136,25 +1136,20 @@ export const PromptInputSpeechButton = ({
 
 					textarea.value = newValue;
 					textarea.dispatchEvent(new Event("input", { bubbles: true }));
-					onTranscriptionChange?.(newValue);
+					onTranscriptionChangeRef.current?.(newValue);
 				}
-			};
+			});
 
 			speechRecognition.onerror = (event) => {
 				console.error("Speech recognition error:", event.error);
 				setIsListening(false);
 			};
 
-			recognitionRef.current = speechRecognition;
 			setRecognition(speechRecognition);
+			return dispose;
 		}
-
-		return () => {
-			if (recognitionRef.current) {
-				recognitionRef.current.stop();
-			}
-		};
-	}, [textareaRef, onTranscriptionChange]);
+		return undefined;
+	}, [textareaRef]);
 
 	const toggleListening = useCallback(() => {
 		if (!recognition) {
@@ -1170,6 +1165,8 @@ export const PromptInputSpeechButton = ({
 
 	return (
 		<PromptInputButton
+			aria-label={isListening ? "Stop dictation" : "Dictate"}
+			aria-pressed={isListening}
 			className={cn(
 				"relative transition-all duration-200",
 				isListening && "animate-pulse bg-accent text-accent-foreground",
@@ -1179,7 +1176,7 @@ export const PromptInputSpeechButton = ({
 			onClick={toggleListening}
 			{...props}
 		>
-			<MicIcon className="size-4" />
+			<MicIcon aria-hidden className="size-4" />
 		</PromptInputButton>
 	);
 };

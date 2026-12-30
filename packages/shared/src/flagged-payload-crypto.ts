@@ -24,6 +24,34 @@ const FORMAT_PREFIX = "llmgw:cfp1:";
 // which derive from the same GATEWAY_API_KEY_HASH_SECRET keyring.
 const HKDF_INFO = "content-filter-flagged-payload:v1";
 
+/** Encrypts {@link FlaggedPayloadImages} JSON for `images_ciphertext`. */
+export function encryptFlaggedPayloadImages(
+	plaintext: string,
+	rowId: string,
+	organizationId: string,
+): string {
+	return encryptFlaggedPayload(
+		plaintext,
+		rowId,
+		organizationId,
+		"content_filter_flagged_payload_images",
+	);
+}
+
+/** Decrypts {@link encryptFlaggedPayloadImages} output; throws on any mismatch. */
+export function decryptFlaggedPayloadImages(
+	ciphertext: string,
+	rowId: string,
+	organizationId: string,
+): string {
+	return decryptFlaggedPayload(
+		ciphertext,
+		rowId,
+		organizationId,
+		"content_filter_flagged_payload_images",
+	);
+}
+
 function getDataKey(secret: string): Buffer {
 	return Buffer.from(
 		hkdfSync(
@@ -36,11 +64,17 @@ function getDataKey(secret: string): Buffer {
 	);
 }
 
-function buildAad(rowId: string, organizationId: string): Buffer {
-	return Buffer.from(
-		`content_filter_flagged_payload|${rowId}|${organizationId}`,
-		"utf8",
-	);
+// The images column has its own AAD domain, so neither ciphertext can stand
+// in for the other.
+type FlaggedPayloadColumn =
+	"content_filter_flagged_payload" | "content_filter_flagged_payload_images";
+
+function buildAad(
+	rowId: string,
+	organizationId: string,
+	column: FlaggedPayloadColumn,
+): Buffer {
+	return Buffer.from(`${column}|${rowId}|${organizationId}`, "utf8");
 }
 
 /**
@@ -51,11 +85,12 @@ export function encryptFlaggedPayload(
 	plaintext: string,
 	rowId: string,
 	organizationId: string,
+	column: FlaggedPayloadColumn = "content_filter_flagged_payload",
 ): string {
 	const secret = getApiKeyHashSecret();
 	const iv = randomBytes(IV_BYTES);
 	const cipher = createCipheriv(ALGORITHM, getDataKey(secret), iv);
-	cipher.setAAD(buildAad(rowId, organizationId));
+	cipher.setAAD(buildAad(rowId, organizationId, column));
 	const ct = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
 	return [
 		FORMAT_PREFIX.slice(0, -1),
@@ -71,6 +106,7 @@ export function decryptFlaggedPayload(
 	ciphertext: string,
 	rowId: string,
 	organizationId: string,
+	column: FlaggedPayloadColumn = "content_filter_flagged_payload",
 ): string {
 	if (!ciphertext.startsWith(FORMAT_PREFIX)) {
 		throw new Error(`flagged payload ${rowId}: unknown ciphertext format`);
@@ -94,7 +130,7 @@ export function decryptFlaggedPayload(
 		throw new Error(`flagged payload ${rowId}: malformed ciphertext`);
 	}
 	const decipher = createDecipheriv(ALGORITHM, getDataKey(secret), iv);
-	decipher.setAAD(buildAad(rowId, organizationId));
+	decipher.setAAD(buildAad(rowId, organizationId, column));
 	decipher.setAuthTag(tag);
 	return Buffer.concat([
 		decipher.update(decodeBase64UrlNoPad(ctB64)),

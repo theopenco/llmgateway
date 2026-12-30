@@ -107,6 +107,16 @@ function useCalls(organizationId: string, projectId: string) {
 				save.mutate(pending.data);
 			}
 		},
+		/** Lets go of a call that could not be saved. */
+		discard: () => {
+			if (save.isPending) {
+				return;
+			}
+			queries.setQueryData(pendingKey, null);
+			save.reset();
+			resumeIdRef.current = undefined;
+			session.reset();
+		},
 		start: (selection: VoiceSelection, previous?: SavedCall) => {
 			if (
 				queries.getQueryData(pendingKey) ||

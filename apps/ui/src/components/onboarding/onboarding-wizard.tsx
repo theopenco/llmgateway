@@ -38,6 +38,7 @@ import { useApi, useFetchClient } from "@/lib/fetch-client";
 import { usePostHog } from "@/lib/posthog";
 
 import { ONBOARDING_MODEL } from "@llmgateway/shared";
+import { EMAIL_NOT_VERIFIED_CODE } from "@llmgateway/shared/unverified-accounts";
 
 import type { Route } from "next";
 
@@ -80,9 +81,20 @@ export function OnboardingWizard() {
 		"post",
 		"/playground/ensure-key",
 		{ body: { projectId: project?.id ?? "" } },
-		{ enabled: !!project?.id, staleTime: Infinity },
+		{
+			enabled: !!project?.id,
+			staleTime: Infinity,
+			// The email may have been verified in another tab.
+			refetchOnWindowFocus: (query) => query.state.status === "error",
+		},
 	);
 	const apiKey = ensureKey.data?.token ?? null;
+	const ensureError: unknown = ensureKey.error;
+	const emailNotVerified =
+		typeof ensureError === "object" &&
+		ensureError !== null &&
+		"code" in ensureError &&
+		ensureError.code === EMAIL_NOT_VERIFIED_CODE;
 	const apiKeyLoading =
 		projectLoading || (!!project?.id && ensureKey.isPending);
 
@@ -243,7 +255,9 @@ export function OnboardingWizard() {
 							</div>
 						) : (
 							<p className="text-sm text-muted-foreground">
-								Could not load API key. You can create one from the dashboard.
+								{emailNotVerified
+									? "Your API key appears here once you have verified your email address."
+									: "Could not load API key. You can create one from the dashboard."}
 							</p>
 						)}
 					</CardContent>

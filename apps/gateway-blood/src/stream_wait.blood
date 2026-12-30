@@ -1,0 +1,148 @@
+/// Whether it is worth looking again at an event that comes in pieces. Its end is an empty line, or a line that ends where
+/// its JSON does, so an event of many megabytes is read twice at the most, in however many pieces it comes.
+namespace gateway.stream
+
+/// Up to this size an unfinished event is scanned again with every chunk, which is quicker than to take note of it.
+priv const NOTES_FROM: u64 = 8_192
+
+priv const DATA: str = "data:"
+
+/// JavaScript trims blanks of up to three bytes, and only once all of them are there.
+priv const MOST_ODD: u64 = 32
+
+/// How far JSON that is still coming has been followed.
+@derive(Copy, Eq)
+priv enum Depth {
+    /// Nothing but blanks yet.
+    Outside,
+    /// So many brackets are open.
+    Inside(u64),
+    Quoted(u64),
+    /// Its last bracket has closed, and so many bytes came since that could be the rest of a blank.
+    Closed(u64),
+    /// Whatever follows makes no JSON of it.
+    Over,
+}
+
+priv enum Line { New, Data, Other }
+
+/// What is known of the line with data at the front of the bytes that wait.
+priv struct Wait {
+    /// Where that line begins.
+    at: u64 = 0,
+    /// Up to where everything was looked at, 0 before it began.
+    seen: u64 = 0,
+    line: Line = .Data,
+    /// The event as JSON over several lines, until a line shows that it is none, and what its lines with data come to.
+    raw: Depth = .Outside,
+    joined: Depth = .Outside,
+    is_raw: bool = true,
+    is_first: bool = true,
+}
+
+/// Follows `bytes` and says whether the JSON has ended in them.
+priv fn Depth.follow(mut d: Depth, bytes: [u8]) -> bool {
+    let ends = false
+    let at: u64 = 0
+    while at < bytes.len() {
+        match d {
+            .Over => return ends,
+            .Closed(odd) => {
+                let c = bytes[at]
+                at += 1
+                if c <= ' ' { continue }
+                d = if c < 128 || odd == MOST_ODD { .Over } else { .Closed(odd + 1) }
+                if d is .Closed(_) { ends = true }
+            },
+            .Quoted(open) => {
+                at = std.json.find_escape(bytes, at)
+                if at >= bytes.len() { return ends }
+                // An escape is followed as a whole, see [[Wait.follow]].
+                if bytes[at] == '\\' {
+                    at += 2
+                    continue
+                }
+                if bytes[at] == '"' { d = .Inside(open) }
+                at += 1
+            },
+            .Outside => {
+                let c = bytes[at]
+                at += 1
+                // JavaScript trims more than ASCII has.
+                if c <= ' ' || c >= 128 { continue }
+                d = if c == '{' || c == '[' { .Inside(1) } else { .Over }
+            },
+            .Inside(open) => {
+                let c = bytes[at]
+                at += 1
+                if c == '"' {
+                    d = .Quoted(open)
+                } else if c == '{' || c == '[' {
+                    d = .Inside(open + 1)
+                } else if c == '}' || c == ']' {
+                    d = if open == 1 { .Closed(0) } else { .Inside(open - 1) }
+                    if open == 1 { ends = true }
+                }
+            },
+        }
+    }
+    ends
+}
+
+/// How much of `bytes` can be followed: a backslash waits for what it stands before.
+priv fn whole_escapes(bytes: [u8]) -> u64 {
+    let from = bytes.len()
+    while from > 0 && bytes[from - 1] == '\\' { from -= 1 }
+    if (bytes.len() - from) % 2 == 0 { bytes.len() } else { bytes.len() - 1 }
+}
+
+/// Looks at what is new in `data`, and answers whether a scan can find the end of the event now.
+priv fn Wait.has_end(mut w: Wait, data: [u8]) -> bool {
+    if w.seen == 0 { w.seen = w.at + DATA.len() }
+    let ends = false
+    while w.seen < data.len() {
+        if w.line is .New {
+            let rest = data[w.seen..]
+            if rest[0] == '\n' { return true }
+            if rest.len() < DATA.len() && std.bytes.starts_with(DATA, rest) { break }
+            let is_data = std.bytes.starts_with(rest, DATA)
+            w.line = if is_data { .Data } else { .Other }
+            if is_data || rest[0] == ':' { w.is_raw = false }
+            if is_data {
+                if w.joined.follow("\n") { ends = true }
+                w.seen += DATA.len()
+            }
+            continue
+        }
+        let line_end = std.bytes.find_byte(data, w.seen, data.len(), '\n')
+        let is_whole = line_end < data.len()
+        let rest = data[w.seen..line_end]
+        let size = if is_whole { rest.len() } else { whole_escapes(rest) }
+        let part = rest[..size]
+        if w.is_raw && w.raw.follow(part) { ends = true }
+        if w.line is .Data && !w.is_first && w.joined.follow(part) { ends = true }
+        w.seen += size
+        if !is_whole { break }
+        if w.is_first {
+            // One that says nothing is passed over. Else this line is the beginning of both.
+            if w.raw is .Outside { ends = true }
+            w.joined = w.raw
+            w.is_first = false
+        }
+        if w.is_raw && w.raw.follow("\n") { ends = true }
+        w.seen += 1
+        w.line = .New
+    }
+    ends
+}
+
+/// Whether a scan of all that waits can come further than the last one, now that `chunk` is there too.
+priv fn is_worth_a_scan(mut s: Stream, chunk: [u8]) -> bool {
+    if s.pending.len() < s.notes_from { return true }
+    let rest = s.pending.view_of()[std.num.min(s.passed, s.pending.len())..]
+    if rest.len() < DATA.len() && std.bytes.starts_with(DATA, rest) { return true }
+    // Of another line only the end matters.
+    if !std.bytes.starts_with(rest, DATA) { return std.bytes.find_byte_opt(chunk, '\n') is .Some(_) || std.bytes.find_byte_opt(chunk, '\r') is .Some(_) }
+    if s.waits.at != s.passed { s.waits = Wait { at: s.passed } }
+    s.waits.has_end(s.pending)
+}

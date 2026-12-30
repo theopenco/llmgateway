@@ -1,5 +1,6 @@
 appId: io.llmgateway.lounge
 ---
+# Run right after appearance-canvas-light.yaml, with the simulator switched to dark.
 - assertVisible: "Contact Us"
 - assertVisible: "(?s)Technical Support.*"
 - takeScreenshot: artifacts/appearance-canvas-dark

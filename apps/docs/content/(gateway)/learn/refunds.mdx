@@ -18,6 +18,8 @@ Every paid charge in a billing history has a refund button. When the charge can 
 | DevPass     | **Billing history** on the **Billing** page of the [DevPass dashboard](https://devpass.llmgateway.io/dashboard) |
 | Lounge      | **Billing history** on the [Lounge pricing page](https://lounge.llmgateway.io/pricing)                          |
 
+DevPass refund rows name the refunded purchase. Partial refunds include the percentage returned when the original payment is available; older rows keep their stored description when it is missing.
+
 ## What can be refunded
 
 | Purchase                                         | Window  | Conditions                                                                                         |
@@ -27,15 +29,14 @@ Every paid charge in a billing history has a refund button. When the charge can 
 | **Lounge membership** start, renewal, or upgrade | 14 days | Your latest membership payment, the membership still active, and less than 10% of its credits used |
 | **[Reset Pass](/learn/reset-passes)**            | 7 days  | The pass has not been redeemed                                                                     |
 
-The 10% usage limit applies to payments made on or after **October 15, 2026, at 00:00 UTC**; earlier payments keep the 20% limit for their refund window.
-
-Only the organization owner can request a refund, and each purchase can be refunded once.
+Only the organization owner can request a refund. Each payment can be refunded once, and usage at the 10% limit is not eligible.
 
 <Callout type="warning">
-	Refunding a plan or membership payment ends the subscription right away, not
-	at the end of the billing period. The rest of the cycle's credits are lost,
-	and using the plan again means subscribing from scratch. Refunding a top-up
-	removes its credits from your balance. Refunds cannot be undone.
+	A full plan or membership refund triggers a request to cancel the
+	subscription. Check your subscription status after the refund. If it stays
+	active, contact support. Cancellation removes the remaining allowance.
+	Refunding a top-up removes its credits from your balance. Refunds cannot be
+	undone.
 </Callout>
 
 ## Requesting a refund
@@ -46,6 +47,8 @@ Only the organization owner can request a refund, and each purchase can be refun
 4. Confirm with **Request refund**, or **Refund and cancel** for a plan payment.
 
 When the refund is processed, a credit note is emailed to your billing address, provided the organization owner has verified their email. The money goes back to the original payment method and may take 5–10 business days to appear on your bank statement, depending on your bank.
+
+If the card network later rejects the refund, the transaction is marked failed, the top-up's credits return to your balance, and you can request the refund again.
 
 ## Why a refund is unavailable
 

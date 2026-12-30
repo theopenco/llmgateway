@@ -3,16 +3,17 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useApi } from "@/lib/fetch-client";
 import { getErrorMessage } from "@/lib/utils";
+
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
 
 export const PROJECT_NAME_MAX = 100;
 export const PROJECT_DESCRIPTION_MAX = 2000;
 export const PROJECT_INSTRUCTIONS_MAX = 20000;
 // Matches the API's per-file text limit (500k chars) for text uploads.
 export const PROJECT_FILE_MAX_BYTES = 500_000;
-// Binary uploads (PDF, Excel) are sent as base64 and extracted server-side.
-export const PROJECT_BINARY_FILE_MAX_BYTES = 10_000_000;
 export const PROJECT_MEMORY_MAX = 1000;
 
 export interface ChatProject {
@@ -123,13 +124,16 @@ export function useDeleteChatProject() {
 export function useUploadProjectFile() {
 	const api = useApi();
 	const invalidate = useInvalidateProjects();
+	const refusalText = useRefusalText();
 
 	return api.useMutation("post", "/chat-projects/{id}/files", {
 		onSuccess: (_data, variables) => {
 			invalidate(variables.params?.path?.id);
 		},
 		onError: (error) => {
-			toast.error(getErrorMessage(error));
+			const message = getErrorMessage(error);
+			reportRefusalMessage(message);
+			toast.error(refusalText(message));
 		},
 	});
 }

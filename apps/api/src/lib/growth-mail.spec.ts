@@ -16,9 +16,12 @@ afterEach(() => {
 describe("growthMailConfig", () => {
 	it("records without sending until a growth Resend key is set", () => {
 		vi.stubEnv("GROWTH_RESEND_API_KEY", "");
+		vi.stubEnv("GROWTH_DAILY_SEND_LIMIT", "");
 		expect(growthMailConfig()).toMatchObject({
 			mode: "dry_run",
 			problem: null,
+			// A new outreach domain starts low.
+			dailyLimit: 20,
 		});
 	});
 
@@ -37,11 +40,11 @@ describe("growthMailConfig", () => {
 	it("accepts a separate outreach domain and a custom daily limit", () => {
 		vi.stubEnv("GROWTH_RESEND_API_KEY", "re_test");
 		vi.stubEnv("GROWTH_FROM_EMAIL", "Ismail <ismail@hello.llmgateway.dev>");
-		vi.stubEnv("GROWTH_DAILY_SEND_LIMIT", "20");
+		vi.stubEnv("GROWTH_DAILY_SEND_LIMIT", "35");
 		expect(growthMailConfig()).toMatchObject({
 			mode: "live",
 			problem: null,
-			dailyLimit: 20,
+			dailyLimit: 35,
 		});
 	});
 });

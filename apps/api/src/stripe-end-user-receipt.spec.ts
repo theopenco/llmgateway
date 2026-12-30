@@ -1,6 +1,7 @@
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
 
 import { deleteAll } from "./testing.js";
@@ -89,6 +90,8 @@ describe("end-user top-up receipt", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 		await deleteAll();
 	});
 
@@ -112,6 +115,29 @@ describe("end-user top-up receipt", () => {
 		// The email must quote the descriptor the cardholder actually sees, not
 		// our bare prefix.
 		expect(call.html).toContain("LLMGTWY* ACME AI");
+	});
+
+	test("a top-up sends its message and receipt when Redis does not answer", async () => {
+		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+		await seedWallet({ mode: "live", email: "ada@acme.test" });
+		await db.insert(tables.webhookEndpoint).values({
+			organizationId: ORG_ID,
+			projectId: PROJECT_ID,
+			url: "https://acme.test/hook",
+			secret: "whsec_receipt",
+		});
+		const redis = vi
+			.spyOn(redisClient, "sendCommand")
+			.mockReturnValue(new Promise(() => undefined));
+
+		await handleEndUserTopUpSucceeded(
+			makeTopUpIntent("pi_receipt_silent", 1050),
+		);
+
+		const [delivery] = await db.query.platformWebhookDelivery.findMany();
+		expect(delivery?.eventType).toBe("wallet.credited");
+		expect(sendEmailMock).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(redis).toHaveBeenCalled());
 	});
 
 	test("falls back to the bare prefix when no descriptor is configured", async () => {

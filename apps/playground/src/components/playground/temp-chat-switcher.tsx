@@ -46,6 +46,7 @@ export function TempChatSwitcher({
 							disabled={isTemporaryChatToggleDisabled}
 							className="bg-transparent"
 							aria-label="Toggle temporary chat"
+							aria-pressed={isTemporaryChat}
 						>
 							<span className="relative flex size-4 items-center justify-center">
 								<MessageSquareDashed className="size-4" />

@@ -1,0 +1,471 @@
+/// Web search in chats: the search a request asks for, and how an OpenAI-like body carries it. The modules of the
+/// other APIs write it into theirs.
+///
+/// Mirrors the start of `chat.ts`, `applyWebSearchFormat` and the search branches of `prepareRequestBody`.
+namespace gateway.search
+
+/// The search a request offers or demands, however the caller put it: TypeScript's `webSearchTool`, else its
+/// `cachedOnlyWebSearchTool`.
+pub struct Tool {
+    /// `user_location` as JSON.
+    pub location_json: Option<str> = .None,
+    /// `low`, `medium`, `high`, or empty when the caller did not say.
+    pub context_size: str = "",
+    pub max_uses: Option<f64> = .None,
+    pub allowed_domains: Vec<str> = [],
+    pub blocked_domains: Vec<str> = [],
+    /// Whether the caller sent such lists at all, empty ones too.
+    pub names_allowed: bool = false,
+    pub names_blocked: bool = false,
+    /// Whether `tool_choice` demands the search.
+    pub forced: bool = false,
+    /// Whether only pages the provider has stored may be read. Such a search counts for nothing in the gateway: only
+    /// OpenAI's Responses API gets it.
+    pub cached_only: bool = false,
+}
+
+/// How a mapping is asked to search, written by `scripts/export/search.mjs`.
+@derive(Eq)
+pub struct Shape {
+    /// Whether the provider searches by itself. For the others the gateway does.
+    pub native: bool = false,
+    /// Whether it only ever searches when told to.
+    pub forced_only: bool = false,
+    pub form: Form = .None,
+    /// What the form writes, if it is always the same.
+    pub json: str = "",
+    /// Written as `tool_choice` for a search the caller demands.
+    pub choice_json: Option<str> = .None,
+    /// Whether the provider is asked to list every page it read.
+    pub lists_sources: bool = false,
+    /// Whether it takes a search of stored pages only.
+    pub takes_cached: bool = false,
+    /// Whether a whole answer counts as one search when a search was offered, or when it was demanded, whatever it says.
+    pub assumes: Assumption = .Never,
+    /// Whether a stream starts out with one search counted, in the same way.
+    pub stream_assumes: Assumption = .Never,
+    /// Whether `usage` always has the counters when something was billed.
+    pub reports_all: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Assumption { Never, Offered, Demanded }
+
+@derive(Copy, Eq, Show)
+pub enum Form {
+    /// The API has a form of its own, or no search at all.
+    None,
+    /// A tool of the type `web_search`.
+    Tool,
+    /// `web_search_options`.
+    Options,
+    /// The same two as a mapping declares them (`webSearchFormat`).
+    DeclaredTool,
+    DeclaredOptions,
+    /// Always the same tool.
+    Item,
+    /// Members of the body, only for a search that is demanded.
+    Members,
+}
+
+/// Reads `search` of a mapping.
+pub fn parse_shape(node: std.json.DocNode) -> Shape fails { gateway.catalogue.Invalid } {
+    Shape {
+        native: gateway.catalogue.flag(node, "native")?
+        forced_only: gateway.catalogue.flag(node, "forcedOnly")?
+        form: parse_form(gateway.catalogue.text(node, "form")?)?
+        json: gateway.catalogue.text(node, "json")?
+        choice_json: gateway.catalogue.optional_text(node, "choice")?
+        lists_sources: gateway.catalogue.flag(node, "listsSources")?
+        takes_cached: gateway.catalogue.flag(node, "takesCached")?
+        assumes: parse_assumption(gateway.catalogue.text(node, "assumes")?)?
+        stream_assumes: parse_assumption(gateway.catalogue.text(node, "streamAssumes")?)?
+        reports_all: gateway.catalogue.flag(node, "reportsAll")?
+    }
+}
+
+priv fn parse_form(name: str) -> Form fails { gateway.catalogue.Invalid } {
+    match name {
+        "" => .None,
+        "tool" => .Tool,
+        "options" => .Options,
+        "declared_tool" => .DeclaredTool,
+        "declared_options" => .DeclaredOptions,
+        "item" => .Item,
+        "members" => .Members,
+        _ => fail gateway.catalogue.Invalid { field: "search" },
+    }
+}
+
+priv fn parse_assumption(name: str) -> Assumption fails { gateway.catalogue.Invalid } {
+    match name {
+        "never" => .Never,
+        "offered" => .Offered,
+        "demanded" => .Demanded,
+        _ => fail gateway.catalogue.Invalid { field: "search" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the caller asks for
+// ---------------------------------------------------------------------------
+
+/// The answer to a search that names both the domains to keep to and those to avoid.
+pub fn conflict() -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 400,
+        message: "The web_search tool cannot specify both allowed_domains and blocked_domains. Use one or the other.",
+        code: .Some("unsupported_parameter_combination"),
+        param: .Some("tools"),
+    }
+}
+
+/// Whether a field that asks for a web search is set, so that there is something to [[fold]].
+pub fn is_asked_for(req: gateway.types.ChatRequest) -> bool {
+    req.web_search || req.web_search_options_json is .Some(_) || (if req.tools is .Some(tools) { tools.has_search_tool } else { false })
+}
+
+/// Takes the search out of the fields the caller put it in and into [[gateway.types.ChatRequest.search]]. False when
+/// the request is refused with [[conflict]].
+pub fn fold(mut req: gateway.types.ChatRequest) -> bool {
+    let offers = if req.tools is .Some(tools) { tools.has_search_tool } else { false }
+    if !req.web_search && !offers && req.web_search_options_json is .None { return true }
+    let tool = Tool {}
+    if req.web_search_options_json is .Some(json) { read_options(json, mut tool) }
+    if offers && !take_out(mut req, mut tool) { return false }
+    if req.tools is .None && !tool.cached_only { req.empty_tools = true }
+    tool.forced = gateway.chat_request.tool_choice_mode(req) == "web_search"
+    req.search = .Some(move tool)
+    true
+}
+
+priv fn read_options(json: str, mut tool: Tool) {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return }
+    tool.context_size = text_at(doc.root(), "search_context_size")
+    if gateway.completion.present(doc.root(), "user_location") is .Some(location) && location.get("approximate") is .Some(place) { tool.location_json = .Some(json_of(place)) }
+}
+
+/// Reads the first search among the tools, whose own fields win over the options, and takes it out of them. False when
+/// one of them names domains of both kinds.
+priv fn take_out(mut req: gateway.types.ChatRequest, mut tool: Tool) -> bool {
+    let .Some(tools) = std.mem.take(mut req.tools) else { return true }
+    let doc = std.json.Doc.parse_with(tools.json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return true }
+    let at: Option<u64> = .None
+    let index: u64 = 0
+    tools.has_search_tool = false
+    let items = doc.root().elems()
+    while items.next(doc.root()) is .Some(item) {
+        index += 1
+        if text_at(item, "type") != "web_search" { continue }
+        if length_of(item, "allowed_domains") > 0 && length_of(item, "blocked_domains") > 0 { return false }
+        if at is .Some(_) {
+            tools.has_search_tool = true
+            continue
+        }
+        at = .Some(index - 1)
+        if item.get("search_context_size") is .Some(_) { tool.context_size = text_at(item, "search_context_size") }
+        if item.get("user_location") is .Some(place) { tool.location_json = .Some(json_of(place)) }
+        if item.get("max_uses") is .Some(uses) { tool.max_uses = uses.as_f64() }
+        tool.allowed_domains = texts_at(item, "allowed_domains")
+        tool.blocked_domains = texts_at(item, "blocked_domains")
+        tool.names_allowed = item.get("allowed_domains") is .Some(_)
+        tool.names_blocked = item.get("blocked_domains") is .Some(_)
+        if item.get("external_web_access") is .Some(live) { tool.cached_only = !(live.as_bool() ?? true) }
+    }
+    if index == 1 {
+        req.stray_choice_json = std.mem.take(mut tools.choice_json)
+        return true
+    }
+    let left = without(tools.json, at ?? 0)
+    tools.completed_json = if tools.completed_json is .Some(completed) { .Some(without(completed, at ?? 0)) } else { .None }
+    tools.tokens_estimate = (gateway.js.utf16_len(left) + 2) / 4
+    tools.json = move left
+    req.tools = .Some(move tools)
+    true
+}
+
+/// A list as JSON without the entry at `skipped`.
+priv fn without(json: str, skipped: u64) -> str {
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return json.clone() }
+    let left = std.bytes.Bytes.with_capacity(json.len())
+    left.push_byte('[')
+    let index: u64 = 0
+    let items = doc.root().elems()
+    while items.next(doc.root()) is .Some(item) {
+        index += 1
+        if index - 1 == skipped { continue }
+        if left.len() > 1 { left.push_byte(',') }
+        gateway.completion.push_value(mut left, item)
+    }
+    left.push_byte(']')
+    left.into_str_lossy()
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+priv fn length_of(node: std.json.DocNode, key: str) -> u64 { if node.get(key) is .Some(list) { list.len() } else { 0 } }
+
+priv fn texts_at(node: std.json.DocNode, key: str) -> Vec<str> {
+    let texts: Vec<str> = []
+    if node.get(key) is .Some(list) && list.is_array() {
+        let items = list.elems()
+        while items.next(list) is .Some(item) { if item.as_str() is .Some(text) { texts.push(move text) } }
+    }
+    texts
+}
+
+priv fn json_of(node: std.json.DocNode) -> str {
+    let json = std.bytes.Bytes.new()
+    gateway.completion.push_value(mut json, node)
+    json.into_str_lossy()
+}
+
+priv fn push_place(mut out: std.bytes.Bytes, place: std.json.DocNode, keys: [str], mut first: bool) {
+    for key in keys {
+        if place.get(key) is .Some(value) {
+            gateway.completion.push_key(mut out, key, mut first)
+            gateway.completion.push_value(mut out, value)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In a request to a provider
+// ---------------------------------------------------------------------------
+
+/// The search a provider is asked for with this request. A search of stored pages is left out where it cannot be had.
+pub fn sent(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Option<view Tool> from { req } {
+    let .Some(tool) = req.search else { return .None }
+    if tool.cached_only && !mapping.search.takes_cached { return .None }
+    .Some(tool)
+}
+
+/// The search that routing, checks and prices go by.
+pub fn live(req: gateway.types.ChatRequest) -> Option<view Tool> from { req } {
+    let .Some(tool) = req.search else { return .None }
+    if tool.cached_only { return .None }
+    .Some(tool)
+}
+
+/// `JSON.stringify` of TypeScript's `WebSearchTool`, without whether it is demanded.
+pub fn Tool.json(tool: Tool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"web_search\"")
+    if tool.location_json is .Some(place) {
+        out.push_str(",\"user_location\":")
+        out.push_str(place)
+    }
+    push_context_size(mut out, tool)
+    if tool.max_uses is .Some(uses) {
+        out.push_str(",\"max_uses\":")
+        gateway.js.push_number(mut out, uses)
+    }
+    if tool.names_allowed { push_texts(mut out, "allowed_domains", tool.allowed_domains) }
+    if tool.names_blocked { push_texts(mut out, "blocked_domains", tool.blocked_domains) }
+    if tool.cached_only { out.push_str(",\"external_web_access\":false") }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Whether the gateway has to do the search of `req`, because the provider has none (`usesGatewayWebSearch`).
+pub fn is_ours(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> bool { live(req) is .Some(_) && !mapping.search.native }
+
+/// Whether the request has functions to call or says how to choose among them. A choice that only demands a search
+/// says nothing of functions.
+pub fn names_functions(req: gateway.types.ChatRequest) -> bool {
+    let mode = gateway.chat_request.tool_choice_mode(req)
+    req.tools is .Some(_) || (!mode.is_empty() && mode != "web_search")
+}
+
+/// Whether the search goes into `tools` of an OpenAI-like body.
+pub fn is_item(shape: Shape) -> bool { shape.form is .Tool | .DeclaredTool | .Item }
+
+/// Appends the search as an entry of `tools`.
+pub fn push_item(mut out: std.bytes.Bytes, tool: Tool, shape: Shape) {
+    if shape.form is .Item {
+        out.push_str(shape.json)
+        return
+    }
+    out.push_str("{\"type\":\"web_search\"")
+    if shape.form is .DeclaredTool {
+        push_context_size(mut out, tool)
+        if tool.location_json is .Some(place) {
+            out.push_str(",\"user_location\":")
+            push_approximate(mut out, place)
+        }
+    } else {
+        if tool.location_json is .Some(place) {
+            out.push_str(",\"user_location\":")
+            out.push_str(place)
+        }
+        push_context_size(mut out, tool)
+    }
+    if tool.cached_only { out.push_str(",\"external_web_access\":false") }
+    out.push_byte('}')
+}
+
+/// Appends the members a search adds to an OpenAI-like body besides its tools.
+pub fn push_members(mut out: std.bytes.Bytes, tool: Tool, shape: Shape) {
+    match shape.form {
+        .Members => if tool.forced { out.push_str(shape.json) },
+        .Options | .DeclaredOptions => {
+            out.push_str(",\"web_search_options\":{")
+            let first = true
+            if shape.form is .DeclaredOptions { push_size(mut out, tool, mut first) }
+            if tool.location_json is .Some(json) {
+                let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return }
+                gateway.completion.push_key(mut out, "user_location", mut first)
+                out.push_str("{\"type\":\"approximate\",\"approximate\":{")
+                let first_place = true
+                push_place(mut out, doc.root(), ["city", "region", "country"], mut first_place)
+                if shape.form is .DeclaredOptions { push_place(mut out, doc.root(), ["timezone"], mut first_place) }
+                out.push_str("}}")
+            }
+            if shape.form is .Options { push_size(mut out, tool, mut first) }
+            out.push_byte('}')
+        },
+        _ => {},
+    }
+}
+
+priv fn push_size(mut out: std.bytes.Bytes, tool: Tool, mut first: bool) {
+    if tool.context_size == "" { return }
+    gateway.completion.push_key(mut out, "search_context_size", mut first)
+    gateway.js.push_str(mut out, tool.context_size)
+}
+
+priv fn push_context_size(mut out: std.bytes.Bytes, tool: Tool) {
+    let first = false
+    push_size(mut out, tool, mut first)
+}
+
+/// The place with the `type` some providers insist on, behind its other fields.
+pub fn push_approximate(mut out: std.bytes.Bytes, place: str) {
+    let open: view str = place[..(place.len() - 1)]
+    out.push_str(open)
+    out.push_str(if place == "{}" { "\"type\":\"approximate\"}" } else { ",\"type\":\"approximate\"}" })
+}
+
+/// Appends a member with a list of texts.
+pub fn push_texts(mut out: std.bytes.Bytes, name: str, texts: Vec<str>) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":[")
+    let first = true
+    for text in texts {
+        if !first { out.push_byte(',') }
+        first = false
+        gateway.js.push_str(mut out, text)
+    }
+    out.push_byte(']')
+}
+
+// ---------------------------------------------------------------------------
+// In answers
+// ---------------------------------------------------------------------------
+
+/// Appends a source to a list without brackets, as the citation clients get for it. A source without a title goes by
+/// its address, one without a place in the text by the empty span at its start.
+pub fn push_source(
+    mut out: std.bytes.Bytes,
+    url: Option<std.json.DocNode>,
+    title: Option<std.json.DocNode>,
+    from_index: Option<std.json.DocNode> = .None,
+    to_index: Option<std.json.DocNode> = .None,
+) {
+    if out.len() > 0 { out.push_byte(',') }
+    out.push_str("{\"type\":\"url_citation\",\"url_citation\":{\"url\":")
+    if !push_set(mut out, url) { out.push_str("\"\"") }
+    out.push_str(",\"title\":")
+    if !push_set(mut out, title) && !push_set(mut out, url) { out.push_str("\"\"") }
+    out.push_str(",\"start_index\":")
+    if !push_set(mut out, from_index) { out.push_byte('0') }
+    out.push_str(",\"end_index\":")
+    if !push_set(mut out, to_index) { out.push_byte('0') }
+    out.push_str("}}")
+}
+
+/// Appends a value that is there and not null.
+priv fn push_set(mut out: std.bytes.Bytes, node: Option<std.json.DocNode>) -> bool {
+    let .Some(found) = node else { return false }
+    if found.is_null() { return false }
+    gateway.completion.push_value(mut out, found)
+    true
+}
+
+/// Whether one search counts although the provider said nothing of it.
+pub fn is_assumed(when: Assumption, tool: Tool) -> bool { when is .Offered || (when is .Demanded && tool.forced) }
+
+/// The searches a whole answer is billed for, when `seen` of them show in it.
+pub fn counted(req: gateway.types.ChatRequest, shape: Shape, seen: u64) -> u64 {
+    let .Some(tool) = live(req) else { return seen }
+    if is_assumed(shape.assumes, tool) { 1 } else { seen }
+}
+
+/// Whether searches only count when the answer shows them: a listing says in which form its endpoint takes them.
+pub fn needs_proof(req: gateway.types.ChatRequest, shape: Shape) -> bool { shape.form is .DeclaredTool | .DeclaredOptions && live(req) is .Some(_) }
+
+/// The searches a whole answer or an event of a stream shows (`reportedWebSearchCount`).
+pub fn reported(root: std.json.DocNode) -> u64 {
+    let most: u64 = 0
+    if root.get("usage") is .Some(usage) && usage.is_object() {
+        if usage.get("server_tool_use") is .Some(uses) && uses.is_object() { most = count_at(uses, "web_search_requests") }
+        most = std.num.max(most, count_at(usage, "num_search_queries"))
+    }
+    if most > 0 { return most }
+    let .Some(choices) = root.get("choices") else { return 0 }
+    if !choices.is_array() { return 0 }
+    let items = choices.elems()
+    while items.next(choices) is .Some(choice) { if cites(choice, "message") || cites(choice, "delta") { return 1 } }
+    0
+}
+
+priv fn count_at(node: std.json.DocNode, name: str) -> u64 {
+    let .Some(found) = node.get(name) else { return 0 }
+    let n = found.as_f64() ?? 0.0
+    if n > 0.0 && n < 1.0e15 { n.to_u64() } else { 0 }
+}
+
+priv fn cites(choice: std.json.DocNode, part: str) -> bool {
+    if !choice.is_object() { return false }
+    let .Some(said) = choice.get(part) else { return false }
+    if !said.is_object() { return false }
+    let .Some(notes) = said.get("annotations") else { return false }
+    if !notes.is_array() { return false }
+    let items = notes.elems()
+    while items.next(notes) is .Some(note) { if note.is_object() && gateway.completion.is_citation(note) { return true } }
+    false
+}
+
+/// What a chat template may add to a prompt (`TEMPLATE_TOKEN_ALLOWANCE`).
+priv const TEMPLATE_TOKENS: u64 = 4096
+priv const MEDIA_PARTS: [str; 6] = ["image_url", "input_image", "input_audio", "video_url", "file", "input_file"]
+
+/// How many tokens the prompt in `body` can have at most. When a provider counts more, it has put pages it found in there, which
+/// may be the only trace of a search (`promptTokensShowSearchContext`). None when the size of the body says nothing of that.
+pub fn most_tokens(body: [u8]) -> Option<u64> {
+    let text = std.text.from_utf8_lossy(body)
+    // A quote inside of a text has a backslash before it, so this only finds properties.
+    if MEDIA_PARTS.any({ name => text.contains("\"type\":\"$name\"") }) { return .None }
+    .Some(body.len() + TEMPLATE_TOKENS)
+}
+
+/// The searches and page fetches a provider says it billed (`billedServerToolUseCount`). With `always`, a `usage`
+/// without the counters means none.
+pub fn billed_uses(usage: Option<std.json.DocNode>, always: bool) -> Option<u64> {
+    let .Some(node) = usage else { return .None }
+    if !node.is_object() { return .None }
+    let total: f64 = 0.0
+    let is_counted = false
+    if node.get("server_tool_use") is .Some(uses) && uses.is_object() {
+        for name in ["tool_search", "tool_fetch"] {
+            if uses.get(name) is .Some(value) && value.as_f64() is .Some(n) {
+                is_counted = true
+                if n > 0.0 { total += n }
+            }
+        }
+    }
+    if is_counted { .Some(total.to_u64()) } else if always { .Some(0) } else { .None }
+}

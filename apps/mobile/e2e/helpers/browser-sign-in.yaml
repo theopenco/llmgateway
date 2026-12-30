@@ -1,9 +1,9 @@
 appId: io.llmgateway.lounge
 ---
-- scrollUntilVisible:
-    element: "Sign in with browser"
-    direction: DOWN
-- tapOn: "Sign in with browser"
+- extendedWaitUntil:
+    visible: "Continue with single sign-on"
+    timeout: 20000
+- tapOn: "Continue with single sign-on"
 - extendedWaitUntil:
     visible: "Continue in browser"
     timeout: 20000
@@ -11,16 +11,22 @@ appId: io.llmgateway.lounge
     id: "browser-sign-in-code"
 - evalScript: ${output.userCode = maestro.copiedText.replace(/^Sign-in code\x3A /, "").replace(/[^A-Z0-9]/g, "")}
 - assertTrue: ${output.userCode.length === 8}
-- tapOn: "Continue in browser"
+# Looking at the screen while iOS opens the browser hangs the test driver. A tap
+# with "repeat" does not look.
+- tapOn:
+    text: "Continue in browser"
+    repeat: 1
 - extendedWaitUntil:
     visible: "Continue|Authorize your device"
-    timeout: 20000
+    timeout: 30000
 - runFlow:
     when:
       visible: "Continue"
     commands:
-      - tapOn: "Continue"
+      - tapOn:
+          text: "Continue"
+          repeat: 1
+# A browser without a session asks for one first.
 - extendedWaitUntil:
-    visible: "Authorize your device"
-    timeout: 30000
-- assertVisible: ${output.userCode}
+    visible: "Authorize your device|Don't have an account.*"
+    timeout: 60000

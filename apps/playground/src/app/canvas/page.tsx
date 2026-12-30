@@ -8,6 +8,7 @@ import {
 	CANVAS_MODEL_COOKIE,
 	decodeModelPreference,
 } from "@/lib/model-preferences";
+import { isGroupChatModel } from "@/lib/model-studio";
 import { resolvePlaygroundContext } from "@/lib/resolve-playground-context";
 
 import type { Metadata } from "next";
@@ -68,10 +69,13 @@ export default async function CanvasPage({
 				<LastUsedProjectTracker
 					orgId={selectedOrganization.id}
 					projectId={selectedProject.id}
+					rememberOrg={selectedOrganization.kind === "default"}
 				/>
 			) : null}
 			<CanvasPageClient
-				models={models}
+				models={models.filter(
+					(model) => isGroupChatModel(model) && !model.output?.includes("ocr"),
+				)}
 				providers={providers}
 				organizations={organizations}
 				selectedOrganization={selectedOrganization}

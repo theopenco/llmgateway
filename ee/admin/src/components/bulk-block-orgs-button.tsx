@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import {
 	AlertTriangle,
 	Loader2,
@@ -9,6 +10,12 @@ import {
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import {
+	BlockDetailsFields,
+	blockDetailsComplete,
+	EMPTY_BLOCK_DETAILS,
+	type BlockDetails,
+} from "@/components/block-details-fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -29,6 +36,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
+import { ORG_NOTES_QUERY_KEY } from "@/lib/org-notes";
 
 import type { paths } from "@/lib/api/v1";
 
@@ -49,10 +57,12 @@ export function BulkBlockOrgsButton({
 	const $api = useApi();
 	const $fetch = useFetchClient();
 	const router = useRouter();
+	const queryClient = useQueryClient();
 	const [open, setOpen] = useState(false);
 	const [previewLoading, setPreviewLoading] = useState(false);
 	const [preview, setPreview] = useState<BulkBlockPreview | null>(null);
 	const [confirmation, setConfirmation] = useState("");
+	const [details, setDetails] = useState<BlockDetails>(EMPTY_BLOCK_DETAILS);
 	// Preview and block failures are tracked separately: a failed block re-resolves
 	// the preview, and that reload must not clear the block error it accompanies.
 	const [previewError, setPreviewError] = useState<string | null>(null);
@@ -88,7 +98,10 @@ export function BulkBlockOrgsButton({
 		"post",
 		"/admin/organizations/bulk-block",
 		{
-			onSuccess: () => router.refresh(),
+			onSuccess: () => {
+				void queryClient.invalidateQueries({ queryKey: ORG_NOTES_QUERY_KEY });
+				router.refresh();
+			},
 			// The dialog stays on the confirmation step instead of showing a
 			// summary, and re-resolving the set makes the admin confirm against
 			// current numbers rather than resubmitting a stale one. This also
@@ -106,6 +119,7 @@ export function BulkBlockOrgsButton({
 	const resetState = () => {
 		setPreview(null);
 		setConfirmation("");
+		setDetails(EMPTY_BLOCK_DETAILS);
 		setPreviewError(null);
 		blockMutation.reset();
 		setPreviewLoading(false);
@@ -118,11 +132,17 @@ export function BulkBlockOrgsButton({
 	};
 
 	const handleConfirm = () => {
-		if (!preview) {
+		if (!preview || !details.category || !details.reason) {
 			return;
 		}
 		blockMutation.mutate({
-			body: { search: preview.search, expectedCount: preview.blockable },
+			body: {
+				search: preview.search,
+				expectedCount: preview.blockable,
+				category: details.category,
+				internalComment: details.internalComment.trim(),
+				reason: details.reason,
+			},
 		});
 	};
 
@@ -244,6 +264,13 @@ export function BulkBlockOrgsButton({
 										</ul>
 									</div>
 
+									<BlockDetailsFields
+										idPrefix="bulk-block"
+										value={details}
+										onChange={setDetails}
+										disabled={blocking}
+									/>
+
 									<div className="space-y-2">
 										<Label htmlFor="bulk-block-confirmation">
 											Type <strong>{preview.blockable}</strong> to confirm the
@@ -309,7 +336,12 @@ export function BulkBlockOrgsButton({
 							<Button
 								variant="destructive"
 								onClick={handleConfirm}
-								disabled={blocking || !confirmationMatches}
+								disabled={
+									blocking ||
+									!confirmationMatches ||
+									!blockDetailsComplete(details) ||
+									!details.reason
+								}
 							>
 								{blocking && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
 								{preview

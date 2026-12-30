@@ -97,7 +97,13 @@ export function standardErrorResponses(
 				"Rate limited. Response headers describe only LLMGateway-enforced limits; upstream provider headers are not forwarded. Honor Retry-After when present.",
 		},
 		500: errorResponse(schema, "Internal server error."),
-		502: errorResponse(schema, "Failed to connect to the upstream provider."),
+		502: {
+			...errorResponse(
+				schema,
+				"The upstream provider failed or could not be reached. Honor Retry-After when present.",
+			),
+			headers: { "Retry-After": retryHeaders["Retry-After"] },
+		},
 		503: errorResponse(schema, "Service unavailable upstream response."),
 		504: errorResponse(schema, "Upstream provider timeout."),
 		529: {

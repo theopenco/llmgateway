@@ -10,7 +10,7 @@ import {
 	Trophy,
 } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/lib/components/button";
 import { Card } from "@/lib/components/card";
@@ -118,34 +118,45 @@ function readSeedFromUrl(): {
 // ─── Component ───────────────────────────────────────────────────────────────
 
 export function TokenizerPanel() {
-	const seed = useRef(readSeedFromUrl());
+	// Lazy init: the previous `useRef(readSeedFromUrl())` re-parsed the URL on
+	// every render and discarded the result.
+	const [seed] = useState(readSeedFromUrl);
 	const [text, setText] = useState("");
 	const [seedInputTokens, setSeedInputTokens] = useState(
-		() => seed.current.inputTokens,
+		() => seed.inputTokens,
 	);
-	const [outputTokens, setOutputTokens] = useState(seed.current.outputTokens);
-	const [requests, setRequests] = useState(seed.current.requests);
+	const [outputTokens, setOutputTokens] = useState(seed.outputTokens);
+	const [requests, setRequests] = useState(seed.requests);
 	const [copied, setCopied] = useState(false);
 
+	// Tokenizing a large pasted document blocks the main thread; the deferred
+	// value keeps typing responsive while the count catches up.
+	const deferredText = useDeferredValue(text);
 	const liveTokens = useMemo(() => {
-		if (!text) {
+		if (!deferredText) {
 			return 0;
 		}
-		return countTokens(text.slice(0, MAX_TOKENIZE_CHARS));
-	}, [text]);
+		return countTokens(deferredText.slice(0, MAX_TOKENIZE_CHARS));
+	}, [deferredText]);
 
 	const updateText = (next: string) => {
-		setSeedInputTokens(0);
+		// Clearing the box drops the shared-link seed; while text exists the
+		// live count wins anyway.
+		if (!next.trim()) {
+			setSeedInputTokens(0);
+		}
 		setText(next);
 	};
 
 	const truncated = text.length > MAX_TOKENIZE_CHARS;
 	const charCount = text.length;
-	const wordCount = useMemo(() => countWords(text), [text]);
+	const wordCount = useMemo(() => countWords(deferredText), [deferredText]);
 
 	// When there's pasted text we count it live; otherwise fall back to the seed
-	// from a shared link so the comparison still renders.
-	const inputTokens = text.trim() ? liveTokens : seedInputTokens;
+	// from a shared link so the comparison still renders. Keyed on deferredText
+	// so pasting over a shared link shows the seed until tokenizing catches up
+	// instead of flashing 0.
+	const inputTokens = deferredText.trim() ? liveTokens : seedInputTokens;
 
 	// Keep the URL in sync so the comparison is shareable / bookmarkable.
 	useEffect(() => {
@@ -258,7 +269,7 @@ export function TokenizerPanel() {
 					id="tokenizer-input"
 					value={text}
 					onChange={(e) => updateText(e.target.value)}
-					placeholder="Type or paste text here to count its exact tokens and see what it costs on every major model…"
+					placeholder="Type or paste text to count tokens and compare estimated costs…"
 					className="mt-3 min-h-[160px] font-mono text-sm leading-relaxed resize-y"
 					spellCheck={false}
 				/>
@@ -500,12 +511,11 @@ export function TokenizerPanel() {
 					{/* CTA */}
 					<Card className="p-6 sm:p-8 border-blue-500/30 bg-gradient-to-br from-blue-500/5 to-blue-600/5 text-center">
 						<h3 className="text-xl sm:text-2xl font-bold mb-2 text-balance">
-							Pay the cheapest price automatically
+							Choose how your requests are routed
 						</h3>
 						<p className="text-sm text-muted-foreground mb-5 text-balance leading-relaxed max-w-xl mx-auto">
-							LLM Gateway routes every request to the lowest-priced provider for
-							your model through one OpenAI-compatible API — no markup, no code
-							changes.
+							Compare prices and route by cost or performance. The provider that
+							handles your request determines the actual rate.
 						</p>
 						<Button size="lg" asChild>
 							<Link href="/signup">

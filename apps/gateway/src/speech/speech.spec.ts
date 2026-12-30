@@ -4,6 +4,7 @@ import { app } from "@/app.js";
 import { isTrackedKeyHealthy } from "@/lib/api-key-health.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
+	getLastDashScopeSpeechInput,
 	getLastElevenLabsVoiceId,
 	getLastGoogleSpeechPart,
 } from "@/test-utils/mock-openai-server.js";
@@ -27,7 +28,10 @@ describe("speech", () => {
 			| "azure"
 			| "elevenlabs"
 			| "alibaba"
-			| "groq" = "google-ai-studio",
+			| "groq"
+			| "together-ai"
+			| "deepinfra"
+			| "mistral" = "google-ai-studio",
 	) {
 		await db.insert(tables.apiKey).values({
 			id: apiKeyId,
@@ -777,7 +781,7 @@ describe("speech", () => {
 		expect(log?.finishReason).toBe("stop");
 		// eleven-multilingual-v2 bills $110 / 1M input characters.
 		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 110e-6, 12);
-		expect(getLastElevenLabsVoiceId()).toBe("EXAVITQu4vr4xnSDxMaL");
+		expect(getLastElevenLabsVoiceId()).toBe("OZ0L6eISlOejga3XjDFt");
 	});
 
 	test("/v1/audio/speech forwards a raw ElevenLabs voice library id", async () => {
@@ -917,6 +921,491 @@ describe("speech", () => {
 		expect(json.error.code).toBe("unsupported_response_format");
 	});
 
+	test("/v1/audio/speech proxies Together Qwen3 TTS and bills by characters", async () => {
+		await seedKeys(
+			"real-token-speech-together",
+			"token-id-speech-together",
+			"together-ai",
+		);
+
+		const input = "Hello from Together";
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-together",
+			},
+			body: JSON.stringify({
+				model: "together-ai/qwen3-tts-1.7b",
+				input,
+				speed: 1.25,
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Content-Type")).toBe("audio/mpeg");
+		// The log is written once the streamed audio has been consumed.
+		expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
+
+		const logs = await waitForLogs(1);
+		const log = logs.find((l) => l.usedModel === "together-ai/qwen3-tts-1.7b");
+		expect(log?.hasError).toBe(false);
+		expect(log?.upstreamRequest).toMatchObject({
+			model: "Qwen/Qwen3-TTS-12Hz-1.7B",
+			voice: "vivian",
+			response_format: "mp3",
+			speed: 1.25,
+		});
+		expect(log?.upstreamRequest).not.toHaveProperty("stream_format");
+		// Qwen3 TTS on Together bills $20 / 1M input characters.
+		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 20e-6, 12);
+	});
+
+	test.each([
+		[{ response_format: "opus" }, "unsupported_response_format"],
+		[{ voice: "alloy" }, "unsupported_voice"],
+	])(
+		"/v1/audio/speech rejects %o on Together Qwen3 TTS",
+		async (params, code) => {
+			await seedKeys(
+				"real-token-speech-together-bad",
+				"token-id-speech-together-bad",
+				"together-ai",
+			);
+
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-speech-together-bad",
+				},
+				body: JSON.stringify({
+					model: "together-ai/qwen3-tts-1.7b",
+					input: "Hello",
+					...params,
+				}),
+			});
+
+			expect(res.status).toBe(400);
+			expect((await res.json()).error.code).toBe(code);
+		},
+	);
+
+	function mockJsonSpeech(body: unknown, status = 200) {
+		return vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(Response.json(body, { status }));
+	}
+
+	function mistralSpeechRequest(params: Record<string, unknown>) {
+		return app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-mistral",
+			},
+			body: JSON.stringify({
+				model: "mistral/voxtral-mini-tts-3-1",
+				...params,
+			}),
+		});
+	}
+
+	test("/v1/audio/speech proxies Mistral Voxtral TTS and bills by code points", async () => {
+		await seedKeys(
+			"real-token-speech-mistral",
+			"token-id-speech-mistral",
+			"mistral",
+		);
+		const mp3 = Buffer.from("ID3\u0004\u0000\u0000mistral-audio", "latin1");
+		const spy = mockJsonSpeech({ audio_data: mp3.toString("base64") });
+		try {
+			// The emoji is one code point but two UTF-16 units.
+			const input = "Hello from Mistral 😀";
+			const res = await mistralSpeechRequest({ input, speed: 1.25 });
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe("audio/mpeg");
+			expect(Buffer.from(await res.arrayBuffer())).toEqual(mp3);
+
+			const [url, init] = spy.mock.calls[0]!;
+			expect(String(url)).toBe(`${harness.mockServerUrl}/v1/audio/speech`);
+			expect(JSON.parse(String(init?.body))).toEqual({
+				model: "voxtral-mini-tts-3-1",
+				input,
+				voice_id: "en_paul_neutral",
+				response_format: "mp3",
+			});
+
+			const [log] = await waitForLogs(1);
+			expect(log.hasError).toBe(false);
+			expect(log.usedModel).toBe("mistral/voxtral-mini-tts-3-1");
+			// Voxtral Mini TTS 3.1 bills $13 / 1M input characters.
+			expect(Array.from(input).length).toBe(input.length - 1);
+			expect(Number(log.inputCost)).toBeCloseTo(
+				Array.from(input).length * 13e-6,
+				12,
+			);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("/v1/audio/speech converts Mistral float PCM to 16-bit PCM", async () => {
+		await seedKeys(
+			"real-token-speech-mistral",
+			"token-id-speech-mistral",
+			"mistral",
+		);
+		const float = Buffer.alloc(16);
+		[0, 0.5, -1, 2].forEach((sample, i) => float.writeFloatLE(sample, i * 4));
+		const spy = mockJsonSpeech({ audio_data: float.toString("base64") });
+		try {
+			const res = await mistralSpeechRequest({
+				input: "Hi",
+				voice: "gb_jane_neutral",
+				response_format: "pcm",
+				stream_format: "sse",
+			});
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe("text/event-stream");
+			const events = (await res.text())
+				.split("\n\n")
+				.filter((frame) => frame.startsWith("data: "))
+				.map(
+					(frame) =>
+						JSON.parse(frame.slice(6)) as {
+							type: string;
+							audio?: string;
+							usage?: { input_characters?: number; cost?: number };
+						},
+				);
+			const pcm = Buffer.from(events[0]!.audio!, "base64");
+			expect([0, 1, 2, 3].map((i) => pcm.readInt16LE(i * 2))).toEqual([
+				0, 16384, -32768, 32767,
+			]);
+			expect(events.at(-1)).toMatchObject({
+				type: "speech.audio.done",
+				usage: { input_characters: 2 },
+			});
+			expect(events.at(-1)?.usage?.cost).toBeCloseTo(2 * 13e-6, 12);
+			expect(JSON.parse(String(spy.mock.calls[0]![1]?.body))).toMatchObject({
+				voice_id: "gb_jane_neutral",
+				response_format: "pcm",
+			});
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	const wavHeaderOnly = Buffer.alloc(44);
+	wavHeaderOnly.write("RIFF", 0, "latin1");
+	wavHeaderOnly.write("WAVEfmt ", 8, "latin1");
+	wavHeaderOnly.write("data", 36, "latin1");
+
+	test.each([
+		{ name: "empty audio", body: { audio_data: "" }, format: undefined },
+		{ name: "non-string audio", body: { audio_data: true }, format: undefined },
+		{
+			name: "a WAV header without samples",
+			body: { audio_data: wavHeaderOnly.toString("base64") },
+			format: "wav",
+		},
+	])(
+		"/v1/audio/speech fails a Mistral response with $name",
+		async ({ body, format }) => {
+			await seedKeys(
+				"real-token-speech-mistral",
+				"token-id-speech-mistral",
+				"mistral",
+			);
+			const spy = mockJsonSpeech(body);
+			try {
+				const res = await mistralSpeechRequest({
+					input: "Hello",
+					...(format ? { response_format: format } : {}),
+				});
+
+				expect(res.status).toBe(502);
+				expect((await res.json()).error.code).toBe("no_audio");
+				const [log] = await waitForLogs(1);
+				expect(log.hasError).toBe(true);
+				expect(Number(log.cost)).toBe(0);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test("/v1/audio/speech surfaces Mistral's top-level error message", async () => {
+		await seedKeys(
+			"real-token-speech-mistral",
+			"token-id-speech-mistral",
+			"mistral",
+		);
+		const spy = mockJsonSpeech(
+			{
+				object: "error",
+				message: "Either ref_audio or voice must be provided.",
+				type: "invalid_request_error",
+			},
+			400,
+		);
+		try {
+			const res = await mistralSpeechRequest({ input: "Hello" });
+
+			expect(res.status).toBe(400);
+			expect((await res.json()).error.message).toBe(
+				"Either ref_audio or voice must be provided.",
+			);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test.each([
+		[{ response_format: "aac" }, "unsupported_response_format"],
+		[{ voice: "alloy" }, "unsupported_voice"],
+	])(
+		"/v1/audio/speech rejects %o on Mistral Voxtral TTS",
+		async (params, code) => {
+			await seedKeys(
+				"real-token-speech-mistral",
+				"token-id-speech-mistral",
+				"mistral",
+			);
+
+			const res = await mistralSpeechRequest({ input: "Hello", ...params });
+
+			expect(res.status).toBe(400);
+			expect((await res.json()).error.code).toBe(code);
+		},
+	);
+
+	function deepInfraSpeechRequest(params: Record<string, unknown>) {
+		return app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-deepinfra",
+			},
+			body: JSON.stringify({ input: "Hello", ...params }),
+		});
+	}
+
+	test.each([
+		{
+			model: "deepinfra/qwen3-tts-1.7b",
+			externalId: "Qwen/Qwen3-TTS",
+			voice: "Vivian",
+			price: 20e-6,
+		},
+		{
+			model: "deepinfra/chatterbox-turbo",
+			externalId: "ResembleAI/chatterbox-turbo",
+			voice: "default",
+			price: 1e-6,
+		},
+	])(
+		"/v1/audio/speech proxies $model and bills by characters",
+		async ({ model, externalId, voice, price }) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const mp3 = Buffer.from("ID3\u0004\u0000\u0000deepinfra-audio", "latin1");
+			const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				new Response(mp3, {
+					headers: { "Content-Type": "application/octet-stream" },
+				}),
+			);
+			try {
+				const input = "Hello from DeepInfra";
+				const res = await deepInfraSpeechRequest({
+					model,
+					input,
+					speed: 2,
+					voice: voice.toLowerCase(),
+				});
+
+				expect(res.status).toBe(200);
+				expect(res.headers.get("Content-Type")).toBe("audio/mpeg");
+				expect(Buffer.from(await res.arrayBuffer())).toEqual(mp3);
+
+				const [url, init] = spy.mock.calls[0]!;
+				expect(String(url)).toBe(`${harness.mockServerUrl}/audio/speech`);
+				expect(JSON.parse(String(init?.body))).toEqual({
+					model: externalId,
+					input,
+					voice,
+					response_format: "mp3",
+				});
+
+				const [log] = await waitForLogs(1);
+				expect(log.hasError).toBe(false);
+				expect(log.usedModel).toBe(model);
+				expect(Number(log.inputCost)).toBeCloseTo(input.length * price, 12);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([
+		{ params: {}, languageId: "en" },
+		{ params: { language: "fr" }, languageId: "fr" },
+	])(
+		"/v1/audio/speech sends Chatterbox Multilingual language $languageId",
+		async ({ params, languageId }) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const pcm = Buffer.from([1, 0, 2, 0]);
+			const spy = mockJsonSpeech({
+				audio: `data:audio/pcm;rate=24000;base64,${pcm.toString("base64")}`,
+				input_character_length: 9,
+			});
+			try {
+				// The emoji is one code point but two UTF-16 units.
+				const input = "Bonjour 😀";
+				const res = await deepInfraSpeechRequest({
+					model: "chatterbox-multilingual",
+					input,
+					response_format: "pcm",
+					...params,
+				});
+
+				expect(res.status).toBe(200);
+				expect(Buffer.from(await res.arrayBuffer())).toEqual(pcm);
+
+				const [url, init] = spy.mock.calls[0]!;
+				expect(String(url)).toBe(
+					`${harness.mockServerUrl}/v1/inference/ResembleAI/chatterbox-multilingual`,
+				);
+				expect(JSON.parse(String(init?.body))).toEqual({
+					text: input,
+					language_id: languageId,
+					response_format: "pcm",
+				});
+
+				const [log] = await waitForLogs(1);
+				expect(log.hasError).toBe(false);
+				expect(Number(log.inputCost)).toBeCloseTo(9 * 1e-6, 12);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([409, 429])(
+		"/v1/audio/speech answers 502 when the provider returns %i",
+		async (status) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () =>
+					Response.json({ detail: "Model busy" }, { status }),
+				);
+			try {
+				const res = await deepInfraSpeechRequest({
+					model: "chatterbox-multilingual",
+				});
+
+				expect(res.status).toBe(502);
+				expect((await res.json()).error).toMatchObject({
+					message: expect.stringContaining("Model busy"),
+					type: "upstream_error",
+					code: "provider_key_error",
+				});
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test("/v1/audio/speech keeps a blocked safety identifier a client error", async () => {
+		await seedKeys(
+			"real-token-speech-deepinfra",
+			"token-id-speech-deepinfra",
+			"deepinfra",
+		);
+		const spy = mockJsonSpeech(
+			{ error: { message: "Blocked", code: "safety_identifier_blocked" } },
+			429,
+		);
+		try {
+			const res = await deepInfraSpeechRequest({
+				model: "chatterbox-multilingual",
+			});
+
+			expect(res.status).toBe(429);
+			expect((await res.json()).error.type).toBe("invalid_request_error");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test.each([
+		{ detail: "Voice ID 'x' not found", message: "Voice ID 'x' not found" },
+		{
+			detail: [{ msg: "String should have at most 5000 characters" }],
+			message: "String should have at most 5000 characters",
+		},
+	])(
+		"/v1/audio/speech surfaces DeepInfra's error detail: $message",
+		async ({ detail, message }) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const spy = mockJsonSpeech({ detail }, 422);
+			try {
+				const res = await deepInfraSpeechRequest({
+					model: "chatterbox-multilingual",
+				});
+
+				expect((await res.json()).error.message).toBe(message);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([
+		[
+			{ model: "chatterbox-multilingual", language: "xx" },
+			"unsupported_language",
+		],
+		[
+			{ model: "chatterbox-turbo", response_format: "aac" },
+			"unsupported_response_format",
+		],
+		[
+			{ model: "deepinfra/qwen3-tts-1.7b", voice: "alloy" },
+			"unsupported_voice",
+		],
+	])("/v1/audio/speech rejects %o on DeepInfra", async (params, code) => {
+		await seedKeys(
+			"real-token-speech-deepinfra",
+			"token-id-speech-deepinfra",
+			"deepinfra",
+		);
+
+		const res = await deepInfraSpeechRequest(params);
+
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.code).toBe(code);
+	});
+
 	test("/v1/audio/speech proxies Qwen TTS via DashScope and bills by characters", async () => {
 		await seedKeys("real-token-speech-qwen", "token-id-speech-qwen", "alibaba");
 
@@ -951,6 +1440,219 @@ describe("speech", () => {
 		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 20e-6, 12);
 		// The org retains payloads, so the audio summary survives insertLog.
 		expect(log?.content).toBeTruthy();
+	});
+
+	test("Qwen TTS bills DashScope's reported character count", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-cjk",
+			"token-id-speech-qwen-cjk",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-cjk",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-plus",
+				input: "你好 TTS",
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "alibaba/qwen-audio-3.1-tts-plus",
+		);
+		// Two CJK characters count double: 2 × 2 + 4 = 8 billable characters
+		// at $30.00 / 1M.
+		expect(Number(log?.inputCost)).toBeCloseTo(8 * 30e-6, 12);
+		// DashScope also reports tokens, but character-priced models ignore them.
+		expect(Number(log?.outputCost)).toBe(0);
+		expect(log?.promptTokens).toBeNull();
+		expect(Number(log?.cost)).toBeCloseTo(8 * 30e-6, 12);
+	});
+
+	test("token-priced Qwen TTS bills DashScope's reported tokens", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-flash",
+			"token-id-speech-qwen-flash",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-flash",
+			},
+			body: JSON.stringify({
+				model: "alibaba/qwen-audio-3.1-tts-flash",
+				input: "Hello from Qwen TTS Flash",
+				stream_format: "sse",
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		expect(getLastDashScopeSpeechInput()).toMatchObject({
+			text: "Hello from Qwen TTS Flash",
+			voice: "longanlingxin_v3.1",
+		});
+		const done = (await res.text())
+			.split("\n\n")
+			.map((frame) => frame.replace(/^data: /, ""))
+			.filter((data) => data.startsWith("{"))
+			.map((data) => JSON.parse(data))
+			.find((event) => event.type === "speech.audio.done");
+		// The mock reports 12 input and 345 output tokens; Flash bills
+		// $0.23 / 1M input and $1.87 / 1M output tokens.
+		const inputCost = 12 * 0.23e-6;
+		const outputCost = 345 * 1.87e-6;
+		const expectedCost = inputCost + outputCost;
+		expect(done.usage).toMatchObject({
+			input_tokens: 12,
+			output_tokens: 345,
+			total_tokens: 357,
+		});
+		expect(done.usage.cost).toBeCloseTo(expectedCost, 12);
+
+		const [log] = await waitForLogs(1);
+		expect(log).toMatchObject({
+			usedModel: "alibaba/qwen-audio-3.1-tts-flash",
+			hasError: false,
+			promptTokens: "12",
+			completionTokens: "345",
+			totalTokens: "357",
+			estimatedCost: false,
+		});
+		expect(Number(log.inputCost)).toBeCloseTo(12 * 0.23e-6, 12);
+		expect(Number(log.outputCost)).toBeCloseTo(345 * 1.87e-6, 12);
+		expect(Number(log.cost)).toBeCloseTo(expectedCost, 12);
+	});
+
+	test("token-priced Qwen TTS without token usage is an estimated cost", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-nousage",
+			"token-id-speech-qwen-nousage",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-nousage",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-flash",
+				input: "TRIGGER_NO_TOKEN_USAGE",
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const [log] = await waitForLogs(1);
+		expect(log).toMatchObject({
+			hasError: false,
+			promptTokens: null,
+			completionTokens: null,
+			estimatedCost: true,
+		});
+	});
+
+	test.each([
+		{
+			name: "sends the input as the whole prompt",
+			instructions: undefined,
+			textPrompt: "Hello from Qwen TTS Next",
+		},
+		{
+			name: "describes the voice from instructions",
+			instructions: "a calm, warm female narrator",
+			textPrompt:
+				'Speaker: a calm, warm female narrator. Lines: "Hello from Qwen TTS Next"',
+		},
+	])(
+		"Qwen TTS Next $name in text_prompt",
+		async ({ instructions, textPrompt }) => {
+			await seedKeys(
+				"real-token-speech-qwen-next",
+				"token-id-speech-qwen-next",
+				"alibaba",
+			);
+
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-speech-qwen-next",
+				},
+				body: JSON.stringify({
+					model: "qwen-audio-3.1-tts-next",
+					input: "Hello from Qwen TTS Next",
+					instructions,
+				}),
+			});
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe("audio/wav");
+			// DashScope audio generation rejects `voice` and `text`.
+			expect(getLastDashScopeSpeechInput()).toStrictEqual({
+				text_prompt: textPrompt,
+				format: "wav",
+				sample_rate: 24000,
+				channels: 1,
+			});
+			const [log] = await waitForLogs(1);
+			// $0.93 / 1M input and $1.87 / 1M output tokens.
+			const inputCost = 12 * 0.93e-6;
+			const outputCost = 345 * 1.87e-6;
+			expect(Number(log.cost)).toBeCloseTo(inputCost + outputCost, 12);
+		},
+	);
+
+	test("Qwen TTS Next rejects a preset voice", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-next-voice",
+			"token-id-speech-qwen-next-voice",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-next-voice",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-next",
+				input: "Hello",
+				voice: "longanlingxin_v3.1",
+			}),
+		});
+
+		expect(res.status).toBe(400);
+		expect((await res.json()).error).toMatchObject({
+			param: "voice",
+			code: "unsupported_voice",
+		});
+
+		// Clients without a voice picker may send an empty voice.
+		const empty = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-next-voice",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-next",
+				input: "Hello",
+				voice: "",
+			}),
+		});
+		expect(empty.status).toBe(200);
+		expect(getLastDashScopeSpeechInput()).not.toHaveProperty("voice");
 	});
 
 	test("preserves a speech HTTP 400 when the error body breaks", async () => {

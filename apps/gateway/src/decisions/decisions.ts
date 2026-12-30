@@ -1,21 +1,36 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { HTTPException } from "hono/http-exception";
 
 import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
 import { usageCostSchema } from "@/lib/usage-cost.js";
+import { parseVideoDataUrl, type RequestVideo } from "@/lib/video-hash.js";
 
-import { getDecisionsUpstreamPath } from "@llmgateway/actions";
+import {
+	fromGeminiAnswers,
+	getDecisionsUpstreamPath,
+	getSystemOneModel,
+	type DecisionWireFormat,
+	geminiDecisionInputTokens,
+} from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 
+import { toGeminiDecisionRequest } from "./gemini-translation.js";
 import { handleDecisionRequest } from "./handle-decision-request.js";
 import { loadDecisionImage } from "./load-decision-image.js";
 import {
-	decisionInputHasImages,
+	asRecord,
+	decisionInputHasPart,
 	fromTypeSafeResponse,
+	loadClefImages,
+	loadPerplexityImages,
 	loadTypeSafeAssets,
+	planClefImages,
+	planPerplexityImages,
 	planTypeSafeImages,
+	toPerplexityDecisionRequest,
 	toTypeSafeRequest,
 	typeSafeRequestHeaders,
 } from "./typesafe-translation.js";
@@ -40,12 +55,25 @@ const inputImageSchema = z.object({
 	detail: z.enum(["low", "high", "auto", "original"]).nullable().optional(),
 });
 
+const inputFileSchema = z.object({
+	type: z.literal("input_file"),
+	file_data: z.string().openapi({
+		description: "A base64 audio, video or PDF data URL for Gemini decisions.",
+	}),
+});
+
 const inputMessageSchema = z.object({
 	type: z.literal("message").optional(),
 	role: z.literal("user"),
 	content: z.union([
 		z.string(),
-		z.array(z.discriminatedUnion("type", [inputTextSchema, inputImageSchema])),
+		z.array(
+			z.discriminatedUnion("type", [
+				inputTextSchema,
+				inputImageSchema,
+				inputFileSchema,
+			]),
+		),
 	]),
 });
 
@@ -108,7 +136,7 @@ const decisionRequestSchema = z.object({
 	}),
 	input: z.union([z.string(), z.array(inputMessageSchema)]).openapi({
 		description:
-			"The text or images to evaluate for every question: a string, or user messages with `input_text` and `input_image` parts. Image input depends on the model.",
+			"Shared input: a string or user messages with `input_text`, `input_image` or `input_file` parts. Media support depends on the model.",
 		example: "I was charged twice for my order.",
 	}),
 	questions: z.array(questionSchema).min(1).openapi({
@@ -168,6 +196,23 @@ const decisionResponseSchema = z
 		description: "One typed answer per question, in question order.",
 	});
 
+/** Base64 `data:video/*` file parts, in input order. */
+function listDecisionVideos(input: DecisionInput): RequestVideo[] {
+	if (typeof input === "string") {
+		return [];
+	}
+	return input
+		.flatMap((message) =>
+			typeof message.content === "string" ? [] : message.content,
+		)
+		.flatMap((part) =>
+			part.type === "input_file" && parseVideoDataUrl(part.file_data)
+				? [part.file_data]
+				: [],
+		)
+		.map((url, index) => ({ index, url }));
+}
+
 /** Request summary for the log; image data is replaced by a placeholder. */
 function summarizeInput(input: DecisionInput): string {
 	const text =
@@ -179,7 +224,11 @@ function summarizeInput(input: DecisionInput): string {
 							? message.content
 							: message.content
 									.map((part) =>
-										part.type === "input_text" ? part.text : "[image]",
+										part.type === "input_text"
+											? part.text
+											: part.type === "input_file"
+												? "[file]"
+												: "[image]",
 									)
 									.join("\n"),
 					)
@@ -194,11 +243,27 @@ function tokenCount(value: unknown): number | null {
 		: null;
 }
 
-function readUsage(upstream: Record<string, unknown>) {
+function readUsage(
+	upstream: Record<string, unknown>,
+	wireFormat: DecisionWireFormat,
+) {
 	const usage =
 		upstream.usage && typeof upstream.usage === "object"
 			? (upstream.usage as Record<string, unknown>)
 			: {};
+	if (wireFormat === "gemini") {
+		// Gemini reports thinking apart from output; both count as output.
+		const output = tokenCount(usage.total_output_tokens);
+		const reasoningTokens = tokenCount(usage.total_thought_tokens);
+		return {
+			inputTokens: geminiDecisionInputTokens(usage),
+			outputTokens:
+				output === null && reasoningTokens === null
+					? null
+					: (output ?? 0) + (reasoningTokens ?? 0),
+			reasoningTokens,
+		};
+	}
 	const details =
 		usage.input_tokens_details && typeof usage.input_tokens_details === "object"
 			? (usage.input_tokens_details as Record<string, unknown>)
@@ -237,7 +302,7 @@ const createDecision = createRoute({
 	operationId: "v1_decisions",
 	summary: "Decisions",
 	description:
-		"Evaluate text or images against typed questions and get calibrated predicate, choice and score answers back. OpenAI-compatible API.",
+		"Evaluate shared text or media against typed questions and get calibrated predicate, choice and score answers back. OpenAI-compatible API.",
 	method: "post",
 	path: "/",
 	security: [
@@ -314,24 +379,36 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 		requestId,
 		rawBody,
 		requestedModel: request.model,
-		hasImageInput: decisionInputHasImages(request.input),
+		hasImageInput: decisionInputHasPart(request.input, "input_image"),
+		inputVideos: listDecisionVideos(request.input),
 		logSummary: `input: ${summarizeInput(request.input)}\nquestions: ${request.questions
 			.map(
 				(question, index) =>
 					`${question.name ?? `#${index + 1}`} (${question.type})`,
 			)
 			.join(", ")}`,
-		// System One providers get a translated request; OpenAI and Airside
-		// carriers take the OpenAI-compatible body as-is.
 		buildUpstreamRequest: (
 			providerId,
 			upstreamModel,
 			safetyIdentifier,
 			wireFormat,
 		) => {
+			const path = getDecisionsUpstreamPath(
+				providerId,
+				wireFormat,
+				upstreamModel,
+			);
+			if (wireFormat === "gemini") {
+				return { path, ...toGeminiDecisionRequest(upstreamModel, request) };
+			}
+			if (decisionInputHasPart(request.input, "input_file")) {
+				throw new HTTPException(400, {
+					message: "This decision model does not accept input_file parts.",
+				});
+			}
 			if (wireFormat === "openai") {
 				return {
-					path: getDecisionsUpstreamPath(providerId, wireFormat),
+					path,
 					body: {
 						model: upstreamModel,
 						input: request.input,
@@ -344,10 +421,56 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 					},
 				};
 			}
+			if (providerId === "perplexity") {
+				const imageUrls = planPerplexityImages(request.input);
+				return {
+					path,
+					body: toPerplexityDecisionRequest(upstreamModel, request, imageUrls),
+					...(imageUrls.length > 0
+						? {
+								// Perplexity takes images only as inline data URLs.
+								loadBody: async (signal) => {
+									const dataUrls = await loadPerplexityImages(
+										imageUrls,
+										(url, maxSizeMB) =>
+											loadDecisionImage(url, maxSizeMB, signal),
+									);
+									return {
+										state: toPerplexityDecisionRequest(
+											upstreamModel,
+											request,
+											dataUrls,
+										).state,
+									};
+								},
+							}
+						: {}),
+				};
+			}
+			if (providerId === "cloudflare") {
+				const { urls, refs } = planClefImages(request.input);
+				return {
+					path,
+					body: toTypeSafeRequest(
+						getSystemOneModel(providerId, upstreamModel),
+						request,
+						refs,
+					),
+					...(urls.length > 0
+						? {
+								loadBody: async (signal) => ({
+									images: await loadClefImages(urls, (url, maxSizeMB) =>
+										loadDecisionImage(url, maxSizeMB, signal),
+									),
+								}),
+							}
+						: {}),
+				};
+			}
 			const images = planTypeSafeImages(request.input);
 			const body = toTypeSafeRequest(upstreamModel, request, images.refs);
 			return {
-				path: getDecisionsUpstreamPath(providerId, wireFormat),
+				path,
 				body,
 				// Azure's System One route takes neither images nor TypeSafe's
 				// opt-ins.
@@ -370,14 +493,35 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 					: {}),
 			};
 		},
-		normalizeResponse: (_providerId, upstream, responseModel, wireFormat) => {
-			const body =
-				wireFormat === "openai"
-					? { ...upstream, model: responseModel }
-					: fromTypeSafeResponse(upstream, request, responseModel);
+		normalizeResponse: (
+			providerId,
+			upstreamBody,
+			responseModel,
+			wireFormat,
+		) => {
+			// Cloudflare wraps the System One answer in its API envelope.
+			const upstream =
+				providerId === "cloudflare" && wireFormat === "system-one"
+					? asRecord(upstreamBody.result)
+					: upstreamBody;
+			let body: Record<string, unknown>;
+			switch (wireFormat) {
+				case "openai":
+					body = { ...upstream, model: responseModel };
+					break;
+				case "system-one":
+					body = fromTypeSafeResponse(upstream, request, responseModel);
+					break;
+				case "gemini":
+					body = {
+						model: responseModel,
+						answers: fromGeminiAnswers(upstream.answers, request.questions),
+					};
+					break;
+			}
 			return {
 				body,
-				...readUsage(upstream),
+				...readUsage(upstream, wireFormat),
 				logContent: body.answers,
 			};
 		},

@@ -393,6 +393,9 @@ export default function AISearchPanel({
 }) {
 	const chat = useChat<ChatUIMessage>({
 		id: "search",
+		// Batch stream chunks: unthrottled, every chunk re-renders the panel
+		// and re-parses the whole markdown answer so far.
+		throttle: 50,
 		transport: new DefaultChatTransport({
 			api: "/api/chat",
 		}),

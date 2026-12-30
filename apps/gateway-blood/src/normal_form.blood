@@ -1,0 +1,131 @@
+/// `text.normalize("NFC")` as the JavaScript that wrote the tables does it: letters and the marks behind them become one
+/// character where there is one.
+namespace gateway.normal_form
+
+/// The tables, sorted by their first column. Hangul follows a rule and is not in them.
+pub struct Forms {
+    /// Marks, and the order they have after a letter.
+    priv marks: Vec<u32>,
+    priv orders: Vec<u32>,
+    /// Characters that are taken apart, and where what they become ends in `parts`.
+    priv whole: Vec<u32>,
+    priv ends: Vec<u32>,
+    priv parts: Vec<u32>,
+    /// Two that make one, the first in the upper half of a number, and what they make.
+    priv pairs: Vec<u64>,
+    priv made: Vec<u32>,
+}
+
+priv const HANGUL: u32 = 0xac00
+priv const LEADS: u32 = 0x1100
+priv const VOWELS: u32 = 0x1161
+/// One before the first, since most syllables have none.
+priv const TAILS: u32 = 0x11a7
+priv const LEAD_COUNT: u32 = 19
+priv const VOWEL_COUNT: u32 = 21
+priv const TAIL_COUNT: u32 = 28
+priv const SYLLABLES: u32 = 11_172
+
+/// Reads the tables, `.None` when they end too early.
+pub fn read(mut from: std.bytes.Reader) -> Option<Forms> {
+    let forms = Forms { marks: [], orders: [], whole: [], ends: [], parts: [], pairs: [], made: [] }
+    for _ in 0..from.u32_le()? {
+        forms.marks.push(from.u32_le()?)
+        forms.orders.push(from.u32_le()?)
+    }
+    for _ in 0..from.u32_le()? {
+        forms.whole.push(from.u32_le()?)
+        for _ in 0..from.u32_le()? { forms.parts.push(from.u32_le()?) }
+        forms.ends.push(forms.parts.len().to_u32())
+    }
+    for _ in 0..from.u32_le()? {
+        let first = from.u32_le()?
+        forms.pairs.push(pair_of(first, from.u32_le()?))
+        forms.made.push(from.u32_le()?)
+    }
+    .Some(forms)
+}
+
+priv fn pair_of(first: u32, second: u32) -> u64 { (first.to_u64() << 32) | second.to_u64() }
+
+/// 0 for what is no mark.
+priv fn Forms.order_of(f: Forms, code: u32) -> u32 {
+    if code < 0x300 { return 0 }
+    let at = f.marks.binary_search(code) catch { std.NotFound { .. } => return 0 }
+    f.orders[at]
+}
+
+priv fn Forms.take_apart(f: Forms, code: u32, mut out: Vec<u32>) {
+    if code < 0xc0 {
+        out.push(code)
+        return
+    }
+    if code >= HANGUL && code < HANGUL + SYLLABLES {
+        let index = code - HANGUL
+        out.push(LEADS + index / (VOWEL_COUNT * TAIL_COUNT))
+        out.push(VOWELS + index % (VOWEL_COUNT * TAIL_COUNT) / TAIL_COUNT)
+        if index % TAIL_COUNT > 0 { out.push(TAILS + index % TAIL_COUNT) }
+        return
+    }
+    let at = f.whole.binary_search(code) catch {
+        std.NotFound { .. } => {
+            out.push(code)
+            return
+        },
+    }
+    let from: u64 = if at > 0 { f.ends[at - 1].to_u64() } else { 0 }
+    for i in from..f.ends[at].to_u64() { out.push(f.parts[i]) }
+}
+
+priv fn Forms.put_together(f: Forms, first: u32, second: u32) -> Option<u32> {
+    if first >= LEADS && first < LEADS + LEAD_COUNT && second >= VOWELS && second < VOWELS + VOWEL_COUNT {
+        return .Some(HANGUL + ((first - LEADS) * VOWEL_COUNT + (second - VOWELS)) * TAIL_COUNT)
+    }
+    if first >= HANGUL && first < HANGUL + SYLLABLES && (first - HANGUL) % TAIL_COUNT == 0 && second > TAILS && second < TAILS + TAIL_COUNT {
+        return .Some(first + (second - TAILS))
+    }
+    let at = f.pairs.binary_search(pair_of(first, second)) catch { std.NotFound { .. } => return .None }
+    .Some(f.made[at])
+}
+
+/// `text` has to be UTF-8.
+pub fn Forms.composed(f: Forms, text: [u8]) -> std.bytes.Bytes {
+    let codes: Vec<u32> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let (code, width) = gateway.tokens.char_at(text, at)
+        f.take_apart(code, mut codes)
+        at += width
+    }
+    // Marks behind a letter in their order. Those of one kind stay as they are.
+    let orders: Vec<u32> = Vec.with_capacity(codes.len())
+    for i in 0..codes.len() {
+        let code = codes[i]
+        let order = f.order_of(code)
+        orders.push(order)
+        let place = i
+        while order > 0 && place > 0 && orders[place - 1] > order {
+            codes[place] = codes[place - 1]
+            orders[place] = orders[place - 1]
+            place -= 1
+        }
+        codes[place] = code
+        orders[place] = order
+    }
+    // Each is added to the last letter, unless a mark that did not go in is in its way.
+    let kept: Vec<u32> = Vec.with_capacity(codes.len())
+    let letter: Option<u64> = .None
+    let before: u32 = 0
+    for i in 0..codes.len() {
+        if letter is .Some(place) && (before == 0 || before < orders[i]) && f.put_together(kept[place], codes[i]) is .Some(one) {
+            kept[place] = one
+            continue
+        }
+        if orders[i] == 0 { letter = .Some(kept.len()) }
+        before = orders[i]
+        kept.push(codes[i])
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for code in kept { let _ = out.push_scalar(code) }
+    out
+}

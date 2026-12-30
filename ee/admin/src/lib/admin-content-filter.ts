@@ -80,6 +80,7 @@ export async function getFlaggedPayloads(query: {
 	group?: "csam" | "sexual" | "cyber";
 	provider?: string;
 	model?: string;
+	source?: "text_only" | "image_attached" | "image" | "not_recorded";
 	limit: number;
 	offset: number;
 }) {
@@ -100,16 +101,50 @@ export async function getFlaggedPayload(id: string) {
 	return { data: data ?? null, status: response.status };
 }
 
+export type ChildSafetyReviewStatus =
+	"open" | "suspended" | "dismissed" | "restored" | "all";
+
+export async function getChildSafetyReviewCases(query: {
+	status: ChildSafetyReviewStatus;
+	limit: number;
+	offset: number;
+}) {
+	const $api = await createServerApiClient();
+	const { data, response } = await $api.GET(
+		"/admin/content-filter/child-safety-review",
+		{ params: { query } },
+	);
+	return { data: data ?? null, status: response.status };
+}
+
+export async function getChildSafetyReviewCase(id: string) {
+	const $api = await createServerApiClient();
+	const { data, response } = await $api.GET(
+		"/admin/content-filter/child-safety-review/{id}",
+		{ params: { path: { id } } },
+	);
+	return { data: data ?? null, status: response.status };
+}
+
 export async function getContentFilterFocusOrganizations(
 	window: ContentFilterViolationsWindow,
 	usedProvider: string,
 	usedModel?: string,
+	sort: ContentFilterViolationsSort = "rate",
 ) {
 	const $api = await createServerApiClient();
 	const { data, error, response } = await $api.GET(
 		"/admin/content-filter/violations/organizations",
 		{
-			params: { query: { window, usedProvider, usedModel } },
+			params: {
+				query: {
+					window,
+					usedProvider,
+					usedModel,
+					// This table has no ranking by violation count.
+					sort: sort === "violations" ? "rate" : sort,
+				},
+			},
 		},
 	);
 	if (isSessionRejected(response)) {

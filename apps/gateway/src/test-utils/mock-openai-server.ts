@@ -64,6 +64,17 @@ function extractTimeoutDelay(content: string): number | null {
 function extractStatusCodeTrigger(
 	content: string,
 ): { statusCode: number; errorResponse: object } | null {
+	// Azure's 400 for a deployment that has no quota left.
+	if (content.includes("TRIGGER_NO_QUOTA_400")) {
+		return {
+			statusCode: 400,
+			errorResponse: {
+				error: {
+					message: "Insufficient quota available for instant inference.",
+				},
+			},
+		};
+	}
 	const match = content.match(/TRIGGER_STATUS_(\d{3})/);
 	if (!match) {
 		return null;
@@ -592,48 +603,48 @@ export function getMockWebhookDeliveries(name?: string): MockWebhookDelivery[] {
 }
 
 // Helper to delay response
+/** Refusal text the mock returns for TRIGGER_REFUSAL. */
+export const MOCK_REFUSAL = "I'm sorry, but I can't help with that request.";
+
+/** Text the mock sends beside the refusal for TRIGGER_MIXED_*. */
+export const MOCK_MIXED_TEXT = "Here is what I can share.";
+
+type MockMessagePart =
+	| { type: "refusal"; refusal: string }
+	| { type: "output_text"; text: string; annotations: unknown[] };
+
+// Responses API message parts for a refusal trigger, in the model's order.
+function mockRefusalParts(userMessage: string): MockMessagePart[] | null {
+	const refusal: MockMessagePart = { type: "refusal", refusal: MOCK_REFUSAL };
+	const text: MockMessagePart = {
+		type: "output_text",
+		text: MOCK_MIXED_TEXT,
+		annotations: [],
+	};
+	if (userMessage.includes("TRIGGER_MIXED_REFUSAL_FIRST")) {
+		return [refusal, text];
+	}
+	if (userMessage.includes("TRIGGER_MIXED_TEXT_FIRST")) {
+		return [text, refusal];
+	}
+	return userMessage.includes("TRIGGER_REFUSAL") ? [refusal] : null;
+}
+
+// Splits the refusal into two deltas so tests see it reassembled.
+function splitMockRefusal(): [string, string] {
+	const middle = Math.floor(MOCK_REFUSAL.length / 2);
+	return [MOCK_REFUSAL.slice(0, middle), MOCK_REFUSAL.slice(middle)];
+}
+
 function delay(ms: number): Promise<void> {
 	return new Promise((resolve) => {
 		setTimeout(resolve, ms);
 	});
 }
 
-// Azure AI Foundry serves the OpenAI-compatible endpoints under an /openai
-// prefix. Rewrite those paths to the plain handlers below so azure provider
-// keys pointing at the mock server can complete requests.
-function stripAzureOpenaiPrefix(c: Context): Response | Promise<Response> {
-	const url = new URL(c.req.url);
-	url.pathname = url.pathname.replace(/^\/openai/, "");
-	return mockOpenAIServer.fetch(new Request(url, c.req.raw));
-}
-mockOpenAIServer.post("/openai/v1/responses", stripAzureOpenaiPrefix);
-mockOpenAIServer.post("/openai/v1/chat/completions", stripAzureOpenaiPrefix);
-mockOpenAIServer.post("/openai/v1/embeddings", stripAzureOpenaiPrefix);
-mockOpenAIServer.post("/openai/v1/audio/speech", stripAzureOpenaiPrefix);
-
-// The legacy Azure deployment-based surface, where the model lives in the path
-// and the api-version in the query string. Rewrite it to the plain handler so
-// `azure_deployment_type: "openai"` keys can complete requests too.
-mockOpenAIServer.post(
-	"/openai/deployments/:deployment/chat/completions",
-	(c) => {
-		const url = new URL(c.req.url);
-		url.pathname = "/v1/chat/completions";
-		url.search = "";
-		return mockOpenAIServer.fetch(new Request(url, c.req.raw));
-	},
-);
-
-// Providers whose base URL already ends in the API version (Novita, among
-// others) call `/chat/completions` on it directly.
-mockOpenAIServer.post("/chat/completions", (c) => {
-	const url = new URL(c.req.url);
-	url.pathname = "/v1/chat/completions";
-	return mockOpenAIServer.fetch(new Request(url, c.req.raw));
-});
-
 // Handle OpenAI Responses API endpoint (for gpt-5 and other models with supportsResponsesApi)
-mockOpenAIServer.post("/v1/responses", async (c) => {
+const responsePaths = ["/v1/responses", "/openai/v1/responses"];
+mockOpenAIServer.on("POST", responsePaths, async (c) => {
 	const body = await c.req.json();
 
 	// Get the user's message to include in the response. Used for both the error
@@ -668,6 +679,16 @@ mockOpenAIServer.post("/v1/responses", async (c) => {
 	if (userMessage.includes("TRIGGER_FAIL_ONCE")) {
 		failOnceCounter++;
 		if (failOnceCounter === 1) {
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_NO_QUOTA")) {
+				return c.json(
+					{
+						error: {
+							message: "Insufficient quota available for instant inference.",
+						},
+					},
+					400,
+				);
+			}
 			c.status(500);
 			return c.json({
 				error: {
@@ -728,6 +749,7 @@ mockOpenAIServer.post("/v1/responses", async (c) => {
 		"TRIGGER_RESPONSES_DONE_BEFORE_COMPLETED",
 	);
 	const assistantContent = `Hello! I received your message: "${userMessage}". This is a mock response from the test server.`;
+	const refusalParts = mockRefusalParts(userMessage);
 
 	if (body.stream === true) {
 		return streamSSE(c, async (stream) => {
@@ -752,6 +774,87 @@ mockOpenAIServer.post("/v1/responses", async (c) => {
 				}),
 				id: String(eventId++),
 			});
+
+			// A model refusal streams as refusal deltas, never output_text.
+			if (refusalParts) {
+				const partEvents = refusalParts.flatMap(
+					(part, contentIndex): Array<Record<string, unknown>> => {
+						const at = {
+							item_id: "msg_123",
+							output_index: 0,
+							content_index: contentIndex,
+						};
+						if (part.type === "output_text") {
+							return [
+								{
+									type: "response.content_part.added",
+									...at,
+									part: { ...part, text: "" },
+								},
+								{ type: "response.output_text.delta", ...at, delta: part.text },
+								{ type: "response.output_text.done", ...at, text: part.text },
+								{ type: "response.content_part.done", ...at, part },
+							];
+						}
+						const [first, second] = splitMockRefusal();
+						return [
+							{
+								type: "response.content_part.added",
+								...at,
+								part: { type: "refusal", refusal: "" },
+							},
+							{ type: "response.refusal.delta", ...at, delta: first },
+							{ type: "response.refusal.delta", ...at, delta: second },
+							{ type: "response.refusal.done", ...at, refusal: part.refusal },
+							{ type: "response.content_part.done", ...at, part },
+						];
+					},
+				);
+				const refusalEvents = [
+					{
+						type: "response.output_item.added",
+						output_index: 0,
+						item: {
+							type: "message",
+							id: "msg_123",
+							role: "assistant",
+							content: [],
+							status: "in_progress",
+						},
+					},
+					...partEvents,
+					{
+						type: "response.output_item.done",
+						output_index: 0,
+						item: {
+							type: "message",
+							id: "msg_123",
+							role: "assistant",
+							content: refusalParts,
+							status: "completed",
+						},
+					},
+					{
+						type: "response.completed",
+						response: {
+							...responseBase,
+							usage: {
+								input_tokens: 10,
+								output_tokens: 20,
+								total_tokens: 30,
+							},
+							status: "completed",
+						},
+					},
+				];
+				for (const [index, event] of refusalEvents.entries()) {
+					await stream.writeSSE({
+						data: JSON.stringify({ ...event, sequence_number: index + 1 }),
+						id: String(eventId++),
+					});
+				}
+				return;
+			}
 
 			if (reasoning) {
 				await stream.writeSSE({
@@ -888,7 +991,7 @@ mockOpenAIServer.post("/v1/responses", async (c) => {
 			{
 				type: "message",
 				role: "assistant",
-				content: [
+				content: refusalParts ?? [
 					{
 						type: "output_text",
 						text: assistantContent,
@@ -936,7 +1039,14 @@ mockOpenAIServer.post("/v1/messages", anthropicMessagesHandler);
 mockOpenAIServer.post("/anthropic/v1/messages", anthropicMessagesHandler);
 
 // Handle chat completions endpoint
-mockOpenAIServer.post("/v1/chat/completions", async (c) => {
+const chatCompletionPaths = [
+	"/v1/chat/completions",
+	"/openai/v1/chat/completions",
+	"/openai/deployments/:deployment/chat/completions",
+	"/chat/completions",
+	"/api/paas/v4/chat/completions",
+];
+mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 	const body = await c.req.json();
 	const chatMessages = getMockChatMessages(body.messages);
 
@@ -975,6 +1085,29 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 					code: "model_not_found",
 				},
 			});
+		}
+		// Subsequent requests succeed - fall through to normal response
+	} else if (/TRIGGER_FAIL_ONCE_(408|424|NO_QUOTA)/.test(userMessage)) {
+		failOnceCounter++;
+		if (failOnceCounter === 1) {
+			// Upstream conditions a provider reports with a 4xx status.
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_408")) {
+				return c.json(
+					{ error: { message: "Reading the request body timed out" } },
+					408,
+				);
+			}
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_424")) {
+				return c.json({ error: { message: "Failed Dependency" } }, 424);
+			}
+			return c.json(
+				{
+					error: {
+						message: "Insufficient quota available for instant inference.",
+					},
+				},
+				400,
+			);
 		}
 		// Subsequent requests succeed - fall through to normal response
 	} else if (userMessage.includes("TRIGGER_FAIL_ONCE_ANTHROPIC_ACCESS")) {
@@ -1094,6 +1227,8 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 	);
 	const shouldFailOnceWithImmediateStreamServerErrorWithoutStatus =
 		hasUserMessageTrigger(chatMessages, "TRIGGER_STREAM_FAIL_ONCE_NO_STATUS");
+	// A model refusal: `refusal` set, `content` null, finish_reason "stop".
+	const shouldRefuse = hasUserMessageTrigger(chatMessages, "TRIGGER_REFUSAL");
 
 	const assistantContent = `Hello! I received your message: "${userMessage}". This is a mock response from the test server.`;
 
@@ -1231,6 +1366,7 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 			}
 
 			if (hasUserMessageTrigger(chatMessages, "TRIGGER_STALLED_STREAM")) {
+				notifyMockCheckpoint("TRIGGER_STALLED_STREAM");
 				await delay(4000);
 				return;
 			}
@@ -1298,22 +1434,27 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 					requestedN > 1
 						? `${assistantContent} (variant ${index + 1})`
 						: assistantContent;
-				await stream.writeSSE({
-					data: JSON.stringify({
-						id: "chatcmpl-123",
-						object: "chat.completion.chunk",
-						created: Math.floor(Date.now() / 1000),
-						model: body.model ?? "gpt-4o-mini",
-						choices: [
-							{
-								index,
-								delta: { content: choiceContent },
-								finish_reason: null,
-							},
-						],
-					}),
-					id: String(eventId++),
-				});
+				const deltas = shouldRefuse
+					? splitMockRefusal().map((refusal) => ({ refusal }))
+					: [{ content: choiceContent }];
+				for (const delta of deltas) {
+					await stream.writeSSE({
+						data: JSON.stringify({
+							id: "chatcmpl-123",
+							object: "chat.completion.chunk",
+							created: Math.floor(Date.now() / 1000),
+							model: body.model ?? "gpt-4o-mini",
+							choices: [
+								{
+									index,
+									delta,
+									finish_reason: null,
+								},
+							],
+						}),
+						id: String(eventId++),
+					});
+				}
 			}
 
 			if (hasUserMessageTrigger(chatMessages, "TRIGGER_HOLD_AFTER_FAILURE")) {
@@ -1497,11 +1638,22 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 		finish_reason: finishReason,
 		message: {
 			role: "assistant",
-			content:
-				requestedN > 1
+			content: shouldRefuse
+				? null
+				: requestedN > 1
 					? `${assistantContent} (variant ${index + 1})`
 					: assistantContent,
+			...(shouldRefuse && { refusal: MOCK_REFUSAL }),
 			...(shouldReturnReasoning && { reasoning: reasoningContent }),
+			// A few random bytes standing in for a generated image.
+			...(userMessage.includes("TRIGGER_IMAGE_OUTPUT") && {
+				images: [
+					{
+						type: "image_url",
+						image_url: { url: "data:image/png;base64,AQIDBA==" },
+					},
+				],
+			}),
 		},
 	}));
 
@@ -1583,6 +1735,49 @@ mockOpenAIServer.post("/v1/moderations", async (c) => {
 				},
 			},
 		],
+	});
+});
+
+mockOpenAIServer.post("/v1beta/decisions", async (c) => {
+	if (!c.req.header("x-goog-api-key") || c.req.query("key")) {
+		return c.json({ error: { message: "Expected API key header" } }, 401);
+	}
+	const { questions } = await c.req.json();
+	if (questions.q1?.criteria?.c0) {
+		return c.json({
+			answers: {
+				q0: { type: "noul", noul: 0.6 },
+				q1: {
+					type: "choice",
+					choice: "c1",
+					probabilities: { c0: 0.1, c1: 0.7, c2: 0.2 },
+				},
+			},
+			usage: { total_input_tokens: 44, total_output_tokens: 0 },
+		});
+	}
+	return c.json({
+		answers: {
+			q2: {
+				type: "score",
+				score: 9.5,
+				confidence: 0.95,
+				probabilities: { "9": 0.5, "10": 0.5 },
+			},
+			q1: {
+				type: "choice",
+				choice: "false",
+				confidence: 0.8,
+				probabilities: { false: 0.8, true: 0.2 },
+			},
+			q0: { type: "noul", noul: 0.92, confidence: 0.92 },
+		},
+		usage: {
+			total_input_tokens: 1234,
+			total_output_tokens: 12,
+			total_thought_tokens: 30,
+			total_tokens: 1276,
+		},
 	});
 });
 
@@ -1714,6 +1909,42 @@ mockOpenAIServer.post("/providers/microsoft/v1/systemone", async (c) => {
 	return await mockOpenAIServer.fetch(forwarded);
 });
 
+// Cloudflare runs Clef by model id, with images in its own `images` array, and
+// wraps answers and errors in its API envelope.
+mockOpenAIServer.post("/run/@cf/cloudflare/clef-2", async (c) => {
+	const body = await c.req.json();
+	const envelope = (result: unknown, errors: unknown[]) => ({
+		result,
+		success: errors.length === 0,
+		errors,
+		messages: [],
+	});
+	const imagesValid = (body.images ?? []).every(
+		(image: { content_type?: string; base64?: string }) =>
+			/^image\/(png|jpeg|webp)$/.test(image.content_type ?? "") && image.base64,
+	);
+	if (body.model !== "clef-2" || body.assets !== undefined || !imagesValid) {
+		return c.json(
+			envelope({}, [{ code: 5006, message: "AiError: Bad input" }]),
+			400,
+		);
+	}
+	const response = await mockOpenAIServer.fetch(
+		new Request(new URL("/v1/systemone", c.req.url), {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body),
+		}),
+	);
+	if (!response.ok) {
+		return c.json(
+			envelope({}, [{ code: 3030, message: "AiError: Clef rejected this" }]),
+			response.status as 400,
+		);
+	}
+	return c.json(envelope(await response.json(), []));
+});
+
 // Azure serves OpenAI Decisions under /openai on the resource host.
 mockOpenAIServer.post("/openai/v1/decisions", async (c) => {
 	const forwarded = new Request(new URL("/v1/decisions", c.req.url), {
@@ -1729,6 +1960,36 @@ mockOpenAIServer.post("/openai/v1/decisions", async (c) => {
 // TypeSafe shape so specs prove the gateway translated the request.
 mockOpenAIServer.post("/v1/decisions", async (c) => {
 	const body = await c.req.json();
+	// Perplexity takes the System One body here: images only as inline
+	// data-URL image_url parts in `state`, and no `assets` or TypeSafe headers.
+	if (body.state !== undefined && !Array.isArray(body.questions)) {
+		const imageUrls = (Array.isArray(body.state) ? body.state : [])
+			.filter(
+				(item: unknown): item is { image_url: { url: string } } =>
+					typeof item === "object" &&
+					item !== null &&
+					(item as { type?: unknown }).type === "image_url",
+			)
+			.map((item: { image_url: { url: string } }) => item.image_url.url);
+		if (
+			body.assets !== undefined ||
+			c.req.header("TypeSafe-Danger-Zone-Images") !== undefined ||
+			c.req.header("TypeSafe-Danger-Zone-Long-Context") !== undefined ||
+			imageUrls.some((url: string) => !url.startsWith("data:image/"))
+		) {
+			c.status(400);
+			return c.json({
+				error: { message: "Unsupported request", type: "invalid_request" },
+			});
+		}
+		return await mockOpenAIServer.fetch(
+			new Request(new URL("/v1/systemone", c.req.url), {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			}),
+		);
+	}
 	if (
 		!Array.isArray(body.questions) ||
 		(typeof body.input !== "string" && !Array.isArray(body.input))
@@ -1880,7 +2141,8 @@ mockOpenAIServer.post("/v1/ocr", async (c) => {
 	});
 });
 
-mockOpenAIServer.post("/v1/audio/speech", async (c) => {
+const speechPaths = ["/v1/audio/speech", "/openai/v1/audio/speech"];
+mockOpenAIServer.on("POST", speechPaths, async (c) => {
 	const body = await c.req.json();
 	const input = typeof body.input === "string" ? body.input : "";
 
@@ -1928,6 +2190,13 @@ mockOpenAIServer.post("/v1/audio/speech", async (c) => {
 	});
 });
 
+let lastDashScopeSpeechInput: Record<string, unknown> | undefined;
+
+export function getLastDashScopeSpeechInput():
+	Record<string, unknown> | undefined {
+	return lastDashScopeSpeechInput;
+}
+
 // Alibaba DashScope non-streaming TTS (SpeechSynthesizer): the response
 // carries a short-lived URL to the synthesized WAV file rather than inline
 // audio, so the mock points the URL back at this server's
@@ -1936,7 +2205,13 @@ mockOpenAIServer.post(
 	"/api/v1/services/audio/tts/SpeechSynthesizer",
 	async (c) => {
 		const body = await c.req.json();
-		const text = typeof body.input?.text === "string" ? body.input.text : "";
+		lastDashScopeSpeechInput = body.input;
+		const text =
+			typeof body.input?.text === "string"
+				? body.input.text
+				: typeof body.input?.text_prompt === "string"
+					? body.input.text_prompt
+					: "";
 
 		const statusTrigger = extractStatusCodeTrigger(text);
 		if (statusTrigger) {
@@ -1955,6 +2230,18 @@ mockOpenAIServer.post(
 					url: `${origin}/mock-dashscope-audio.wav${text === "TRIGGER_DELAYED_AUDIO" ? "?delay=1" : ""}`,
 				},
 				finish_reason: "stop",
+			},
+			// DashScope counts each CJK character as two billable characters and
+			// reports token usage alongside; TRIGGER_NO_TOKEN_USAGE drops the
+			// token counts.
+			usage: {
+				characters: [...text].reduce(
+					(count, char) => count + (/\p{Script=Han}/u.test(char) ? 2 : 1),
+					0,
+				),
+				...(text.includes("TRIGGER_NO_TOKEN_USAGE")
+					? {}
+					: { input_tokens: 12, output_tokens: 345 }),
 			},
 			request_id: "mock-dashscope-request-id",
 		});
@@ -2135,6 +2422,69 @@ mockOpenAIServer.post("/v1beta/interactions", async (c) => {
 	});
 });
 
+// Alibaba Qwen-Audio-ASR: POST /api/v1/services/aigc/multimodal-generation/
+// generation with an input_audio message returns the transcript, word
+// timestamps in milliseconds and token usage. Diarization adds speaker ids.
+let lastDashScopeTranscriptionRequest:
+	{ authorization: string | undefined; body: Record<string, any> } | undefined;
+
+export function getLastDashScopeTranscriptionRequest() {
+	return lastDashScopeTranscriptionRequest;
+}
+
+mockOpenAIServer.post(
+	"/api/v1/services/aigc/multimodal-generation/generation",
+	async (c) => {
+		const body = await c.req.json();
+		lastDashScopeTranscriptionRequest = {
+			authorization: c.req.header("Authorization"),
+			body,
+		};
+		const diarize = body.parameters?.speaker_diarization_enabled === true;
+		const sentence = {
+			sentence_id: 1,
+			begin_time: 100,
+			end_time: 1200,
+			text: "Hello world. ",
+			channel_id: 0,
+			sentence_end: true,
+			...(diarize ? { speaker_id: 0 } : {}),
+			words: [
+				{
+					begin_time: 100,
+					end_time: 500,
+					text: "Hello",
+					punctuation: "",
+					fixed: true,
+					speaker_id: diarize ? 0 : null,
+				},
+				{
+					begin_time: 600,
+					end_time: 1200,
+					text: " world",
+					punctuation: ". ",
+					fixed: true,
+					speaker_id: diarize ? 1 : null,
+				},
+			],
+		};
+		return c.json({
+			output: {
+				sentence,
+				text: "Hello world. ",
+				...(diarize ? { sentences: [sentence] } : {}),
+			},
+			usage: {
+				duration: 2,
+				input_tokens: 40,
+				output_tokens: 12,
+				total_tokens: 52,
+			},
+			request_id: "mock-dashscope-asr-request-id",
+		});
+	},
+);
+
 // ElevenLabs text-to-speech: POST /v1/text-to-speech/{voice_id}?output_format=…
 // Returns the audio already encoded; the content type is derived from the
 // requested output_format query param.
@@ -2214,7 +2564,70 @@ mockOpenAIServer.post("/v1/inference/:owner/:model", async (c) => {
 	});
 });
 
-mockOpenAIServer.post("/v1/embeddings", async (c) => {
+// Cohere rerank: POST /v1/rerank returns ranked results and, for token-billed
+// models, the billed input tokens in meta.billed_units.
+mockOpenAIServer.post("/v1/rerank", async (c) => {
+	const body = await c.req.json();
+	const documents: string[] = Array.isArray(body.documents)
+		? body.documents
+		: [];
+	const combinedInput = [body.query, ...documents].join(" ");
+	// Prime Intellect ids carry an org prefix; it reports usage.total_tokens.
+	if (typeof body.model === "string" && body.model.startsWith("qwen/")) {
+		return c.json({
+			id: "mock-prime-rerank",
+			model: body.model,
+			results: documents.map((text, index) => {
+				const penalty = index * 0.1;
+				return { index, relevance_score: 1 - penalty, document: { text } };
+			}),
+			usage: { total_tokens: combinedInput.length },
+		});
+	}
+	return c.json({
+		id: "mock-cohere-rerank",
+		results: documents.map((text, index) => {
+			const penalty = index * 0.1;
+			return {
+				index,
+				relevance_score: 1 - penalty,
+				...(body.return_documents ? { document: { text } } : {}),
+			};
+		}),
+		meta: {
+			api_version: { version: "1" },
+			billed_units: { input_tokens: combinedInput.length },
+		},
+	});
+});
+
+// Bedrock rerank (InvokeModel): only query, documents and top_n; any other
+// key is a 400, and the response carries no usage.
+mockOpenAIServer.post("/model/:model/invoke", async (c) => {
+	const body = await c.req.json();
+	const extraneous = Object.keys(body).find(
+		(key) => !["query", "documents", "top_n"].includes(key),
+	);
+	if (extraneous) {
+		c.status(400);
+		return c.json({
+			message: `Malformed input request: #: extraneous key [${extraneous}] is not permitted`,
+		});
+	}
+	const documents: string[] = Array.isArray(body.documents)
+		? body.documents
+		: [];
+	const results = documents
+		.map((_, index) => {
+			const penalty = index * 0.1;
+			return { index, relevance_score: 1 - penalty };
+		})
+		.slice(0, typeof body.top_n === "number" ? body.top_n : undefined);
+	return c.json({ results });
+});
+
+const embeddingPaths = ["/v1/embeddings", "/openai/v1/embeddings"];
+mockOpenAIServer.on("POST", embeddingPaths, async (c) => {
 	const body = await c.req.json();
 	const inputs = Array.isArray(body.input) ? body.input : [body.input];
 	const combinedInput = inputs
@@ -2271,6 +2684,32 @@ mockOpenAIServer.post("/v1/embeddings", async (c) => {
 		body.input.every((item: unknown) => typeof item === "number");
 	const items =
 		Array.isArray(body.input) && !isTokenArray ? body.input.length : 1;
+	// Perplexity returns base64 signed int8 vectors (1024 dims by default).
+	if (body.encoding_format === "base64_int8") {
+		const dims =
+			typeof body.dimensions === "number" && body.dimensions > 0
+				? body.dimensions
+				: 1024;
+		const promptTokens = combinedInput.length || 1;
+		return c.json({
+			object: "list",
+			data: Array.from({ length: items }, (_, index) => ({
+				object: "embedding",
+				index,
+				embedding: Buffer.from(
+					Int8Array.from({ length: dims }, (__, dim) =>
+						dim % 2 === 0 ? 100 - index : -50,
+					).buffer,
+				).toString("base64"),
+			})),
+			model: body.model,
+			usage: {
+				prompt_tokens: promptTokens,
+				total_tokens: promptTokens,
+				cost: { currency: "USD", input_cost: 0, total_cost: 0 },
+			},
+		});
+	}
 	const data = Array.from({ length: items }, (_, index) => ({
 		object: "embedding",
 		index,
@@ -2774,10 +3213,12 @@ mockOpenAIServer.post("/contents/generations/tasks", async (c) => {
 		return c.json(statusTrigger.errorResponse);
 	}
 
-	// ModelArk rejects any ratio but "adaptive" with a Seedance 2.5 first frame.
+	// ModelArk rejects any ratio but "adaptive" with a Seedance 2.5/2.6 first
+	// frame.
 	if (
 		typeof body.model === "string" &&
-		body.model.startsWith("dreamina-seedance-2-5") &&
+		(body.model.startsWith("dreamina-seedance-2-5") ||
+			body.model.startsWith("dreamina-seedance-2-6")) &&
 		body.ratio !== "adaptive" &&
 		content.some(
 			(entry: unknown) =>
@@ -3700,7 +4141,7 @@ mockOpenAIServer.post("/model/:model/converse", async (c) => {
 	if (userMessage.includes("TRIGGER_BEDROCK_HEADER_ERROR")) {
 		c.header(
 			"x-amzn-errormessage",
-			"The provided model identifier is invalid for this account.",
+			"The text field in the ContentBlock object is blank.",
 		);
 		c.header("x-amzn-errortype", "ValidationException");
 		c.status(400);
@@ -3730,7 +4171,7 @@ mockOpenAIServer.post("/model/:model/converse-stream", async (c) => {
 	if (userMessage.includes("TRIGGER_BEDROCK_HEADER_ERROR")) {
 		c.header(
 			"x-amzn-errormessage",
-			"The provided model identifier is invalid for this account.",
+			"The text field in the ContentBlock object is blank.",
 		);
 		c.header("x-amzn-errortype", "ValidationException");
 		c.status(400);
@@ -3800,7 +4241,8 @@ export function startMockServer(
 			{
 				fetch: handleRequest,
 				port,
-				hostname,
+				// Loopback only: the mock must not answer the local network.
+				hostname: hostname ?? "127.0.0.1",
 			},
 			(info) => {
 				const serverUrl = new URL("http://localhost");

@@ -9,35 +9,13 @@ jest.mock("@/api/gateway-key", () => ({ ensureGatewayKey: jest.fn() }));
 
 beforeEach(() => jest.resetAllMocks());
 
-test("applies only enabled skills to the conversation", async () => {
-	jest.mocked(client.GET).mockResolvedValue({
-		data: {
-			skills: [
-				{
-					id: "on",
-					name: "Writing",
-					description: "",
-					instructions: "Use short sentences.",
-					enabled: true,
-					createdAt: "",
-					updatedAt: "",
-				},
-				{
-					id: "off",
-					name: "Pirate",
-					description: "",
-					instructions: "Speak like a pirate.",
-					enabled: false,
-					createdAt: "",
-					updatedAt: "",
-				},
-			],
-		},
-		response: new Response(),
-	});
-	expect(await chatContext("Hello", "billing")).toBe(
-		"Skill: Writing\nUse short sentences.",
-	);
+test("applies the chosen skills without looking anything up", async () => {
+	expect(
+		await chatContext("Hello", "billing", undefined, [
+			{ id: "on", name: "Writing", instructions: "Use short sentences." },
+		]),
+	).toBe("Skill: Writing\nUse short sentences.");
+	expect(client.GET).not.toHaveBeenCalled();
 	expect(client.POST).not.toHaveBeenCalled();
 });
 
@@ -83,6 +61,7 @@ test("surfaces unavailable knowledge instead of silently omitting it", async () 
 	jest
 		.mocked(client.GET)
 		.mockResolvedValue({ data: { skills: [] }, response: new Response() });
+	jest.mocked(ensureGatewayKey).mockResolvedValue("fixture-key");
 	jest
 		.mocked(client.POST)
 		.mockRejectedValue(new Error("Knowledge unavailable"));

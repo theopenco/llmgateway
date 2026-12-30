@@ -33,3 +33,23 @@ export type LoungePointKind = keyof typeof LOUNGE_ACTIVITIES;
 export function loungeActivity(kind: string) {
 	return Object.entries(LOUNGE_ACTIVITIES).find(([key]) => key === kind)?.[1];
 }
+
+export const DAILY_POINT_CAPS: Record<LoungePointKind, number> = {
+	chat_message: 200,
+	chat_created: 50,
+	image_generation: 100,
+	video_generation: 150,
+	audio_generation: 100,
+	decision_run: 100,
+	sandbox_escape: 150,
+};
+
+export const LOUNGE_LEVEL_TITLES = [
+	"Guest",
+	"Regular",
+	"Resident",
+	"Insider",
+	"VIP",
+	"Icon",
+	"Legend",
+] as const;

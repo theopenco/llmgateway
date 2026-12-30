@@ -1,0 +1,14 @@
+appId: io.llmgateway.lounge
+---
+# Models the mock providers answer for. When one retires, replace it here.
+- evalScript: ${output.textId = "grok-4-7"; output.textName = "Grok 4.7"}
+- evalScript: ${output.thinkId = "gpt-5.4-mini"; output.thinkName = "GPT-5.4 Mini"}
+- evalScript: ${output.pictureId = "gpt-image-2.5-flare"; output.pictureName = "GPT Image 2.5 Flare"}
+- evalScript: ${output.picture2Id = "gpt-image-2.5-sunburst"; output.picture2Name = "GPT Image 2.5 Sunburst"}
+- evalScript: ${output.speechId = "gpt-4o-mini-tts"; output.speechName = "GPT-4o Mini TTS"}
+- evalScript: ${output.speech2Id = "tts-1"; output.speech2Name = "TTS-1"}
+- evalScript: ${output.videoId = "grok-imagine-video-1-5"; output.videoName = "Grok Imagine Video 1.5"}
+- evalScript: ${output.video2Id = "grok-imagine-video-1-5-lite"; output.video2Name = "Grok Imagine Video 1.5 Lite"}
+- evalScript: ${output.callId = "gpt-realtime-2.1-mini"; output.callName = "GPT Realtime 2.1 Mini"}
+- evalScript: ${output.geminiCallId = "gemini-3.1-flash-live-preview"; output.geminiCallName = "Gemini 3.1 Flash Live Preview"}
+- evalScript: ${output.listenId = "gpt-4o-transcribe"; output.listenName = "GPT-4o Transcribe"}

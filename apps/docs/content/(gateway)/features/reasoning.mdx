@@ -1,23 +1,18 @@
 ---
 title: Reasoning
-description: Learn how to use reasoning-capable models that show their step-by-step thought process.
+description: Configure reasoning effort and token budgets and read reasoning summaries in a response.
 icon: Brain
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-LLMGateway supports reasoning-capable models that can show their step-by-step thought process before providing a final answer. This feature is particularly useful for complex problem-solving tasks, mathematical calculations, and logical reasoning.
+Use reasoning controls to adjust how much work a model spends on a problem. The available controls depend on the model and provider.
 
 ## Reasoning-Enabled Models
 
-You can find all reasoning-enabled models on our [models page with reasoning filter](https://llmgateway.io/models?filters=1&reasoning=true). These models include:
+Use the [Reasoning filter](https://llmgateway.io/models?filters=1&reasoning=true) to compare current models and providers. Open a model to check which reasoning controls a provider supports.
 
-- OpenAI's GPT-5 series (e.g., `gpt-5`, `gpt-5-mini`)
-  - Note: OpenAI reasoning models return a reasoning **summary** — not the raw chain of thought — in the `reasoning` field (`delta.reasoning` when streaming). A few provider mappings return no reasoning content at all; check the mapping on the [models page](https://llmgateway.io/models).
-- Anthropic's Claude thinking models (e.g., Claude Sonnet 4.6, Claude Opus 4.5)
-- Google's Gemini thinking models (e.g., Gemini 2.5 Pro, Gemini 3.1 Pro Preview)
-- GPT OSS models such as `gpt-oss-120b` and `gpt-oss-20b`
-- Z.AI's reasoning models
+Reasoning output varies by provider. OpenAI models can return a summary in `reasoning` (`delta.reasoning` when streaming), not the raw chain of thought. Some providers return no reasoning text.
 
 <Callout type="info">
 	When neither you nor the router selects an effort, OpenAI's Responses API uses
@@ -34,29 +29,20 @@ There are two ways to control reasoning effort:
 
 Add the `reasoning_effort` parameter directly to your request:
 
-- `none` - Disable reasoning. Supported by OpenAI's newer reasoning models (e.g. `gpt-5.4-mini` and later, which accept `none` instead of `minimal`). For other providers this turns reasoning off. Claude models that can turn thinking off (their `reasoning_efforts` include `none`) receive an explicit `thinking: { type: "disabled" }` on every provider, and `thinking: { type: "disabled" }` sent to `/v1/messages` is forwarded the same way. Claude models that cannot turn thinking off keep their default.
+- `none` - Disable reasoning on models that can turn it off, such as `gpt-5.4-mini`, which accepts `none` instead of `minimal`. Models that always reason follow the rules under [Applied effort](#applied-effort). Claude models that can turn thinking off (their `reasoning_efforts` include `none`) receive an explicit `thinking: { type: "disabled" }` on every provider, and `thinking: { type: "disabled" }` sent to `/v1/messages` is forwarded the same way. Claude models that cannot turn thinking off keep their default.
 - `minimal` - Fastest reasoning with minimal thought process (only for GPT-5 models)
 - `low` - Light reasoning for simpler tasks
 - `medium` - Balanced reasoning for most tasks
 - `high` - Deep reasoning for complex problems
 - `xhigh` - Very deep reasoning for the most complex problems
-- `max` - Highest reasoning tier, above `xhigh`. Supported by Anthropic thinking models and OpenAI GPT-5.6 and later models. Effort tiers are never downgraded by the gateway: providers that accept an effort parameter receive the value unchanged (when several mappings are candidates, those that declare `reasoning_efforts` without the requested value are excluded from routing, and the request fails with a `400` when none remains; a request that resolves to a single mapping forwards the value and can surface a provider error, and built-in `auto` routing falls back to its default model instead of failing unless `no_reasoning` or `free_models_only` leaves no candidate, which returns a `400`), while providers that take a thinking budget instead (Anthropic, Gemini 2.5, Alibaba) have each tier translated to a native budget. Gemini 3+ models receive a thinking level: `xhigh` and `max` map to `xhigh` on models that list it in `reasoning_efforts` and to `high` otherwise, and a tier the model does not list rises to the next one it does
+- `max` - Highest reasoning tier, above `xhigh`. Supported by Anthropic thinking models and OpenAI GPT-5.6 and later models.
 
 <Callout type="info">
 	OpenAI's reasoning models do not all accept the same effort values. The
 	original GPT-5 models support `minimal`, while newer models (e.g.
-	`gpt-5.4-mini` and later) replace it with `none`. When several mappings are
-	candidates, one that declares `reasoning_efforts` is skipped by routing when
-	it does not list your requested value, and the gateway returns a `400` when no
-	eligible mapping remains — instead of forwarding an unsupported value to the
-	provider. A mapping that declares no `reasoning_efforts`, or a request that
-	resolves to a single mapping, receives the value unchanged and can return a
-	provider error. Built-in `auto` routing is another exception: when filtering
-	removes every candidate it falls back to the default model (currently Claude
-	Haiku 4.5) instead of returning a `400` — unless `no_reasoning` or
-	`free_models_only` leaves no candidate, or the candidates come from a
-	configured smart-routing list, which is exhaustive; those cases return a
-	`400`. The exact values each provider mapping accepts are exposed as
+	`gpt-5.4-mini` and later) replace it with `none`. [Applied
+	effort](#applied-effort) describes what happens to a value the model does not
+	accept. The exact values each provider mapping accepts are exposed as
 	`reasoning_efforts` on the [`/v1/models`](https://api.llmgateway.io/v1/models)
 	endpoint.
 </Callout>
@@ -77,7 +63,7 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-For mappings that require a binary thinking switch, the gateway translates `reasoning_effort: "none"` to the provider's native disable parameter. Omitting the effort keeps the provider's default thinking behavior. Check the live [models page](https://llmgateway.io/models) for each mapping's supported efforts.
+For mappings that require a binary thinking switch, the gateway translates `reasoning_effort: "none"` to the provider's native disable parameter. Omitting the effort keeps the provider's default thinking behavior. When one provider of a model thinks by default and another does not, the gateway can ask the second for the first one's level, so that both think; thinking tokens are billed as output. Check the live [models page](https://llmgateway.io/models) for each mapping's supported efforts.
 
 ### Option 2: Using the `reasoning` object
 
@@ -89,7 +75,7 @@ Use the unified `reasoning` configuration object with an `effort` field:
 - `medium` - Balanced reasoning for most tasks
 - `high` - Deep reasoning for complex problems
 - `xhigh` - Very deep reasoning for the most complex problems
-- `max` - Highest reasoning tier, above `xhigh`. Supported by Anthropic thinking models and OpenAI GPT-5.6 and later models. Effort tiers are never downgraded by the gateway: providers that accept an effort parameter receive the value unchanged (when several mappings are candidates, those that declare `reasoning_efforts` without the requested value are excluded from routing, and the request fails with a `400` when none remains; a request that resolves to a single mapping forwards the value and can surface a provider error, and built-in `auto` routing falls back to its default model instead of failing unless `no_reasoning` or `free_models_only` leaves no candidate, which returns a `400`), while providers that take a thinking budget instead (Anthropic, Gemini 2.5, Alibaba) have each tier translated to a native budget. Gemini 3+ models receive a thinking level: `xhigh` and `max` map to `xhigh` on models that list it in `reasoning_efforts` and to `high` otherwise, and a tier the model does not list rises to the next one it does
+- `max` - Highest reasoning tier, above `xhigh`. Supported by Anthropic thinking models and OpenAI GPT-5.6 and later models.
 
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
@@ -146,9 +132,50 @@ The response will include a `reasoning` field in the message object containing t
 }
 ```
 
+### Applied effort
+
+When the gateway picks the provider, it skips mappings whose `reasoning_efforts`
+do not list the requested value and returns a `400` when none remains. Built-in
+`auto` routing falls back to its default model (currently Claude Haiku 4.5)
+instead, unless `no_reasoning`, `free_models_only` or a configured smart-routing
+list leaves no candidate, which returns a `400`.
+
+When the request names the provider, or the mapping lists no
+`reasoning_efforts`, the value is passed on as follows:
+
+- **Effort parameter:** the provider receives the value unchanged, and can reject
+  it. Where the provider is known to reject unlisted values, the gateway sends
+  [the next higher listed one](/features/routing#reasoning-effort-compatibility),
+  or the highest when none is higher.
+- **Models that always reason on OpenAI, Azure, Mistral and Z.ai:** `none` and
+  `minimal` are raised to `minimal` or `low`, whichever the model lists first, and
+  that reasoning is billed. When the lowest listed value is `medium` or higher, a
+  request below it fails with a `400` that names the supported values.
+- **Thinking budget (Anthropic, Gemini 2.5, Alibaba):** each level is translated
+  to a native budget.
+- **Gemini 3 and later:** each level becomes a thinking level. `xhigh` and `max`
+  map to `xhigh` on models that list it and to `high` otherwise, and a level the
+  model does not list rises to the next one it does.
+
+When you set an effort, `/v1/chat/completions` and `/v1/messages` report both
+values in `metadata`, on streams in the final usage chunk:
+
+```json
+{
+	"metadata": {
+		"requested_reasoning_effort": "none",
+		"used_reasoning_effort": "low"
+	}
+}
+```
+
+`used_reasoning_effort` is `null` when the gateway sent no effort, budget or off
+switch, so the provider's default applies. `/v1/responses` returns the applied
+value in `reasoning.effort`.
+
 ## Specifying Reasoning Token Budget
 
-For models that support it, you can specify an exact token budget for reasoning using the `reasoning` object with `max_tokens`. This gives you precise control over how many tokens the model allocates to its thinking process.
+Use `reasoning.max_tokens` to set an upper bound on reasoning for supported models. The provider may adjust the budget to its limits, and the model may use fewer tokens.
 
 <Callout type="info">
 	When `reasoning.max_tokens` is specified, it overrides `reasoning.effort` and
@@ -179,17 +206,12 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Supported Models
 
-The `reasoning.max_tokens` parameter is supported by:
-
-- **Anthropic Claude**: Claude Sonnet 4.5, Claude Sonnet 4.6, Claude Haiku 4.5, Claude Opus 4.5
-- **Google Gemini**: Gemini 2.5 Pro, Gemini 2.5 Flash, Gemini 3.1 Pro Preview
-
-When using auto-routing or canonical models with `reasoning.max_tokens`, only providers that support this feature will be considered.
+Use the [Reasoning Budget filter](https://llmgateway.io/models?filters=1&reasoningBudget=true) to find providers that support `reasoning.max_tokens`. A model may support reasoning without accepting an explicit budget. Check the provider you intend to use before pinning the request.
 
 ### Provider-Specific Constraints
 
 - **Anthropic**: Reasoning budget must be between 1,024 and 128,000 tokens. Values outside this range are automatically clamped. The budget is also capped 1,000 tokens below the model's maximum output so a reply still fits, and a `max_tokens` too small for the budget is raised, never past that maximum. Effort tiers follow the same cap.
-- **Google**: No specific constraints on the reasoning budget.
+- **Google**: Budget limits depend on the Gemini model and provider. Use the supported range for the selected model.
 
 ### Error Handling
 

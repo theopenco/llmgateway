@@ -23,6 +23,7 @@
 		"start": "node --enable-source-maps dist/index.js"
 	},
 	"dependencies": {
+		"@chat-adapter/slack": "4.49.0",
 		"@llmgateway/actions": "workspace:*",
 		"@llmgateway/benchmarks": "workspace:*",
 		"@llmgateway/cache": "workspace:*",

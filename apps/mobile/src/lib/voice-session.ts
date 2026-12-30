@@ -1,3 +1,5 @@
+import { readableMessage } from "@/api/errors";
+
 import {
 	floatToPcm16Base64,
 	pcm16Base64ToFloat,
@@ -5,6 +7,7 @@ import {
 } from "@llmgateway/shared/realtime-pcm";
 
 import { CallAudioArchive, emptyCallUsage } from "./call-transcript";
+import { closedMessage } from "./transcription-session";
 
 import type { VoiceSelection } from "@/api/realtime";
 import type { CallEntry, CallUsage } from "@/lib/call-transcript";
@@ -67,6 +70,9 @@ function count(value: unknown) {
 }
 function text(value: unknown) {
 	return typeof value === "string" ? value : "";
+}
+function reason(error: unknown, usual: string) {
+	return readableMessage(text(object(error)?.message) || usual);
 }
 function audioTokens(value: unknown) {
 	return Array.isArray(value)
@@ -222,10 +228,12 @@ export class VoiceSession {
 				this.fail(
 					"The voice connection failed. Start a new call to try again.",
 				);
-			socket.onclose = () => {
+			socket.onclose = (event) => {
 				if (this.state.status !== "ending") {
 					this.update({
-						error: this.state.error ?? "The voice connection closed.",
+						error:
+							this.state.error ??
+							closedMessage(event, "The voice connection closed."),
 					});
 				}
 				void this.end();
@@ -520,9 +528,7 @@ export class VoiceSession {
 				break;
 			case "conversation.item.input_audio_transcription.failed":
 				this.update({
-					error:
-						text(object(event.error)?.message) ||
-						"A spoken turn could not be transcribed.",
+					error: reason(event.error, "A spoken turn could not be transcribed."),
 				});
 				break;
 			case "input_audio_buffer.speech_started":
@@ -566,18 +572,17 @@ export class VoiceSession {
 				}
 				if (response?.status === "failed") {
 					this.update({
-						error:
-							text(object(object(response.status_details)?.error)?.message) ||
+						error: reason(
+							object(response.status_details)?.error,
 							"The spoken response failed.",
+						),
 					});
 				}
 				break;
 			}
 			case "error":
 				this.update({
-					error:
-						text(object(event.error)?.message) ||
-						"The voice server reported an error.",
+					error: reason(event.error, "The voice server reported an error."),
 				});
 				break;
 		}
@@ -658,7 +663,7 @@ export class VoiceSession {
 		const error = object(event.llmgatewayError) ?? object(event.error);
 		if (error) {
 			this.update({
-				error: text(error.message) || "The voice server reported an error.",
+				error: reason(error, "The voice server reported an error."),
 			});
 			return;
 		}

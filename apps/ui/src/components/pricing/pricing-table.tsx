@@ -6,6 +6,7 @@ import { Button } from "@/lib/components/button";
 import { cn } from "@/lib/utils";
 
 import { MARKETING_STATS } from "@llmgateway/shared";
+import { LOG_RETENTION_DAYS } from "@llmgateway/shared/log-retention";
 
 type FeatureValue = boolean | string;
 
@@ -21,21 +22,21 @@ interface PricingFeature {
 const pricingFeatures: PricingFeature[] = [
 	{
 		name: "Platform Fees",
-		free: `${MARKETING_STATS.platformFee} on credit usage`,
+		free: `${MARKETING_STATS.platformFee} on credit purchases; non-US card fee may apply`,
 		enterprise: "Volume discounts",
 	},
 	{
-		name: "Free Trial",
-		free: "Free forever",
-		enterprise: "30-day trial",
+		name: "Getting started",
+		free: "No subscription",
+		enterprise: "30-day production pilot",
 	},
 	{
 		name: "Models",
-		description: "200+ unique models across 40+ providers",
+		description: `${MARKETING_STATS.models} models across ${MARKETING_STATS.providers} providers`,
 		learnMoreLink: "/models",
 		learnMoreText: "Browse all models →",
-		free: "All 200+ models",
-		enterprise: "All 200+ models",
+		free: "Standard catalog",
+		enterprise: "Includes Enterprise-only models",
 	},
 	{
 		name: "Provider Choice",
@@ -45,12 +46,7 @@ const pricingFeatures: PricingFeature[] = [
 		free: "Full control + BYOK",
 		enterprise: "Custom routing rules",
 	},
-	{
-		name: "Free Models",
-		description: "Zero-cost models with rate limits",
-		free: "1 (rate limited)",
-		enterprise: "1 (custom limits)",
-	},
+
 	{
 		name: "Chat and API Access",
 		description: "Access via API and Lounge",
@@ -71,7 +67,7 @@ const pricingFeatures: PricingFeature[] = [
 			"https://docs.llmgateway.io/features/data-retention#storage-pricing",
 		learnMoreText: "See storage pricing →",
 		free: "Metadata only",
-		enterprise: "Full payload retention, you choose how long",
+		enterprise: `Optional full payloads for ${LOG_RETENTION_DAYS} days`,
 	},
 	{
 		name: "Auto-routing & Vendor Selection",
@@ -155,7 +151,8 @@ const pricingFeatures: PricingFeature[] = [
 	},
 	{
 		name: "Zero Data Retention",
-		description: "No payload storage, caching, or retaining providers",
+		description:
+			"No payloads in request logs or response cache. A separate child safety exception can apply.",
 		learnMoreLink: "/enterprise/zero-data-retention",
 		learnMoreText: "Learn more →",
 		free: false,
@@ -237,16 +234,18 @@ const pricingFeatures: PricingFeature[] = [
 	},
 	{
 		name: "Rate Limits",
-		description: "Paid models are not rate limited",
-		free: "20 reqs/min on free models",
+		description:
+			"Request and concurrency limits vary by endpoint and account tier.",
+		free: "Tier-based limits",
 		enterprise: "Custom limits",
 	},
 	{
 		name: "Token Pricing",
-		description: `Model pricing details. Non-US cards: +${MARKETING_STATS.internationalCardFee} intl fee`,
+		description:
+			"Token prices depend on the model and provider. Platform fees apply to credit purchases, not individual tokens.",
 		learnMoreLink: "/models",
 		learnMoreText: "See model prices →",
-		free: `Pay per token + ${MARKETING_STATS.platformFee} fee`,
+		free: "Provider rates",
 		enterprise: "Volume discounts",
 	},
 	{
@@ -303,7 +302,7 @@ export function PricingTable() {
 										Contact us
 									</div>
 									<div className="mt-1 text-xs font-medium text-blue-600 dark:text-blue-400">
-										30-day trial
+										30-day production pilot
 									</div>
 								</th>
 							</tr>

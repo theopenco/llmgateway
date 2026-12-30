@@ -2,7 +2,7 @@ import { render, screen, userEvent } from "@testing-library/react-native";
 
 import { ProviderOptions } from "@/components/ProviderOptions";
 
-import type { CatalogModel } from "@/components/ProviderOptions";
+import type { CatalogModel } from "@/lib/models";
 
 jest.mock("@/api/client", () => ({
 	api: {

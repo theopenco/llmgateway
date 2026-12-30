@@ -17,6 +17,7 @@ import {
 	eq,
 	gt,
 	inArray,
+	organizationNotOnLegalHold,
 	sql,
 	tables,
 	type InferSelectModel,
@@ -432,7 +433,23 @@ files.openapi(deleteFile, async (c): Promise<any> => {
 	const { project } = await requireBatchAccess(c);
 	const { file_id: fileId } = c.req.valid("param");
 	const file = await findFile(project.id, fileId);
-	await db.delete(tables.batchFile).where(eq(tables.batchFile.id, file.id));
+	// Batch files are preserved with the organization's other data while it is
+	// on legal hold. The guard runs in the delete itself, against the database
+	// rather than the cached organization, so a hold placed moments ago applies.
+	const deleted = await db
+		.delete(tables.batchFile)
+		.where(
+			and(
+				eq(tables.batchFile.id, file.id),
+				organizationNotOnLegalHold(tables.batchFile.organizationId),
+			),
+		)
+		.returning({ id: tables.batchFile.id });
+	if (deleted.length === 0) {
+		throw new HTTPException(409, {
+			message: "This file cannot be deleted at this time. Contact support.",
+		});
+	}
 	// Output and error files are rendered from the request rows, which hold the
 	// prompts and completions, so deleting a file deletes its rows.
 	if (file.batchId && file.purpose !== "batch") {

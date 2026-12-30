@@ -48,7 +48,7 @@ export function GatewayHero() {
 					className="pointer-events-none absolute inset-0 bg-[radial-gradient(var(--color-border)_1px,transparent_1px)] [background-size:18px_18px] [mask-image:linear-gradient(to_bottom,black,transparent_85%)] opacity-70"
 				/>
 				<div className="relative grid items-center gap-14 px-5 py-12 sm:px-10 md:py-16 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.2fr)] xl:gap-10 lg:px-12 lg:py-20">
-					<div className="animate-hero-enter">
+					<div>
 						<p className="font-mono text-[11px] font-medium uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">
 							Open-source AI gateway
 						</p>
@@ -66,7 +66,7 @@ export function GatewayHero() {
 							Call OpenAI, Anthropic, Google and {MARKETING_STATS.providers}{" "}
 							providers with one key. Costs, spend limits and failover built in.
 						</p>
-						<div className="mt-8 flex flex-wrap items-center gap-3">
+						<div className="animate-hero-enter hero-enter-delay-1 mt-8 flex flex-wrap items-center gap-3">
 							<HeroCta appearance="solid" />
 							<TrackedLink
 								href="/enterprise"
@@ -77,7 +77,7 @@ export function GatewayHero() {
 								Talk to sales
 							</TrackedLink>
 						</div>
-						<div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground">
+						<div className="animate-hero-enter hero-enter-delay-1 mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground">
 							<span className="italic">
 								Open source. Self-host or use our cloud.
 							</span>

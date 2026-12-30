@@ -19,7 +19,7 @@ function transcriptionBody() {
 	audio.write("data", 36);
 	audio.writeUInt32LE(320, 40);
 	const form = new FormData();
-	form.set("model", "grok-stt-1-0");
+	form.set("model", "grok-stt-2-0");
 	form.set("file", new Blob([audio], { type: "audio/wav" }), "fixture.wav");
 	return form;
 }

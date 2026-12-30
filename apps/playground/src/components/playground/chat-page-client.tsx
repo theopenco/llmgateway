@@ -10,9 +10,12 @@ import {
 	useRef,
 	useCallback,
 	useId,
+	useSyncExternalStore,
+	Activity,
 } from "react";
 import { toast } from "sonner";
 
+import { dictationKey } from "@/components/ai-elements/dictation";
 // Removed API key manager for playground; we rely on server-set cookie
 import { ModelSelector } from "@/components/model-selector";
 import { AuthDialog } from "@/components/playground/auth-dialog";
@@ -21,7 +24,7 @@ import {
 	ChatSidebar,
 	type ChatSidebarHandle,
 } from "@/components/playground/chat-sidebar";
-import { ChatUI } from "@/components/playground/chat-ui";
+import { ChatUI, type OcrDocument } from "@/components/playground/chat-ui";
 import { ProjectContextBanner } from "@/components/playground/project-context-banner";
 import { Button } from "@/components/ui/button";
 import {
@@ -35,6 +38,8 @@ import {
 import { SidebarProvider } from "@/components/ui/sidebar";
 // No local api key. We'll call backend to ensure key cookie exists after login.
 import { useConnectors } from "@/hooks/use-connectors";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import {
 	useAddMessage,
 	useCreateChat,
@@ -44,13 +49,15 @@ import {
 	useUpdateChat,
 	useUpdateMessage,
 } from "@/hooks/useChats";
-import { useOrganization } from "@/hooks/useOrganization";
+import { useOrganization, useLiveOrganization } from "@/hooks/useOrganization";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useUser } from "@/hooks/useUser";
 import { createChatSettingsPersister } from "@/lib/chat-settings";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import { organizationCreditErrorMessage } from "@/lib/credit-error";
-import { useApi } from "@/lib/fetch-client";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { getModelImageConfig } from "@/lib/image-gen";
 import { parseImageFile } from "@/lib/image-utils";
 import { rememberChat } from "@/lib/last-chat";
@@ -61,6 +68,8 @@ import {
 	findLiveReply,
 	type ChatFinish,
 	type ReplyTarget,
+	type ReplyEnd,
+	hasAssistantOutput,
 } from "@/lib/lounge-replies";
 import { mapModels } from "@/lib/mapmodels";
 import { parsePlaygroundMessageMetadata } from "@/lib/message-metadata";
@@ -77,6 +86,10 @@ import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import {
+	reportEmailNotVerified,
+	reportRefusalMessage,
+} from "@llmgateway/shared/unverified-accounts-client";
 
 import type {
 	ApiModel,
@@ -84,6 +97,7 @@ import type {
 	ApiProvider,
 	ReasoningEffortOption,
 } from "@/lib/fetch-models";
+import type { HeroSuggestions } from "@/lib/hero-suggestions";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
 import type { UIMessage } from "ai";
 
@@ -133,12 +147,44 @@ function extractSourcePartsJson(parts: UIMessage["parts"]): string | undefined {
 	return sourceParts.length > 0 ? JSON.stringify(sourceParts) : undefined;
 }
 
-function hasAssistantOutput(message: UIMessage): boolean {
-	return message.parts.some((part) =>
-		part.type === "text" || part.type === "reasoning"
-			? part.text.trim().length > 0
-			: part.type !== "step-start",
-	);
+function comparisonFits() {
+	return window.matchMedia("(min-width: 48rem)").matches;
+}
+
+function assistantReplyBody(result: ChatFinish) {
+	const { message } = result;
+	const images = getImagesForStorage(message);
+	const textContent = message.parts
+		.filter((p) => p.type === "text")
+		.map((p) => p.text)
+		.join("\n\n");
+
+	const reasoningContent = message.parts
+		.filter((p) => p.type === "reasoning")
+		.map((p) => p.text)
+		.join("\n\n");
+	const toolParts = message.parts.filter(isToolPart);
+	const metadata = parsePlaygroundMessageMetadata(message.metadata);
+	return {
+		id: message.id,
+		replyToId: result.messages.findLast((item) => item.role === "user")?.id,
+		role: "assistant" as const,
+		content: textContent || undefined,
+		images: images.length > 0 ? JSON.stringify(images) : undefined,
+		reasoning: reasoningContent || undefined,
+		tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
+		sources: extractSourcePartsJson(message.parts),
+		...(metadata || result.isAbort || toolParts.length > 0
+			? {
+					metadata: {
+						...metadata,
+						...(toolParts.length > 0 &&
+							!result.isAbort && { toolContinuation: false }),
+						...(result.isAbort ? { stopped: true } : {}),
+					},
+				}
+			: {}),
+	};
 }
 
 function getFirstUserMessageText(
@@ -233,10 +279,79 @@ function getAudiosForStorage(
 	return audios;
 }
 
-function getImagesForStorage(
-	message: UIMessage,
-): Array<{ type: "image_url"; image_url: { url: string } }> {
-	const images: Array<{ type: "image_url"; image_url: { url: string } }> = [];
+interface PromptImage {
+	type: "image_url";
+	image_url: { url: string };
+}
+
+interface PromptFile {
+	type: "audio" | "file";
+	url: string;
+	mediaType: string;
+	name?: string;
+}
+
+function storedAttachments(
+	images?: PromptImage[],
+	audio?: PromptFile[],
+	documents?: PromptFile[],
+) {
+	return {
+		...(images?.length ? { images: JSON.stringify(images) } : {}),
+		...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
+		...(documents?.length ? { documents: JSON.stringify(documents) } : {}),
+	};
+}
+
+function restoreAttachments(message: {
+	images?: string | null;
+	audios?: string | null;
+	documents?: string | null;
+}) {
+	const parts: UIMessage["parts"] = [];
+	if (message.images) {
+		try {
+			parts.push(...parseStoredImages(message.images));
+		} catch (error) {
+			toast.error("Failed to parse images: " + getErrorMessage(error));
+		}
+	}
+	for (const kind of ["audios", "documents"] as const) {
+		const value = message[kind];
+		if (!value) {
+			continue;
+		}
+		try {
+			const files: unknown = JSON.parse(value);
+			if (!Array.isArray(files)) {
+				continue;
+			}
+			for (const file of files) {
+				if (
+					!isRecord(file) ||
+					typeof file.url !== "string" ||
+					!URL.canParse(file.url)
+				) {
+					continue;
+				}
+				parts.push({
+					type: "file",
+					url: file.url,
+					mediaType:
+						readString(file.mediaType) ??
+						(kind === "audios" ? "audio/mpeg" : "application/octet-stream"),
+					...(typeof file.name === "string" ? { name: file.name } : {}),
+				});
+			}
+		} catch (error) {
+			toast.error("Failed to parse " + kind + ": " + getErrorMessage(error));
+		}
+	}
+	return parts;
+}
+
+function getImagesForStorage(message: UIMessage): PromptImage[] {
+	const images: PromptImage[] = [];
 
 	for (const part of message.parts as unknown[]) {
 		if (!isRecord(part)) {
@@ -260,8 +375,23 @@ function getImagesForStorage(
 			continue;
 		}
 
-		const mediaType = readString(part.mediaType);
-		const url = readString(part.url);
+		const file = isRecord(part.file) ? part.file : undefined;
+		const mediaType = readString(
+			part.mediaType ??
+				part.mimeType ??
+				part.mime_type ??
+				file?.mediaType ??
+				file?.mimeType ??
+				file?.mime_type,
+		);
+		const url = readString(
+			part.url ??
+				part.data ??
+				part.base64 ??
+				file?.url ??
+				file?.data ??
+				file?.base64,
+		);
 		if (!mediaType?.startsWith("image/") || !url) {
 			continue;
 		}
@@ -304,6 +434,11 @@ interface ChatPageClientProps {
 	selectedProject: Project | null;
 	initialPrompt?: string;
 	enableWebSearch?: boolean;
+	heroSuggestions: HeroSuggestions;
+	initialComparisonPanels: {
+		model: string;
+		heroSuggestions: HeroSuggestions;
+	}[];
 }
 
 function parseModelSelectorValue(value: string): {
@@ -343,7 +478,15 @@ interface SelectedModelInfo {
 	mapping: ApiModelProviderMapping | undefined;
 }
 
-type MappingCapability = "vision" | "document" | "reasoning" | "webSearch";
+function chatTitle(text: string) {
+	const title = text.trim().replace(/\s+/g, " ") || "New Chat";
+	return title.length > 200
+		? `${title.slice(0, 199).replace(/[\uD800-\uDBFF]$/, "")}…`
+		: title;
+}
+
+type MappingCapability =
+	"vision" | "document" | "reasoning" | "webSearch" | "tools";
 
 function getSelectedModelInfo(
 	models: ApiModel[],
@@ -437,6 +580,7 @@ type PanelSubmit = (content: string) => Promise<void>;
 
 interface ReplyFinish {
 	result: ChatFinish;
+	save: ReplyEnd["save"];
 	interrupted: boolean;
 	// The saved chat the reply belongs to; a temporary chat has none.
 	reply: ReplyTarget | null;
@@ -495,7 +639,12 @@ function useLoungeChat({
 		return { session: live ?? createLoungeSession(), resumed: !!live };
 	});
 	const [session, setSession] = useState(opened.session);
-	const shownSession = useRef(session);
+	const shownSession = useRef<typeof session | null>(session);
+	const retrySave = useSyncExternalStore(
+		session.subscribeSave,
+		session.getRetrySave,
+		session.getRetrySave,
+	);
 	const beginTurn = useCallback(
 		(source: "local" | "mirror" = "local") =>
 			begin(panel, syncInput && source !== "mirror"),
@@ -513,14 +662,14 @@ function useLoungeChat({
 		}
 	}, [end, panel, isShown]);
 	const busy = syncInput ? active.size > 0 : active.has(panel);
-	const chat = useChat({ chat: session.chat });
+	// Batch stream chunks: unthrottled, every chunk re-renders the page.
+	const chat = useChat({ chat: session.chat, throttle: 50 });
 
 	// The session outlives this component, so it reports to whichever render
 	// showed it last.
 	useEffect(() => {
-		shownSession.current = session;
 		session.bind({
-			onEnd: async ({ result, reply, error }) => {
+			onEnd: async ({ result, reply, error, save }) => {
 				const shown = isShown();
 				const interrupted =
 					!result.isAbort &&
@@ -535,12 +684,15 @@ function useLoungeChat({
 					);
 				}
 				if (error && !interrupted) {
+					reportRefusalMessage(getErrorMessage(error));
 					onError(error, shown);
 				}
 				try {
-					await onFinish({ result, interrupted, reply, shown });
+					await onFinish({ result, interrupted, reply, shown, save });
 				} finally {
-					endTurn();
+					if (!reply) {
+						endTurn();
+					}
 					refreshCredits();
 				}
 			},
@@ -550,10 +702,14 @@ function useLoungeChat({
 
 	// A resumed reply occupies the panel until the session is idle again.
 	useEffect(() => {
+		shownSession.current = session;
 		if (session.replying()) {
 			begin(panel, false);
 		}
-		return () => end(panel);
+		return () => {
+			shownSession.current = null;
+			end(panel);
+		};
 	}, [session, begin, end, panel]);
 
 	// Who is signed in can load after a send began, even one whose view is
@@ -599,6 +755,7 @@ function useLoungeChat({
 	const streaming = chat.status === "submitted" || chat.status === "streaming";
 	return {
 		...chat,
+		regenerate: session.regenerate,
 		beginTurn,
 		endTurn,
 		isShown,
@@ -609,6 +766,7 @@ function useLoungeChat({
 		newSession,
 		isBlank,
 		resumed: opened.resumed,
+		retrySave,
 		turnPending: busy && !streaming,
 		interrupted: interruptedId === chat.messages.at(-1)?.id && !streaming,
 	};
@@ -624,11 +782,15 @@ export default function ChatPageClient({
 	selectedProject,
 	initialPrompt,
 	enableWebSearch = false,
+	heroSuggestions,
+	initialComparisonPanels,
 }: ChatPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 	// In the personal context selectedOrganization is null; billing + top-ups run
 	// under the dedicated Chat org resolved here.
 	const { organization: chatOrg } = useOrganization();
+	const billingOrganization = useLiveOrganization(selectedOrganization);
 	const refreshCredits = useRefreshCredits();
 	const posthog = usePostHog();
 	const router = useRouter();
@@ -645,12 +807,30 @@ export default function ChatPageClient({
 	const getInitialModel = () => {
 		const modelFromUrl = searchParams.get("model");
 		if (modelFromUrl) {
-			return modelFromUrl.split(",")[0] ?? "auto";
+			const target = modelFromUrl.split(",")[0];
+			if (
+				target &&
+				(models.length === 0 || getSelectedModelInfo(models, target))
+			) {
+				return target;
+			}
 		}
 		return "auto";
 	};
 
 	const [selectedModel, setSelectedModel] = useState(() => getInitialModel());
+	const [missingModel] = useState(
+		() =>
+			!!searchParams.get("model") &&
+			!searchParams.get("id") &&
+			selectedModel === "auto" &&
+			searchParams.get("model")?.split(",")[0] !== "auto",
+	);
+	useEffect(() => {
+		if (missingModel) {
+			toast.info("That model is unavailable. Switched to Auto Route.");
+		}
+	}, [missingModel]);
 	const [reasoningEffort, setReasoningEffort] = useState<
 		"" | ReasoningEffortOption
 	>("");
@@ -691,7 +871,14 @@ export default function ChatPageClient({
 	const [error, setError] = useState<string | null>(null);
 	const [finishReason, setFinishReason] = useState<string | null>(null);
 	const [ocrPending, setOcrPending] = useState(false);
+	const [ocrPrompt, setOcrPrompt] = useState<{
+		id: string;
+		document: OcrDocument;
+	}>();
 	const [showTopUp, setShowTopUp] = useState(false);
+	// Mounted on first open and kept mounted, so the Stripe chunk is only
+	// fetched when the dialog is actually used (see credits-display.tsx).
+	const [topUpMounted, setTopUpMounted] = useState(false);
 	const [isTemporaryChat, setIsTemporaryChat] = useState(false);
 	// A model the chat cannot serve, offered in the studio that can.
 	const [pendingStudio, setPendingStudio] = useState<{
@@ -711,7 +898,15 @@ export default function ChatPageClient({
 		[models],
 	);
 
-	const { data: connectorData } = useConnectors();
+	const { data: connectorData, refetch: refetchConnectors } = useConnectors();
+	const retryConnectors = useCallback(async () => {
+		const result = await refetchConnectors();
+		if (result.isError) {
+			toast.warning("Could not refresh connectors. Retrying without them.");
+			return [];
+		}
+		return result.data?.connectors ?? [];
+	}, [refetchConnectors]);
 
 	// Skills
 	const { data: skillsData } = useSkills();
@@ -746,7 +941,7 @@ export default function ChatPageClient({
 	// delete, 404 recovery). Lets the model-sync effect distinguish "we just
 	// cleared a chat" from "we are navigating to a chat from blank state".
 	const clearingChatRef = useRef(false);
-	const panelIdCounterRef = useRef(1);
+	const panelIdCounterRef = useRef(initialComparisonPanels.length);
 	// Tracks which chat's messages are currently displayed in the useChat state,
 	// so we know when a navigation requires reloading from the server.
 	const loadedChatIdRef = useRef<string | null>(null);
@@ -755,9 +950,25 @@ export default function ChatPageClient({
 	// stale URL value while router navigation is catching up.
 	const pendingNewChatRef = useRef<string | null>(null);
 	const [syncInput, setSyncInput] = useState(true);
+	const [text, setText] = useState(initialPrompt ?? "");
+	const blockedUploadPanels = useRef(new Set<number>());
+	const [panelDrafts, setPanelDrafts] = useState<Record<number, string>>({});
+	const setPanelDraft = useCallback((id: number, value: string) => {
+		setPanelDrafts((drafts) => {
+			if ((drafts[id] ?? "") === value) {
+				return drafts;
+			}
+			if (value) {
+				return { ...drafts, [id]: value };
+			}
+			const { [id]: _cleared, ...remaining } = drafts;
+			return remaining;
+		});
+	}, []);
 	const turns = useLoungeTurns();
 
 	const {
+		id: sessionId,
 		messages,
 		setMessages,
 		sendMessage,
@@ -775,6 +986,7 @@ export default function ChatPageClient({
 		newSession,
 		isBlank,
 		resumed,
+		retrySave,
 		turnPending,
 		interrupted,
 	} = useLoungeChat({
@@ -783,21 +995,19 @@ export default function ChatPageClient({
 		chatId: chatIdFromUrl,
 		userId: user?.id,
 		onError: (e, shown) => {
+			const message = refusalText(getErrorMessage(e));
 			const msg = selectedOrganization
-				? organizationCreditErrorMessage(
-						getErrorMessage(e),
-						selectedOrganization.role,
-					)
-				: getErrorMessage(e);
+				? organizationCreditErrorMessage(message, selectedOrganization.role)
+				: message;
 			if (shown) {
 				setError(msg);
+			} else {
+				toast.error(msg);
 			}
-			toast.error(msg);
 		},
-		onFinish: async ({ result, interrupted, reply, shown }) => {
+		onFinish: async ({ result, interrupted, reply, shown, save }) => {
 			const { message, finishReason: reason, isError } = result;
 			const chatId = reply?.chatId ?? null;
-			const newChatId = reply?.isNewChat ? chatId : null;
 
 			if (interrupted || (result.isAbort && !hasAssistantOutput(message))) {
 				if (shown) {
@@ -809,31 +1019,17 @@ export default function ChatPageClient({
 			// Track finish reason for inline display
 			if (shown) {
 				setFinishReason(
-					reason && reason !== "stop" && reason !== "tool-calls"
-						? reason
-						: null,
+					result.isAbort
+						? "stopped"
+						: reason && reason !== "stop" && reason !== "tool-calls"
+							? reason
+							: null,
 				);
 			}
 
-			// If an error already occurred during streaming, skip saving the response
+			// A failed reply saves nothing. The prompt stays in its chat, even a
+			// new one, so the error banner's Retry can send it again.
 			if (isError) {
-				if (newChatId && !hasAssistantOutput(message)) {
-					try {
-						await deleteChat.mutateAsync({
-							params: { path: { id: newChatId } },
-						});
-						if (chatIdRef.current === newChatId) {
-							setCurrentChatId(null);
-							clearingChatRef.current = true;
-							chatIdRef.current = null;
-							setMessages([]);
-						}
-					} catch (cleanupError) {
-						toast.error(
-							"Failed to cleanup chat: " + getErrorMessage(cleanupError),
-						);
-					}
-				}
 				return;
 			}
 			// A reply stopped because its chat was deleted has nowhere to go.
@@ -847,94 +1043,23 @@ export default function ChatPageClient({
 				);
 				return;
 			}
-			// Extract assistant text, images, and reasoning from UIMessage parts
-			const textContent = message.parts
-				.filter((p) => p.type === "text")
-				.map((p) => p.text)
-				.join("");
+			const bodyToSave = assistantReplyBody(result);
 
-			const reasoningContent = message.parts
-				.filter((p) => p.type === "reasoning")
-				.map((p) => p.text)
-				.join("");
-
-			const imageUrlParts = (message.parts as any[])
-				.filter((p: any) => p.type === "image_url" && p.image_url?.url)
-				.map((p: any) => ({
-					type: "image_url",
-					image_url: { url: p.image_url.url },
-				}));
-
-			// Handle file parts for images (supports multiple shapes from providers)
-			const fileParts = (message.parts as any[])
-				.filter((p) => {
-					if (p.type !== "file") {
-						return false;
-					}
-					const mediaType =
-						p.mediaType ??
-						p.mimeType ??
-						p.mime_type ??
-						p.file?.mediaType ??
-						p.file?.mimeType ??
-						p.file?.mime_type;
-					return (
-						typeof mediaType === "string" && mediaType.startsWith("image/")
-					);
-				})
-				.map((p) => {
-					const mediaType =
-						p.mediaType ??
-						p.mimeType ??
-						p.mime_type ??
-						p.file?.mediaType ??
-						p.file?.mimeType ??
-						p.file?.mime_type;
-					const url =
-						p.url ??
-						p.data ??
-						p.base64 ??
-						p.file?.url ??
-						p.file?.data ??
-						p.file?.base64;
-					const { dataUrl } = parseImageFile({
-						url,
-						mediaType,
+			await save(async () => {
+				try {
+					await addMessage.mutateAsync({
+						params: { path: { id: chatId } },
+						body: bodyToSave,
 					});
-					return {
-						type: "image_url" as const,
-						image_url: { url: dataUrl },
-					};
-				});
-
-			const images = [...imageUrlParts, ...fileParts];
-
-			// Preserve connector approvals and results with the conversation.
-			const toolParts = message.parts.filter(isToolPart);
-			const metadata = parsePlaygroundMessageMetadata(message.metadata);
-
-			const bodyToSave = {
-				id: message.id,
-				role: "assistant" as const,
-				content: textContent || undefined,
-				images: images.length > 0 ? JSON.stringify(images) : undefined,
-				reasoning: reasoningContent || undefined,
-				tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
-				sources: extractSourcePartsJson(message.parts),
-				...(metadata ? { metadata } : {}),
-			};
-
-			try {
-				await addMessage.mutateAsync({
-					params: { path: { id: chatId } },
-					body: bodyToSave,
-				});
-			} catch (error: any) {
-				// If chat not found, clear the stale chat ID
-				if (
-					error?.status === 404 &&
-					error?.message?.includes("Chat not found")
-				) {
+				} catch (error) {
+					if (!(
+						error instanceof Error &&
+						"status" in error &&
+						error.status === 404 &&
+						error.message.includes("Chat not found")
+					)) {
+						throw error;
+					}
 					if (chatIdRef.current === chatId) {
 						clearingChatRef.current = true;
 						chatIdRef.current = null;
@@ -942,11 +1067,8 @@ export default function ChatPageClient({
 						setMessages([]);
 					}
 					toast.error("Chat was deleted. Please start a new conversation.");
-				} else {
-					toast.error(`Failed to save AI response: ${getErrorMessage(error)}`);
 				}
-			}
-			// Note: useAddMessage already invalidates /chats query on success
+			});
 		},
 	});
 	// A chat resumed mid-reply already shows its messages; only its stored
@@ -1038,12 +1160,16 @@ export default function ChatPageClient({
 	const supportsWebSearch = hasCapability(selectedModelInfo, "webSearch");
 
 	const buildRequestOptions = useCallback(
-		(hasImageAttachments: boolean, options?: any) => {
+		(
+			hasImageAttachments: boolean,
+			options?: any,
+			connectors = connectorData?.connectors,
+		) => {
 			// Only use image gen when the model supports it AND user didn't attach images for vision
 			const useImageGen =
 				supportsImageGen && !(supportsImages && hasImageAttachments);
 
-			const { isGptImage, usesPixelDimensions } =
+			const { isGptImage, usesPixelDimensions, svgOnly } =
 				getModelImageConfig(selectedModel);
 
 			// Always forward the user's quality choice (including "auto") so it
@@ -1067,12 +1193,12 @@ export default function ChatPageClient({
 								? alibabaImageSize !== "auto" && {
 										image_size: alibabaImageSize,
 									}
-								: alibabaImageSize !== "1024x1024" && {
+								: (svgOnly || alibabaImageSize !== "1024x1024") && {
 										image_size: alibabaImageSize,
 									}),
 							...(includeQuality && { image_quality: imageQuality }),
 							...(includeModeration && { moderation: imageModeration }),
-							n: imageCount,
+							n: svgOnly ? 1 : imageCount,
 						}
 					: {
 							...(imageAspectRatio !== "auto" && {
@@ -1088,8 +1214,8 @@ export default function ChatPageClient({
 			const noFallback = shouldDisableFallback(selectedModel);
 
 			const connectorIds =
-				connectorData?.connectors
-					.filter(
+				connectors
+					?.filter(
 						(connector) =>
 							connector.available && connector.connected && connector.enabled,
 					)
@@ -1099,6 +1225,7 @@ export default function ChatPageClient({
 				...options,
 				headers: {
 					...(options?.headers ?? {}),
+					...playgroundProjectHeaders(selectedProject?.id),
 					...(noFallback ? { "x-no-fallback": "true" } : {}),
 				},
 				body: {
@@ -1111,7 +1238,12 @@ export default function ChatPageClient({
 					...(webSearchEnabled && supportsWebSearch
 						? { web_search: true }
 						: {}),
-					connector_ids: connectorIds,
+					connector_ids:
+						selectedModel === "auto" ||
+						hasCapability(selectedModelInfo, "tools")
+							? connectorIds
+							: [],
+					allow_connector_fallback: true,
 					...(isTemporaryChat ? { temporary_chat: true } : {}),
 					...(activeProjectId && !isTemporaryChat
 						? { project_id: activeProjectId }
@@ -1142,20 +1274,26 @@ export default function ChatPageClient({
 			webSearchEnabled,
 			supportsWebSearch,
 			connectorData,
+			selectedModelInfo,
 			isTemporaryChat,
 			activeProjectId,
 			activeSkills,
+			selectedProject,
 		],
 	);
 
 	const sendMessageWithHeaders = useCallback(
-		(message: any, options?: any) => {
+		(
+			message: any,
+			options?: any,
+			connectors?: Awaited<ReturnType<typeof retryConnectors>>,
+		) => {
 			const hasImageAttachments = message.parts?.some(
 				(p: any) => p.type === "file" && p.mediaType?.startsWith("image/"),
 			);
 			return sendMessage(
 				message,
-				buildRequestOptions(!!hasImageAttachments, options),
+				buildRequestOptions(!!hasImageAttachments, options, connectors),
 			);
 		},
 		[sendMessage, buildRequestOptions],
@@ -1235,23 +1373,29 @@ export default function ChatPageClient({
 	const [comparisonEnabled, setComparisonEnabled] = useState(
 		() => searchParams.get("compare") === "1",
 	);
-	const [extraPanelModels, setExtraPanelModels] = useState<string[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam && searchParams.get("compare") === "1") {
-			return modelParam.split(",").slice(1).filter(Boolean);
-		}
-		return [];
-	});
-	const [extraPanelIds, setExtraPanelIds] = useState<number[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam && searchParams.get("compare") === "1") {
-			const extras = modelParam.split(",").slice(1).filter(Boolean);
-			return extras.map((_, i) => i + 1);
-		}
-		return [];
-	});
+	const [extraPanelModels, setExtraPanelModels] = useState(() =>
+		initialComparisonPanels.map((panel) => panel.model),
+	);
+	const [extraPanelIds, setExtraPanelIds] = useState(() =>
+		initialComparisonPanels.map((_, i) => i + 1),
+	);
 	const [comparisonChatIds, setComparisonChatIds] = useState<string[]>([]);
+	const closeComparison = () => {
+		setComparisonChatIds(
+			extraPanelIds.map(
+				(id, i) =>
+					comparisonChatIds[i] || extraPanelChatIdsRef.current[id] || "",
+			),
+		);
+		setComparisonEnabled(false);
+	};
 	const [syncedText, setSyncedText] = useState(initialPrompt ?? "");
+	const isMobile = useIsMobile();
+	const showPanels =
+		comparisonEnabled &&
+		!isTemporaryChat &&
+		!isMobile &&
+		extraPanelIds.length > 0;
 	const panelSubmits = useRef(new Set<PanelSubmit>());
 	const registerPanelSubmit = useCallback((submit: PanelSubmit) => {
 		const submits = panelSubmits.current;
@@ -1280,30 +1424,48 @@ export default function ChatPageClient({
 	// Chat API hooks
 	const createChat = useCreateChat({ silent: true });
 	const addMessage = useAddMessage();
-	const api = useApi();
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: !!user, staleTime: 30_000 },
-	);
-	const isChatPlanStatusLoaded = chatPlanStatus !== undefined;
-	const hasChatPlanCredits =
-		isChatPlanStatusLoaded &&
-		Number(chatPlanStatus.chatPlanCreditsRemaining) > 0;
+
+	const { data: chatPlanStatus } = useChatPlanStatus(!!user);
+
 	const updateMessage = useUpdateMessage();
 	const updateChat = useUpdateChat({ silent: true });
-	const deleteChat = useDeleteChat();
-	const deleteComparisonChat = useDeleteChat({ silent: true });
+	const comparisonSetting = useUpdateChat({ silent: true });
+	// Deletes only as part of another action (an empty chat whose first
+	// message failed to save, a closed comparison window), so without a toast.
+	const deleteChat = useDeleteChat({ silent: true });
 	const forkChat = useForkChat();
+	const [openingForkId, setOpeningForkId] = useState<string | null>(null);
+	const isForkingChat =
+		forkChat.isPending ||
+		(openingForkId !== null && openingForkId === currentChatId);
 	const {
 		data: currentChatData,
+		refetch: refreshPrimary,
 		isLoading: isChatLoading,
+		isError: isChatLoadError,
 		isRefreshing: isChatRefreshing,
 	} = useDataChat(currentChatId ?? "");
 	// A chat waiting for its refreshed copy has nothing to show yet.
+	const verifyPanelRetry = async (id: string) => {
+		const { data, isSuccess } = await refreshPrimary();
+		if (!currentChatId || chatIdRef.current !== currentChatId) {
+			return false;
+		}
+		if (!isSuccess || data?.chat.id !== currentChatId) {
+			toast.error("Could not verify the comparison. Try again.");
+			return false;
+		}
+		if (!data.chat.comparisonEnabled || !data.comparisonChatIds.includes(id)) {
+			closeComparison();
+			toast.info("Comparison changed. Reopen the chat to review its models.");
+			return false;
+		}
+		return true;
+	};
 	const isChatOpening =
-		isChatLoading || (isChatRefreshing && messages.length === 0);
+		isForkingChat ||
+		isChatLoading ||
+		(isChatRefreshing && messages.length === 0);
 	const { mutateAsync: updateChatAsync } = updateChat;
 	const saveChatSettings = useMemo(
 		() =>
@@ -1328,8 +1490,15 @@ export default function ChatPageClient({
 	);
 
 	const regenerateWithHeaders = useCallback(
-		(options?: any) => {
+		async (options?: any) => {
 			if (!beginTurn()) {
+				return;
+			}
+			const live = startSend();
+			const id = chatIdRef.current;
+			const connectors = await retryConnectors();
+			if (!live() || !isShown() || id !== chatIdRef.current) {
+				endTurn();
 				return;
 			}
 			const lastUserMessage = [...messagesRef.current]
@@ -1346,10 +1515,16 @@ export default function ChatPageClient({
 			}
 			setError(null);
 			setFinishReason(null);
-			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
+			return await regenerate(
+				buildRequestOptions(!!hasImageAttachments, options, connectors),
+			);
 		},
 		[
 			beginTurn,
+			startSend,
+			endTurn,
+			isShown,
+			retryConnectors,
 			trackReply,
 			regenerate,
 			buildRequestOptions,
@@ -1392,7 +1567,11 @@ export default function ChatPageClient({
 			return;
 		}
 
-		if (!currentChatData?.messages) {
+		if (
+			!currentChatData?.messages ||
+			currentChatId !== chatIdFromUrl ||
+			chatIdRef.current !== currentChatId
+		) {
 			return;
 		}
 
@@ -1418,6 +1597,7 @@ export default function ChatPageClient({
 		}
 
 		loadedChatIdRef.current = fetchedChatId;
+		setOpeningForkId(null);
 
 		if (currentChatData.chat?.model) {
 			setSelectedModel(currentChatData.chat.model);
@@ -1427,16 +1607,18 @@ export default function ChatPageClient({
 			setWebSearchEnabled(currentChatData.chat.webSearch);
 		}
 
-		if (currentChatData.chat?.comparisonEnabled !== undefined) {
-			setComparisonEnabled(currentChatData.chat.comparisonEnabled);
-		}
+		setComparisonEnabled(currentChatData.chat.comparisonEnabled);
 
-		const childIds = (currentChatData as any).comparisonChatIds as
-			string[] | undefined;
+		const childIds =
+			currentChatData.savedComparisonChatIds ??
+			currentChatData.comparisonChatIds;
+		setPanelDrafts({});
 		extraPanelChatIdsRef.current = {};
 		if (childIds && childIds.length > 0) {
 			setComparisonChatIds(childIds);
-			setExtraPanelIds(childIds.map((_, i) => i + 1));
+			const firstPanel = panelIdCounterRef.current + 1;
+			panelIdCounterRef.current += childIds.length;
+			setExtraPanelIds(childIds.map((_, i) => firstPanel + i));
 			setExtraPanelModels([]);
 		} else {
 			setComparisonChatIds([]);
@@ -1448,6 +1630,8 @@ export default function ChatPageClient({
 			resumedChatIdRef.current = null;
 			return;
 		}
+
+		setOcrPrompt(undefined);
 
 		const filteredMessages = currentChatData.messages.filter(
 			(msg, index, arr) =>
@@ -1465,55 +1649,7 @@ export default function ChatPageClient({
 					parts.push({ type: "reasoning", text: (msg as any).reasoning });
 				}
 
-				if (msg.images) {
-					try {
-						parts.push(...parseStoredImages(msg.images));
-					} catch (error) {
-						toast.error("Failed to parse images: " + getErrorMessage(error));
-					}
-				}
-
-				if (msg.audios) {
-					try {
-						const parsedAudios = JSON.parse(msg.audios);
-						if (Array.isArray(parsedAudios)) {
-							for (const a of parsedAudios) {
-								if (!a?.url) {
-									continue;
-								}
-								parts.push({
-									type: "file",
-									mediaType: a.mediaType ?? "audio/mpeg",
-									url: a.url,
-									...(a.name ? { name: a.name } : {}),
-								});
-							}
-						}
-					} catch (error) {
-						toast.error("Failed to parse audios: " + getErrorMessage(error));
-					}
-				}
-
-				if ((msg as any).documents) {
-					try {
-						const parsedDocuments = JSON.parse((msg as any).documents);
-						if (Array.isArray(parsedDocuments)) {
-							for (const d of parsedDocuments) {
-								if (!d?.url) {
-									continue;
-								}
-								parts.push({
-									type: "file",
-									mediaType: d.mediaType ?? "application/octet-stream",
-									url: d.url,
-									...(d.name ? { name: d.name } : {}),
-								});
-							}
-						}
-					} catch (error) {
-						toast.error("Failed to parse documents: " + getErrorMessage(error));
-					}
-				}
+				parts.push(...restoreAttachments(msg));
 
 				if ((msg as any).tools) {
 					try {
@@ -1549,6 +1685,7 @@ export default function ChatPageClient({
 		);
 	}, [
 		currentChatId,
+		chatIdFromUrl,
 		currentChatData,
 		isChatRefreshing,
 		status,
@@ -1590,46 +1727,52 @@ export default function ChatPageClient({
 	// the next session as ensured.
 	const ensureKeyGenerationRef = useRef(0);
 
-	const ensurePlaygroundKey = useCallback(async () => {
-		if (!isAuthenticated || !selectedProject) {
-			throw new Error("Chat credentials are not ready yet.");
-		}
-
-		const projectId = selectedProject.id;
-		if (ensuredProjectRef.current === projectId) {
-			return;
-		}
-		if (ensureKeyRequestRef.current?.projectId === projectId) {
-			await ensureKeyRequestRef.current.request;
-			return;
-		}
-
-		const generation = ensureKeyGenerationRef.current;
-		const request = (async () => {
-			const response = await fetch("/api/ensure-playground-key", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ projectId }),
-			});
-			if (!response.ok) {
-				throw new Error(
-					`Failed to prepare chat credentials (${response.status}).`,
-				);
+	const ensurePlaygroundKey = useCallback(
+		async (background = false) => {
+			if (!isAuthenticated || !selectedProject) {
+				throw new Error("Chat credentials are not ready yet.");
 			}
-			if (ensureKeyGenerationRef.current === generation) {
-				ensuredProjectRef.current = projectId;
-			}
-		})();
-		ensureKeyRequestRef.current = { projectId, request };
 
-		try {
-			await request;
-		} finally {
-			if (ensureKeyRequestRef.current?.request === request) {
-				ensureKeyRequestRef.current = null;
+			const projectId = selectedProject.id;
+			if (ensuredProjectRef.current === projectId) {
+				return;
 			}
-		}
-	}, [isAuthenticated, selectedProject]);
+			if (ensureKeyRequestRef.current?.projectId === projectId) {
+				try {
+					await ensureKeyRequestRef.current.request;
+					return;
+				} catch (error) {
+					// The page's own request says nothing to somebody who sends.
+					if (background) {
+						throw error;
+					}
+				}
+			}
+
+			const generation = ensureKeyGenerationRef.current;
+			const request = (async () => {
+				const response = await requestEnsuredKey(projectId, { background });
+				if (!response.ok) {
+					throw new Error(
+						`Failed to prepare chat credentials (${response.status}).`,
+					);
+				}
+				if (ensureKeyGenerationRef.current === generation) {
+					ensuredProjectRef.current = projectId;
+				}
+			})();
+			ensureKeyRequestRef.current = { projectId, request };
+
+			try {
+				await request;
+			} finally {
+				if (ensureKeyRequestRef.current?.request === request) {
+					ensureKeyRequestRef.current = null;
+				}
+			}
+		},
+		[isAuthenticated, selectedProject],
+	);
 
 	// After login, ensure a playground key cookie exists via backend
 	useEffect(() => {
@@ -1641,7 +1784,7 @@ export default function ChatPageClient({
 			return;
 		}
 
-		void ensurePlaygroundKey().catch((error: unknown) => {
+		void ensurePlaygroundKey(true).catch((error: unknown) => {
 			console.error("Failed to prepare chat credentials", error);
 		});
 	}, [
@@ -1660,9 +1803,7 @@ export default function ChatPageClient({
 		}
 
 		try {
-			const title = userMessage
-				? userMessage.slice(0, 50) + (userMessage.length > 50 ? "..." : "")
-				: "New Chat";
+			const title = chatTitle(userMessage);
 
 			const chatData = await createChat.mutateAsync({
 				body: {
@@ -1713,19 +1854,19 @@ export default function ChatPageClient({
 			// Chat plan credits live on the Chat org and never fund dashboard-org
 			// requests, so only the org's own credits count here.
 			if (
-				isOrganizationAdmin(selectedOrganization.role) &&
-				Number(selectedOrganization.credits) <= 0
+				isOrganizationAdmin(billingOrganization?.role) &&
+				Number(billingOrganization?.credits) <= 0
 			) {
+				setTopUpMounted(true);
 				setShowTopUp(true);
 				return false;
 			}
 			return true;
 		}
 		if (
-			chatOrg &&
-			Number(chatOrg.credits) <= 0 &&
-			isChatPlanStatusLoaded &&
-			!hasChatPlanCredits
+			chatPlanStatus &&
+			Number(chatPlanStatus.regularCredits) <= 0 &&
+			Number(chatPlanStatus.chatPlanCreditsRemaining) <= 0
 		) {
 			// Chat plan context has no top-ups — promote the subscription plans.
 			router.push("/pricing");
@@ -1736,22 +1877,10 @@ export default function ChatPageClient({
 
 	const handleUserMessage = async (
 		content: string,
-		images?: Array<{
-			type: "image_url";
-			image_url: { url: string };
-		}>,
-		audio?: Array<{
-			type: "audio";
-			url: string;
-			mediaType: string;
-			name?: string;
-		}>,
-		documents?: Array<{
-			type: "file";
-			url: string;
-			mediaType: string;
-			name?: string;
-		}>,
+		requestType: "chat" | "ocr",
+		images?: PromptImage[],
+		audio?: PromptFile[],
+		documents?: PromptFile[],
 	) => {
 		// A chat still loading has no history to send a prompt after.
 		if (isChatOpening || !beginTurn()) {
@@ -1761,6 +1890,7 @@ export default function ChatPageClient({
 		// resumes this send instead of opening the chat without it.
 		trackReply(chatIdRef.current);
 		const live = startSend();
+		const mirror = syncInput && showPanels && comparisonFits();
 		// Still on screen and not stopped: the send may change what is shown.
 		const wanted = () => isShown() && live();
 		let readyToStream = false;
@@ -1785,6 +1915,20 @@ export default function ChatPageClient({
 			}
 
 			let savedUserMessage: { id: string } | undefined;
+			let comparisonConfirmed = false;
+			const savePrompt = async (chatId: string) => {
+				const savedMessage = await addMessage.mutateAsync({
+					params: { path: { id: chatId } },
+					body: {
+						role: "user",
+						metadata: { ocr: requestType === "ocr" },
+						...(content.trim() ? { content } : {}),
+						...storedAttachments(images, audio, documents),
+					},
+				});
+				comparisonConfirmed = savedMessage.comparisonEnabled;
+				return savedMessage.message;
+			};
 			setError(null);
 			setFinishReason(null);
 			setIsLoading(true);
@@ -1798,19 +1942,7 @@ export default function ChatPageClient({
 			if (isTemporaryChat) {
 				trackReply(null);
 				setIsLoading(false);
-				if (syncInput) {
-					const submitFns = Array.from(panelSubmits.current);
-					const results = await Promise.allSettled(
-						submitFns.map((submit) => submit(content)),
-					);
-					for (const result of results) {
-						if (result.status === "rejected") {
-							posthog.capture("playground_mirror_prompt_failure", {
-								reason: String(result.reason),
-							});
-						}
-					}
-				}
+
 				readyToStream = true;
 				return { id: crypto.randomUUID() };
 			}
@@ -1824,19 +1956,7 @@ export default function ChatPageClient({
 					trackReply(chatId, isNewChat);
 				}
 
-				const savedMessage = await addMessage.mutateAsync({
-					params: { path: { id: chatId } },
-					body: {
-						role: "user",
-						...(content.trim() ? { content } : {}),
-						...(images?.length ? { images: JSON.stringify(images) } : {}),
-						...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
-						...(documents?.length
-							? { documents: JSON.stringify(documents) }
-							: {}),
-					},
-				});
-				savedUserMessage = savedMessage.message;
+				savedUserMessage = await savePrompt(chatId);
 				if (!isNewChat) {
 					persistChatSettings(chatId);
 				}
@@ -1861,20 +1981,8 @@ export default function ChatPageClient({
 						if (live()) {
 							trackReply(newChatId, true);
 						}
-						const savedMessage = await addMessage.mutateAsync({
-							params: { path: { id: newChatId } },
-							body: {
-								role: "user",
-								...(content.trim() ? { content } : {}),
-								...(images?.length ? { images: JSON.stringify(images) } : {}),
-								...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
-								...(documents?.length
-									? { documents: JSON.stringify(documents) }
-									: {}),
-							},
-						});
+						savedUserMessage = await savePrompt(newChatId);
 						setIsLoading(false);
-						savedUserMessage = savedMessage.message;
 					} catch (retryError) {
 						const retryErrorMessage = getErrorMessage(retryError);
 						if (wanted()) {
@@ -1937,7 +2045,22 @@ export default function ChatPageClient({
 			// parallel rather than waiting for all extra panels to finish first.
 			// A chat left meanwhile replies in the background, without mirroring
 			// into the panels open now.
-			if (syncInput && savedUserMessage && isShown()) {
+			if (
+				comparisonEnabled &&
+				savedUserMessage &&
+				isShown() &&
+				!comparisonConfirmed
+			) {
+				closeComparison();
+				toast.info("Comparison is off. Only the primary model will reply.");
+			}
+			if (
+				mirror &&
+				comparisonConfirmed &&
+				savedUserMessage &&
+				isShown() &&
+				comparisonFits()
+			) {
 				const submitFns = Array.from(panelSubmits.current);
 				void Promise.allSettled(
 					submitFns.map((submit) => submit(content)),
@@ -1964,24 +2087,23 @@ export default function ChatPageClient({
 	};
 
 	const handleOcrMessage = async (
-		document:
-			| { type: "document_url"; document_url: string; document_name?: string }
-			| { type: "image_url"; image_url: string },
+		document: OcrDocument,
 		userMessage: { id: string; parts: UIMessage["parts"] },
 	) => {
 		const chatId = chatIdRef.current;
 		// Capture before appending: an empty list means this is the chat's first
 		// exchange, so the auto-title should be derived only now (not on later
 		// sends, which would otherwise keep overwriting the title).
-		const isFirstMessage = messages.length === 0;
+		const isFirstMessage = messages.every(({ id }) => id === userMessage.id);
 		setError(null);
 		setFinishReason(null);
 		setOcrPending(true);
+		setOcrPrompt({ id: userMessage.id, document });
 
 		// Mirror the user's upload into the live message list so it renders
 		// immediately; persistence already happened via handleUserMessage.
 		setMessages((prev) => [
-			...prev,
+			...prev.filter(({ id }) => id !== userMessage.id),
 			{ id: userMessage.id, role: "user", parts: userMessage.parts },
 		]);
 
@@ -2003,17 +2125,20 @@ export default function ChatPageClient({
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
+					...playgroundProjectHeaders(selectedProject?.id),
 					...(noFallback ? { "x-no-fallback": "true" } : {}),
 				},
 				body: JSON.stringify({ model: ocrModel, document }),
 			});
+			await reportEmailNotVerified(response);
 			const data = await response.json();
 
 			if (!response.ok) {
-				const message =
+				const message = refusalText(
 					(data?.error?.message as string | undefined) ??
-					(typeof data?.error === "string" ? data.error : undefined) ??
-					"OCR request failed";
+						(typeof data?.error === "string" ? data.error : undefined) ??
+						"OCR request failed",
+				);
 				if (stillOnChat()) {
 					setError(message);
 				}
@@ -2029,6 +2154,7 @@ export default function ChatPageClient({
 				.filter((text) => text.trim().length > 0)
 				.join("\n\n---\n\n");
 			const content = markdown || "_No text was extracted from the document._";
+			const replyId = crypto.randomUUID();
 
 			// Only mirror into the live view if the user hasn't navigated away;
 			// persistence below still saves to the original chat regardless.
@@ -2036,7 +2162,7 @@ export default function ChatPageClient({
 				setMessages((prev) => [
 					...prev,
 					{
-						id: crypto.randomUUID(),
+						id: replyId,
 						role: "assistant",
 						parts: [{ type: "text", text: content }],
 					},
@@ -2047,7 +2173,12 @@ export default function ChatPageClient({
 				try {
 					await addMessage.mutateAsync({
 						params: { path: { id: chatId } },
-						body: { role: "assistant", content },
+						body: {
+							id: replyId,
+							role: "assistant",
+							content,
+							replyToId: userMessage.id,
+						},
 					});
 				} catch (error) {
 					toast.error(`Failed to save OCR response: ${getErrorMessage(error)}`);
@@ -2076,10 +2207,7 @@ export default function ChatPageClient({
 							)
 							.find((line) => line.length > 0) ?? "";
 					if (firstLine) {
-						const title =
-							firstLine.length > 50
-								? `${firstLine.slice(0, 50)}...`
-								: firstLine;
+						const title = chatTitle(firstLine);
 						updateChat.mutate({
 							params: { path: { id: chatId } },
 							body: { title },
@@ -2101,8 +2229,24 @@ export default function ChatPageClient({
 		}
 	};
 
+	const lastMessage = messages.at(-1);
+	const lastOcr = lastMessage?.id === ocrPrompt?.id ? ocrPrompt : undefined;
+	const retryOcr = () => {
+		if (!lastOcr || !lastMessage || !isOcrModel || !beginTurn()) {
+			return;
+		}
+		trackReply(chatIdRef.current);
+		void handleOcrMessage(lastOcr.document, lastMessage);
+	};
+
 	const handleSyncedSubmitFromExtraPanel = async (content: string) => {
-		const savedMessage = await handleUserMessage(content);
+		if (isOcrModel) {
+			toast.error(
+				"Choose a chat model in the first pane or turn off Sync prompt input.",
+			);
+			return;
+		}
+		const savedMessage = await handleUserMessage(content, "chat");
 		if (!savedMessage) {
 			return;
 		}
@@ -2141,26 +2285,47 @@ export default function ChatPageClient({
 		trackReply(chatId);
 		const live = startSend();
 		try {
+			const connectors = await retryConnectors();
+			if (!live() || !isShown() || chatIdRef.current !== chatId) {
+				endTurn();
+				trackReply(null);
+				return false;
+			}
 			const images = getImagesForStorage(message);
 			const audios = getAudiosForStorage(message);
-			await updateMessage.mutateAsync({
-				params: { path: { id: chatId, messageId: message.id } },
-				body: {
-					...(content.trim() ? { content } : {}),
-					...(images.length ? { images: JSON.stringify(images) } : {}),
-					...(audios.length ? { audios: JSON.stringify(audios) } : {}),
-				},
-			});
+			const { previousChatId, message: revision } =
+				await updateMessage.mutateAsync({
+					params: { path: { id: chatId, messageId: message.id } },
+					body: {
+						revision: {
+							...(content.trim() ? { content } : {}),
+							...storedAttachments(images, audios),
+						},
+					},
+				});
 			if (chatIdRef.current !== chatId || !live()) {
 				endTurn();
 				trackReply(null);
 				return false;
 			}
+			if (previousChatId) {
+				toast.success("Previous version saved in chat history", {
+					action: {
+						label: "Open",
+						onClick: () => handleChatSelect(previousChatId),
+					},
+				});
+			}
 			persistChatSettings(chatId);
-			void sendMessageWithHeaders({
-				...editedMessage,
-				messageId: message.id,
-			}).catch(fail);
+			void sendMessageWithHeaders(
+				{
+					...editedMessage,
+					id: revision.id,
+					messageId: message.id,
+				},
+				undefined,
+				connectors,
+			).catch(fail);
 			return true;
 		} catch (error) {
 			fail(error);
@@ -2183,6 +2348,9 @@ export default function ChatPageClient({
 	};
 
 	const clearMessages = () => {
+		setOpeningForkId(null);
+		pendingNewChatRef.current = null;
+		setPanelDrafts({});
 		stopReplies();
 		newSession();
 		speed?.setFast(false);
@@ -2208,6 +2376,14 @@ export default function ChatPageClient({
 
 	const handleToggleTemporaryChat = () => {
 		if (isTemporaryChat) {
+			if (
+				hasTemporaryMessages &&
+				!window.confirm(
+					"Leave this temporary chat? You won’t be able to reopen it.",
+				)
+			) {
+				return;
+			}
 			clearMessages();
 			setIsTemporaryChat(false);
 			return;
@@ -2222,6 +2398,9 @@ export default function ChatPageClient({
 	};
 
 	const handleNewChat = async () => {
+		setOpeningForkId(null);
+		pendingNewChatRef.current = null;
+		setPanelDrafts({});
 		stopReplies();
 		newSession();
 		speed?.setFast(false);
@@ -2264,6 +2443,7 @@ export default function ChatPageClient({
 	const handleChatSelect = (chatId: string) => {
 		// Reopening the chat on screen must not interrupt its reply.
 		if (chatId !== chatIdRef.current) {
+			pendingNewChatRef.current = null;
 			stopReplies();
 			speed?.setFast(false);
 			setError(null);
@@ -2283,61 +2463,59 @@ export default function ChatPageClient({
 		);
 	};
 
-	const handleForkChat = useCallback(async () => {
-		if (
-			forkChat.isPending ||
-			isTemporaryChat ||
-			turnPending ||
-			status === "submitted" ||
-			status === "streaming"
-		) {
-			return;
-		}
+	const handleForkChat = useCallback(
+		async (panelChatId?: string, panelDraft?: string) => {
+			const chatId = panelChatId ?? chatIdRef.current;
+			if (!chatId || isForkingChat || isTemporaryChat) {
+				return;
+			}
+			const origin = chatIdRef.current;
+			const live = startSend();
+			try {
+				const data = await forkChat.mutateAsync({
+					params: { path: { id: chatId } },
+				});
+				if (!live() || !isShown() || chatIdRef.current !== origin) {
+					return;
+				}
+				const newChatId = data.chat.id;
+				if (panelDraft !== undefined) {
+					setText(panelDraft);
+					setSyncedText(panelDraft);
+				}
+				setError(null);
+				setFinishReason(null);
+				newSession();
+				loadedChatIdRef.current = null;
+				pendingNewChatRef.current = newChatId;
+				setOpeningForkId(newChatId);
+				setCurrentChatId(newChatId);
+				chatIdRef.current = newChatId;
 
-		const chatId = chatIdRef.current ?? currentChatId;
-		if (!chatId) {
-			return;
-		}
-
-		try {
-			const data = await forkChat.mutateAsync({
-				params: { path: { id: chatId } },
-			});
-			const newChatId = data.chat.id;
-
-			setError(null);
-			setFinishReason(null);
-			newSession();
-			loadedChatIdRef.current = null;
-			pendingNewChatRef.current = newChatId;
-			setCurrentChatId(newChatId);
-			chatIdRef.current = newChatId;
-
-			const params = new URLSearchParams(searchParams.toString());
-			params.set("id", newChatId);
-			params.delete("view");
-			params.delete("shareOrgId");
-			params.delete("shareId");
-			const targetPathname = pathname;
-			router.push(
-				params.toString()
-					? `${targetPathname}?${params.toString()}`
-					: targetPathname,
-			);
-			sidebarRef.current?.scrollToTop();
-			toast.success("Chat forked");
-		} catch {}
-	}, [
-		currentChatId,
-		forkChat,
-		isTemporaryChat,
-		newSession,
-		pathname,
-		router,
-		searchParams,
-		status,
-		turnPending,
-	]);
+				const params = new URLSearchParams(searchParams.toString());
+				params.set("id", newChatId);
+				params.delete("model");
+				params.delete("compare");
+				params.delete("view");
+				params.delete("shareOrgId");
+				params.delete("shareId");
+				router.push(`${pathname}?${params.toString()}`);
+				sidebarRef.current?.scrollToTop();
+				toast.success("Chat forked");
+			} catch {}
+		},
+		[
+			forkChat,
+			startSend,
+			isForkingChat,
+			isTemporaryChat,
+			isShown,
+			newSession,
+			pathname,
+			router,
+			searchParams,
+		],
+	);
 
 	const handleSelectModel = useCallback(
 		(model: string) => {
@@ -2387,6 +2565,9 @@ export default function ChatPageClient({
 	const handleExtraPanelModelChange = useCallback(
 		(index: number, model: string) => {
 			setExtraPanelModels((prev) => {
+				if (prev[index] === model) {
+					return prev;
+				}
 				const next = [...prev];
 				next[index] = model;
 				return next;
@@ -2432,7 +2613,17 @@ export default function ChatPageClient({
 		router,
 	]);
 
-	const [text, setText] = useState(initialPrompt ?? "");
+	const toggleSyncInput = () => {
+		if (syncInput) {
+			for (const panelId of extraPanelIds) {
+				if (blockedUploadPanels.current.has(panelId) && !panelDrafts[panelId]) {
+					setPanelDraft(panelId, syncedText);
+				}
+			}
+		}
+		blockedUploadPanels.current.clear();
+		setSyncInput(!syncInput);
+	};
 	const primaryText = syncInput ? syncedText : text;
 	const setPrimaryText = (value: string) => {
 		if (syncInput) {
@@ -2523,11 +2714,17 @@ export default function ChatPageClient({
 		router.push(params.toString() ? `/?${params.toString()}` : "/");
 	};
 
+	const speechKey = dictationKey(sessionId, currentChatId, isTemporaryChat);
+
 	return (
 		<SidebarProvider>
-			<h2 className="sr-only">
-				Lounge by LLM Gateway — chat with 200+ AI models
-			</h2>
+			<a
+				href="#conversation"
+				className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:p-3"
+			>
+				Skip to chat
+			</a>
+
 			<div className="flex h-svh bg-background w-full overflow-hidden">
 				{isTemporaryChat ? null : (
 					<ChatSidebar
@@ -2546,7 +2743,12 @@ export default function ChatPageClient({
 						onProjectCreated={handleProjectCreated}
 					/>
 				)}
-				<main className="flex flex-1 flex-col w-full min-h-0 overflow-hidden">
+				<main
+					id="conversation"
+					tabIndex={-1}
+					aria-label="Chat"
+					className="flex flex-1 flex-col w-full min-h-0 min-w-0 overflow-hidden"
+				>
 					<header className="shrink-0">
 						<ChatHeader
 							models={models}
@@ -2554,19 +2756,44 @@ export default function ChatPageClient({
 							selectedModel={selectedModel}
 							setSelectedModel={handleSelectModel}
 							comparisonEnabled={comparisonEnabled}
-							hideCompare={messages.length > 0}
-							onComparisonEnabledChange={(enabled) => {
-								setComparisonEnabled(enabled);
-								if (!enabled) {
-									setExtraPanelIds([]);
-									setExtraPanelModels([]);
-									setComparisonResetToken((token) => token + 1);
-									extraPanelChatIdsRef.current = {};
-								}
-							}}
-							showGlobalModelSelector={
-								!(comparisonEnabled && extraPanelIds.length > 0)
+							comparisonDisabled={
+								turns.active.size > 0 ||
+								comparisonSetting.isPending ||
+								isChatOpening ||
+								!!retrySave ||
+								ocrPending ||
+								isLoading
 							}
+							onComparisonEnabledChange={(enabled) => {
+								if (!enabled) {
+									closeComparison();
+								}
+								if (!currentChatId) {
+									setComparisonEnabled(enabled);
+									return;
+								}
+								comparisonSetting.mutate(
+									{
+										params: { path: { id: currentChatId } },
+										body: { comparisonEnabled: enabled },
+									},
+									{
+										onSuccess: ({ chat }) => {
+											if (chat.id === chatIdRef.current) {
+												setComparisonEnabled(chat.comparisonEnabled);
+											}
+										},
+										onError: () => {
+											if (!enabled) {
+												toast.warning(
+													"Comparison is off here, but the change was not saved. Check Compare when you reopen this chat.",
+												);
+											}
+										},
+									},
+								);
+							}}
+							showGlobalModelSelector={!showPanels}
 							isTemporaryChat={isTemporaryChat}
 							onToggleTemporaryChat={handleToggleTemporaryChat}
 							showTemporaryChatSwitcher={!currentChatId}
@@ -2576,7 +2803,7 @@ export default function ChatPageClient({
 							hasTemporaryMessages={hasTemporaryMessages}
 							currentChatId={currentChatId}
 							isShareChatDisabled={
-								isChatLoading ||
+								isChatOpening ||
 								status === "submitted" ||
 								status === "streaming"
 							}
@@ -2590,7 +2817,28 @@ export default function ChatPageClient({
 					{activeProjectId && !isTemporaryChat ? (
 						<ProjectContextBanner projectId={activeProjectId} />
 					) : null}
-					{comparisonEnabled && !isTemporaryChat ? (
+					{!comparisonEnabled &&
+						currentChatId &&
+						comparisonChatIds.some(Boolean) &&
+						!isTemporaryChat && (
+							<p
+								role="status"
+								className="border-b bg-muted/40 px-4 py-2 text-xs text-muted-foreground"
+							>
+								{isMobile
+									? "Other replies are saved. Open Compare on a larger screen to see them."
+									: "Other replies are saved. Turn on Compare to see them and send to multiple models."}
+							</p>
+						)}
+					{comparisonEnabled && isMobile && !isTemporaryChat && (
+						<p
+							role="status"
+							className="border-b bg-muted/40 px-4 py-2 text-xs text-muted-foreground"
+						>
+							Comparison paused. Only the displayed model will reply.
+						</p>
+					)}
+					{comparisonEnabled && !isTemporaryChat && !isMobile ? (
 						<div className="hidden md:flex shrink-0 border-b bg-muted/40 px-4 py-2 items-center justify-between gap-3">
 							<div className="flex items-center gap-2 text-xs text-muted-foreground">
 								<span className="font-medium">Chat windows</span>
@@ -2626,7 +2874,7 @@ export default function ChatPageClient({
 												return;
 											}
 											const removedChatId =
-												comparisonChatIds[lastIndex] ??
+												comparisonChatIds[lastIndex] ||
 												extraPanelChatIdsRef.current[removedPanelId];
 											const {
 												[removedPanelId]: _removedChatId,
@@ -2635,13 +2883,14 @@ export default function ChatPageClient({
 											extraPanelChatIdsRef.current = remainingChatIds;
 
 											panelStops.current.get(removedPanelId)?.();
+											setPanelDraft(removedPanelId, "");
 											setExtraPanelIds((prev) => prev.slice(0, lastIndex));
 											setComparisonChatIds((prev) => prev.slice(0, lastIndex));
 											setExtraPanelModels((prev) => prev.slice(0, -1));
 											if (removedChatId) {
 												// Its reply has nowhere left to go.
 												discardReply(removedChatId);
-												deleteComparisonChat.mutate({
+												deleteChat.mutate({
 													params: { path: { id: removedChatId } },
 												});
 											}
@@ -2656,7 +2905,7 @@ export default function ChatPageClient({
 								<Button
 									size="sm"
 									variant={syncInput ? "default" : "outline"}
-									onClick={() => setSyncInput((prev) => !prev)}
+									onClick={toggleSyncInput}
 								>
 									{syncInput ? "On" : "Off"}
 								</Button>
@@ -2666,7 +2915,7 @@ export default function ChatPageClient({
 					<section className="flex flex-col flex-1 min-h-0 w-full overflow-hidden">
 						<div
 							className={`grid h-full ${
-								!comparisonEnabled || extraPanelIds.length === 0
+								!showPanels
 									? "grid-cols-1 w-full"
 									: "gap-4 p-4 " +
 										(extraPanelIds.length === 1
@@ -2674,8 +2923,14 @@ export default function ChatPageClient({
 											: "grid-cols-1 md:grid-cols-3")
 							}`}
 						>
-							{comparisonEnabled && extraPanelIds.length > 0 ? (
-								<div className="flex flex-col h-full min-h-0 rounded-lg border bg-background">
+							<div
+								className={
+									showPanels
+										? "flex flex-col h-full min-h-0 min-w-0 rounded-lg border bg-background"
+										: "flex flex-col min-h-0 min-w-0 w-full"
+								}
+							>
+								{showPanels && (
 									<div className="shrink-0 border-b bg-muted/40 px-3 py-2 flex items-center justify-between gap-2">
 										<span className="text-xs font-medium text-muted-foreground">
 											Model 1
@@ -2690,75 +2945,15 @@ export default function ChatPageClient({
 											/>
 										</div>
 									</div>
-									<div className="flex-1 min-h-0">
-										<ChatUI
-											messages={messages}
-											supportsImages={supportsImages}
-											supportsAudio={supportsAudio}
-											supportsDocuments={supportsDocuments}
-											supportsImageGen={supportsImageGen}
-											sendMessage={sendMessageWithHeaders}
-											onToolApproval={handleToolApproval}
-											selectedModel={selectedModel}
-											text={primaryText}
-											setText={setPrimaryText}
-											status={status}
-											stop={stop}
-											regenerate={regenerateWithHeaders}
-											speed={speed}
-											reasoningEffort={reasoningEffort}
-											setReasoningEffort={setReasoningEffort}
-											supportsReasoning={supportsReasoning}
-											reasoningEfforts={reasoningEfforts}
-											imageAspectRatio={imageAspectRatio}
-											setImageAspectRatio={setImageAspectRatio}
-											imageSize={imageSize}
-											setImageSize={setImageSize}
-											alibabaImageSize={alibabaImageSize}
-											setAlibabaImageSize={setAlibabaImageSize}
-											imageQuality={imageQuality}
-											setImageQuality={setImageQuality}
-											imageModeration={imageModeration}
-											setImageModeration={setImageModeration}
-											imageCount={imageCount}
-											setImageCount={setImageCount}
-											availableRegions={availableRegions}
-											selectedRegion={selectedRegion}
-											onRegionChange={handleRegionChange}
-											onUserMessage={handleUserMessage}
-											isOcr={isOcrModel}
-											onOcrMessage={handleOcrMessage}
-											ocrPending={ocrPending}
-											isLoading={isLoading || isChatOpening}
-											turnPending={turnPending}
-											interrupted={interrupted}
-											error={error}
-											finishReason={finishReason}
-											isTemporaryChat={isTemporaryChat}
-											forkChat={!isTemporaryChat ? handleForkChat : undefined}
-											isForkingChat={forkChat.isPending}
-											setWebSearchEnabled={setWebSearchEnabled}
-											supportsWebSearch={supportsWebSearch}
-											webSearchEnabled={webSearchEnabled}
-											activeSkills={activeSkills}
-											onSelectSkill={(skill) =>
-												setActiveSkills((prev) =>
-													prev.some((s) => s.id === skill.id)
-														? prev
-														: [...prev, skill],
-												)
-											}
-											onRemoveSkill={(id) =>
-												setActiveSkills((prev) =>
-													prev.filter((s) => s.id !== id),
-												)
-											}
-										/>
-									</div>
-								</div>
-							) : (
-								<div className="flex flex-col min-h-0 w-full">
+								)}
+								<div className="min-h-0 flex-1">
 									<ChatUI
+										speechKey={speechKey}
+										models={models}
+										savedMessages={
+											isTemporaryChat ? undefined : currentChatData?.messages
+										}
+										heroSuggestions={heroSuggestions}
 										messages={messages}
 										supportsImages={supportsImages}
 										supportsAudio={supportsAudio}
@@ -2771,7 +2966,9 @@ export default function ChatPageClient({
 										setText={setPrimaryText}
 										status={status}
 										stop={stop}
-										regenerate={regenerateWithHeaders}
+										regenerate={
+											isOcrModel || lastOcr ? undefined : regenerateWithHeaders
+										}
 										speed={speed}
 										reasoningEffort={reasoningEffort}
 										setReasoningEffort={setReasoningEffort}
@@ -2796,19 +2993,30 @@ export default function ChatPageClient({
 										selectedRegion={selectedRegion}
 										onRegionChange={handleRegionChange}
 										onUserMessage={handleUserMessage}
-										onEditUserMessage={handleEditUserMessage}
+										onEditUserMessage={
+											showPanels ? undefined : handleEditUserMessage
+										}
 										isOcr={isOcrModel}
 										onOcrMessage={handleOcrMessage}
+										onOcrRetry={lastOcr ? retryOcr : undefined}
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatOpening}
+										onRetryLoad={
+											openingForkId &&
+											openingForkId === currentChatId &&
+											isChatLoadError
+												? () => void refreshPrimary()
+												: undefined
+										}
 										turnPending={turnPending}
+										retrySave={retrySave}
 										interrupted={interrupted}
 										error={error}
 										finishReason={finishReason}
-										floatingInput
+										floatingInput={!showPanels}
 										isTemporaryChat={isTemporaryChat}
 										forkChat={!isTemporaryChat ? handleForkChat : undefined}
-										isForkingChat={forkChat.isPending}
+										isForkingChat={isForkingChat}
 										activeSkills={activeSkills}
 										onSelectSkill={(skill) =>
 											setActiveSkills((prev) =>
@@ -2822,66 +3030,89 @@ export default function ChatPageClient({
 										}
 									/>
 								</div>
-							)}
-							{comparisonEnabled
+							</div>
+							{comparisonEnabled && !isTemporaryChat
 								? extraPanelIds.map((panelId, index) => (
-										<div
-											key={comparisonChatIds[index] ?? panelId}
-											className="hidden md:flex flex-col h-full min-h-0"
+										<Activity
+											key={comparisonChatIds[index] || panelId}
+											mode={showPanels ? "visible" : "hidden"}
 										>
-											<ExtraChatPanel
-												turns={turns}
-												userId={user?.id}
-												organizationRole={selectedOrganization?.role}
-												panelIndex={index + 2}
-												models={models}
-												providers={providers}
-												availableModels={availableModels}
-												initialModel={extraPanelModels[index] ?? selectedModel}
-												syncInput={syncInput}
-												syncedText={syncedText}
-												setSyncedText={setSyncedText}
-												onRegisterExternalSubmit={registerPanelSubmit}
-												panelId={panelId}
-												onRegisterStop={registerPanelStop}
-												onSyncedSubmitFromPanel={
-													handleSyncedSubmitFromExtraPanel
-												}
-												syncedActiveSkills={
-													syncInput ? activeSkills : undefined
-												}
-												setSyncedActiveSkills={
-													syncInput ? setActiveSkills : undefined
-												}
-												onModelChange={(model) =>
-													handleExtraPanelModelChange(index, model)
-												}
-												offerStudio={offerStudio}
-												resetToken={comparisonResetToken}
-												primaryChatId={currentChatId}
-												primaryChatIdRef={chatIdRef}
-												initialChatId={comparisonChatIds[index] ?? null}
-												onComparisonChatCreated={(id, parentId) => {
-													// Created for a chat left meanwhile: the panels on
-													// screen now are another chat's.
-													if (chatIdRef.current === parentId) {
-														extraPanelChatIdsRef.current[panelId] = id;
+											<div className="flex flex-col min-w-0 h-full min-h-0">
+												<ExtraChatPanel
+													speechKey={speechKey}
+													heroSuggestions={
+														initialComparisonPanels[index]?.heroSuggestions
 													}
-												}}
-												isParentLoading={isChatLoading}
-											/>
-										</div>
+													turns={turns}
+													userId={user?.id}
+													organizationRole={selectedOrganization?.role}
+													billingProjectId={selectedProject?.id}
+													panelIndex={index + 2}
+													models={models}
+													providers={providers}
+													availableModels={availableModels}
+													initialModel={
+														extraPanelModels[index] ?? selectedModel
+													}
+													syncInput={syncInput}
+													syncedText={syncedText}
+													setSyncedText={setSyncedText}
+													onRegisterExternalSubmit={registerPanelSubmit}
+													panelId={panelId}
+													text={panelDrafts[panelId] ?? ""}
+													setPanelDraft={setPanelDraft}
+													onBlockedUpload={() =>
+														blockedUploadPanels.current.add(panelId)
+													}
+													onRegisterStop={registerPanelStop}
+													onSyncedSubmitFromPanel={
+														handleSyncedSubmitFromExtraPanel
+													}
+													syncedActiveSkills={
+														syncInput ? activeSkills : undefined
+													}
+													setSyncedActiveSkills={
+														syncInput ? setActiveSkills : undefined
+													}
+													onModelChange={(model) =>
+														handleExtraPanelModelChange(index, model)
+													}
+													offerStudio={offerStudio}
+													resetToken={comparisonResetToken}
+													primaryChatId={currentChatId}
+													primaryChatIdRef={chatIdRef}
+													verifyPanelRetry={verifyPanelRetry}
+													onForkChat={handleForkChat}
+													isForkingChat={isForkingChat}
+													initialChatId={
+														comparisonChatIds[index] ||
+														extraPanelChatIdsRef.current[panelId] ||
+														null
+													}
+													onComparisonChatCreated={(id, parentId) => {
+														// Created for a chat left meanwhile: the panels on
+														// screen now are another chat's.
+														if (chatIdRef.current === parentId) {
+															extraPanelChatIdsRef.current[panelId] = id;
+														}
+													}}
+													isParentLoading={isChatLoading}
+												/>
+											</div>
+										</Activity>
 									))
 								: null}
 						</div>
 					</section>
 				</main>
 			</div>
-			<TopUpCreditsDialog
-				open={showTopUp}
-				onOpenChange={setShowTopUp}
-				organizationId={selectedOrganization?.id ?? chatOrg?.id}
-			/>
+			{topUpMounted && (
+				<TopUpCreditsDialog
+					open={showTopUp}
+					onOpenChange={setShowTopUp}
+					organizationId={selectedOrganization?.id ?? chatOrg?.id}
+				/>
+			)}
 			<AuthDialog open={showAuthDialog} returnUrl={returnUrl} />
 			<Dialog
 				open={pendingStudio !== null}
@@ -2938,24 +3169,34 @@ export default function ChatPageClient({
 interface ExtraChatPanelProps {
 	userId: string | undefined;
 	organizationRole?: string;
+	/** The project the primary chat bills, named on every request. */
+	billingProjectId?: string;
 	panelIndex: number;
 	models: ApiModel[];
 	providers: ApiProvider[];
 	availableModels: ComboboxModel[];
 	initialModel: string;
+	heroSuggestions?: HeroSuggestions;
 	turns: ReturnType<typeof useLoungeTurns>;
 	syncInput: boolean;
 	syncedText: string;
 	setSyncedText: (value: string) => void;
 	onRegisterExternalSubmit: (submit: PanelSubmit) => () => void;
 	panelId: number;
+	text: string;
+	setPanelDraft: (panelId: number, text: string) => void;
+	onBlockedUpload: () => void;
 	onRegisterStop: (panelId: number, stop: () => void) => () => void;
 	onModelChange?: (model: string) => void;
 	/** Offers the studio for a model the chat cannot serve; true if offered. */
 	offerStudio?: (modelId: string) => boolean;
+	speechKey: string;
 	resetToken: number;
 	primaryChatId: string | null;
 	primaryChatIdRef: React.RefObject<string | null>;
+	verifyPanelRetry: (id: string) => Promise<boolean>;
+	onForkChat: (id: string, draft: string) => Promise<void>;
+	isForkingChat: boolean;
 	initialChatId?: string | null;
 	isParentLoading?: boolean;
 	onSyncedSubmitFromPanel?: (content: string) => Promise<void>;
@@ -2968,7 +3209,9 @@ function ExtraChatPanel({
 	turns,
 	userId,
 	organizationRole,
+	billingProjectId,
 	panelIndex,
+	heroSuggestions,
 	models,
 	providers,
 	availableModels,
@@ -2978,12 +3221,19 @@ function ExtraChatPanel({
 	setSyncedText,
 	onRegisterExternalSubmit,
 	panelId,
+	text,
+	setPanelDraft,
+	onBlockedUpload,
 	onRegisterStop,
 	onModelChange,
 	offerStudio,
+	speechKey,
 	resetToken,
 	primaryChatId,
 	primaryChatIdRef,
+	verifyPanelRetry,
+	onForkChat,
+	isForkingChat,
 	initialChatId = null,
 	onComparisonChatCreated,
 	isParentLoading = false,
@@ -2991,6 +3241,7 @@ function ExtraChatPanel({
 	syncedActiveSkills,
 	setSyncedActiveSkills,
 }: ExtraChatPanelProps) {
+	const restoredChatId = useRef(initialChatId).current;
 	const [selectedModel, setSelectedModel] = useState(initialModel);
 	const handleModelChange = useCallback(
 		(model: string) => {
@@ -3046,14 +3297,9 @@ function ExtraChatPanel({
 	const [imageCount, setImageCount] = useState<1 | 2 | 3 | 4>(1);
 	const [webSearchEnabled, setWebSearchEnabled] = useState(false);
 	const [activeSkills, setActiveSkills] = useState<Skill[]>([]);
-	const [text, setText] = useState("");
 
-	const router = useRouter();
-	const pathname = usePathname();
-	const searchParams = useSearchParams();
 	const createChat = useCreateChat({ silent: true });
 	const addMessage = useAddMessage();
-	const forkChatMutation = useForkChat();
 	const {
 		data: comparisonChatData,
 		isLoading: isComparisonChatLoading,
@@ -3090,6 +3336,7 @@ function ExtraChatPanel({
 		],
 	);
 
+	const pendingChat = useRef<Promise<string> | null>(null);
 	const ensureComparisonChat = useCallback(
 		async (content: string): Promise<string> => {
 			if (comparisonChatIdRef.current) {
@@ -3101,22 +3348,30 @@ function ExtraChatPanel({
 					"Cannot create comparison chat before the primary chat exists",
 				);
 			}
-			const title = content.slice(0, 50) + (content.length > 50 ? "..." : "");
-			const data = await createChat.mutateAsync({
-				body: {
-					title,
-					model: selectedModel,
-					webSearch: webSearchEnabled,
-					// Child comparison chats are never listed in history, so they
-					// don't need an organization context.
-					parentChatId: parentId,
-				},
-			});
-			const id = data.chat.id;
-			setComparisonChatId(id);
-			comparisonChatIdRef.current = id;
-			onComparisonChatCreated?.(id, parentId);
-			return id;
+			if (pendingChat.current) {
+				return await pendingChat.current;
+			}
+			const creation = createChat
+				.mutateAsync({
+					body: {
+						title: chatTitle(content),
+						model: selectedModel,
+						webSearch: webSearchEnabled,
+						parentChatId: parentId,
+					},
+				})
+				.then(({ chat }) => {
+					setComparisonChatId(chat.id);
+					comparisonChatIdRef.current = chat.id;
+					onComparisonChatCreated?.(chat.id, parentId);
+					return chat.id;
+				});
+			pendingChat.current = creation;
+			try {
+				return await creation;
+			} finally {
+				pendingChat.current = null;
+			}
 		},
 		[
 			createChat,
@@ -3128,20 +3383,31 @@ function ExtraChatPanel({
 		],
 	);
 
+	const refusalText = useRefusalText();
+	const errorText = (failure: Error) => {
+		const message = refusalText(getErrorMessage(failure));
+		return organizationRole
+			? organizationCreditErrorMessage(message, organizationRole)
+			: message;
+	};
+
 	const {
 		messages,
 		setMessages,
 		sendMessage,
 		status,
+		error: panelError,
 		stop,
 		regenerate,
 		beginTurn,
 		endTurn,
+		isShown,
 		trackReply,
 		startSend,
 		stopSession,
 		resumeReply,
 		resumed,
+		retrySave,
 		turnPending,
 		interrupted,
 	} = useLoungeChat({
@@ -3149,13 +3415,13 @@ function ExtraChatPanel({
 		syncInput,
 		chatId: initialChatId,
 		userId,
-		onError: (e) => {
-			const msg = organizationRole
-				? organizationCreditErrorMessage(getErrorMessage(e), organizationRole)
-				: getErrorMessage(e);
-			toast.error(msg);
+		onError: (e, shown) => {
+			if (shown) {
+				return;
+			}
+			toast.error(errorText(e));
 		},
-		onFinish: async ({ result, interrupted, reply }) => {
+		onFinish: async ({ result, interrupted, reply, save }) => {
 			const { message } = result;
 			if (
 				interrupted ||
@@ -3169,39 +3435,14 @@ function ExtraChatPanel({
 				return;
 			}
 
-			const textContent = message.parts
-				.filter((p) => p.type === "text")
-				.map((p) => p.text)
-				.join("");
+			const bodyToSave = assistantReplyBody(result);
 
-			const reasoningContent = message.parts
-				.filter((p) => p.type === "reasoning")
-				.map((p) => p.text)
-				.join("");
-
-			const toolParts = message.parts.filter(isToolPart);
-			const metadata = parsePlaygroundMessageMetadata(message.metadata);
-
-			const bodyToSave = {
-				id: message.id,
-				role: "assistant" as const,
-				content: textContent || undefined,
-				reasoning: reasoningContent || undefined,
-				tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
-				sources: extractSourcePartsJson(message.parts),
-				...(metadata ? { metadata } : {}),
-			};
-
-			try {
-				await addMessage.mutateAsync({
+			await save(() =>
+				addMessage.mutateAsync({
 					params: { path: { id: chatId } },
 					body: bodyToSave,
-				});
-			} catch (error) {
-				toast.error(
-					`Failed to save comparison response: ${getErrorMessage(error)}`,
-				);
-			}
+				}),
+			);
 		},
 	});
 	useEffect(
@@ -3212,7 +3453,7 @@ function ExtraChatPanel({
 	// A panel restored from history has nothing to send from until it loads.
 	// It holds a turn until then, so synced prompts wait for it too.
 	const isComparisonChatOpening =
-		!!initialChatId &&
+		!!restoredChatId &&
 		(isComparisonChatLoading || isComparisonChatRefreshing) &&
 		messages.length === 0;
 	useEffect(() => {
@@ -3232,34 +3473,6 @@ function ExtraChatPanel({
 			resumedRef.current = true;
 		}
 	}, [resumeReply]);
-
-	const handleForkComparisonChat = useCallback(async () => {
-		if (
-			forkChatMutation.isPending ||
-			!comparisonChatId ||
-			status === "submitted" ||
-			status === "streaming"
-		) {
-			return;
-		}
-		try {
-			const data = await forkChatMutation.mutateAsync({
-				params: { path: { id: comparisonChatId } },
-			});
-			const params = new URLSearchParams(searchParams.toString());
-			params.set("id", data.chat.id);
-			params.delete("compare");
-			router.push(`${pathname}?${params.toString()}`);
-			toast.success("Chat forked");
-		} catch {}
-	}, [
-		forkChatMutation,
-		comparisonChatId,
-		status,
-		router,
-		pathname,
-		searchParams,
-	]);
 
 	const selectedModelInfo = useMemo(
 		() => getSelectedModelInfo(models, selectedModel),
@@ -3364,7 +3577,7 @@ function ExtraChatPanel({
 			const useImageGen =
 				supportsImageGen && !(supportsImages && hasImageAttachments);
 
-			const { isGptImage, usesPixelDimensions } =
+			const { isGptImage, usesPixelDimensions, svgOnly } =
 				getModelImageConfig(selectedModel);
 
 			// Always forward the user's quality choice (including "auto") so it
@@ -3388,12 +3601,12 @@ function ExtraChatPanel({
 								? alibabaImageSize !== "auto" && {
 										image_size: alibabaImageSize,
 									}
-								: alibabaImageSize !== "1024x1024" && {
+								: (svgOnly || alibabaImageSize !== "1024x1024") && {
 										image_size: alibabaImageSize,
 									}),
 							...(includeQuality && { image_quality: imageQuality }),
 							...(includeModeration && { moderation: imageModeration }),
-							n: imageCount,
+							n: svgOnly ? 1 : imageCount,
 						}
 					: {
 							...(imageAspectRatio !== "auto" && {
@@ -3412,6 +3625,7 @@ function ExtraChatPanel({
 				...options,
 				headers: {
 					...(options?.headers ?? {}),
+					...playgroundProjectHeaders(billingProjectId),
 					...(noFallback ? { "x-no-fallback": "true" } : {}),
 				},
 				body: {
@@ -3450,6 +3664,7 @@ function ExtraChatPanel({
 			webSearchEnabled,
 			supportsWebSearch,
 			effectiveSkills,
+			billingProjectId,
 		],
 	);
 
@@ -3474,8 +3689,21 @@ function ExtraChatPanel({
 	}, [messages]);
 
 	const regenerateWithHeaders = useCallback(
-		(options?: any) => {
+		async (options?: any) => {
 			if (!beginTurn()) {
+				return;
+			}
+			const live = startSend();
+			const panelChatId = comparisonChatIdRef.current;
+			if (
+				!panelChatId ||
+				!(await verifyPanelRetry(panelChatId)) ||
+				!live() ||
+				!isShown() ||
+				!comparisonFits() ||
+				comparisonChatIdRef.current !== panelChatId
+			) {
+				endTurn();
 				return;
 			}
 			const lastUserMessage = [...messagesRef.current]
@@ -3494,10 +3722,16 @@ function ExtraChatPanel({
 			if (comparisonChatIdRef.current) {
 				persistPanelSettings(comparisonChatIdRef.current);
 			}
-			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
+			return await regenerate(
+				buildRequestOptions(!!hasImageAttachments, options),
+			);
 		},
 		[
 			beginTurn,
+			endTurn,
+			isShown,
+			startSend,
+			verifyPanelRetry,
 			trackReply,
 			primaryChatIdRef,
 			primaryChatId,
@@ -3507,17 +3741,26 @@ function ExtraChatPanel({
 		],
 	);
 
+	const isOcrModel = selectedModelInfo?.def.output?.includes("ocr");
 	const effectiveText = syncInput ? syncedText : text;
 	const handleSetText = (value: string) => {
 		if (syncInput) {
 			setSyncedText(value);
+		} else {
+			setPanelDraft(panelId, value);
 		}
-		setText(value);
 	};
 
 	const savePanelMessage = useCallback(
-		async (content: string, source: "local" | "mirror") => {
-			if (!content || !beginTurn(source)) {
+		async (
+			content: string,
+			source: "local" | "mirror",
+			attachments: ReturnType<typeof storedAttachments> = {},
+		) => {
+			if (
+				(!content && !Object.keys(attachments).length) ||
+				!beginTurn(source)
+			) {
 				return undefined;
 			}
 			const live = startSend();
@@ -3529,11 +3772,16 @@ function ExtraChatPanel({
 				}
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
-					body: { role: "user", content },
+					body: {
+						role: "user",
+						...(content ? { content } : {}),
+						...attachments,
+						metadata: { ocr: false },
+					},
 				});
 				persistPanelSettings(chatId);
 				// Stopped while saved: the prompt stays, but starts no reply.
-				if (!live()) {
+				if (!live() || (source === "mirror" && !comparisonFits())) {
 					endTurn();
 					trackReply(null);
 					return undefined;
@@ -3559,14 +3807,28 @@ function ExtraChatPanel({
 	);
 
 	const handlePanelUserMessage = useCallback(
-		async (content: string) => {
+		async (
+			content: string,
+			_requestType: "chat" | "ocr",
+			images?: PromptImage[],
+			audio?: PromptFile[],
+			documents?: PromptFile[],
+		) => {
+			const attachments = storedAttachments(images, audio, documents);
 			if (syncInput && onSyncedSubmitFromPanel) {
+				if (Object.keys(attachments).length) {
+					onBlockedUpload();
+					toast.error(
+						"Turn off Sync prompt input to send files from this pane.",
+					);
+					return undefined;
+				}
 				await onSyncedSubmitFromPanel(content);
 				return undefined;
 			}
-			return await savePanelMessage(content.trim(), "local");
+			return await savePanelMessage(content.trim(), "local", attachments);
 		},
-		[syncInput, onSyncedSubmitFromPanel, savePanelMessage],
+		[syncInput, onSyncedSubmitFromPanel, savePanelMessage, onBlockedUpload],
 	);
 
 	// When the primary chat is reset (New Chat), clear this panel's messages,
@@ -3577,7 +3839,6 @@ function ExtraChatPanel({
 			return;
 		}
 		lastResetTokenRef.current = resetToken;
-		setText("");
 		setSyncedText("");
 		setMessages([]);
 		setComparisonChatId(null);
@@ -3590,7 +3851,7 @@ function ExtraChatPanel({
 	// and calling setMessages here would overwrite streamed messages that carry metadata.
 	useEffect(() => {
 		if (
-			!initialChatId ||
+			!restoredChatId ||
 			!comparisonChatData?.messages ||
 			!comparisonChatId ||
 			loadedComparisonChatIdRef.current === comparisonChatId ||
@@ -3623,6 +3884,7 @@ function ExtraChatPanel({
 				if (msg.content) {
 					parts.push({ type: "text", text: msg.content });
 				}
+				parts.push(...restoreAttachments(msg));
 				if ((msg as any).reasoning) {
 					parts.push({ type: "reasoning", text: (msg as any).reasoning });
 				}
@@ -3657,7 +3919,7 @@ function ExtraChatPanel({
 			}),
 		);
 	}, [
-		initialChatId,
+		restoredChatId,
 		comparisonChatId,
 		comparisonChatData,
 		isComparisonChatRefreshing,
@@ -3717,6 +3979,10 @@ function ExtraChatPanel({
 			</div>
 			<div className="flex-1 min-h-0">
 				<ChatUI
+					speechKey={speechKey}
+					models={models}
+					savedMessages={comparisonChatData?.messages}
+					heroSuggestions={heroSuggestions}
 					messages={messages}
 					supportsImages={supportsImages}
 					supportsAudio={supportsAudio}
@@ -3728,7 +3994,7 @@ function ExtraChatPanel({
 					setText={handleSetText}
 					status={status}
 					stop={stop}
-					regenerate={regenerateWithHeaders}
+					regenerate={isOcrModel ? undefined : regenerateWithHeaders}
 					speed={speed}
 					reasoningEffort={reasoningEffort}
 					setReasoningEffort={setReasoningEffort}
@@ -3754,16 +4020,19 @@ function ExtraChatPanel({
 					onRegionChange={handlePanelRegionChange}
 					onUserMessage={handlePanelUserMessage}
 					forkChat={
-						comparisonChatId && status === "ready"
-							? handleForkComparisonChat
+						comparisonChatId
+							? () => onForkChat(comparisonChatId, effectiveText)
 							: undefined
 					}
-					isForkingChat={forkChatMutation.isPending}
+					error={panelError ? errorText(panelError) : null}
+					isForkingChat={isForkingChat}
 					isLoading={
+						isForkingChat ||
 						(isParentLoading && messages.length === 0) ||
 						isComparisonChatOpening
 					}
 					turnPending={turnPending}
+					retrySave={retrySave}
 					interrupted={interrupted}
 					activeSkills={
 						syncInput && syncedActiveSkills ? syncedActiveSkills : activeSkills

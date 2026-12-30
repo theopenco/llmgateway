@@ -100,6 +100,7 @@ import {
 	DEV_PLAN_RESET_PASS_PRICES,
 	DEV_PLAN_RESET_PASS_PURCHASE_MAX_CYCLE_USAGE,
 	DEV_PLAN_RESET_PASS_REDEEM_MAX_CYCLE_USAGE,
+	buildRefundDescription,
 	getDevPlanCycleUsageFraction,
 	getDevPlanDailyLimit,
 	getDevPlanPremiumWeeklyLimit,
@@ -130,6 +131,10 @@ export const devPlans = new OpenAPIHono<ServerTypes>();
 // lease this old cannot still have an upgrade charge in flight.
 const STALE_TIER_CHANGE_CLAIM_MS = 15 * 60 * 1000;
 
+// How long a top-up's velocity gate marker stays "pending"; the gate itself
+// takes well under this, and "passed" then extends it to the reservation TTL.
+const DEVPASS_GATE_PENDING_TTL_SECONDS = 30;
+
 // Plan charges that prove the org was (or still is) a paying DevPass
 // subscriber, used to keep the billing page reachable after a plan ends.
 const DEV_PLAN_INVOICE_TYPES = [
@@ -157,6 +162,7 @@ const DEV_PLAN_HISTORY_TYPES = [
 	"dev_plan_reset_pass_gift",
 	"credit_topup",
 	"credit_refund",
+	"subscription_refund",
 	"credit_gift",
 	"credit_manual_payment",
 ] as const;
@@ -2733,6 +2739,8 @@ devPlans.openapi(getInvoices, async (c) => {
 		},
 	});
 
+	const transactionsById = new Map(transactions.map((t) => [t.id, t]));
+
 	const invoices = transactions
 		.filter(
 			(t) =>
@@ -2752,7 +2760,19 @@ devPlans.openapi(getInvoices, async (c) => {
 			creditAmount: t.creditAmount,
 			currency: t.currency,
 			status: t.status,
-			description: t.description,
+			// Refund rows stored before buildRefundDescription existed read
+			// "Credit refund: …" whatever was refunded — rebuild the text from the
+			// refunded original rather than trusting the stored wording.
+			description:
+				t.type === "credit_refund" || t.type === "subscription_refund"
+					? buildRefundDescription(
+							t.amount ?? "0",
+							t.relatedTransactionId
+								? transactionsById.get(t.relatedTransactionId)
+								: null,
+							t.description,
+						)
+					: t.description,
 			refund: hasRefundAction(t)
 				? computeSelfRefundEligibility({
 						organization: personalOrg,
@@ -4430,18 +4450,21 @@ devPlans.openapi(topUpCredits, async (c) => {
 	// below collapses them into ONE PaymentIntent — so the gate and its
 	// reservation must also run once per purchase, or every retry would
 	// double-count the same attempt and can 429 legitimate resubmissions. The
-	// NX marker makes the gate idempotent; retries skip it (the original
-	// attempt's reservation still covers the amount). On failure the marker is
-	// cleared with the reservation so a fresh retry re-gates.
+	// NX marker makes the gate idempotent: it is "pending" while the gate runs
+	// and "passed" once it reserved, and only a passed marker lets a retry skip
+	// the gate (the original attempt's reservation still covers the amount).
+	// A rejected attempt clears its marker, and on a later failure the marker
+	// is cleared with the reservation, so a fresh retry re-gates. A short
+	// pending TTL frees the purchaseId if this request dies mid-gate.
 	const gateMarkerKey = devPassTopUpGateKey(personalOrg.id, purchaseId);
 	let firstGateAttempt = true;
 	try {
 		firstGateAttempt =
 			(await redisClient.set(
 				gateMarkerKey,
-				"1",
+				"pending",
 				"EX",
-				TOPUP_VELOCITY_RESERVATION_TTL_SECONDS,
+				DEVPASS_GATE_PENDING_TTL_SECONDS,
 				"NX",
 			)) === "OK";
 	} catch {
@@ -4450,7 +4473,41 @@ devPlans.openapi(topUpCredits, async (c) => {
 		firstGateAttempt = true;
 	}
 	if (firstGateAttempt) {
-		await assertTopUpVelocityAllowed(personalOrg, gateGrossUsd, { user });
+		try {
+			await assertTopUpVelocityAllowed(personalOrg, gateGrossUsd, { user });
+		} catch (err) {
+			// Rejected, so nothing is reserved: a retry must gate again.
+			await redisClient.del(gateMarkerKey).catch((error: unknown) => {
+				logger.warn("Could not clear a DevPass top-up gate marker", {
+					organizationId: personalOrg.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+			throw err;
+		}
+		// XX: never create a marker this request could not claim.
+		await redisClient
+			.set(
+				gateMarkerKey,
+				"passed",
+				"EX",
+				TOPUP_VELOCITY_RESERVATION_TTL_SECONDS,
+				"XX",
+			)
+			.catch((error: unknown) => {
+				// Duplicates then get a retryable 409 until the marker expires.
+				logger.warn("Could not mark a DevPass top-up gate as passed", {
+					organizationId: personalOrg.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+	} else if ((await redisClient.get(gateMarkerKey)) !== "passed") {
+		// A concurrent duplicate is still inside the gate (or was just
+		// rejected): charging now would skip the gate it may fail.
+		throw new HTTPException(409, {
+			message:
+				"This payment is still being processed. Retry in a moment with the same amount.",
+		});
 	}
 	// Whoever clears the marker releases the reservation (this route or the
 	// payment-failure webhook), so it is never released twice.

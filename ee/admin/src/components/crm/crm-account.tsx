@@ -65,6 +65,11 @@ import {
 	shortDate,
 	STAGES,
 	trendPct,
+	AccountTypeChips,
+	AccountTypeField,
+	otherTags,
+	accountTagChanges,
+	customTagError,
 } from "./crm-meta";
 
 type Person = CrmAccountDetail["people"][number];
@@ -109,12 +114,12 @@ function useAccountMutations(id: string) {
 	const queryClient = useQueryClient();
 	const refresh = () => {
 		void queryClient.invalidateQueries({
+			queryKey: $api.queryOptions("get", "/admin/crm/accounts").queryKey,
+		});
+		return queryClient.invalidateQueries({
 			queryKey: $api.queryOptions("get", "/admin/crm/accounts/{id}", {
 				params: { path: { id } },
 			}).queryKey,
-		});
-		void queryClient.invalidateQueries({
-			queryKey: $api.queryOptions("get", "/admin/crm/accounts").queryKey,
 		});
 	};
 	const onError = () => toast.error("Save failed");
@@ -1075,6 +1080,7 @@ function ProfilePanel({
 	m: Mutations;
 }) {
 	const p = detail.profile;
+	const savedTags = otherTags(detail.account.tags).join(", ");
 	const initial = {
 		displayName: p.displayName ?? "",
 		website: p.website ?? "",
@@ -1084,7 +1090,6 @@ function ProfilePanel({
 		linkedinUrl: p.linkedinUrl ?? "",
 		useCase: p.useCase ?? "",
 		competitors: p.competitors ?? "",
-		tags: detail.account.tags.join(", "),
 		notes: p.notes ?? "",
 		lostReason: p.lostReason ?? "",
 	};
@@ -1096,7 +1101,12 @@ function ProfilePanel({
 	const field = (k: keyof typeof form, label: string, placeholder?: string) => (
 		<div className="grid gap-1.5">
 			<Label className="text-xs">{label}</Label>
-			<Input value={form[k]} onChange={set(k)} placeholder={placeholder} />
+			<Input
+				value={form[k]}
+				onChange={set(k)}
+				placeholder={placeholder}
+				disabled={m.update.isPending}
+			/>
 		</div>
 	);
 	return (
@@ -1104,20 +1114,29 @@ function ProfilePanel({
 			className="grid gap-4 rounded-xl border border-border/70 bg-card p-4 md:grid-cols-2"
 			onSubmit={(e) => {
 				e.preventDefault();
-				const { tags, ...rest } = form;
+				if (m.update.isPending) {
+					return;
+				}
+				const body = {
+					...Object.fromEntries(
+						Object.entries(form)
+							.filter(
+								([key, value]) =>
+									value !== initial[key as keyof typeof initial],
+							)
+							.map(([key, value]) => [key, value.trim() || null]),
+					),
+					...accountTagChanges(
+						new FormData(e.currentTarget),
+						detail.account.tags,
+					),
+				};
+				if (!Object.keys(body).length) {
+					toast.info("No changes to save");
+					return;
+				}
 				m.update.mutate(
-					{
-						params: { path: { id: detail.account.id } },
-						body: {
-							...Object.fromEntries(
-								Object.entries(rest).map(([k, v]) => [k, v.trim() || null]),
-							),
-							tags: tags
-								.split(",")
-								.map((t) => t.trim().toLowerCase())
-								.filter(Boolean),
-						},
-					},
+					{ params: { path: { id: detail.account.id } }, body },
 					{ onSuccess: () => toast.success("Company profile saved") },
 				);
 			}}
@@ -1134,12 +1153,19 @@ function ProfilePanel({
 				"Competing / incumbent",
 				"Portkey, LiteLLM, in-house…",
 			)}
-			<div className="md:col-span-2">
-				{field("tags", "Tags (comma separated)", "self-host, sso")}
-			</div>
+			<AccountTypeField
+				tags={detail.account.tags}
+				disabled={m.update.isPending}
+			/>
+			<CustomTagsField
+				key={savedTags}
+				value={savedTags}
+				disabled={m.update.isPending}
+			/>
 			<div className="grid gap-1.5 md:col-span-2">
 				<Label className="text-xs">Account notes</Label>
 				<Textarea
+					disabled={m.update.isPending}
 					value={form.notes}
 					onChange={set("notes")}
 					className="min-h-[96px]"
@@ -1241,6 +1267,7 @@ export function CrmAccountView({ id }: { id: string }) {
 								{a.name}
 							</h1>
 							<SegmentChip segment={a.segment} />
+							<AccountTypeChips account={a} />
 						</div>
 						<div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
 							{a.domain ? (
@@ -1266,7 +1293,7 @@ export function CrmAccountView({ id }: { id: string }) {
 							{data.profile.headquarters ? (
 								<span>{data.profile.headquarters}</span>
 							) : null}
-							{a.tags.map((t) => (
+							{otherTags(a.tags).map((t) => (
 								<span
 									key={t}
 									className="rounded bg-muted px-1.5 py-px font-mono text-[10px]"
@@ -1307,7 +1334,7 @@ export function CrmAccountView({ id }: { id: string }) {
 
 			<div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
 				<Tabs defaultValue="activity" className="min-w-0">
-					<TabsList>
+					<TabsList className="h-auto max-w-full flex-wrap [&>button]:h-8">
 						<TabsTrigger value="activity">Activity</TabsTrigger>
 						<TabsTrigger value="people">
 							People · {data.people.length}
@@ -1515,6 +1542,48 @@ export function CrmAccountView({ id }: { id: string }) {
 				onOpenChange={setContactOpen}
 				m={m}
 			/>
+		</div>
+	);
+}
+
+function CustomTagsField({
+	value,
+	disabled,
+}: {
+	value: string;
+	disabled: boolean;
+}) {
+	const [error, setError] = useState(() => customTagError(value));
+	return (
+		<div className="grid content-start gap-1.5">
+			<Label htmlFor="crm-tags" className="text-xs">
+				Tags (comma separated)
+			</Label>
+			<Input
+				disabled={disabled}
+				id="crm-tags"
+				name="tags"
+				defaultValue={value}
+				placeholder="self-host, sso"
+				aria-invalid={Boolean(error)}
+				aria-describedby={error ? "crm-tags-error" : undefined}
+				onChange={(event) => {
+					const message = customTagError(event.currentTarget.value);
+					event.currentTarget.setCustomValidity(
+						event.currentTarget.value === value ? "" : message,
+					);
+					setError(message);
+				}}
+			/>
+			{error && (
+				<p
+					id="crm-tags-error"
+					role="alert"
+					className="text-xs text-destructive"
+				>
+					{error}
+				</p>
+			)}
 		</div>
 	);
 }

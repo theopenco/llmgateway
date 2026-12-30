@@ -1,0 +1,366 @@
+/// The content filter's calls to OpenAI's moderation, `openai-content-filter.ts` and `moderation-cache.ts`: one for all
+/// pieces of the text, whose verdicts are kept for an hour, and one for each picture. A call that fails is tried again on
+/// another key or the same one, and lets the request pass in the end.
+namespace gateway.safety_openai
+
+/// The time for all calls about one request.
+pub const TIMEOUT_MS: u64 = 60_000
+priv const PATH: str = "/v1/moderations"
+priv const PROVIDER: str = "openai"
+priv const MOST_ATTEMPTS: u64 = 3
+priv const PAUSE_MS: f64 = 100.0
+/// The longest pause before a 429 is tried on another key, and the first one on the same key, which doubles.
+priv const SWITCH_MS: f64 = 50.0
+priv const BACKOFF_MS: f64 = 250.0
+/// A request may be waiting for the verdict, so a longer pause is none.
+priv const LONGEST_PAUSE_MS: f64 = 2_000.0
+
+/// Whose request is judged.
+pub struct About {
+    pub request_id: str,
+    pub organization_id: str,
+    pub trace: gateway.trace.Trace,
+}
+
+pub enum Input {
+    Text(Vec<str>),
+    /// The URL of a picture.
+    Picture(str),
+}
+
+pub fn Input.kind(i: Input) -> str { if i is .Text(_) { "text" } else { "image" } }
+
+/// The verdict on one piece of text or one picture.
+pub struct Result {
+    pub scored: gateway.safety_verdict.Scored,
+    /// As OpenAI gave it, and what the cache keeps of it.
+    pub json: str,
+    kept: str = "",
+}
+
+/// What came of one call, tries included, or of the text with what the cache knew.
+pub struct Said {
+    /// There is a verdict, though maybe not on everything.
+    pub is_ok: bool = false,
+    pub results: Vec<Result> = [],
+    /// Whole answers, for the log.
+    pub responses: Vec<str> = [],
+    pub errors: Vec<gateway.safety_verdict.Failed> = [],
+    /// What ends the check of the whole request: its time is up, or there is no key.
+    pub ends: Option<gateway.safety_verdict.Failed> = .None,
+}
+
+priv fn failed(move error: gateway.safety_verdict.Failed) -> Said { Said { errors: [error] } }
+
+priv fn ending(move error: gateway.safety_verdict.Failed) -> Said { Said { ends: .Some(error) } }
+
+pub fn is_available(mut d: gateway.desk.Desk, organization_id: str) -> bool needs { gateway.desk.Host } { !d.cfg.is_eu && gateway.safety_keys.has_key(mut d, PROVIDER, organization_id) }
+
+/// How one try went.
+priv enum Try {
+    Answered(Said),
+    /// The time for the whole check is up.
+    Late,
+    Failed { error: gateway.safety_verdict.Failed, wait_ms: Option<i64> },
+}
+
+/// `runOpenAIContentFilterRequest`.
+pub fn moderate(mut d: gateway.desk.Desk, about: About, input: Input, until_ns: u64) -> Said needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let spreads = gateway.svc_keys.is_moderation_key_spread_enabled(mut d)
+    let model = d.catalogue.moderation.openai_model.clone()
+    let key = key_for(mut d, about, model, spreads, []) catch { gateway.safety_keys.Missing { message } => return ending(gateway.safety_calls.thrown(.OpenAi, .None, false, .None, message)) }
+    // Keys that answered 429 and when they may be asked again, and keys of ours that were refused.
+    let retry_at: Vec<(str, i64)> = []
+    let refused: Vec<str> = []
+    let limits_left: u64 = 2
+    let others_left: u64 = 1
+    let attempt: u64 = 1
+    loop {
+        let (error, wait_ms): (gateway.safety_verdict.Failed, Option<i64>) = match move ask(mut d, about, model, input, key, until_ns)? {
+            .Answered(said) => return said,
+            .Late => return ending(gateway.safety_calls.timed_out(.OpenAi, .None)),
+            .Failed { error, wait_ms } => (error, wait_ms),
+        }
+        // Another try goes by the keys as they are then.
+        d.sharing = .None
+        let is_limited = error.status == .Some(429)
+        let is_refused = key.is_ours && error.status is .Some(401 | 402 | 403)
+        if is_refused { refused.push(key.id.clone()) }
+        if is_limited {
+            gateway.safety_keys.rest(d, key.id, wait_ms)
+            gateway.svc_keys.mark_moderation_key_rate_limited(d, key.credential, wait_ms)
+            retry_at.retain { known => known.0 != key.id }
+            retry_at.push((key.id.clone(), gateway.desk.now_ms(d) + (wait_ms ?? 0)))
+        }
+        let may_pass = is_refused || error.kind == "network" || error.kind == "upstream_5xx"
+        if attempt >= MOST_ATTEMPTS || !(if is_limited { limits_left > 0 } else { may_pass && others_left > 0 }) { return failed(error) }
+        if is_limited || is_refused {
+            let avoid = refused.clone()
+            for (id, _) in retry_at { avoid.push(id.clone()) }
+            // Without another key the call ends with what it was told.
+            let next = key_for(mut d, about, model, spreads, avoid) catch { gateway.safety_keys.Missing { .. } => return failed(error) }
+            if refused.contains(next.id) { return failed(error) }
+            key = next
+        }
+        let again: Option<i64> = .None
+        for (id, at) in retry_at { if id == key.id { again = .Some(std.num.max(0i64, at - gateway.desk.now_ms(d))) } }
+        let left_ms = until_ns.saturating_sub(gateway.desk.now_ns(d)) / 1_000_000
+        let pause: f64 = if !is_limited {
+            PAUSE_MS
+        } else {
+            let chance = gateway.ids.fraction(mut d.entropy)
+            let waits = if again is .Some(wait) {
+                let half = BACKOFF_MS * (1u64 << (attempt - 1)).to_f64() / 2.0
+                std.num.max(half + chance * half, wait.to_f64())
+            } else {
+                chance * SWITCH_MS
+            }
+            if waits >= std.num.min(LONGEST_PAUSE_MS, left_ms.to_f64()) { return failed(error) }
+            waits
+        }
+        if is_limited { limits_left -= 1 } else { others_left -= 1 }
+        gateway.desk.pause(mut d, pause.to_u64())?
+        attempt += 1
+    }
+}
+
+priv fn key_for(mut d: gateway.desk.Desk, about: About, model: str, spreads: bool, avoid: Vec<str>) -> gateway.safety_keys.Key needs { gateway.desk.Host } fails { gateway.safety_keys.Missing } {
+    let limited: Option<Vec<str>> = if spreads { .Some(gateway.svc_keys.resting(d)) } else { .None }
+    gateway.safety_keys.resolve(mut d, gateway.safety_keys.Wanted { provider: PROVIDER, path: PATH, model: model.clone(), organization_id: about.organization_id.clone(), avoid: avoid.clone(), spread_past: limited })?
+}
+
+/// `attemptOpenAIContentFilterRequest`.
+priv fn ask(mut d: gateway.desk.Desk, about: About, model: str, input: Input, key: gateway.safety_keys.Key, until_ns: u64) -> Try needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let kind: Option<str> = .Some(input.kind())
+    let now = gateway.desk.now_ns(d)
+    if now >= until_ns { return .Late }
+    let request = gateway.desk.Request {
+        method: "POST",
+        url: key.url.clone(),
+        headers: headers(d, PROVIDER, about, key.credential.key),
+        body: .Bytes(body_of(model, input)),
+        redirects: .Followed(20),
+        trace: .Some(about.trace.clone()),
+        total_ms: .Some((until_ns - now) / 1_000_000 + 1),
+    }
+    let (status, body, wait_ms) = send(mut d, move request) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        broken => {
+            gateway.safety_keys.report(d, key, model, 0, "")
+            return match gateway.safety_calls.broken(broken) {
+                .Threw { is_network, code, message } => .Failed { error: gateway.safety_calls.thrown(.OpenAi, kind, is_network, code, message), wait_ms: .None },
+                _ => .Late,
+            }
+        },
+    }
+    gateway.safety_keys.report(d, key, model, status, body)
+    if status >= 200 && status < 300 && (read_answer(body, input is .Picture(_)) is .Some(said)) { return .Answered(said) }
+    .Failed { error: gateway.safety_calls.refused(.OpenAi, kind, status, body), wait_ms }
+}
+
+/// The headers of a call to a classifier outside.
+pub fn headers(d: gateway.desk.Desk, provider: str, about: About, key: str) -> Vec<gateway.desk.Header> {
+    let list = [gateway.desk.Header { name: "Content-Type", value: "application/json" }, gateway.desk.Header { name: "X-Client-Request-Id", value: about.request_id.clone() }].to_vec()
+    let call: gateway.calls.Call = if d.catalogue.provider(provider) is .Some(found) { found.call.clone() } else { gateway.calls.Call {} }
+    for (name, value) in call.headers_for(key, gateway.calls.About { request_id: about.request_id.clone() }) { list.push(gateway.desk.Header { name: name.clone(), value: value.clone() }) }
+    list
+}
+
+/// Sends a request and reads the whole answer: its status, its body and how long a 429 says to wait.
+pub fn send(mut d: gateway.desk.Desk, move request: gateway.desk.Request) -> (u64, str, Option<i64>) needs { gateway.desk.Host } fails { gateway.desk.Failed, gateway.desk.Left } {
+    let res = gateway.desk.fetch(mut d, move request)?
+    let status = res.status.to_u64()
+    let own: Option<str> = if res.header("retry-after-ms") is .Some(text) { .Some(text.to_owned()) } else { .None }
+    let usual: Option<str> = if res.header("retry-after") is .Some(text) { .Some(text.to_owned()) } else { .None }
+    let body = gateway.desk.text(mut d, mut res)?
+    (status, body, wait_of(own, usual, gateway.desk.now_ms(d)))
+}
+
+/// `parseRetryAfterMs`.
+pub fn wait_of(own: Option<str>, usual: Option<str>, now_ms: i64) -> Option<i64> {
+    if own is .Some(text) && number(text) is .Some(ms) { return .Some(ms.to_i64()) }
+    let .Some(text) = usual else { return .None }
+    if number(text) is .Some(seconds) { return .Some((seconds * 1000.0).to_i64()) }
+    if date_ms(text) is .Some(at) { .Some(std.num.max(0i64, at - now_ms)) } else { .None }
+}
+
+/// A number of nothing or more that is not absurd.
+priv fn number(text: str) -> Option<f64> {
+    let found = std.num.parse_f64(gateway.safety_text.trim(text)) catch { std.Malformed { .. } => return .None }
+    if found >= 0.0 && found <= 1.0e15 { .Some(found) } else { .None }
+}
+
+priv const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// `Wed, 21 Oct 2026 07:28:00 GMT`, the only form HTTP allows a server to send.
+priv fn date_ms(raw: str) -> Option<i64> {
+    let text = gateway.safety_text.trim(raw)
+    if text.len() != 29 || !text.ends_with(" GMT") || !text.is_char_boundary(5) || !text.is_char_boundary(7) || !text.is_char_boundary(8) || !text.is_char_boundary(11) || !text.is_char_boundary(12) || !text.is_char_boundary(16) || !text.is_char_boundary(17) || !text.is_char_boundary(25) { return .None }
+    let month = MONTHS.find(text[8..11]) catch { NotFound {} => return .None }
+    if month % 3 != 0 { return .None }
+    let number = month / 3 + 1
+    let zero = if number < 10 { "0" } else { "" }
+    gateway.rows.timestamp_ms("${text[12..16]}-$zero$number-${text[5..7]} ${text[17..25]}")
+}
+
+priv fn body_of(model: str, input: Input) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    gateway.js.push_str(mut out, model)
+    match input {
+        .Text(pieces) => {
+            out.push_str(",\"input\":[")
+            for i in 0..pieces.len() {
+                if i > 0 { out.push_byte(',') }
+                gateway.js.push_str(mut out, pieces[i])
+            }
+            out.push_str("]}")
+        },
+        .Picture(url) => {
+            out.push_str(",\"input\":[{\"type\":\"image_url\",\"image_url\":{\"url\":")
+            gateway.js.push_str(mut out, url)
+            out.push_str("}}]}")
+        },
+    }
+    if gateway.halves.has_stand_ins(out) { gateway.halves.unmark(mut out, 0) }
+    out
+}
+
+/// `parseModerationResponse`. None for what is no moderation.
+priv fn read_answer(body: str, is_image: bool) -> Option<Said> {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return .None }
+    let list = doc.root().get("results")?
+    if !doc.root().is_object() || !list.is_array() { return .None }
+    let whole = std.bytes.Bytes.new()
+    gateway.js.push_node(mut whole, doc.root())
+    let said = Said { is_ok: true, responses: [whole.into_str_lossy()] }
+    let items = list.elems()
+    while items.next(list) is .Some(item) { said.results.push(result_of(item, is_image)) }
+    .Some(said)
+}
+
+priv fn result_of(item: std.json.DocNode, is_image: bool) -> Result {
+    let json = std.bytes.Bytes.new()
+    gateway.js.push_node(mut json, item)
+    // `toCachedModerationResult`
+    let kept = std.bytes.Bytes.new()
+    for name in ["flagged", "categories", "category_scores", "category_applied_input_types"] {
+        let .Some(value) = item.get(name) else { continue }
+        if name != "flagged" && !(value.is_object() || value.is_array()) { continue }
+        kept.push_str(if kept.len() == 0 { "{\"" } else { ",\"" })
+        kept.push_str(name)
+        kept.push_str("\":")
+        gateway.js.push_node(mut kept, value)
+    }
+    kept.push_str(if kept.len() == 0 { "{}" } else { "}" })
+    Result { scored: gateway.safety_calls.moderation_result(item, is_image), json: json.into_str_lossy(), kept: kept.into_str_lossy() }
+}
+
+// The cache
+
+priv const CACHE_PREFIX: str = "content-filter-moderation:v1:"
+priv const CACHE_SECONDS: str = "3600"
+/// Past this the text is judged as if the cache knew nothing.
+priv const CACHE_PATIENCE_MS: u64 = 100
+
+/// `moderationCacheKey`: by organization, so that none can time what another asked, and without the text.
+pub fn cache_key(secret: str, organization_id: str, model: str, text: str) -> str {
+    let named = std.bytes.Bytes.new()
+    named.push_str(CACHE_PREFIX)
+    named.push_byte('[')
+    gateway.js.push_str(mut named, organization_id)
+    named.push_byte(',')
+    gateway.js.push_str(mut named, model)
+    named.push_byte(',')
+    gateway.js.push_str(mut named, text)
+    named.push_byte(']')
+    if gateway.halves.has_stand_ins(named) { gateway.halves.unmark(mut named, 0) }
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(named)
+    "$CACHE_PREFIX${std.enc.hex_32(mac.finish())}"
+}
+
+/// What the cache has for each piece, or nothing when it does not answer in time.
+priv fn read_cache(mut d: gateway.desk.Desk, keys: Vec<str>) -> Option<Vec<Option<Result>>> needs { gateway.desk.Host } {
+    let command: Vec<str> = ["mget"]
+    for key in keys { command.push(key.clone()) }
+    let reply = gateway.desk.redis_within(mut d, command, CACHE_PATIENCE_MS) catch { gateway.desk.Unavailable {} => return .None }
+    if reply is .Error(_) { return .None }
+    let values = reply.items()
+    let found: Vec<Option<Result>> = []
+    for i in 0..keys.len() {
+        let text: Option<str> = if values.get_view(i) is .Some(value) { value.text() } else { .None }
+        found.push(if text is .Some(json) { kept_result(json) } else { .None })
+    }
+    .Some(found)
+}
+
+priv fn kept_result(json: str) -> Option<Result> {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .None }
+    if !doc.root().is_object() { return .None }
+    let scores = doc.root().get("category_scores")?
+    if scores.is_object() { .Some(result_of(doc.root(), false)) } else { .None }
+}
+
+/// `runCachedTextModeration`: only the pieces the cache does not know go out, in one call.
+pub fn read_text(mut d: gateway.desk.Desk, about: About, pieces: Vec<str>, until_ns: u64) -> Said needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let model = d.catalogue.moderation.openai_model.clone()
+    let secret: str = d.cfg.hash_secrets.get_cloned(0) ?? ""
+    let keys: Vec<str> = []
+    for piece in pieces { keys.push(cache_key(secret, about.organization_id, model, piece)) }
+    let cached = read_cache(mut d, keys)
+    let known: Vec<Option<Result>> = cached.clone() ?? Vec.filled<Option<Result>>(pieces.len(), .None)
+    let missing: Vec<u64> = []
+    for i in 0..pieces.len() { if known[i] is .None { missing.push(i) } }
+    if cached is .Some(_) {
+        gateway.desk.count(d, .More { name: .ModerationCache, values: "hit", by: (pieces.len() - missing.len()).to_f64() })
+        gateway.desk.count(d, .More { name: .ModerationCache, values: "miss", by: missing.len().to_f64() })
+    } else {
+        gateway.desk.count(d, .More { name: .ModerationCache, values: "error", by: pieces.len().to_f64() })
+    }
+    let has_hits = missing.len() < pieces.len()
+    let fresh: Option<Said> = .None
+    if !missing.is_empty() {
+        let asked: Vec<str> = []
+        for i in missing { asked.push(pieces[i].clone()) }
+        let said = moderate(mut d, about, .Text(asked), until_ns)?
+        // What the cache knew still counts when time is up: it may block.
+        if has_hits && said.ends is .Some(error) && error.kind == "timeout" { said = failed(gateway.safety_calls.timed_out(.OpenAi, .Some("text"))) }
+        let is_aligned = said.results.len() == missing.len()
+        if cached is .Some(_) && said.is_ok && is_aligned {
+            let commands: Vec<Vec<str>> = []
+            for at in 0..missing.len() { commands.push(["set", keys[missing[at]].clone(), said.results[at].kept.clone(), "EX", CACHE_SECONDS.clone()]) }
+            gateway.desk.later(d, .Redis(commands))
+        }
+        if !has_hits || said.ends is .Some(_) { return said }
+        fresh = .Some(said)
+    }
+    let whole = Said { is_ok: true }
+    let hits = std.bytes.Bytes.new()
+    hits.push_str("{\"model\":")
+    gateway.js.push_str(mut hits, model)
+    hits.push_str(",\"cached\":true,\"results\":[")
+    let news: Vec<Result> = if fresh is .Some(said) && said.is_ok { said.results.clone() } else { [] }
+    let is_aligned = news.len() == missing.len()
+    let next: u64 = 0
+    let is_first = true
+    for i in 0..pieces.len() {
+        if known[i] is .Some(hit) {
+            if !is_first { hits.push_byte(',') }
+            is_first = false
+            hits.push_str(hit.json)
+            whole.results.push(hit.clone())
+        } else if is_aligned && next < news.len() {
+            whole.results.push(news[next].clone())
+            next += 1
+        }
+    }
+    if !is_aligned { for result in news { whole.results.push(result.clone()) } }
+    hits.push_str("]}")
+    if fresh is .Some(said) {
+        if said.is_ok { whole.responses = said.responses.clone() }
+        whole.errors = said.errors.clone()
+    }
+    whole.responses.push(hits.into_str_lossy())
+    whole
+}

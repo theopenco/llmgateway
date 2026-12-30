@@ -279,7 +279,10 @@ export async function selectSmartRoutingModel<
 		// the cache and its SWR mirror are gone. The classifier is fail-open by
 		// design, so a credential lookup must not fail the request.
 		try {
-			classifierAttempted = await hasContentFilterCredential("typesafe");
+			classifierAttempted = await hasContentFilterCredential(
+				"typesafe",
+				params.context.project.organizationId,
+			);
 		} catch {
 			classifierAttempted = false;
 		}

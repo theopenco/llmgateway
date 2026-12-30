@@ -1,8 +1,12 @@
+import { createEmailVerificationToken } from "better-auth/api";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { apiAuth } from "@/auth/config.js";
 import { app } from "@/index.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
+import { whileSwitchingOff } from "@/testing-credential-lock.js";
+import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 import * as emailUtils from "@/utils/email.js";
@@ -14,6 +18,7 @@ import {
 	readProviderKey,
 	openAirsideInference,
 	signAirsideInferenceResponse,
+	syncAirsideModelMetadata,
 } from "@llmgateway/actions";
 import {
 	db,
@@ -33,6 +38,7 @@ import {
 	type ToolChoiceMode,
 	type WebSearchFormat,
 } from "@llmgateway/models";
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
 
 import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 
@@ -41,7 +47,7 @@ import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 // unpublished record looks like to the resolver.
 const txtRecords = new Map<string, string[][]>();
 // getaddrinfo code every A/AAAA lookup fails with; tests swap it to exercise
-// the guard's "missing record" vs "resolver outage" paths.
+// the guard's "missing record" and "resolver outage" paths.
 let lookupErrorCode = "ENOTFOUND";
 
 vi.mock("node:dns/promises", () => ({
@@ -114,6 +120,36 @@ async function claimProvider(
 		id: string;
 		providerId: string;
 		status: string;
+	};
+}
+
+async function recordInferenceProofs(draftModelId: string) {
+	const time = Date.now();
+	await db.insert(tables.providerInferenceProof).values(
+		(["passed", "inconclusive", "passed", "passed"] as const).map(
+			(status, i) => ({
+				id: crypto.randomUUID(),
+				draftModelId,
+				checkpoint: "fixture@v1",
+				commitment: (i === 2 ? "b" : "a").repeat(64),
+				createdAt: new Date(time - [0, 1000, 2000, 90_000_000][i]),
+				completedAt: new Date(time),
+				status,
+				probeCount: 31,
+				verdict: "only for the operator",
+			}),
+		),
+	);
+
+	return {
+		status: "passed",
+		checkpoint: "fixture@v1",
+		commitment: "a".repeat(64),
+		createdAt: new Date(time).toISOString(),
+		proofLatencyMs: null,
+		passed: 1,
+		total: 2,
+		probeCount: 31,
 	};
 }
 
@@ -219,6 +255,10 @@ async function createSecondUser(email: string) {
 		password:
 			"c11ef27a7f9264be08db228ebb650888:a4d985a9c6bd98608237fd507534424950aa7fc255930d972242b81cbe78594f8568feb0d067e95ddf7be242ad3e9d013f695f4414fce68bfff091079f1dc460",
 	});
+	return await signInSecondUser(email);
+}
+
+async function signInSecondUser(email: string) {
 	const auth = await app.request("/auth/sign-in/email", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
@@ -550,7 +590,7 @@ describe("airside provider portal", () => {
 	});
 
 	beforeEach(async () => {
-		vi.spyOn(emailUtils, "sendTransactionalEmail").mockResolvedValue(undefined);
+		vi.spyOn(emailUtils, "sendTransactionalEmail").mockResolvedValue(true);
 		vi.spyOn(discordUtils, "notifyAirsideFiling").mockResolvedValue(undefined);
 		cookie = await createTestUser();
 	});
@@ -600,6 +640,15 @@ describe("airside provider portal", () => {
 					"mistral",
 					"acme-sky",
 					"retired-catalogue",
+					"kinds-alone",
+					"kinds-old",
+					"kinds-stray",
+					"kinds-replaced",
+					"kinds-replaced-list",
+					"kinds-picked",
+					"kinds-locked",
+					"kinds-relinked",
+					"kinds-discarded",
 				]),
 			);
 		await deleteAll();
@@ -831,7 +880,16 @@ describe("airside provider portal", () => {
 				await (await app.request("/internal/provider-facts")).json()
 			).providers.find((p: { id: string }) => p.id === "mistral");
 
-		const declared = await patch({ soc2: 1, iso27001: false });
+		const declared = await patch({
+			soc2: 1,
+			iso27001: false,
+			auditReports: {
+				soc2_type1: {
+					fileName: "type-1.pdf",
+					contentBase64: buildPdf([["Type I"]]).toString("base64"),
+				},
+			},
+		});
 		expect(declared.status).toBe(200);
 		expect((await declared.json()).claim.profile).toEqual({
 			...reviewed,
@@ -1362,6 +1420,45 @@ describe("airside provider portal", () => {
 			expect(serialized).not.toHaveProperty(field);
 		}
 		expect(JSON.stringify(listed)).not.toContain("obsolete-");
+	});
+
+	it("approves a first model while its provider gets a credential from an admin", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const { id } = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		const claim = await db.query.providerClaim.findFirst({
+			where: { id: { eq: id } },
+		});
+		// The fixture links the key: put it back to await the approval.
+		const pendingId = claim!.providerKeyId!;
+		await db
+			.update(tables.providerClaim)
+			.set({ providerKeyId: null, pendingProviderKeyId: pendingId })
+			.where(eq(tables.providerClaim.id, id));
+		const approved = await whileSwitchingOff(
+			claim!.providerId,
+			pendingId,
+			async () =>
+				await app.request(
+					`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+					json(cookie),
+				),
+			// Adding one links it to the claim last: the approval must not hold
+			// the claim while it waits, or neither gets on.
+			async (tx) =>
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, id))
+					.for("update", { noWait: true }),
+		);
+		expect(approved.status).toBe(200);
+		expect(
+			await db.query.providerClaim.findFirst({ where: { id: { eq: id } } }),
+		).toMatchObject({ providerKeyId: pendingId, pendingProviderKeyId: null });
 	});
 
 	it("approves descriptive and narrowing metadata after credential rotation without a new proof", async () => {
@@ -2094,6 +2191,49 @@ describe("airside provider portal", () => {
 		expect(res.status).toBe(403);
 	});
 
+	it("reports proof coverage for one checkpoint without exposing verifier output", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const [draft] = await db
+			.insert(tables.providerDraftModel)
+			.values({
+				providerCompanyId: company.id,
+				providerId: "mistral",
+				modelName: "fixture",
+				externalId: "fixture",
+				status: "active",
+			})
+			.returning();
+		const proof = await recordInferenceProofs(draft.id);
+		const res = await app.request(
+			`/airside/models?providerCompanyId=${company.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(res.status).toBe(200);
+		const { models } = await res.json();
+		expect(models[0].inferenceProof).toEqual(proof);
+		expect(models[0].inferenceProof).not.toHaveProperty("verdict");
+		await db
+			.update(tables.providerInferenceProof)
+			.set({
+				status: "pending",
+				completedAt: null,
+				createdAt: new Date(Date.now() - 5_000_000),
+			})
+			.where(eq(tables.providerInferenceProof.draftModelId, draft.id));
+		const interrupted = await app.request(
+			`/airside/models?providerCompanyId=${company.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect((await interrupted.json()).models[0].inferenceProof).toMatchObject({
+			status: "unavailable",
+			passed: 0,
+			total: 0,
+		});
+	});
+
 	it("scopes company resources to members", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -2113,7 +2253,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		const referenceContextSize = getReferenceContextSize(modelName)!;
 		expect(referenceContextSize).toBeGreaterThan(400_000);
 
@@ -2157,7 +2297,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		const contextSize = getReferenceContextSize(modelName)!;
 		const reference = getReferenceMaxOutput(modelName)!;
 		expect(reference).toBeLessThan(contextSize);
@@ -2195,7 +2335,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		// Filed before submissions were checked.
 		await db.insert(tables.providerDraftModel).values({
 			id: "legacy-short-window",
@@ -2428,9 +2568,11 @@ describe("airside provider portal", () => {
 		// approves it.
 		const requestRelist = async () =>
 			await app.request(`/airside/models/${model.id}/relist`, json(cookie));
+		const inferenceProof = await recordInferenceProofs(model.id);
 		const requested = await requestRelist();
 		expect(requested.status).toBe(200);
 		expect((await requested.json()).model).toMatchObject({
+			inferenceProof,
 			status: "delisted",
 			relistRequestedAt: expect.any(String),
 		});
@@ -3448,6 +3590,7 @@ describe("airside provider portal", () => {
 		});
 		expect(Number(published.mappings[0].inputPrice)).toBeCloseTo(2e-6);
 
+		const proof = await recordInferenceProofs(model.id);
 		// Metadata edits on a live listing are filed, not applied.
 		await passPreflight(model.id);
 		const filed = await app.request(
@@ -3455,7 +3598,9 @@ describe("airside provider portal", () => {
 			json(cookie, { contextSize: 128000, tools: false }, "PATCH"),
 		);
 		expect(filed.status).toBe(200);
-		const metadataFiling = (await filed.json()).model.pendingFiling;
+		const { model: edited } = await filed.json();
+		expect(edited.inferenceProof).toEqual(proof);
+		const metadataFiling = edited.pendingFiling;
 		expect(metadataFiling).toMatchObject({
 			kind: "metadata",
 			metadata: { contextSize: 128000, tools: false },
@@ -3519,6 +3664,11 @@ describe("airside provider portal", () => {
 			json(cookie, { inputPrice: "4e-6", outputPrice: "9e-6" }),
 		);
 		const updateFiling = (await update.json()).filing;
+		// The rebuilt row must take the image limit from the listing.
+		await db
+			.update(tables.providerDraftModel)
+			.set({ catalogueMetadata: { maxChatInputImages: 8 } })
+			.where(eq(tables.providerDraftModel.id, model.id));
 		await db
 			.delete(tables.modelProviderMapping)
 			.where(eq(tables.modelProviderMapping.id, mapping!.id));
@@ -3530,6 +3680,7 @@ describe("airside provider portal", () => {
 			where: { modelId: { eq: "mistral-large-3" } },
 		});
 		expect(Number(repriced!.inputPrice)).toBeCloseTo(4e-6);
+		expect(repriced!.maxChatInputImages).toBe(8);
 		const afterPriceUpdate = await app.request("/internal/models");
 		const updatedPrice = (await afterPriceUpdate.json()).models.find(
 			(entry: { id: string }) => entry.id === "mistral-large-3",
@@ -3571,6 +3722,7 @@ describe("airside provider portal", () => {
 			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
 			json(cookie),
 		);
+		const proof = await recordInferenceProofs(model.id);
 		const mappingStatus = async () =>
 			(
 				await db.query.modelProviderMapping.findMany({
@@ -3584,6 +3736,7 @@ describe("airside provider portal", () => {
 		);
 		expect(paused.status).toBe(200);
 		const pausedModel = (await paused.json()).model;
+		expect(pausedModel.inferenceProof).toEqual(proof);
 		expect(pausedModel.status).toBe("active");
 		expect(pausedModel.pausedAt).toEqual(expect.any(String));
 		expect(pausedModel.currentPricing).not.toBeNull();
@@ -3631,7 +3784,10 @@ describe("airside provider portal", () => {
 			json(cookie),
 		);
 		expect(resumed.status).toBe(200);
-		expect((await resumed.json()).model.pausedAt).toBeNull();
+		expect((await resumed.json()).model).toMatchObject({
+			pausedAt: null,
+			inferenceProof: proof,
+		});
 		expect(await mappingStatus()).toEqual(["active"]);
 		const resumedAgain = await app.request(
 			`/airside/models/${model.id}/resume`,
@@ -3711,6 +3867,307 @@ describe("airside provider portal", () => {
 		expect(fenced.status).toBe(409);
 	});
 
+	it("keeps an admin's image limit on every live row across price changes and relists", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const pricing = {
+			inputPrice: "2e-6",
+			outputPrice: "6e-6",
+			regionPrices: [{ region: "au", inputPrice: "3e-6", outputPrice: "8e-6" }],
+		};
+		const created = await createModel(cookie, company.id, { pricing });
+		const { model } = await created.json();
+		const approve = async (filingId: string) => {
+			const res = await app.request(
+				`/admin/airside/filings/${filingId}/approve`,
+				json(cookie),
+			);
+			expect(res.status).toBe(200);
+		};
+		await approve(model.pendingFiling.id);
+		await db
+			.update(tables.providerDraftModel)
+			.set({ catalogueMetadata: { maxTemperature: 1 } })
+			.where(eq(tables.providerDraftModel.id, model.id));
+
+		const setLimit = async (maxChatInputImages: unknown) =>
+			await app.request(
+				`/admin/airside/listings/${model.id}`,
+				json(cookie, { maxChatInputImages }, "PATCH"),
+			);
+		const liveLimits = async () => {
+			const rows = await db.query.modelProviderMapping.findMany({
+				where: { modelId: { eq: "mistral-large-3" } },
+			});
+			return Object.fromEntries(
+				rows.map((row) => [row.region ?? "default", row.maxChatInputImages]),
+			);
+		};
+
+		for (const invalid of [0, -1, 1.5, "8"]) {
+			expect((await setLimit(invalid)).status).toBe(400);
+		}
+		expect(await liveLimits()).toEqual({ default: null, au: null });
+
+		const saved = await setLimit(8);
+		expect(saved.status).toBe(200);
+		expect((await saved.json()).listing.maxChatInputImages).toBe(8);
+		expect(await liveLimits()).toEqual({ default: 8, au: 8 });
+		const listing = await db.query.providerDraftModel.findFirst({
+			where: { id: { eq: model.id } },
+		});
+		expect(listing!.catalogueMetadata).toEqual({
+			maxTemperature: 1,
+			maxChatInputImages: 8,
+		});
+
+		const update = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { ...pricing, inputPrice: "4e-6" }),
+		);
+		await approve((await update.json()).filing.id);
+		expect(await liveLimits()).toEqual({ default: 8, au: 8 });
+
+		await app.request(
+			`/admin/airside/listings/${model.id}/delist`,
+			json(cookie),
+		);
+		expect(await liveLimits()).toEqual({});
+		await passPreflight(model.id);
+		const requested = await app.request(
+			`/airside/models/${model.id}/relist`,
+			json(cookie),
+		);
+		expect(requested.status).toBe(200);
+		const relisted = await app.request(
+			`/admin/airside/listings/${model.id}/relist/approve`,
+			json(cookie),
+		);
+		expect(relisted.status).toBe(200);
+		expect(await liveLimits()).toEqual({ default: 8, au: 8 });
+
+		expect((await setLimit(null)).status).toBe(200);
+		expect(await liveLimits()).toEqual({ default: null, au: null });
+
+		// deepinfra's limit for this model is declared in the catalogue.
+		await db
+			.update(tables.providerDraftModel)
+			.set({ providerId: "deepinfra", modelName: "hy4-flash" })
+			.where(eq(tables.providerDraftModel.id, model.id));
+		const declared = await setLimit(100);
+		expect(declared.status).toBe(409);
+		expect(await declared.text()).toContain("sets this limit to 30");
+	});
+
+	it("keeps the daily image limit allowance when drafts are deleted", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const statuses: number[] = [];
+		// Deleting a draft deletes its tests, which the allowance counts.
+		for (let round = 0; round < 5; round++) {
+			const created = await createModel(cookie, company.id, { vision: true });
+			expect(created.status).toBe(201);
+			const { model } = await created.json();
+			for (let test = 0; test < 5; test++) {
+				const res = await app.request(
+					`/airside/models/${model.id}/image-limit`,
+					json(cookie, { maxChatInputImages: 100 }, "PUT"),
+				);
+				statuses.push(res.status);
+				await db
+					.update(tables.providerModelVerification)
+					.set({ status: "failed", completedAt: new Date() })
+					.where(eq(tables.providerModelVerification.draftModelId, model.id));
+			}
+			const deleted = await app.request(`/airside/models/${model.id}`, {
+				method: "DELETE",
+				headers: { Cookie: cookie },
+			});
+			expect(await deleted.json()).toEqual({ status: "deleted" });
+		}
+		const accepted = statuses.filter((status) => status === 200);
+		expect(accepted.length).toBeLessThanOrEqual(20);
+		expect(new Set(statuses)).toEqual(new Set([409]));
+	});
+
+	it("tests a carrier's image limit before it applies, below an admin's", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const pricing = { inputPrice: "2e-6", outputPrice: "6e-6" };
+		const created = await createModel(cookie, company.id, {
+			vision: true,
+			pricing,
+		});
+		const { model } = await created.json();
+		await app.request(
+			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+			json(cookie),
+		);
+		const put = async (maxChatInputImages: unknown, as = cookie) =>
+			await app.request(
+				`/airside/models/${model.id}/image-limit`,
+				json(as, { maxChatInputImages }, "PUT"),
+			);
+		const live = async () =>
+			(
+				await db.query.modelProviderMapping.findFirst({
+					where: { modelId: { eq: "mistral-large-3" } },
+				})
+			)?.maxChatInputImages;
+		// What the worker writes when a test ends.
+		const settle = async (passed: boolean, value: number) => {
+			const row = await db.query.providerDraftModel.findFirst({
+				where: { id: { eq: model.id } },
+			});
+			await db
+				.update(tables.providerModelVerification)
+				.set({
+					status: passed ? "passed" : "failed",
+					completedAt: new Date(),
+					checks: [
+						{
+							id: "image_limit",
+							label: "Images per request",
+							status: passed ? "passed" : "failed",
+							feedback: passed ? "Passed" : "Too many images",
+						},
+					],
+				})
+				.where(
+					eq(
+						tables.providerModelVerification.id,
+						row!.imageLimitVerificationId!,
+					),
+				);
+			if (passed) {
+				const [updated] = await db
+					.update(tables.providerDraftModel)
+					.set({ carrierMaxChatInputImages: value })
+					.where(eq(tables.providerDraftModel.id, model.id))
+					.returning();
+				await syncAirsideModelMetadata(updated);
+			}
+		};
+		const imageLimit = async () => {
+			const res = await app.request(
+				`/airside/models?providerCompanyId=${company.id}`,
+				{ headers: { Cookie: cookie } },
+			);
+			return (await res.json()).models[0];
+		};
+
+		for (const invalid of [0, 1.5, 101, "8"]) {
+			expect((await put(invalid)).status).toBe(400);
+		}
+		const outsider = await createSecondUser("outsider@example.com");
+		expect((await put(8, outsider)).status).toBe(404);
+
+		const queued = await put(8);
+		expect(queued.status).toBe(200);
+		expect((await queued.json()).model.imageLimit).toMatchObject({
+			inForce: null,
+			source: null,
+			carrier: null,
+			test: { value: 8, status: "pending" },
+		});
+		expect(await live()).toBeNull();
+		expect((await put(9)).status).toBe(409);
+		// Removing the limit cancels its queued test, so another can start.
+		const cancelled = await put(null);
+		expect((await cancelled.json()).model.imageLimit.test).toBeNull();
+		expect((await put(8)).status).toBe(200);
+		// The test proves only the limit, so it is no preflight.
+		expect((await imageLimit()).latestVerification?.checks ?? []).not.toEqual(
+			expect.arrayContaining([expect.objectContaining({ id: "image_limit" })]),
+		);
+
+		await settle(true, 8);
+		expect((await imageLimit()).imageLimit).toMatchObject({
+			inForce: 8,
+			source: "carrier",
+			test: { value: 8, status: "verified" },
+		});
+		expect(await live()).toBe(8);
+
+		expect((await put(20)).status).toBe(200);
+		expect(await live()).toBe(8);
+		await settle(false, 20);
+		expect((await imageLimit()).imageLimit).toMatchObject({
+			inForce: 8,
+			carrier: 8,
+			test: { value: 20, status: "failed", error: "Too many images" },
+		});
+
+		const admin = async (maxChatInputImages: number | null) =>
+			await app.request(
+				`/admin/airside/listings/${model.id}`,
+				json(cookie, { maxChatInputImages }, "PATCH"),
+			);
+		expect((await admin(5)).status).toBe(200);
+		expect((await imageLimit()).imageLimit).toMatchObject({
+			inForce: 5,
+			source: "admin",
+			carrier: 8,
+		});
+		expect(await live()).toBe(5);
+		expect((await admin(null)).status).toBe(200);
+		expect(await live()).toBe(8);
+
+		const update = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { ...pricing, inputPrice: "4e-6" }),
+		);
+		await app.request(
+			`/admin/airside/filings/${(await update.json()).filing.id}/approve`,
+			json(cookie),
+		);
+		expect(await live()).toBe(8);
+		await app.request(
+			`/admin/airside/listings/${model.id}/delist`,
+			json(cookie),
+		);
+		await passPreflight(model.id);
+		await app.request(`/airside/models/${model.id}/relist`, json(cookie));
+		await app.request(
+			`/admin/airside/listings/${model.id}/relist/approve`,
+			json(cookie),
+		);
+		expect(await live()).toBe(8);
+		expect((await imageLimit()).imageLimit.test.status).toBe("failed");
+
+		// Three tests are used up; two more reach the daily allowance.
+		for (const value of [9, 10]) {
+			expect((await put(value)).status).toBe(200);
+			await settle(false, value);
+		}
+		expect((await put(12)).status).toBe(429);
+
+		const removed = await put(null);
+		expect((await removed.json()).model.imageLimit).toEqual({
+			inForce: null,
+			source: null,
+			carrier: null,
+			test: null,
+		});
+		expect(await live()).toBeNull();
+
+		await db
+			.update(tables.providerDraftModel)
+			.set({ providerId: "deepinfra", modelName: "hy4-flash" })
+			.where(eq(tables.providerDraftModel.id, model.id));
+		const declared = await put(8);
+		expect(declared.status).toBe(409);
+		expect(await declared.text()).toContain("sets this limit to 30");
+	});
+
 	it("materializes and replaces per-region fares", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
@@ -3768,6 +4225,11 @@ describe("airside provider portal", () => {
 			streaming: true,
 			status: "active",
 		});
+		// Left over from the catalogue row the listing took over.
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deprecatedAt: new Date("2026-01-01") })
+			.where(eq(tables.modelProviderMapping.modelId, "mistral-large-3"));
 		const update = await app.request(
 			`/airside/models/${model.id}/price-filings`,
 			json(cookie, {
@@ -3799,6 +4261,10 @@ describe("airside provider portal", () => {
 		expect(replaced.every((mapping) => mapping.quantization === "fp8")).toBe(
 			true,
 		);
+		expect(replaced.map((mapping) => mapping.deprecatedAt)).toEqual([
+			null,
+			null,
+		]);
 		const euRow = replaced.find((mapping) => mapping.region === "eu-frankfurt");
 		expect(Number(euRow!.inputPrice)).toBeCloseTo(4e-6);
 		expect(Number(euRow!.cachedInputPrice)).toBeCloseTo(1e-6);
@@ -3958,9 +4424,11 @@ describe("airside provider portal", () => {
 
 		expect((await dropRegion("mars")).status).toBe(404);
 
+		const proof = await recordInferenceProofs(model.id);
 		const removed = await dropRegion("au");
 		expect(removed.status).toBe(200);
 		const removedModel = (await removed.json()).model;
+		expect(removedModel.inferenceProof).toEqual(proof);
 		expect(removedModel.currentPricing.regionPrices).toEqual([
 			{
 				region: "eu-frankfurt",
@@ -4202,6 +4670,146 @@ describe("airside provider portal", () => {
 			json(cookie, {}),
 		);
 		expect(again.status).toBe(409);
+	});
+
+	it("approves a carrier's key without taking kinds from unconverted ones", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+		const company = await createCompany(cookie);
+		const everyKind = ["default", "enterprise", "plans"] as const;
+		type Audience = (typeof everyKind)[number][] | null;
+		const approve = async (
+			providerId: string,
+			others: { status?: "active" | "inactive"; audience: Audience }[],
+			options: {
+				submitted?: Audience;
+				replaced?: Audience;
+				switchingOff?: string;
+				/** What the save that holds the lock does to the claim or its key. */
+				meanwhile?: Parameters<typeof whileSwitchingOff>[3];
+			} = {},
+		) => {
+			await db
+				.insert(tables.provider)
+				.values({ id: providerId, name: "Test Carrier", description: "" });
+			const row = (
+				id: string,
+				values: Partial<typeof tables.providerKey.$inferInsert>,
+			) => ({
+				id,
+				provider: providerId,
+				managed: true,
+				...encryptProviderKeyForStorage("managed-provider-test-key", id, null),
+				...values,
+			});
+			const pendingId = `${providerId}-pending`;
+			const replacedId =
+				options.replaced === undefined ? null : `${providerId}-replaced`;
+			await db.insert(tables.providerKey).values([
+				row(pendingId, {
+					status: "inactive",
+					carrierSubmitted: true,
+					audience: options.submitted ?? [...everyKind],
+				}),
+				...others.map((values, index) => row(`${providerId}-${index}`, values)),
+				...(replacedId
+					? [row(replacedId, { audience: options.replaced })]
+					: []),
+			]);
+			const [claim] = await db
+				.insert(tables.providerClaim)
+				.values({
+					providerCompanyId: company.id,
+					providerId,
+					kind: "catalogue",
+					status: "active",
+					matchedDomain: "example.com",
+					customBaseUrl: "https://carrier.example.com",
+					providerKeyId: replacedId,
+					pendingProviderKeyId: pendingId,
+				})
+				.returning();
+			const send = async () =>
+				await app.request(
+					`/admin/airside/claims/${claim.id}/provider-key/approve`,
+					json(cookie, {}),
+				);
+			const res = options.switchingOff
+				? await whileSwitchingOff(
+						providerId,
+						options.switchingOff,
+						send,
+						options.meanwhile,
+					)
+				: await send();
+			if (options.meanwhile) {
+				return res.status;
+			}
+			expect(res.status).toBe(200);
+			const key = await db.query.providerKey.findFirst({
+				where: { id: { eq: pendingId } },
+			});
+			expect(key?.status).toBe("active");
+			return key?.audience;
+		};
+		expect(await approve("kinds-alone", [])).toEqual(everyKind);
+		expect(await approve("kinds-old", [{ audience: null }])).toBeNull();
+		expect(
+			await approve("kinds-stray", [
+				{ audience: null },
+				{ audience: [...everyKind] },
+			]),
+		).toEqual(everyKind);
+		// The key it replaces does not count, whichever rule that one followed.
+		expect(await approve("kinds-replaced", [], { replaced: null })).toEqual(
+			everyKind,
+		);
+		expect(
+			await approve("kinds-replaced-list", [{ audience: null }], {
+				replaced: [...everyKind],
+			}),
+		).toBeNull();
+		// Kinds an admin picked before the approval stay.
+		expect(
+			await approve("kinds-picked", [{ audience: null }], {
+				submitted: ["default"],
+			}),
+		).toEqual(["default"]);
+		// Another save switches the list off, and is not committed yet.
+		expect(
+			await approve(
+				"kinds-locked",
+				[{ audience: null }, { audience: [...everyKind] }],
+				{ switchingOff: "kinds-locked-1" },
+			),
+		).toBeNull();
+		// An admin sets another key meanwhile: approving would leave that one in
+		// service, unlinked and counted.
+		expect(
+			await approve(
+				"kinds-relinked",
+				[{ audience: null }, { audience: [...everyKind] }],
+				{
+					replaced: [...everyKind],
+					switchingOff: "kinds-relinked-replaced",
+					meanwhile: async (tx) =>
+						await tx
+							.update(tables.providerClaim)
+							.set({ providerKeyId: "kinds-relinked-1" })
+							.where(eq(tables.providerClaim.providerId, "kinds-relinked")),
+				},
+			),
+		).toBe(409);
+		// Or deletes the filed key: approving would put it back into service.
+		expect(
+			await approve("kinds-discarded", [{ audience: null }], {
+				switchingOff: "kinds-discarded-0",
+				meanwhile: async (tx) =>
+					await tx
+						.update(tables.providerKey)
+						.set({ status: "deleted" })
+						.where(eq(tables.providerKey.id, "kinds-discarded-pending")),
+			}),
+		).toBe(409);
 	});
 
 	it("preserves catalogue-owned credentials and identity after removal and revocation", async () => {
@@ -4576,19 +5184,24 @@ describe("airside provider portal", () => {
 		});
 
 		// Out-of-bounds margins are rejected outright.
-		const outOfBounds = await app.request(
-			"/airside/routing-settings/mistral",
-			json(
-				cookie,
-				{
-					providerCompanyId: company.id,
-					discountPercent: 0,
-					marginPercent: 0.9,
-				},
-				"PUT",
-			),
-		);
-		expect(outOfBounds.status).toBe(400);
+		const fileMargin = async (marginPercent: number) =>
+			await app.request(
+				"/airside/routing-settings/mistral",
+				json(
+					cookie,
+					{ providerCompanyId: company.id, discountPercent: 0, marginPercent },
+					"PUT",
+				),
+			);
+		expect((await fileMargin(0.04)).status).toBe(400);
+		expect((await fileMargin(0.91)).status).toBe(400);
+
+		const highest = await fileMargin(0.9);
+		expect(highest.status).toBe(201);
+		expect((await highest.json()).filing).toMatchObject({
+			marginPercent: 0.9,
+			routingAdjustment: -0.7,
+		});
 	});
 
 	it("publishes only approved Airside discounts across catalogue and detail feeds", async () => {
@@ -6095,7 +6708,7 @@ describe("airside provider portal", () => {
 				...carrierProfile,
 				headquarters: "DE",
 				apiTraining: false,
-				soc2: 2,
+				soc2: 0,
 			},
 		});
 		expect(created.status).toBe(201);
@@ -6104,7 +6717,7 @@ describe("airside provider portal", () => {
 			...carrierProfile,
 			headquarters: "DE",
 			apiTraining: false,
-			soc2: 2,
+			soc2: 0,
 			statusPageUrl: null,
 		});
 		expect(claim.profileMissing).toEqual([]);
@@ -6117,7 +6730,7 @@ describe("airside provider portal", () => {
 			privacyPolicyUrl: carrierProfile.privacyPolicyUrl,
 			termsUrl: carrierProfile.termsUrl,
 			headquarters: "DE",
-			soc2: 2,
+			soc2: 0,
 		});
 	});
 
@@ -6405,6 +7018,34 @@ describe("airside provider portal", () => {
 		// Pending registration blocks the id for everyone.
 		const dupe = await registerCarrier(cookie, company.id);
 		expect(dupe.status).toBe(409);
+	});
+
+	it("reactivates an inactive provider row when its claim is approved", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@acme-sky.ai";
+		await setUserEmail("ops@acme-sky.ai");
+		const company = await createCompany(cookie, "Acme Sky");
+		const { claim } = await (await registerCarrier(cookie, company.id)).json();
+		await db.insert(tables.provider).values({
+			id: "acme-sky",
+			name: "Old Acme",
+			description: "Kept",
+			color: "#123456",
+			status: "inactive",
+		});
+		const read = async () =>
+			await db.query.provider.findFirst({ where: { id: { eq: "acme-sky" } } });
+		const before = await read();
+
+		const approved = await app.request(
+			`/admin/airside/claims/${claim.id}/approve`,
+			json(cookie),
+		);
+		expect(approved.status).toBe(200);
+		expect(await read()).toEqual({
+			...before,
+			status: "active",
+			updatedAt: expect.any(Date),
+		});
 	});
 
 	// Upstream for custom-carrier smoke tests: answers a basic completion for
@@ -6804,6 +7445,108 @@ describe("airside provider portal", () => {
 		expect(remaining.map((k) => k.id)).toEqual([pending.id]);
 	});
 
+	it.each([
+		{
+			first: "approval",
+			approval: 200,
+			filing: 409,
+			after: { serving: "deleted", filed: "active", refiled: "deleted" },
+			linked: "filed",
+			pending: null,
+		},
+		{
+			first: "filing",
+			approval: 409,
+			filing: 200,
+			after: { serving: "active", filed: "deleted", refiled: "inactive" },
+			linked: "serving",
+			pending: "refiled",
+		},
+	])(
+		"refuses the later one when a key is approved while the carrier files another ($first first)",
+		async ({ first, approval, filing, after, linked, pending }) => {
+			const { company, claim } = await approvedCarrier();
+			stubCarrierUpstream(
+				new Set(["sk-sky-serving", "sk-sky-filed", "sk-sky-refiled"]),
+			);
+			const file = async (apiKey: string) =>
+				await app.request(
+					`/airside/claims/${claim.id}/provider-key`,
+					json(cookie, { apiKey }, "PUT"),
+				);
+			const approve = async () =>
+				await app.request(
+					`/admin/airside/claims/${claim.id}/provider-key/approve`,
+					json(cookie),
+				);
+			const { model } = await (
+				await createModel(
+					cookie,
+					company.id,
+					sky("sky-large", "sk-sky-serving"),
+				)
+			).json();
+			await app.request(
+				`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+				json(cookie),
+			);
+			expect((await file("sk-sky-filed")).status).toBe(200);
+
+			// Both queue for the claim, in this order, until it is let go.
+			const { running } = await db.transaction(async (tx) => {
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, claim.id))
+					.for("update")
+					.$withCache(false);
+				const waiting = async (count: number) =>
+					await vi.waitUntil(
+						async () => {
+							// Not on `tx`: a transaction keeps the first list it reads.
+							const { rows } = await db.execute<{ pid: number }>(
+								sql`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+							);
+							return rows.length === count;
+						},
+						{ timeout: 5000, interval: 20 },
+					);
+				const refile = async () => await file("sk-sky-refiled");
+				const approving = first === "approval" ? approve() : undefined;
+				const filingAgain = first === "filing" ? refile() : undefined;
+				await waiting(1);
+				const both = [approving ?? approve(), filingAgain ?? refile()];
+				await waiting(2);
+				// Wrapped, so the transaction does not wait for them.
+				return { running: both };
+			});
+			const responses = await Promise.all(running);
+			expect(responses.map((response) => response.status)).toEqual([
+				approval,
+				filing,
+			]);
+
+			const keys = await db.query.providerKey.findMany({
+				where: { provider: { eq: "acme-sky" } },
+			});
+			const byName = new Map(
+				keys.map((key) => [readProviderKey(key).replace("sk-sky-", ""), key]),
+			);
+			expect(
+				Object.fromEntries(
+					[...byName].map(([name, key]) => [name, key.status]),
+				),
+			).toEqual(after);
+			const saved = await db.query.providerClaim.findFirst({
+				where: { id: { eq: claim.id } },
+			});
+			expect(saved).toMatchObject({
+				providerKeyId: byName.get(linked)!.id,
+				pendingProviderKeyId: pending ? byName.get(pending)!.id : null,
+			});
+		},
+	);
+
 	it("smoke-tests a replacement provider key against a listing in service", async () => {
 		const { company, claim } = await approvedCarrier();
 		const upstream = stubCarrierUpstream(
@@ -7003,21 +7746,21 @@ describe("airside provider portal", () => {
 		try {
 			const res = await registerCarrier(cookie, company.id);
 			expect(res.status).toBe(400);
-			expect((await res.json()).message).toContain("could not be resolved");
+			expect((await res.json()).message).toBe(REFUSED_URL_MESSAGE);
 		} finally {
 			vi.unstubAllEnvs();
 		}
 	});
 
-	it("reports a resolver outage as 503, not as the registrant's mistake", async () => {
+	it("answers a resolver outage like any other refused base URL", async () => {
 		await setUserEmail("ops@acme-sky.ai");
 		const company = await createCompany(cookie, "Acme Sky");
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
 		lookupErrorCode = "EAI_AGAIN";
 		try {
 			const res = await registerCarrier(cookie, company.id);
-			expect(res.status).toBe(503);
-			expect((await res.json()).message).toContain("Try again shortly");
+			expect(res.status).toBe(400);
+			expect((await res.json()).message).toBe(REFUSED_URL_MESSAGE);
 		} finally {
 			lookupErrorCode = "ENOTFOUND";
 			vi.unstubAllEnvs();
@@ -7236,6 +7979,134 @@ describe("airside provider portal", () => {
 			expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledTimes(2);
 		},
 	);
+
+	it("adds an existing account to the crew once its email is verified", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const teammateCookie = await createSecondUser("pilot@mistral.ai");
+		const teammateCompanies = async (session: string) => {
+			const response = await app.request("/airside/companies", {
+				headers: { Cookie: session },
+			});
+			return ((await response.json()) as { companies: unknown[] }).companies;
+		};
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false })
+			.where(eq(tables.user.email, "pilot@mistral.ai"));
+
+		const invited = await app.request(
+			`/airside/companies/${company.id}/members`,
+			json(cookie, { email: "pilot@mistral.ai" }),
+		);
+
+		expect(invited.status).toBe(201);
+		expect(await invited.json()).toMatchObject({
+			member: null,
+			invite: { email: "pilot@mistral.ai" },
+		});
+		expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: "pilot@mistral.ai",
+				text: expect.stringMatching(
+					/Sign in and verify your email[^]*\/login[^]*Reset its password, which also verifies your email[^]*\/forgot-password/,
+				),
+			}),
+		);
+		expect(await teammateCompanies(teammateCookie)).toHaveLength(0);
+
+		const { secret } = await apiAuth.$context;
+		const token = await createEmailVerificationToken(
+			secret,
+			"pilot@mistral.ai",
+		);
+		const confirmed = await app.request(`/auth/verify-email?token=${token}`);
+		expect(confirmed.status).toBe(200);
+		const signedInAgain = await signInSecondUser("pilot@mistral.ai");
+		expect(await teammateCompanies(signedInAgain)).toHaveLength(1);
+	});
+
+	it("does not promise a blocked account that a reset verifies it", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await createSecondUser("pilot@mistral.ai");
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false, status: "deactivated" })
+			.where(eq(tables.user.email, "pilot@mistral.ai"));
+
+		const invited = await app.request(
+			`/airside/companies/${company.id}/members`,
+			json(cookie, { email: "pilot@mistral.ai" }),
+		);
+
+		expect(invited.status).toBe(201);
+		expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: "pilot@mistral.ai",
+				text: expect.stringContaining("Reset its password, then sign in:"),
+			}),
+		);
+	});
+
+	describe("crew invites on a self-hosted install", () => {
+		beforeEach(async () => {
+			vi.stubEnv("HOSTED", undefined);
+			vi.stubEnv("ADMIN_VIEWER_EMAILS", "tower@mistral.ai");
+			await setUserEmail("ops@mistral.ai");
+		});
+
+		const createUnverifiedUser = async (email: string) => {
+			const teammateCookie = await createSecondUser(email);
+			await db
+				.update(tables.user)
+				.set({ emailVerified: false })
+				.where(eq(tables.user.email, email));
+			return teammateCookie;
+		};
+
+		it.each([
+			["pilot@mistral.ai", true],
+			["tower@mistral.ai", false],
+		])("adds the account of %s at once: %s", async (email, joins) => {
+			const company = await createCompany(cookie);
+			await createUnverifiedUser(email);
+
+			const invited = await app.request(
+				`/airside/companies/${company.id}/members`,
+				json(cookie, { email }),
+			);
+
+			expect(invited.status).toBe(201);
+			const { member, invite } = await invited.json();
+			expect(member?.email).toBe(joins ? email : undefined);
+			expect(invite?.email).toBe(joins ? undefined : email);
+			const mail = vi.mocked(emailUtils.sendTransactionalEmail).mock
+				.lastCall?.[0].text;
+			expect(mail?.includes("Reset its password, then sign in")).toBe(!joins);
+			expect(mail).not.toContain("also verifies");
+		});
+
+		it.each([
+			["pilot@mistral.ai", 1],
+			["tower@mistral.ai", 0],
+		])("settles an earlier invite of %s: %i", async (email, count) => {
+			const company = await createCompany(cookie);
+			await app.request(
+				`/airside/companies/${company.id}/members`,
+				json(cookie, { email }),
+			);
+			const teammateCookie = await createUnverifiedUser(email);
+
+			const response = await app.request("/airside/companies", {
+				headers: { Cookie: teammateCookie },
+			});
+
+			expect((await response.json()).companies).toHaveLength(count);
+		});
+	});
 
 	it("manages the crew: invites, cap, domain rule, removal", async () => {
 		await setUserEmail("ops@mistral.ai");

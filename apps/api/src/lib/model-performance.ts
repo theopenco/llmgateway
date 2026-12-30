@@ -2,7 +2,7 @@ import {
 	and,
 	db,
 	eq,
-	excludeRegionalMappingRows,
+	countMappingHistoryOnce,
 	gt,
 	gte,
 	isNull,
@@ -113,7 +113,7 @@ export async function loadModelPerformance(modelId: string) {
 					gte(history.hourTimestamp, new Date(since)),
 					lte(history.hourTimestamp, now),
 					eq(history.usedMode, "credits"),
-					excludeRegionalMappingRows(history),
+					countMappingHistoryOnce(history, history.hourTimestamp),
 				),
 			),
 	]);

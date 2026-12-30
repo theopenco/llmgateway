@@ -49,20 +49,36 @@ describe("sendTransactionalEmail", () => {
 				text: "Reset link",
 				strict: true,
 			}),
-		).resolves.toBeUndefined();
+		).resolves.toBe(false);
 
 		expect(resendSendMock).not.toHaveBeenCalled();
 	});
 
 	test("sends production email to a deliverable domain", async () => {
-		await sendTransactionalEmail({
-			to: "user@llmgateway.io",
-			subject: "Reset your password",
-			text: "Reset link",
-			strict: true,
-		});
+		await expect(
+			sendTransactionalEmail({
+				to: "user@llmgateway.io",
+				subject: "Reset your password",
+				text: "Reset link",
+				strict: true,
+			}),
+		).resolves.toBe(true);
 
 		expect(resendSendMock).toHaveBeenCalledOnce();
+	});
+
+	test("does not send outside production", async () => {
+		vi.stubEnv("NODE_ENV", "development");
+		await expect(
+			sendTransactionalEmail({
+				to: "user@llmgateway.io",
+				subject: "Reset your password",
+				text: "Reset link",
+				strict: true,
+			}),
+		).resolves.toBe(false);
+
+		expect(resendSendMock).not.toHaveBeenCalled();
 	});
 
 	test("strips line breaks from the subject", async () => {

@@ -1,11 +1,12 @@
 import { HTTPException } from "hono/http-exception";
 import { getPublicSuffix } from "tldts";
 
+import { confirmAddress } from "@/auth/confirm-address.js";
+
 import {
 	and,
 	db,
 	eq,
-	inArray,
 	isNotNull,
 	isNull,
 	ne,
@@ -73,6 +74,27 @@ export function isSsoAssertedEmailTrusted(
 	);
 }
 
+/**
+ * Whether the email is on one of the org's verified SSO connection domains. A
+ * SCIM token belongs to the org's IdP, which can assert any address; only
+ * on-domain addresses are the org's to vouch for. The Google auto-join domain
+ * doesn't count: it has no ownership proof of its own and is only safe because
+ * Google verifies the mailbox at sign-in.
+ */
+export async function isEmailOnOrganizationDomains(
+	email: string,
+	organizationId: string,
+): Promise<boolean> {
+	const providers = await db.query.ssoProvider.findMany({
+		where: {
+			organizationId: { eq: organizationId },
+			domainVerified: { eq: true },
+		},
+		columns: { domain: true },
+	});
+	return providers.some((p) => isEmailOnSsoDomains(email, p.domain));
+}
+
 // Better Auth's SSO plugin matches a connection's domains by suffix, so a claim
 // on acme.com also captures users at eu.acme.com and vice versa.
 /**
@@ -83,7 +105,8 @@ export function isSsoAssertedEmailTrusted(
  * first SAML login to an unverified local user, so they could never sign in.
  * Users with an existing account row (password, social, passkey, SSO) are
  * left alone: verifying someone else's pre-registered account would let the
- * IdP link into an account a third party may control.
+ * IdP link into an account a third party may control. Passkeys, device codes
+ * and sessions a member has nevertheless are removed.
  */
 export async function verifyProvisionedMembersOnDomains(
 	organizationId: string,
@@ -105,17 +128,16 @@ export async function verifyProvisionedMembersOnDomains(
 				),
 			),
 		);
-	const ids = candidates
-		.filter((user) => isEmailOnSsoDomains(user.email, domainList))
-		.map((user) => user.id);
-	if (ids.length === 0) {
-		return 0;
+	let verified = 0;
+	for (const { id, email } of candidates) {
+		if (
+			isEmailOnSsoDomains(email, domainList) &&
+			(await db.transaction(async (tx) => await confirmAddress(tx, id, email)))
+		) {
+			verified++;
+		}
 	}
-	await db
-		.update(tables.user)
-		.set({ emailVerified: true })
-		.where(inArray(tables.user.id, ids));
-	return ids.length;
+	return verified;
 }
 
 export function ssoDomainsOverlap(a: string, b: string): boolean {

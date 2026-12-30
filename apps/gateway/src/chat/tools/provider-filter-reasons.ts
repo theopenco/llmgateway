@@ -1,6 +1,8 @@
 import {
 	googleProviderSupportsAudioFormat,
+	mappingAddsToolsInPlace,
 	mappingSupportsToolChoice,
+	mappingTakesGoogleInteractions,
 } from "@llmgateway/actions";
 import { supportsWebSearch } from "@llmgateway/models";
 import {
@@ -28,11 +30,17 @@ export interface ProviderFilterOptions {
 	webSearchForced?: boolean;
 	responseFormatType?: string;
 	hasImages?: boolean;
+	/** Image parts across every message, checked against `maxChatInputImages`. */
+	inputImageCount?: number;
 	hasAudio?: boolean;
 	audioFormats?: string[];
 	hasDocuments?: boolean;
 	hasAssistantPrefill?: boolean;
 	hasTools?: boolean;
+	/** The conversation adds tools after its start (`loads_tools`). */
+	loadsTools?: boolean;
+	/** The request opted in to Google's Interactions API and can use it. */
+	googleInteractions?: boolean;
 	toolChoice?: ToolChoiceType;
 	/** Drop mappings that would downgrade tool_choice instead of preferring them. */
 	strictToolChoice?: boolean;
@@ -155,6 +163,55 @@ export function preferToolChoiceCapableProviders(
 			if (!capableProviderIds.has(provider.providerId)) {
 				recordFilteredProvider(filteredOut, provider.providerId, [
 					exclusionReason("tool_choice"),
+				]);
+			}
+		}
+	}
+	return capable;
+}
+
+/**
+ * Narrow a candidate list to the mappings that can add a tool mid-conversation
+ * without changing the cached prefix, but only when at least one can: the
+ * others declare the tool up front, which works and only costs the cache.
+ *
+ * A request opted in to Google's Interactions API keeps to it from its first
+ * turn: Gemini's signatures hold a conversation on the provider it started on.
+ */
+export function preferInPlaceToolProviders(
+	providers: ProviderModelMapping[],
+	options: ProviderFilterOptions,
+	filteredOut?: FilteredProvider[],
+): ProviderModelMapping[] {
+	const { loadsTools, googleInteractions, reasoningPinnedProvider } = options;
+	if (!loadsTools && !googleInteractions) {
+		return providers;
+	}
+
+	const capable = providers.filter((provider) =>
+		loadsTools
+			? mappingAddsToolsInPlace(provider, googleInteractions)
+			: mappingTakesGoogleInteractions(provider),
+	);
+	if (
+		reasoningPinnedProvider?.startsWith("google-") &&
+		providers.some((p) => p.providerId === reasoningPinnedProvider) &&
+		!capable.some((p) => p.providerId === reasoningPinnedProvider)
+	) {
+		return providers;
+	}
+	if (capable.length === 0 || capable.length === providers.length) {
+		return providers;
+	}
+
+	if (filteredOut) {
+		// Record a provider only when none of its mappings survived, as for
+		// tool_choice above.
+		const capableProviderIds = new Set(capable.map((p) => p.providerId));
+		for (const provider of providers) {
+			if (!capableProviderIds.has(provider.providerId)) {
+				recordFilteredProvider(filteredOut, provider.providerId, [
+					exclusionReason("mid_conversation_tools"),
 				]);
 			}
 		}
@@ -325,6 +382,13 @@ export function getProviderFilterReasons(
 	}
 	if (options.hasImages && provider.vision !== true) {
 		reasons.push(exclusionReason("vision"));
+	}
+	if (
+		options.inputImageCount !== undefined &&
+		provider.maxChatInputImages !== undefined &&
+		options.inputImageCount > provider.maxChatInputImages
+	) {
+		reasons.push(exclusionReason("image_count"));
 	}
 	if (options.hasAudio && provider.audio !== true) {
 		reasons.push(exclusionReason("audio"));

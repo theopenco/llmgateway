@@ -1,6 +1,5 @@
-import { Decimal } from "decimal.js";
-
 import { perMillion } from "@/lib/discount";
+import { formatUsd, workloadCost } from "@/lib/model-cost";
 
 import {
 	expandAllProviderRegions,
@@ -16,7 +15,6 @@ import publishedSlugs from "./published-model-comparisons.json";
 const SEPARATOR = "-vs-";
 const FLAGSHIP_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 const BLEND_INPUT_SHARE = 3;
-const TOKENS_PER_MILLION = 1e6;
 
 // Families whose flagship models are paired with each other. Order sets which
 // model comes first in a featured slug.
@@ -251,12 +249,7 @@ export function featuredComparisonsForModel(
 		}));
 }
 
-export function formatUsd(value: number): string {
-	return `$${value.toLocaleString("en-US", {
-		minimumFractionDigits: 2,
-		maximumFractionDigits: value < 1 ? 4 : 2,
-	})}`;
-}
+export { formatUsd, workloadCost };
 
 export function formatReleaseDate(date: Date): string {
 	return date.toLocaleDateString("en-US", {
@@ -265,20 +258,6 @@ export function formatReleaseDate(date: Date): string {
 		day: "numeric",
 		timeZone: "UTC",
 	});
-}
-
-export function workloadCost(
-	model: Pick<ComparisonModel, "inputPrice" | "outputPrice">,
-	inputTokens: number,
-	outputTokens: number,
-): number {
-	return new Decimal(inputTokens)
-		.div(TOKENS_PER_MILLION)
-		.mul(model.inputPrice)
-		.plus(
-			new Decimal(outputTokens).div(TOKENS_PER_MILLION).mul(model.outputPrice),
-		)
-		.toNumber();
 }
 
 export function blendedPrice(

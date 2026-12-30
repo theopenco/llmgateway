@@ -6,7 +6,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 
 import { Button } from "@/components/ui/button";
-import { CHAT_CONTEXT_COOKIE } from "@/lib/constants";
+import { rememberChatPlanChoice } from "@/lib/billing-context";
 import { useApi } from "@/lib/fetch-client";
 import { formatCredits } from "@/lib/format-credits";
 
@@ -60,9 +60,7 @@ export function OrganizationCreditsNotice() {
 						<Button asChild variant="outline" size="sm">
 							<Link
 								href={`${pathname === "/pricing" ? "/" : pathname}?orgId=${encodeURIComponent(org.id)}`}
-								onClick={() => {
-									document.cookie = `${CHAT_CONTEXT_COOKIE}=; path=/; max-age=0; samesite=lax`;
-								}}
+								onClick={() => rememberChatPlanChoice(false)}
 								aria-label={`Use credits from ${org.name}`}
 							>
 								Use these credits <ArrowUpRight className="size-4" />

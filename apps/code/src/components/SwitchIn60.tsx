@@ -69,7 +69,7 @@ const TOOLS: ToolGuide[] = [
 		id: "empryo",
 		label: "Empryo",
 		icon: EmpryoIcon,
-		blurb: "Edits symbols, not strings. One key, every model.",
+		blurb: "Edit symbols using your choice of supported coding model.",
 		steps: [
 			{ label: "Launch Empryo", code: "empryo" },
 			{ label: "Type /keys and paste your DevPass key" },
@@ -79,7 +79,7 @@ const TOOLS: ToolGuide[] = [
 		id: "soulforge",
 		label: "SoulForge",
 		icon: SoulForgeIcon,
-		blurb: "Paste one key and the whole catalog is live.",
+		blurb: "Paste one key to use the DevPass coding catalog.",
 		steps: [
 			{ label: "Launch SoulForge", code: "soulforge" },
 			{ label: "Type /keys and paste your DevPass key" },
@@ -152,8 +152,8 @@ export function SwitchIn60() {
 					Keep your editor. Point it at DevPass.
 				</h2>
 				<p className="mt-2 max-w-2xl text-muted-foreground">
-					No migration project, no rewrite. Your existing tool, every model, one
-					key. Switching back is just as fast — so there&apos;s nothing to lose.
+					Connect your existing tool to supported coding models with a single
+					DevPass key.
 				</p>
 
 				<div className="mt-7 flex flex-wrap gap-2">

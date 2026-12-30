@@ -2,6 +2,11 @@ import { HTTPException } from "hono/http-exception";
 import { describe, expect, test } from "vitest";
 
 import {
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+} from "@llmgateway/shared/child-safety-review";
+
+import {
 	assertOrganizationUsable,
 	getOrganizationBlockReason,
 	ORGANIZATION_DISABLED_MESSAGE,
@@ -26,12 +31,12 @@ describe("getOrganizationBlockReason", () => {
 			getOrganizationBlockReason({
 				status: "deleted",
 				riskFlagged: false,
-				blockReason: "Key sharing violates our terms.",
+				blockReason: "Sharing or reselling of account access",
 			}),
 		).toEqual({
 			status: 410,
 			message:
-				"Your account has been blocked. Reason: Key sharing violates our terms.",
+				"Your account has been blocked. Reason: Sharing or reselling of account access",
 		});
 	});
 
@@ -41,6 +46,23 @@ describe("getOrganizationBlockReason", () => {
 				status: "active",
 				riskFlagged: false,
 				blockReason: "Previous block",
+			}),
+		).toBeNull();
+	});
+
+	test("blocks an organization suspended for review with a neutral 403", () => {
+		expect(
+			getOrganizationBlockReason({
+				status: "inactive",
+				riskFlagged: false,
+				blockReason: CHILD_SAFETY_REVIEW_BLOCK_REASON,
+			}),
+		).toEqual({ status: 403, message: CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE });
+		expect(
+			getOrganizationBlockReason({
+				status: "active",
+				riskFlagged: false,
+				blockReason: CHILD_SAFETY_REVIEW_BLOCK_REASON,
 			}),
 		).toBeNull();
 	});
@@ -62,11 +84,19 @@ describe("getOrganizationBlockReason", () => {
 describe("assertOrganizationUsable", () => {
 	test("throws the matching HTTP exception", () => {
 		expect(() =>
-			assertOrganizationUsable({ status: "active", riskFlagged: false }),
+			assertOrganizationUsable({
+				id: "org-id",
+				status: "active",
+				riskFlagged: false,
+			}),
 		).not.toThrow();
 
 		try {
-			assertOrganizationUsable({ status: "active", riskFlagged: true });
+			assertOrganizationUsable({
+				id: "org-id",
+				status: "active",
+				riskFlagged: true,
+			});
 			expect.unreachable("expected a rejection");
 		} catch (error) {
 			expect(error).toBeInstanceOf(HTTPException);

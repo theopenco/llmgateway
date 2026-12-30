@@ -2,14 +2,46 @@ import { trace, SpanKind } from "@opentelemetry/api";
 import { Hono } from "hono";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
+import { logger } from "@llmgateway/logger";
+
+import { isCredentialUrl } from "./bot-urls.js";
+import { createHonoRequestLogger } from "./logger.js";
 import { createTracingMiddleware } from "./middleware.js";
+import { createRequestLifecycleMiddleware } from "./request-lifecycle.js";
 
 // Mock the logger
 vi.mock("@llmgateway/logger", () => ({
 	logger: {
 		error: vi.fn(),
+		info: vi.fn(),
 	},
 }));
+
+describe("bot delivery telemetry", () => {
+	it.each([
+		["https://hooks.slack.com/commands/T1/fixture", true],
+		["https://hooks.slack.com/services/T1/fixture", true],
+		[
+			"https://discord.com/api/v10/webhooks/123/fixture/messages/@original",
+			true,
+		],
+		["https://discord.com/api/v10/webhooks/123/fixture", true],
+		["https://files.slack.com/upload/v1/fixture", true],
+		["https://example.com/v1/videos/logs/1/content?token=fixture", true],
+		["https://example.com/v1/video-assets/jobs/1/content?token=fixture", true],
+		["https://example.com/v1/videos/1", false],
+		["https://example.com/v1/videos/1/content", false],
+		["https://example.com/v1/files/1/content?token=fixture", false],
+		["https://slack.com/api/files.completeUploadExternal", false],
+		["https://discord.com/api/v10/oauth2/token", false],
+		["https://example.com/api/v10/webhooks/123/fixture", false],
+	] as const)("classifies %s", (target, sensitive) => {
+		const { origin, pathname, search } = new URL(target);
+		expect(isCredentialUrl({ origin, path: pathname + search })).toBe(
+			sensitive,
+		);
+	});
+});
 
 describe("TracingMiddleware with Force Trace Header", () => {
 	let app: Hono;
@@ -50,6 +82,33 @@ describe("TracingMiddleware with Force Trace Header", () => {
 
 	afterEach(() => {
 		vi.clearAllMocks();
+	});
+
+	it.each([
+		"/bots/callback/slack",
+		"/bots/callback/discord",
+		"/bots/callback/slack/",
+		"/bots/callback/unknown",
+		"/v1/videos/logs/1/content",
+		"/v1/video-assets/jobs/1/content",
+	])("keeps %s query parameters out of telemetry", async (path) => {
+		mockTracer.startSpan = vi.fn(() => mockSpan);
+		app.use(path, createRequestLifecycleMiddleware({ serviceName: "test" }));
+		app.use(path, createHonoRequestLogger({ service: "test" }));
+		app.get(path, (c) => c.text(c.req.query("code") ?? ""));
+		const response = await app.request(
+			path + "?code=fixture-code&state=fixture-state",
+		);
+		expect(await response.text()).toBe("fixture-code");
+		expect(
+			mockTracer.startActiveSpan.mock.calls[0][1].attributes["http.url"],
+		).toBe("http://localhost" + path);
+		expect(
+			mockTracer.startSpan.mock.calls[0][1].attributes["lifecycle.url"],
+		).toBe("http://localhost" + path);
+		const logs = JSON.stringify(vi.mocked(logger.info).mock.calls);
+		expect(logs).toContain(path);
+		expect(logs).not.toContain("fixture-");
 	});
 
 	it("should capture x-force-trace header in span attributes when present with 'true'", async () => {

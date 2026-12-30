@@ -11,14 +11,13 @@ import {
 	createUIMessageStream,
 	createUIMessageStreamResponse,
 } from "ai";
-import { cookies } from "next/headers";
 import { z } from "zod";
 
-import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { describeGatewayError } from "@/lib/gateway-error";
 import { getUser } from "@/lib/getUser";
 import {
 	describeImageGenerationError,
+	generatedImageMediaType,
 	getModelImageConfig,
 } from "@/lib/image-gen";
 import {
@@ -26,7 +25,9 @@ import {
 	readNumber,
 	readString,
 	type PlaygroundMessageMetadata,
+	parsePlaygroundMessageMetadata,
 } from "@/lib/message-metadata";
+import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 import { createServerApiClient, fetchServerData } from "@/lib/server-api";
 
@@ -46,6 +47,8 @@ import {
 	LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 	withSseKeepalive,
 	type GatewaySourceCitation,
+	addStepUsage,
+	stepUsage,
 } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
 
@@ -172,10 +175,7 @@ function extractPlaygroundMessageMetadata(
 	}
 
 	const llmgateway = readLLMGatewayProvider(part.providerMetadata);
-	const llmgatewayUsage =
-		llmgateway && isRecord(llmgateway.usage)
-			? (llmgateway.usage as Record<string, unknown>)
-			: undefined;
+
 	const llmgatewayMetadata =
 		llmgateway && isRecord(llmgateway.metadata)
 			? (llmgateway.metadata as Record<string, unknown>)
@@ -183,26 +183,13 @@ function extractPlaygroundMessageMetadata(
 				? (llmgateway.responseMetadata as Record<string, unknown>)
 				: llmgateway;
 
-	const promptTokensDetails = llmgatewayUsage?.promptTokensDetails;
 	const requestId = readString(part.response.headers?.["x-request-id"]);
 
 	const metadata: PlaygroundMessageMetadata = {
 		usedModel: part.response.modelId,
 		...(requestId ? { requestId } : {}),
 		...extractGatewayResponseMetadata(llmgatewayMetadata),
-		usage: {
-			inputTokens:
-				readNumber(llmgatewayUsage?.promptTokens) ?? part.usage.inputTokens,
-			// Prefer the gateway's cachedTokens (enriched metadata) over the AI SDK's
-			// cacheReadTokens — the gateway has access to the actual billed token counts.
-			cachedInputTokens: isRecord(promptTokensDetails)
-				? readNumber(promptTokensDetails.cachedTokens)
-				: part.usage.inputTokenDetails?.cacheReadTokens,
-			outputTokens:
-				readNumber(llmgatewayUsage?.completionTokens) ??
-				part.usage.outputTokens,
-			totalCost: readNumber(llmgatewayUsage?.cost),
-		},
+		usage: stepUsage(part),
 	};
 
 	return metadata;
@@ -278,6 +265,7 @@ interface ChatRequestBody {
 	temporary_chat?: boolean;
 	skill_instructions?: string;
 	project_id?: string;
+	allow_connector_fallback?: boolean;
 }
 
 interface ProjectRetrievalResponse {
@@ -371,11 +359,10 @@ export async function POST(req: Request) {
 	const headerModel = req.headers.get("x-llmgateway-model") ?? undefined;
 	const noFallbackHeader = req.headers.get("x-no-fallback") ?? undefined;
 
-	const cookieStore = await cookies();
-	const cookieApiKey = getPlaygroundKeyForRequest(cookieStore);
-	const finalApiKey = apiKey ?? headerApiKey ?? cookieApiKey;
+	const finalApiKey =
+		apiKey ?? headerApiKey ?? (await resolvePlaygroundKey(req));
 	if (!finalApiKey) {
-		return new Response(JSON.stringify({ error: "Missing API key" }), {
+		return new Response(JSON.stringify({ error: missingKeyMessage(req) }), {
 			status: 400,
 		});
 	}
@@ -575,7 +562,7 @@ export async function POST(req: Request) {
 					writer.write({ type: "start-step" });
 					const result = await generation;
 					for (const image of result.images) {
-						const mediaType = image.mediaType || "image/png";
+						const mediaType = generatedImageMediaType(image);
 						writer.write({
 							type: "file",
 							url: `data:${mediaType};base64,${image.base64}`,
@@ -661,18 +648,37 @@ export async function POST(req: Request) {
 					},
 				)
 			: null;
-		const connectorToolsPromise = selectedConnectors.data.length
-			? createServerApiClient().then(async (client) => ({
-					client,
-					response: await client.POST("/connectors/tools", {
-						body: { connectors: selectedConnectors.data },
-						signal: req.signal,
-					}),
-				}))
-			: null;
+		const allowFallback =
+			body.allow_connector_fallback === true &&
+			messages.at(-1)?.role === "user";
+		const loadConnectorTools = async () => {
+			const client = await createServerApiClient();
+			const response = await client.POST("/connectors/tools", {
+				body: { connectors: selectedConnectors.data },
+				signal: AbortSignal.any([req.signal, AbortSignal.timeout(15_000)]),
+			});
+			return { client, response };
+		};
 		const [retrieval, connectorTools] = await Promise.all([
 			retrievalPromise,
-			connectorToolsPromise,
+			selectedConnectors.data.length
+				? loadConnectorTools().catch((error: unknown) => {
+						if (
+							!allowFallback ||
+							req.signal.aborted ||
+							!(
+								error instanceof TypeError ||
+								(error instanceof Error && error.name === "TimeoutError")
+							)
+						) {
+							throw error;
+						}
+						console.warn(
+							"Lounge connector discovery unavailable; continuing without tools",
+						);
+						return null;
+					})
+				: null,
 		]);
 		if (retrieval) {
 			const sections: string[] = [];
@@ -704,15 +710,19 @@ export async function POST(req: Request) {
 		if (connectorTools) {
 			const { client, response } = connectorTools;
 			if (!response.data) {
-				return Response.json(
-					{
-						error:
-							"Could not load your connectors. Reconnect or pause them and try again.",
-					},
-					{ status: response.response.status },
-				);
+				const status = response.response.status;
+				if (!allowFallback || (status !== 409 && status < 500)) {
+					return Response.json(
+						{
+							error:
+								"Could not load your connectors. Reconnect or pause them and try again.",
+						},
+						{ status },
+					);
+				}
+				console.warn("Lounge connector discovery failed", status);
 			}
-			for (const definition of response.data.tools) {
+			for (const definition of response.data?.tools ?? []) {
 				const name = `${definition.connectorId.replaceAll("-", "_")}__${definition.name}`;
 				allTools[name] = dynamicTool({
 					description: `${definition.connectorId}: ${definition.description}`,
@@ -747,6 +757,7 @@ export async function POST(req: Request) {
 		}
 
 		const hasTools = Object.keys(allTools).length > 0;
+		const withoutConnectors = selectedConnectors.data.length > 0 && !hasTools;
 
 		// Streaming chat with optional MCP tools
 		const existingSystem = messages
@@ -761,9 +772,18 @@ export async function POST(req: Request) {
 			)
 			.join("\n\n");
 		const resolvedSystem =
-			[existingSystem, skill_instructions, projectContext]
+			[
+				existingSystem,
+				skill_instructions,
+				projectContext,
+				withoutConnectors
+					? "Connected apps are unavailable for this turn. If the task needs one, explain that you cannot access it. Do not invent results."
+					: undefined,
+			]
 				.filter(Boolean)
 				.join("\n\n") || undefined;
+		const startedAt = performance.now();
+		let firstTextMs: number | undefined;
 		const result = streamText({
 			experimental_download: deferDownloadsToGateway,
 			abortSignal: req.signal,
@@ -806,6 +826,11 @@ export async function POST(req: Request) {
 
 		// Build the UI message stream and pipe through SSE formatting
 		let latestMessageMetadata: PlaygroundMessageMetadata | undefined;
+		const last = messages.at(-1);
+		let usage =
+			last?.role === "assistant"
+				? parsePlaygroundMessageMetadata(last.metadata)?.usage
+				: undefined;
 		const uiStream = result.toUIMessageStream({
 			originalMessages: messages,
 			sendReasoning: true,
@@ -816,18 +841,27 @@ export async function POST(req: Request) {
 			onError: (error) =>
 				describeGatewayError(error, "LLM Gateway request failed").message,
 			messageMetadata: ({ part }) => {
+				if (part.type === "text-delta") {
+					firstTextMs ??= Math.round(performance.now() - startedAt);
+				}
 				if (part.type === "finish") {
-					return mergeGatewayResponseMetadata(
-						latestMessageMetadata,
-						latestGatewayResponseMetadata,
-					);
+					return {
+						...mergeGatewayResponseMetadata(
+							latestMessageMetadata,
+							latestGatewayResponseMetadata,
+						),
+						firstTextMs,
+						durationMs: Math.round(performance.now() - startedAt),
+						...(withoutConnectors ? { connectorsUnavailable: true } : {}),
+					};
 				}
 				const metadata = mergeGatewayResponseMetadata(
 					extractPlaygroundMessageMetadata(part),
 					latestGatewayResponseMetadata,
 				);
-				if (metadata) {
-					latestMessageMetadata = metadata;
+				if (metadata?.usage) {
+					usage = addStepUsage(usage, metadata.usage);
+					latestMessageMetadata = { ...metadata, usage };
 				}
 				return undefined;
 			},
@@ -879,6 +913,7 @@ export async function POST(req: Request) {
 				connection: "keep-alive",
 				"x-vercel-ai-ui-message-stream": "v1",
 				"x-accel-buffering": "no",
+				...(withoutConnectors ? { "x-lounge-connectors": "unavailable" } : {}),
 			},
 		});
 	} catch (error: unknown) {

@@ -2,6 +2,7 @@ import { z } from "@hono/zod-openapi";
 import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
+import { countFailedRefunds } from "@/lib/admin-refund.js";
 import { getStripe } from "@/routes/payments.js";
 import { getPaymentIntentFromInvoicePayments } from "@/stripe.js";
 
@@ -91,7 +92,11 @@ export function isSelfRefundCandidateType(
  * rewards) get nothing.
  */
 export function hasRefundAction(transaction: TransactionRow): boolean {
-	return transaction.type !== "credit_refund" && dec(transaction.amount).gt(0);
+	return (
+		transaction.type !== "credit_refund" &&
+		transaction.type !== "subscription_refund" &&
+		dec(transaction.amount).gt(0)
+	);
 }
 
 const REFUND_FEEDBACK_KIND_BY_TYPE: Record<
@@ -313,7 +318,12 @@ function checkResetPassEligibility(
 
 	const refundedIds = new Set(
 		transactions
-			.filter((t) => t.type === "credit_refund" && t.relatedTransactionId)
+			// Failed refunds count too: the pass clawback of a full refund stays.
+			.filter(
+				(t) =>
+					(t.type === "credit_refund" || t.type === "subscription_refund") &&
+					t.relatedTransactionId,
+			)
 			.map((t) => t.relatedTransactionId),
 	);
 	const tierPrice = dec(DEV_PLAN_RESET_PASS_PRICES[tier]);
@@ -363,10 +373,14 @@ export function computeSelfRefundEligibility({
 	) {
 		return ineligible("unsupported_type");
 	}
+	// A refund that failed in Stripe returned nothing, so it can be retried,
+	// except a Reset Pass refund: its pass clawback is not undone.
 	if (
 		transactions.some(
 			(t) =>
-				t.type === "credit_refund" && t.relatedTransactionId === transaction.id,
+				(t.type === "credit_refund" || t.type === "subscription_refund") &&
+				(t.status !== "failed" || transaction.type === "dev_plan_reset_pass") &&
+				t.relatedTransactionId === transaction.id,
 		)
 	) {
 		return ineligible("already_refunded");
@@ -414,8 +428,9 @@ export function computeSelfRefundEligibility({
 
 /**
  * Issue the Stripe refund for an already-eligibility-checked transaction. All
- * bookkeeping is left to the webhooks: charge.refunded records the credit_refund
- * row (and, for a dev/chat plan payment, cancels the Stripe subscription), and
+ * bookkeeping is left to the webhooks: charge.refunded records the refund row
+ * (credit_refund for top-ups, subscription_refund for plan payments — and, for
+ * a dev/chat plan payment, cancels the Stripe subscription), and
  * the resulting customer.subscription.deleted resets the plan fields. Keeping
  * the cancellation in the webhook means it fires for every refund source, not
  * just this endpoint.
@@ -475,13 +490,17 @@ export async function executeSelfRefund({
 	}
 
 	// The idempotency key makes double-clicks and races return the same refund
-	// instead of issuing a second one.
+	// instead of issuing a second one. The failure count gives a retry after a
+	// failed refund its own key, so Stripe doesn't replay the failed one.
+	const failedRefunds = await countFailedRefunds(paymentIntentId);
 	const refund = await stripe.refunds.create(
 		{
 			payment_intent: paymentIntentId,
 			reason: "requested_by_customer",
 		},
-		{ idempotencyKey: `self-refund-${transaction.id}` },
+		{
+			idempotencyKey: `self-refund-${transaction.id}${failedRefunds > 0 ? `-f${failedRefunds}` : ""}`,
+		},
 	);
 
 	await logAuditEvent({

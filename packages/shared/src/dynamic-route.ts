@@ -24,13 +24,14 @@ export const DYNAMIC_ROUTE_NAME_REGEX = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 export const DYNAMIC_ROUTE_NAME_MESSAGE =
 	"Route name must contain only lowercase letters, digits and single hyphens between them";
 
+export const DYNAMIC_ROUTE_MAX_NODES = 100;
+
 /**
  * Hard bound on nodes visited during a single evaluation so a malformed or
- * adversarial graph can never loop forever at request time.
+ * adversarial graph can never loop forever at request time. An acyclic path
+ * visits each node at most once, so it must cover the node limit.
  */
-export const DYNAMIC_ROUTE_MAX_HOPS = 50;
-
-export const DYNAMIC_ROUTE_MAX_NODES = 100;
+export const DYNAMIC_ROUTE_MAX_HOPS = DYNAMIC_ROUTE_MAX_NODES;
 
 export interface CustomDynamicRouteModelRef {
 	providerName: string;

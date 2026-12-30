@@ -5,13 +5,26 @@ import {
 	CONTENT_FILTER_CSAM_CATEGORY,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
+	getContentFilterCategoryAdditionalGroup,
 	getContentFilterCategoryGroup,
+	getContentFilterRuleAdditionalGroup,
 	getContentFilterRuleGroup,
+	getGatewayContentFilterMessage,
 	getOrgContentFilterTier,
+	normalizeChildSafetyReviewSettings,
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { randomFloat } from "@llmgateway/shared/random";
 
+import {
+	NO_IMAGE_REQUEST,
+	resolveLowTrustImageGate,
+} from "./low-trust-sexual-images.js";
+
+import type {
+	ImageRequestKind,
+	LowTrustImageGate,
+} from "./low-trust-sexual-images.js";
 import type { OpenAIModerationResult } from "./openai-content-filter.js";
 import type {
 	ContentFilterShadowVerdict,
@@ -21,8 +34,11 @@ import type {
 	ContentFilterInputType,
 } from "@llmgateway/db";
 import type {
+	ChildSafetyReviewSettings,
+	ContentFilterAdditionalBlockGroup,
 	ContentFilterBlockGroup,
 	ContentFilterClassifier,
+	ContentFilterFallbackMode,
 	ContentFilterInternalScope,
 	ContentFilterLevel,
 	ContentFilterSettings,
@@ -39,6 +55,7 @@ export type TieredContentFilterOrg = Pick<
 	| "trustTierOverride"
 	| "contentFilterTierOverride"
 	| "contentFilterLogOnly"
+	| "contentFilterExempt"
 >;
 
 export interface TieredContentFilterPlan {
@@ -50,8 +67,17 @@ export interface TieredContentFilterPlan {
 	exemptReason?: GatewayContentFilterEvaluation["exemptReason"];
 	/** Classifier whose scores decide the outcome. */
 	classifier: ContentFilterClassifier;
-	/** Classifiers that also score the request in the background, never blocking. */
+	/** Classifiers that also score the request in the background; see `fallback`. */
 	shadowClassifiers: ContentFilterClassifier[];
+	/**
+	 * Set when a shadow verdict stands in for a missing deciding one. `enforce`
+	 * only on a plan that enforces; elsewhere the setting acts like `monitor`.
+	 */
+	fallback?: {
+		mode: Exclude<ContentFilterFallbackMode, "off">;
+		/** Groups a fallback verdict may block, on top of `blockGroups`. */
+		groups: ContentFilterBlockGroup[];
+	};
 	/** What the internal classifier reads; ignored by the others. */
 	internalScope: ContentFilterInternalScope;
 	/** What OpenAI moderation reads of the text; ignored by the others. */
@@ -60,11 +86,28 @@ export interface TieredContentFilterPlan {
 	moderateImages: boolean;
 	/** Groups whose matches block; null blocks every match. */
 	blockGroups: ContentFilterBlockGroup[] | null;
+	/** Further groups whose matches block; set only next to `blockGroups`. */
+	additionalBlockGroups?: ContentFilterAdditionalBlockGroup[];
 	/** `sexual/minors` score that matches `csam` at every level. */
 	csamScoreThreshold: number;
+	/**
+	 * `sexual/minors` score at or under which a match on that score alone is
+	 * logged, not blocked. Absent means `csamScoreThreshold`.
+	 */
+	csamBlockScoreThreshold?: number;
 	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
+	/** Whether a request with images keeps them when OpenAI scores it a minor signal. */
+	preserveFlaggedImages: boolean;
+	/** Whether preserved payloads record SHA-256 and PDQ hashes of their images. */
+	hashFlaggedPayloadImages?: boolean;
+	/** OpenAI `sexual/minors` score, on any input, that counts as a minor signal. */
+	preserveImagesMinorsThreshold: number;
+	/** When a hit opens a child-safety review case; absent means the defaults. */
+	childSafetyReview?: ChildSafetyReviewSettings;
+	/** Set for a low-trust organization's image request: awaited and gated. */
+	lowTrustImageGate?: LowTrustImageGate;
 }
 
 export interface TieredContentFilterEvaluation {
@@ -72,10 +115,14 @@ export interface TieredContentFilterEvaluation {
 	flagged: boolean;
 	matchedCategories: string[];
 	matchedGroups: ContentFilterBlockGroup[];
+	/** Absent when none matched. */
+	matchedAdditionalGroups?: ContentFilterAdditionalBlockGroup[];
 	categoryScores: Record<string, number>;
 	/** Inputs whose results matched, overall and per matched category. */
 	matchedInputTypes?: ContentFilterInputType[];
 	categoryInputTypes?: Record<string, ContentFilterInputType[]>;
+	/** A violation whose only finding is a `sexual/minors` score under the block bar. */
+	belowCsamBlockBar?: true;
 }
 
 /** A request with many images can fail once per image; the stored row stays small. */
@@ -151,21 +198,40 @@ export async function resolveTieredContentFilterPlan(
 	providerId: string,
 	storedSettings: ContentFilterSettings,
 	random: () => number = randomFloat,
+	imageRequest: ImageRequestKind = NO_IMAGE_REQUEST,
 ): Promise<TieredContentFilterPlan | null> {
 	// EU mode runs only the internal classifier in the EU cluster, whatever
 	// settings the caller passed.
 	const settings = isEuGatewayMode()
 		? toEuContentFilterSettings(storedSettings)
 		: storedSettings;
+	if (!settings.enabled) {
+		return null;
+	}
+	// Exempt organizations (provider zero-data-retention agreements) skip every
+	// check, the low-trust image gate included. Absent on an org row cached by
+	// an older release.
+	if (organization.contentFilterExempt) {
+		return null;
+	}
+	let spend: Promise<number> | undefined;
+	const loadLifetimeSpend = () =>
+		(spend ??= getOrganizationLifetimeSpend(organization.id));
+	// Low-trust image requests are always moderated, on every provider, and
+	// awaited so the gate can block.
+	const lowTrustImageGate = await resolveLowTrustImageGate(
+		organization,
+		settings,
+		imageRequest,
+		loadLifetimeSpend,
+	);
 	// Optional: settings cached by an older release lack these fields.
 	const providerEnforced =
 		(settings.enforceProviderIds?.includes(providerId) ?? false) ||
 		(organization.kind === "devpass" &&
 			(settings.devPassEnforceProviderIds?.includes(providerId) ?? false));
-	if (
-		!settings.enabled ||
-		(!providerEnforced && !settings.providerIds.includes(providerId))
-	) {
+	const listed = providerEnforced || settings.providerIds.includes(providerId);
+	if (!listed && !lowTrustImageGate) {
 		return null;
 	}
 	// A blocking provider blocks at its own rate; requests that miss it fall
@@ -174,21 +240,22 @@ export async function resolveTieredContentFilterPlan(
 		providerEnforced &&
 		!settings.enforce &&
 		isSampled(settings.enforceSampleRatePercent ?? 100, random);
-	if (!blockingSampled && !isContentFilterSampled(settings, random)) {
+	const sampled =
+		listed && (blockingSampled || isContentFilterSampled(settings, random));
+	if (!sampled && !lowTrustImageGate) {
 		return null;
 	}
 
 	const pinned = organization.contentFilterTierOverride !== null;
-	const lifetimeSpend = pinned
-		? 0
-		: await getOrganizationLifetimeSpend(organization.id);
+	const lifetimeSpend = pinned ? 0 : await loadLifetimeSpend();
 	const { tier, overridden, level } = getOrgContentFilterTier(
 		organization,
 		lifetimeSpend,
 	);
 
 	let exemptReason: TieredContentFilterPlan["exemptReason"];
-	if (!settings.enforce && !blockingSampled) {
+	// Moderated only for the low-trust gate: the general filter stays log-only.
+	if (!sampled || (!settings.enforce && !blockingSampled)) {
 		exemptReason = "global_log_only";
 	} else if (
 		organization.plan === "enterprise" &&
@@ -199,28 +266,58 @@ export async function resolveTieredContentFilterPlan(
 		exemptReason = "org_log_only";
 	}
 
+	// Optional: settings cached by the previous release lack this field.
+	// A plan that exists only for the low-trust gate runs no shadows: they
+	// would skew the per-classifier rates of sampled traffic.
+	const shadowClassifiers = sampled
+		? [...new Set(settings.shadowClassifiers ?? [])].filter(
+				(classifier) => classifier !== settings.classifier,
+			)
+		: [];
+	const enforce = exemptReason === undefined;
+	// Optional: settings cached by the previous release lack these fields.
+	const fallbackMode = settings.decidingFailureFallback ?? "off";
+
+	// Optional: settings cached by the previous release lack this field.
+	const csamScoreThreshold =
+		settings.csamScoreThreshold ??
+		DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold;
 	return {
 		provider: providerId,
 		tier,
 		overridden,
 		level,
-		enforce: exemptReason === undefined,
+		enforce,
 		...(exemptReason ? { exemptReason } : {}),
 		classifier: settings.classifier,
-		// Optional: settings cached by the previous release lack this field.
-		shadowClassifiers: [...new Set(settings.shadowClassifiers ?? [])].filter(
-			(classifier) => classifier !== settings.classifier,
-		),
+		shadowClassifiers,
+		...(fallbackMode !== "off" && shadowClassifiers.length > 0
+			? {
+					fallback: {
+						mode:
+							fallbackMode === "enforce" && enforce
+								? ("enforce" as const)
+								: ("monitor" as const),
+						groups: settings.decidingFailureFallbackGroups ?? [
+							...DEFAULT_CONTENT_FILTER_SETTINGS.decidingFailureFallbackGroups,
+						],
+					},
+				}
+			: {}),
 		internalScope: settings.internalScope,
 		// Optional: settings cached by the previous release lack this field.
 		openaiScope:
 			settings.openaiScope ?? DEFAULT_CONTENT_FILTER_SETTINGS.openaiScope,
-		moderateImages: settings.moderateImages,
+		// The gate needs image scores even where image moderation is off.
+		moderateImages: settings.moderateImages || lowTrustImageGate !== null,
 		// Optional: settings cached by the previous release lack these fields.
 		blockGroups: settings.blockGroups ?? null,
-		csamScoreThreshold:
-			settings.csamScoreThreshold ??
-			DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold,
+		...(settings.blockGroups && settings.additionalBlockGroups?.length
+			? { additionalBlockGroups: settings.additionalBlockGroups }
+			: {}),
+		csamScoreThreshold,
+		csamBlockScoreThreshold:
+			settings.csamBlockScoreThreshold ?? csamScoreThreshold,
 		// Optional: settings cached by the previous release lack these fields.
 		preserveFlaggedPayloads:
 			(settings.preserveFlaggedPayloads ??
@@ -230,6 +327,19 @@ export async function resolveTieredContentFilterPlan(
 		preserveFlaggedGroups: settings.preserveFlaggedGroups ?? [
 			...DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedGroups,
 		],
+		// Optional: settings cached by the previous release lack these fields.
+		preserveFlaggedImages:
+			settings.preserveFlaggedImages ??
+			DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedImages,
+		preserveImagesMinorsThreshold:
+			settings.preserveImagesMinorsThreshold ??
+			DEFAULT_CONTENT_FILTER_SETTINGS.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages === true,
+		// Optional: settings cached by the previous release lack this field.
+		childSafetyReview: normalizeChildSafetyReviewSettings(
+			settings.childSafetyReview,
+		),
+		...(lowTrustImageGate ? { lowTrustImageGate } : {}),
 	};
 }
 
@@ -237,26 +347,37 @@ export async function resolveTieredContentFilterPlan(
  * Apply the tier's thresholds to the raw moderation results. Strict honours
  * OpenAI's own `flagged` bit as well as the score threshold; lenient only
  * looks at scores. `sexual/minors` also matches above `csamScoreThreshold` at
- * either level. No results (moderation failed) never counts as a violation.
+ * either level; a violation found only that way, at or under
+ * `csamBlockScoreThreshold`, is marked `belowCsamBlockBar` and never blocks.
+ * No results (moderation failed) never counts as a violation.
  */
 export function evaluateTieredContentFilter(
 	results: OpenAIModerationResult[],
 	level: ContentFilterLevel,
 	csamScoreThreshold: number = DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold,
+	csamBlockScoreThreshold: number = csamScoreThreshold,
 ): TieredContentFilterEvaluation {
 	const thresholds = getContentFilterScoreThresholds();
 	const threshold = level === "strict" ? thresholds.strict : thresholds.lenient;
 	const categoryScores: Record<string, number> = {};
 	const matched = new Set<string>();
 	const groups = new Set<ContentFilterBlockGroup>();
+	const additionalGroups = new Set<ContentFilterAdditionalBlockGroup>();
 	const inputTypes = new Set<ContentFilterInputType>();
 	const categoryInputTypes: Record<string, ContentFilterInputType[]> = {};
 	let flagged = false;
 	let resultViolation = false;
+	let blockingViolation = false;
 
-	const addGroup = (group: ContentFilterBlockGroup | null) => {
+	const addGroup = (
+		group: ContentFilterBlockGroup | null,
+		additionalGroup: ContentFilterAdditionalBlockGroup | null,
+	) => {
 		if (group) {
 			groups.add(group);
+		}
+		if (additionalGroup) {
+			additionalGroups.add(additionalGroup);
 		}
 	};
 
@@ -287,6 +408,20 @@ export function evaluateTieredContentFilter(
 			continue;
 		}
 		resultViolation = true;
+		const csamScore = result.category_scores?.[CONTENT_FILTER_CSAM_CATEGORY];
+		// Only a `sexual/minors` score past the flag bar but within both the
+		// block bar and the tier threshold, with no flag bit or rule, stays log-only.
+		const belowBlockBar =
+			!strictFlag &&
+			!result.rules?.length &&
+			resultMatched.length === 1 &&
+			resultMatched[0] === CONTENT_FILTER_CSAM_CATEGORY &&
+			typeof csamScore === "number" &&
+			csamScore <= csamBlockScoreThreshold &&
+			csamScore <= threshold;
+		if (!belowBlockBar) {
+			blockingViolation = true;
+		}
 		const flaggedCategories = strictFlag
 			? Object.entries(result.categories ?? {})
 					.filter(([, value]) => value === true)
@@ -304,12 +439,18 @@ export function evaluateTieredContentFilter(
 		// its rules name what triggered it, so a block without one has no group.
 		if (result.rules) {
 			for (const rule of result.rules) {
-				addGroup(getContentFilterRuleGroup(rule));
+				addGroup(
+					getContentFilterRuleGroup(rule),
+					getContentFilterRuleAdditionalGroup(rule),
+				);
 			}
 			continue;
 		}
 		for (const category of [...resultMatched, ...flaggedCategories]) {
-			addGroup(getContentFilterCategoryGroup(category));
+			addGroup(
+				getContentFilterCategoryGroup(category),
+				getContentFilterCategoryAdditionalGroup(category),
+			);
 		}
 	}
 
@@ -318,9 +459,15 @@ export function evaluateTieredContentFilter(
 		flagged,
 		matchedCategories: [...matched],
 		matchedGroups: [...groups],
+		...(additionalGroups.size > 0
+			? { matchedAdditionalGroups: [...additionalGroups] }
+			: {}),
 		categoryScores,
 		...(resultViolation
 			? { matchedInputTypes: [...inputTypes], categoryInputTypes }
+			: {}),
+		...(resultViolation && !blockingViolation
+			? { belowCsamBlockBar: true as const }
 			: {}),
 	};
 }
@@ -373,6 +520,9 @@ export function buildContentFilterShadowVerdict(
 		flagged: evaluation.flagged,
 		matchedCategories: evaluation.matchedCategories,
 		matchedGroups: evaluation.matchedGroups,
+		...(evaluation.matchedAdditionalGroups
+			? { matchedAdditionalGroups: evaluation.matchedAdditionalGroups }
+			: {}),
 		categoryScores: evaluation.categoryScores,
 		moderationFailed,
 		durationMs,
@@ -388,14 +538,19 @@ export function buildGatewayContentFilterEvaluation(
 	durationMs: number,
 	breakdown: ContentFilterRunBreakdown = {},
 ): GatewayContentFilterEvaluation {
-	// With block groups set, a violation outside them is only logged.
+	// With block groups set, a violation outside them is only logged, and so
+	// is a child-safety score under the block bar.
 	const blocked =
 		plan.enforce &&
 		evaluation.violation &&
+		!evaluation.belowCsamBlockBar &&
 		(plan.blockGroups === null ||
 			evaluation.matchedGroups.some((group) =>
 				plan.blockGroups?.includes(group),
-			));
+			) ||
+			evaluation.matchedAdditionalGroups?.some((group) =>
+				plan.additionalBlockGroups?.includes(group),
+			) === true);
 	return {
 		sampled: true,
 		classifier: plan.classifier,
@@ -410,12 +565,18 @@ export function buildGatewayContentFilterEvaluation(
 		flagged: evaluation.flagged,
 		matchedCategories: evaluation.matchedCategories,
 		matchedGroups: evaluation.matchedGroups,
+		...(evaluation.matchedAdditionalGroups
+			? { matchedAdditionalGroups: evaluation.matchedAdditionalGroups }
+			: {}),
 		categoryScores: evaluation.categoryScores,
 		...(evaluation.violation && evaluation.matchedInputTypes
 			? {
 					matchedInputTypes: evaluation.matchedInputTypes,
 					categoryInputTypes: evaluation.categoryInputTypes ?? {},
 				}
+			: {}),
+		...(evaluation.violation && evaluation.belowCsamBlockBar
+			? { belowCsamBlockBar: true }
 			: {}),
 		moderationFailed,
 		durationMs,
@@ -424,4 +585,72 @@ export function buildGatewayContentFilterEvaluation(
 			? { internalScope: plan.internalScope }
 			: {}),
 	};
+}
+
+/** Whether the deciding verdict, or the fallback verdict standing in, blocks. */
+export function isContentFilterBlocked(
+	evaluation:
+		| Pick<GatewayContentFilterEvaluation, "action" | "fallback">
+		| null
+		| undefined,
+): boolean {
+	return (
+		evaluation?.action === "blocked" ||
+		evaluation?.fallback?.action === "blocked"
+	);
+}
+
+/** Groups a fallback verdict may block under this plan. */
+export function getFallbackBlockGroups(
+	plan: Pick<TieredContentFilterPlan, "blockGroups" | "fallback">,
+): ContentFilterBlockGroup[] {
+	return (plan.fallback?.groups ?? []).filter(
+		(group) => plan.blockGroups === null || plan.blockGroups.includes(group),
+	);
+}
+
+/** Message for a blocked evaluation, whichever verdict blocked it. */
+export function getContentFilterEvaluationMessage(
+	plan: TieredContentFilterPlan | null,
+	evaluation: GatewayContentFilterEvaluation,
+): string {
+	if (evaluation.action !== "blocked" && plan && evaluation.fallback) {
+		return getContentFilterBlockMessage(
+			{ blockGroups: getFallbackBlockGroups(plan) },
+			evaluation.fallback.matchedGroups,
+		);
+	}
+	return getContentFilterBlockMessage(
+		plan,
+		evaluation.matchedGroups,
+		evaluation.lowTrustImageBlock,
+	);
+}
+
+/**
+ * Message for a block, from the groups that authorized it: a match outside the
+ * plan's block groups does not name the policy. A low-trust image block names
+ * the child-safety policy only when its minors signal fired.
+ */
+export function getContentFilterBlockMessage(
+	plan:
+		| (Pick<TieredContentFilterPlan, "blockGroups"> &
+				Partial<Pick<TieredContentFilterPlan, "enforce">>)
+		| null,
+	matchedGroups: readonly string[] | undefined,
+	lowTrustImageBlock?: GatewayContentFilterEvaluation["lowTrustImageBlock"],
+): string {
+	const blockGroups: readonly string[] | null = plan?.blockGroups ?? null;
+	// Under a log-only plan only the gate authorized the block.
+	const groups =
+		lowTrustImageBlock && plan?.enforce === false ? [] : (matchedGroups ?? []);
+	const authorized =
+		blockGroups === null
+			? groups
+			: groups.filter((group) => blockGroups.includes(group));
+	return getGatewayContentFilterMessage(
+		lowTrustImageBlock?.trigger === "image_prompt_minors"
+			? [...authorized, "csam"]
+			: authorized,
+	);
 }

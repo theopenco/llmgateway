@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { HTTPException } from "hono/http-exception";
 
+import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 
 import {
@@ -307,4 +308,83 @@ export async function recordProviderKeyUsage(
 	} catch (error) {
 		logger.error("Error recording provider key usage:", error as Error);
 	}
+}
+
+const RESERVE_KEY_REQUEST = `
+local now = tonumber(ARGV[1])
+local retry = 0
+for i, key in ipairs(KEYS) do
+  local duration = tonumber(ARGV[2*i+2])
+  local limit = tonumber(ARGV[2*i+3])
+  redis.call('ZREMRANGEBYSCORE', key, '-inf', now - duration)
+  if ARGV[3] == '0' then
+    local count = redis.call('ZCARD', key)
+    if count >= limit then
+      local rank = count - limit
+      local entry = redis.call('ZRANGE', key, rank, rank, 'WITHSCORES')
+      retry = math.max(retry, tonumber(entry[2]) + duration - now)
+    end
+  end
+end
+if retry > 0 then return math.ceil(retry / 1000) end
+for i, key in ipairs(KEYS) do
+  redis.call('ZADD', key, now, ARGV[2])
+  redis.call('PEXPIRE', key, 2 * tonumber(ARGV[2*i+2]))
+end
+return 0
+`;
+
+export function prepareProviderKeyReservation(
+	key: ProviderKeyRateLimits,
+	model: string,
+	exemption: ProviderKeyRateLimitExemption,
+) {
+	const requests = configuredWindows(key, model).filter(
+		({ window }) => providerRateLimitWindows[window].unit === "requests",
+	);
+	if (!requests.length) {
+		return undefined;
+	}
+	const keys = requests.map(({ redisKey }) => redisKey);
+	const limits = requests.flatMap(({ window, limit }) => [
+		providerRateLimitWindows[window].seconds * 1000,
+		limit,
+	]);
+	const exempt = isRateLimitExempt(key.rateLimitMode, exemption(key.provider));
+	const id = key.id;
+	return async () => {
+		const member = randomUUID();
+		let delay: unknown;
+		try {
+			delay = await redisClient.eval(
+				RESERVE_KEY_REQUEST,
+				keys.length,
+				...keys,
+				Date.now(),
+				member,
+				exempt ? 1 : 0,
+				...limits,
+			);
+		} catch (error) {
+			logger.error("Error reserving provider key capacity:", error as Error);
+			return undefined;
+		}
+		if (typeof delay === "number" && delay > 0) {
+			throw new ProviderKeyRateLimitError(
+				"The video credential is at its configured rate limit. Please try again later.",
+				new Map([[id, delay]]),
+			);
+		}
+		return async () => {
+			try {
+				const release = redisClient.multi();
+				for (const name of keys) {
+					release.zrem(name, member);
+				}
+				await release.exec();
+			} catch (error) {
+				logger.error("Error releasing provider key capacity:", error as Error);
+			}
+		};
+	};
 }

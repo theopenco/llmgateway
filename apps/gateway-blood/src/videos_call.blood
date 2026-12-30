@@ -1,0 +1,239 @@
+/// Asks a provider for a video (`createUpstreamVideoJob`): what it has to be given first, the request itself and its answer.
+/// None of it ends when the client leaves: a video that is under way is paid for.
+namespace gateway.videos_call
+
+/// Why there is no job.
+pub enum Trouble {
+    /// The provider said so, with these headers.
+    Fault { fault: gateway.videos_answers.Fault, headers: Vec<gateway.desk.Header> },
+    /// The gateway did.
+    Refused(gateway.auth.Refusal),
+    /// There was no answer. When no other key is left the client gets this.
+    Unreached { answer: gateway.auth.Refusal, why: str },
+}
+
+pub struct Unmade {
+    pub trouble: Trouble,
+}
+
+pub struct Made {
+    pub upstream_id: str,
+    /// `upstreamRequest`, if the job's row is to have it.
+    pub request: gateway.value.Value,
+    pub response: gateway.value.Value,
+    /// What the video will be, when it follows a picture.
+    pub output: Option<gateway.videos_catalogue.Size>,
+}
+
+/// What the provider is asked with, besides the order.
+pub struct Way {
+    pub held: gateway.videos_keys.Held,
+    pub request_id: str,
+    pub trace: gateway.trace.Trace,
+    /// Where a video of the platform's own Vertex credentials goes.
+    pub output_uri: Option<str> = .None,
+    /// The pictures as the client named them, first, last and references.
+    pub first: Option<str> = .None,
+    pub last: Option<str> = .None,
+    pub references: Vec<str> = [],
+    /// Canonical id of the model.
+    pub model: str,
+    pub exemption: gateway.svc_keys.Exemption,
+    pub keeps_request: bool,
+}
+
+priv fn refused(refusal: gateway.auth.Refusal) -> Unmade { Unmade { trouble: .Refused(refusal.clone()) } }
+
+/// What `new URL` throws reaches the client as our own failure.
+priv fn bad_url() -> Unmade { Unmade { trouble: .Unreached { answer: gateway.refuse.unexpected(), why: "Invalid URL" } } }
+
+/// Has the provider make the video.
+pub fn make(mut d: gateway.desk.Desk, way: Way, order: gateway.videos_bodies.Order, deployment: gateway.videos_catalogue.Deployment) -> Made needs { gateway.desk.Host } fails { Unmade } {
+    let access = gateway.videos_keys.access_of(d, way.held, way.request_id, way.output_uri) catch { refusal => fail refused(refusal) }
+    let links = links_of(mut d, way, access, order, deployment)?
+    if access.provider == "google-ai-studio" {
+        if order.source is .Some(source) { check_link(mut d, source.url)? }
+        for url in order.videos { check_link(mut d, url)? }
+    }
+    let sent = gateway.videos_bodies.build(order, deployment, d.catalogue.video_sizes, access, links) catch {
+        gateway.videos_bodies.BadUrl {} => fail bad_url(),
+        refusal => fail refused(refusal),
+    }
+    let request: gateway.value.Value = .Undefined
+    if way.keeps_request {
+        if sent.recorded is .Some(json) { request = gateway.value.parse(json) ?? .Undefined } else if sent.body is .Json(json) { request = gateway.value.parse(json) ?? .Undefined }
+    }
+    let is_preview = deployment.shape is .KlingPreview
+    let held: Option<gateway.svc_keys.Reservation> = .None
+    if is_preview && way.held.row is .Some(row) {
+        held = gateway.svc_keys.reserve_provider_key(mut d, row, way.model, way.exemption) catch { refusal => fail refused(refusal) }
+    }
+    let raw = ask(mut d, way, sent, !(deployment.shape is .MinimaxV2)) catch {
+        Unmade { trouble } => {
+            // Nothing was begun, so the key has its place back.
+            if held is .Some(place) && trouble is .Fault { fault, .. } && fault.status is 400 | 401 | 402 | 403 | 404 | 413 | 415 | 422 | 429 { gateway.svc_keys.release_provider_key(mut d, place) }
+            fail Unmade { trouble }
+        },
+    }
+    let accepted = gateway.videos_answers.accept(order, access, sent, move raw) catch { refusal => fail refused(refusal) }
+    Made { upstream_id: accepted.upstream_id.clone(), request, response: settled(accepted.response), output: sent.output.clone() }
+}
+
+/// An answer that says the video has failed already has that as its status, and the error where the worker looks for it.
+pub fn settled(answer: gateway.value.Value) -> gateway.value.Value {
+    let .Some(error) = gateway.videos_errors.finished_error(answer) else { return answer.clone() }
+    let fields: Vec<gateway.value.Field> = if answer is .Object(all) { all.clone() } else { [] }
+    gateway.value.set(mut fields, "status", .Text("failed"))
+    gateway.value.set(mut fields, "error", error.clone())
+    .Object(move fields)
+}
+
+// Links
+
+/// `assertVideoInputUrl`: refuses a link nobody may be sent to.
+pub fn assert_link(mut d: gateway.desk.Desk, url: str, prefix: str = "") needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if !url.starts_with("data:") && gateway.desk.why_unsafe(mut d, url) is .Some(why) { fail refuse_link(d, why, prefix) }
+}
+
+pub fn refuse_link(d: gateway.desk.Desk, why: gateway.refused_url.Why, prefix: str = "") -> gateway.auth.Refusal needs { gateway.desk.Host } {
+    gateway.desk.tell_refusal(d, why)
+    gateway.auth.Refusal { status: 400, message: "$prefix${gateway.refused_url.MESSAGE}" }
+}
+
+/// A link the provider is going to follow itself.
+priv fn check_link(mut d: gateway.desk.Desk, url: str, prefix: str = "") needs { gateway.desk.Host } fails { Unmade } { assert_link(mut d, url, prefix) catch { refusal => fail refused(refusal) } }
+
+/// The pictures as links, for AtlasCloud, which takes nothing else: those the client has as links, and the others uploaded.
+priv fn links_of(mut d: gateway.desk.Desk, way: Way, access: gateway.videos_bodies.Access, order: gateway.videos_bodies.Order, deployment: gateway.videos_catalogue.Deployment) -> gateway.videos_bodies.Links
+    needs { gateway.desk.Host }
+    fails { Unmade }
+{
+    let links = gateway.videos_bodies.Links {}
+    if access.provider != "atlascloud" { return links }
+    if deployment.shape is .KlingPreview {
+        if order.draft is .Finalize { .. } { return links }
+        let urls = linked(mut d, way, access, [frame("", order.first), frame("", order.last)])?
+        if order.first is .Some(_) { links.first = urls.get_cloned(0) }
+        if order.last is .Some(_) { links.last = urls.get_cloned(1) }
+        return links
+    }
+    if !gateway.videos_bodies.wants_links(order, deployment) { return links }
+    if gateway.videos_bodies.refuse_unlinked(deployment, way.first.is_some(), way.last.is_some(), way.references.len(), order.audios) is .Some(refusal) { fail refused(refusal) }
+    if deployment.shape is .Fabric {
+        if order.audios.get_view(0) is .Some(audio) { check_link(mut d, audio)? }
+        links.references = linked(mut d, way, access, [frame(way.references.get_cloned(0) ?? "", order.references.get_cloned(0))])?
+        return links
+    }
+    let wanted: Vec<Frame> = [frame(way.first ?? "", order.first), frame(way.last ?? "", order.last)]
+    if !(deployment.shape is .Luma) { for at in 0..way.references.len() { wanted.push(frame(way.references[at], order.references.get_cloned(at))) } }
+    let urls = linked(mut d, way, access, move wanted)?
+    if way.first is .Some(_) { links.first = urls.get_cloned(0) }
+    if way.last is .Some(_) { links.last = urls.get_cloned(1) }
+    for at in 2..urls.len() { links.references.push(urls[at].clone()) }
+    if deployment.shape is .KlingOmni && order.mode is .Reference && order.videos.get_view(0) is .Some(video) { check_link(mut d, video)? }
+    links
+}
+
+/// A picture as the client named it and as it was read. Without either there is none.
+priv struct Frame {
+    url: str,
+    picture: Option<gateway.videos_bodies.Picture>,
+}
+
+priv fn frame(url: str, picture: Option<gateway.videos_bodies.Picture>) -> Frame { Frame { url: url.clone(), picture: picture.clone() } }
+
+/// `getAtlasCloudImageUrl` for all pictures side by side: a link for each, empty where there is no picture.
+priv fn linked(mut d: gateway.desk.Desk, way: Way, access: gateway.videos_bodies.Access, move frames: Vec<Frame>) -> Vec<str> needs { gateway.desk.Host } fails { Unmade } {
+    let urls: Vec<str> = []
+    let tasks: Vec<gateway.tasks.Task> = []
+    let places: Vec<u64> = []
+    let asked: Vec<str> = []
+    for at in 0..frames.len() {
+        let url = frames[at].url
+        urls.push(url.clone())
+        if gateway.videos_bodies.is_https(url) {
+            check_link(mut d, url, "Invalid image input: ")?
+        } else if frames[at].picture is .Some(picture) {
+            let sent = gateway.videos_bodies.upload(access, picture) catch { gateway.videos_bodies.BadUrl {} => fail bad_url() }
+            tasks.push(.Call(request_of(d, way, sent)?))
+            asked.push(sent.url.clone())
+            places.push(at)
+        }
+    }
+    if !tasks.is_empty() {
+        let replies = gateway.desk.all_of(mut d, move tasks) catch { gateway.desk.Left {} => fail bad_url() }
+        for at in 0..replies.len() {
+            let .Called(reply) = replies[at] else { fail bad_url() }
+            let .Some(link) = gateway.videos_bodies.uploaded_link(told(d, way, asked[at], reply, true)?) else {
+                fail refused(gateway.auth.Refusal { status: 502, message: "AtlasCloud media upload did not return a usable URL" })
+            }
+            urls[places[at]] = link
+        }
+    }
+    urls
+}
+
+// The call
+
+/// `fetchUpstreamJson`.
+priv fn ask(mut d: gateway.desk.Desk, way: Way, sent: gateway.videos_bodies.Sent, has_codes: bool) -> gateway.value.Value needs { gateway.desk.Host } fails { Unmade } {
+    let request = request_of(d, way, sent)?
+    let reply = gateway.tasks.call(mut d, move request) catch { gateway.desk.Left {} => fail bad_url() }
+    told(d, way, sent.url, reply, has_codes)?
+}
+
+priv fn request_of(d: gateway.desk.Desk, way: Way, sent: gateway.videos_bodies.Sent) -> gateway.desk.Request fails { Unmade } {
+    let is_elsewhere = d.cfg.is_eu && !gateway.eu.is_resident_request(sent.url, if sent.body is .Json(json) { .Some(json.view_of()) } else { .None }, d.catalogue.eu_hosts)
+    if is_elsewhere {
+        let answer = gateway.eu.outside()
+        fail Unmade { trouble: .Unreached { answer, why: "a provider outside of the EU" } }
+    }
+    let headers: Vec<gateway.desk.Header> = []
+    for (name, value) in sent.headers { headers.push(gateway.desk.Header { name: name.clone(), value: value.clone() }) }
+    gateway.desk.Request {
+        method: "POST",
+        url: sent.url.clone(),
+        headers,
+        body: match sent.body {
+            .Json(json) => .Bytes(json.clone()),
+            .Form(parts) => .Parts(parts.clone()),
+        },
+        guard: if way.held.is_tenant && d.world.video.guards { .Tenant } else { .Provider },
+        trace: .Some(way.trace.clone()),
+        heeds_client: false,
+        most_bytes: if way.held.is_tenant { .Some(d.cfg.stream_buffer()) } else { .None },
+        cuts_errors: way.held.is_tenant,
+    }
+}
+
+/// What the provider has said, which was asked at `url`.
+priv fn told(d: gateway.desk.Desk, way: Way, url: str, reply: gateway.tasks.Reply, has_codes: bool) -> gateway.value.Value needs { gateway.desk.Host } fails { Unmade } {
+    let .Said { status, reason, headers, bytes } = reply else {
+        if reply is .Unheard(failed) { fail unreached(failed) }
+        fail bad_url()
+    }
+    let known = d.catalogue.provider(way.held.provider)
+    let is_stealth = if known is .Some(provider) { provider.call.stealth } else { false }
+    let answer = gateway.videos_answers.read(way.held.provider, is_stealth, status.to_u64(), reason, bytes, has_codes) catch {
+        fault => {
+            // What follows the question mark may be a key.
+            let place: view str = url[..(url.find("?") ?? url.len())]
+            let words = if status < 200 || status > 299 { "Upstream video request failed" } else { "Upstream video request returned an application error" }
+            let line = gateway.journal.warn(words).text("url", place).count("status", fault.status)
+            let said: Option<gateway.value.Value> = try gateway.value.parse(std.bytes.of_str(fault.text))
+            if said is .Some(json) { line = line.json("body", gateway.value.to_json(json)) }
+            gateway.desk.tell(d, line)
+            fail Unmade { trouble: .Fault { fault, headers: headers.clone() } }
+        },
+    }
+    answer
+}
+
+/// What `app.onError` makes of a call that did not get through: `isUpstreamTermination` or our own failure.
+priv fn unreached(failed: gateway.desk.Failed) -> Unmade {
+    if failed.refused is .Some(_) { return Unmade { trouble: .Unreached { answer: gateway.refuse.refused_base_url(), why: gateway.refused_url.MESSAGE } } }
+    let as_logged = failed.as_failure()
+    let is_cut = failed.is_too_large || gateway.failure.is_termination(as_logged)
+    let answer = if is_cut { gateway.auth.Refusal { status: 502, message: "Upstream connection terminated" } } else { gateway.refuse.unexpected() }
+    Unmade { trouble: .Unreached { answer, why: "${as_logged.text} ${std.text.ascii_lower_str(as_logged.why ?? "")}" } }
+}

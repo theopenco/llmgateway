@@ -1,11 +1,11 @@
 /**
  * Catalogue model ids: lowercase letters, digits, dots and hyphens, starting
- * and ending with a letter or digit (e.g. "deepseek-v4.1-flash"). Every model
+ * and ending with a letter or digit (e.g. "deepseek-v4.1-flash-1214"). Every model
  * in the catalogue satisfies it; see model-id.spec.ts.
  */
 export const MODEL_ID_PATTERN = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 
-const MODEL_ID_EXAMPLE = "deepseek-v4.1-flash";
+const MODEL_ID_EXAMPLE = "deepseek-v4.1-flash-1214";
 
 export function isValidModelId(id: string): boolean {
 	return MODEL_ID_PATTERN.test(id);

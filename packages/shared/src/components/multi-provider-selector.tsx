@@ -44,6 +44,8 @@ export interface SelectableProviderOption {
 	meetsPolicy?: boolean;
 	/** Human-readable requirements behind `meetsPolicy === false`. */
 	policyNotes?: string[];
+	/** Short marker shown next to the name. */
+	note?: string;
 }
 
 interface MultiProviderSelectorProps {
@@ -125,6 +127,11 @@ export function MultiProviderSelector({
 									/>
 								)}
 								{provider?.name ?? providerId}
+								{provider?.note && (
+									<span className="font-normal text-muted-foreground">
+										· {provider.note}
+									</span>
+								)}
 								{provider?.meetsPolicy === false && (
 									<span
 										title={
@@ -140,9 +147,11 @@ export function MultiProviderSelector({
 									</span>
 								)}
 								<Button
+									type="button"
 									variant="ghost"
 									size="sm"
 									className="h-3 w-3 p-0 hover:bg-transparent"
+									aria-label={`Remove ${provider?.name ?? providerId}`}
 									onClick={() => removeProvider(providerId)}
 								>
 									<X className="h-2 w-2" />
@@ -208,6 +217,11 @@ export function MultiProviderSelector({
 												)}
 												<div className="min-w-0">
 													<span className="font-medium">{provider.name}</span>
+													{provider.note && (
+														<p className="text-xs text-muted-foreground">
+															{provider.note}
+														</p>
+													)}
 													{provider.meetsPolicy === false &&
 														provider.policyNotes &&
 														provider.policyNotes.length > 0 && (

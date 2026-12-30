@@ -1,0 +1,13 @@
+{
+	"id": "10",
+	"title": "Hold the stare",
+	"start": "02:26",
+	"end": "02:38",
+	"request": {
+		"model": "atlascloud/kling-v4-5-preview",
+		"seconds": 12,
+		"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–3s: Above the clouds, keep both fighters tiny. They collide once. A white ring races outward. 3–7s: Hold the horizon. A broken district rises into the sky behind them. 7–9s: Rush toward the fighter on the right as the smile fades. 9–12s: Hold on the serious face. No cut, no zoom. Only wind in the fabric. Drop the impact sounds.",
+		"draft": true,
+		"size": "848x480"
+	}
+}

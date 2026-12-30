@@ -7,6 +7,7 @@ import { redisClient } from "@llmgateway/cache";
 import {
 	admitSortedSetEntry,
 	checkAndAddSlidingWindow,
+	readRequestWindow,
 } from "./rate-limit-windows.js";
 
 describe("admitSortedSetEntry against Redis", () => {
@@ -21,6 +22,26 @@ describe("admitSortedSetEntry against Redis", () => {
 		if (keys.length > 0) {
 			await redisClient.del(...keys.splice(0));
 		}
+	});
+
+	it("reads the expiry that frees capacity while another request trims the window", async () => {
+		const key = newKey();
+		const now = Date.now();
+		await redisClient.zadd(
+			key,
+			now - 86_399_999,
+			"first",
+			now - 86_300_000,
+			"second",
+			now - 1000,
+			"third",
+		);
+		const [before, after] = await Promise.all([
+			readRequestWindow(key, "rpd", 2, now, "none", "strict"),
+			readRequestWindow(key, "rpd", 2, now + 2, "none", "strict"),
+		]);
+		expect(before).toMatchObject({ currentCount: 3, retryAfter: 100 });
+		expect(after).toMatchObject({ currentCount: 2, retryAfter: 100 });
 	});
 
 	it("admits under the limit, records the member and sets the TTL", async () => {

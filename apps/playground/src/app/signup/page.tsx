@@ -99,6 +99,7 @@ function Signup() {
 						email: values.email,
 						name: values.name,
 					});
+					posthog.capture("signup_completed", { method: "email" });
 					toast.success("Account created", {
 						description:
 							"Please check your email to verify your account before signing in.",
@@ -167,11 +168,13 @@ function Signup() {
 							setIsLoading={setIsLoading}
 							callbackPath={returnUrl}
 							errorCallbackPath="/signup"
+							newUserCallbackPath={returnUrl}
 							requestSignUp
 							dividerAfter
 						/>
 						<Form {...form}>
 							<form
+								method="post"
 								onSubmit={form.handleSubmit(onSubmit)}
 								className="space-y-4"
 							>

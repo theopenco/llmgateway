@@ -1,5 +1,6 @@
 appId: io.llmgateway.lounge
 ---
+# Run right after appearance.yaml, with the simulator switched to dark.
 - assertVisible:
     id: appearance-light
     text: "radio button, checked"

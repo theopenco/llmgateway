@@ -1,11 +1,18 @@
 import { HTTPException } from "hono/http-exception";
 import { describe, expect, it } from "vitest";
 
+import { loadDecisionImage } from "./load-decision-image.js";
 import {
 	fromTypeSafeResponse,
+	loadClefImages,
+	loadPerplexityImages,
 	loadTypeSafeAssets,
+	MAX_PERPLEXITY_DECISION_IMAGES,
 	MAX_TYPESAFE_IMAGES,
+	planClefImages,
+	planPerplexityImages,
 	planTypeSafeImages,
+	toPerplexityDecisionRequest,
 	toTypeSafeRequest,
 	type DecisionRequestBody,
 	extractInlineImages,
@@ -280,5 +287,185 @@ describe("typesafe translation", () => {
 			"typesafe/jev-1.13.0",
 		);
 		expect(response.answers).toEqual([{ type: "refusal", name: "x" }]);
+	});
+});
+
+describe("perplexity translation", () => {
+	const request: DecisionRequestBody = {
+		model: "guardian-1-decider",
+		input: [
+			{ role: "user", content: "Agent session:" },
+			{
+				role: "user",
+				content: [
+					{ type: "input_text", text: "Screenshot:" },
+					{ type: "input_image", image_url: "https://example.com/a.png" },
+				],
+			},
+		],
+		questions: [
+			{ type: "predicate", name: "exfil", instructions: "Exfiltration?" },
+			{
+				type: "choice",
+				name: "team",
+				instructions: "Which team?",
+				choices: [
+					{ value: "security", description: "Incidents" },
+					{ value: true },
+				],
+			},
+			{
+				type: "score",
+				name: "severity",
+				instructions: "How severe?",
+				levels: [{ label: "Low" }, { label: "High", description: "Breach" }],
+			},
+		],
+	};
+
+	it("puts images inline in an array state as data-URL image_url parts", async () => {
+		const urls = planPerplexityImages(request.input);
+		const dataUrls = await loadPerplexityImages(urls, async () => ({
+			data: "iVBORw0KGgo=",
+			mimeType: "image/PNG",
+		}));
+		const body = toPerplexityDecisionRequest(
+			"guardian-1-decider",
+			request,
+			dataUrls,
+		);
+
+		expect(body).toEqual({
+			model: "guardian-1-decider",
+			state: [
+				"Agent session:",
+				"Screenshot:",
+				{
+					type: "image_url",
+					image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+				},
+			],
+			questions: {
+				exfil: { type: "noul", instructions: "Exfiltration?" },
+				team: {
+					type: "choice",
+					instructions: "Which team?",
+					criteria: { security: "Incidents", true: null },
+				},
+				severity: {
+					type: "score",
+					instructions: "How severe?",
+					criteria: ["Low", "High: Breach"],
+				},
+			},
+		});
+	});
+
+	it("sends image/jpg as image/jpeg", async () => {
+		const [url] = await loadPerplexityImages(
+			["https://example.com/a.jpg"],
+			async () => ({ data: "/9j/", mimeType: "image/JPG" }),
+		);
+		expect(url).toBe("data:image/jpeg;base64,/9j/");
+	});
+
+	it("sends text-only input as a string state", () => {
+		const body = toPerplexityDecisionRequest("guardian-1-decider", {
+			...request,
+			input: "bash: cat .env",
+		});
+		expect(body.state).toBe("bash: cat .env");
+	});
+
+	it("accepts WebP and rejects other image types and too many images", async () => {
+		expect(
+			planPerplexityImages(imageInput(["data:image/webp;base64,UklGRg=="])),
+		).toHaveLength(1);
+		expect(() =>
+			planPerplexityImages(imageInput(["data:image/gif;base64,R0lG"])),
+		).toThrow("PNG, JPEG and WebP");
+		await expect(
+			loadPerplexityImages(["https://example.com/a.gif"], async () => ({
+				data: "R0lG",
+				mimeType: "image/gif",
+			})),
+		).rejects.toThrow("PNG, JPEG and WebP");
+		expect(() =>
+			planPerplexityImages(
+				imageInput(
+					Array.from(
+						{ length: MAX_PERPLEXITY_DECISION_IMAGES + 1 },
+						() => "data:image/png;base64,iVBORw0KGgo=",
+					),
+				),
+			),
+		).toThrow(`at most ${MAX_PERPLEXITY_DECISION_IMAGES} images`);
+	});
+});
+
+describe("clef translation", () => {
+	it("numbers images and accepts only embedded formats Clef reads", () => {
+		expect(planClefImages(imageInput(["first", "second"])).refs).toEqual([
+			"[image 1]",
+			"[image 2]",
+		]);
+		expect(() =>
+			planClefImages(imageInput(["data:image/gif;base64,R0lG"])),
+		).toThrow("PNG, JPEG and WebP");
+		expect(() =>
+			planClefImages(
+				imageInput(
+					Array.from({ length: MAX_TYPESAFE_IMAGES + 1 }, () => "url"),
+				),
+			),
+		).toThrow(`at most ${MAX_TYPESAFE_IMAGES} images`);
+	});
+
+	it("limits images to 4 MB each and 16 MB in total", async () => {
+		const limits: number[] = [];
+		// 3.75 MiB decoded.
+		const data = "A".repeat(5 * 1024 * 1024);
+		const load = (count: number) =>
+			loadClefImages(
+				Array.from({ length: count }, () => "url"),
+				async (_url, maxSizeMB) => {
+					limits.push(maxSizeMB);
+					return { data, mimeType: "image/jpg" };
+				},
+			);
+
+		const images = await load(4);
+		expect(images[0].content_type).toBe("image/jpeg");
+		expect(limits).toEqual([4, 4, 4, 4]);
+
+		limits.length = 0;
+		await load(5);
+		// Four images leave 1 MB of the total for the fifth.
+		expect(limits[4]).toBeLessThanOrEqual(1);
+		await expect(load(6)).rejects.toThrow("at most 16MB");
+	});
+
+	it("accepts exactly 16 MiB of images and refuses one byte more", async () => {
+		const MiB = 1024 * 1024;
+		const load = (sizes: number[]) =>
+			loadClefImages(
+				sizes.map(
+					(size) =>
+						`data:image/png;base64,${Buffer.alloc(size).toString("base64")}`,
+				),
+				(url, maxSizeMB) =>
+					loadDecisionImage(url, maxSizeMB, new AbortController().signal),
+			);
+
+		await expect(load([4, 4, 4, 4].map((n) => n * MiB))).resolves.toHaveLength(
+			4,
+		);
+		const rest = MiB - 1000;
+		const full = 4 * MiB;
+		const four = [full, full, full, full - rest];
+		await expect(load([...four, rest])).resolves.toHaveLength(5);
+		await expect(load([...four, rest + 1])).rejects.toThrow(
+			"exceeds the 0.9MB limit",
+		);
 	});
 });

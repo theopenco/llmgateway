@@ -425,6 +425,19 @@ describe("Gemini Omni 1.1 Flash", () => {
 });
 
 describe("video cost estimate", () => {
+	test("uses silent tiers for an explicit video-only preview without lowering the default reservation", () => {
+		const tier = {
+			perSecondPrice: {
+				default_audio: "0.15",
+				default_video: "0.10",
+				"4k_audio": "0.35",
+				"4k_video": "0.30",
+			},
+		};
+		expect(estimateVideoCostUsd(tier, "720p", 8, 0)).toBe(1.2);
+		expect(estimateVideoCostUsd(tier, "720p", 8, 0, 0, false)).toBe(0.8);
+		expect(estimateVideoCostUsd(tier, "4k", 8, 0, 0, false)).toBe(2.4);
+	});
 	test("prices the audio rate for the resolution plus input images", () => {
 		expect(
 			estimateVideoCostUsd(

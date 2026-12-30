@@ -20,9 +20,9 @@ describe("exceedsJsonDepth", () => {
 		expect(exceedsJsonDepth({ a: [{ b: "x" }] }, 3)).toBe(false);
 	});
 
-	it("handles nesting too deep for JSON.stringify", () => {
+	it("checks 100,000 levels without overflowing the call stack", () => {
 		const value = nested(100_000);
-		expect(() => JSON.stringify(value)).toThrow(RangeError);
 		expect(exceedsJsonDepth(value)).toBe(true);
+		expect(exceedsJsonDepth(value, 100_000)).toBe(false);
 	});
 });

@@ -1,0 +1,246 @@
+/// The form of `POST /v1/audio/transcriptions`, read as the schema and the first lines of the handler in
+/// `transcriptions.ts` read it, and what one transcription is billed.
+namespace gateway.transcript_form
+
+/// A field the client got wrong, or left out.
+pub struct Wrong {
+    pub message: str,
+    pub param: Option<str>,
+    pub code: str,
+}
+
+pub fn Wrong.json(wrong: Wrong) -> std.bytes.Bytes {
+    let error: gateway.value.Value = .Object([
+        gateway.value.named("message", .Text(wrong.message.clone())),
+        gateway.value.named("type", .Text("invalid_request_error")),
+        gateway.value.named("param", if wrong.param is .Some(name) { .Text(name.clone()) } else { .Null }),
+        gateway.value.named("code", .Text(wrong.code.clone())),
+    ])
+    gateway.value.to_json(.Object([gateway.value.named("error", move error)]))
+}
+
+pub struct Ask {
+    pub model: str,
+    pub options: gateway.transcripts.Options,
+    pub audio: std.bytes.Bytes,
+    /// `getClientSafetyIdentifierParams`: only logged.
+    pub safety_identifier: Option<str>,
+}
+
+pub enum Reading {
+    /// Zod's complaints.
+    Issues(Vec<gateway.zod.Issue>),
+    /// There is a NUL character in one of the texts.
+    Nul,
+    Wrong(Wrong),
+    Right(Ask),
+}
+
+/// `/^multipart\/form-data(;\s?boundary=[a-zA-Z0-9'"()+_,\-./:=?]+)?$/i`: the content types `@hono/zod-openapi` lets through.
+pub fn is_admitted(content_type: str) -> bool {
+    let bytes: [u8] = content_type
+    let kind = "multipart/form-data"
+    if bytes.len() < kind.len() || !std.bytes.eq_ignore_ascii_case(bytes, 0, kind.len(), kind) { return false }
+    let rest: [u8] = bytes[kind.len()..]
+    if rest.len() == 0 { return true }
+    if rest[0] != ';' { return false }
+    // Latin-1 is all a header has, and the only space in it beyond ASCII is the one that does not break.
+    let text = after_space(rest[1..])
+    if text.len() <= 9 || !std.bytes.eq_ignore_ascii_case(text, 0, 9, "boundary=") { return false }
+    text[9..].all({ b => std.text.is_ascii_alnum(b) || std.bytes.find_byte("'\"()+_,-./:=?", 0, 13, b) < 13 })
+}
+
+priv fn after_space(text: [u8]) -> [u8] from { text } {
+    if text.len() > 0 && (text[0] == ' ' || (text[0] >= '\t' && text[0] <= '\r')) { return text[1..] }
+    if text.len() > 1 && text[0] == 0xc2 && text[1] == 0xa0 { return text[2..] }
+    text
+}
+
+pub fn read(parts: [gateway.desk.Part]) -> Reading fails { gateway.zod.Broken } {
+    let form = grouped(parts)
+    let schema = gateway.zod.Schema.load(gateway.transcript_rules.FORM)?
+    let found = gateway.zod.parse(schema, .Object(form.clone()), gateway.zod.no_hooks())
+    if !found.issues.is_empty() {
+        let issues = found.issues.clone()
+        for issue in mut issues { if is_file(parts, issue.dotted()) { issue.message = issue.message.replace("received array", "received File") } }
+        return .Issues(issues)
+    }
+    if parts.any({ part => part.filename.is_none() && std.bytes.find_byte(part.value, 0, part.value.len(), 0) < part.value.len() }) { return .Nul }
+    let .Some(model) = first(form, "model") else { return .Wrong(Wrong { message: "Missing required field: model", param: .Some("model"), code: "invalid_parameters" }) }
+    let at = parts.find_index({ part => part.name == "file" })
+    let file: Option<gateway.transcripts.File> = .None
+    let audio = std.bytes.Bytes.new()
+    if at is .Some(i) && parts[i].filename is .Some(name) {
+        file = .Some(gateway.transcripts.File { name: name.clone(), mime: parts[i].content_type.clone() ?? "" })
+        audio = parts[i].value.clone()
+    }
+    let url = first(form, "url")
+    if file.is_none() && url.is_none() { return .Wrong(Wrong { message: "Either an audio `file` or a `url` must be provided", param: .Some("file"), code: "invalid_parameters" }) }
+    let keyterms: Vec<str> = []
+    if first(form, "keyterm") is .Some(term) { keyterms.push(term) }
+    .Right(Ask {
+        model,
+        options: gateway.transcripts.Options {
+            language: first(form, "language"),
+            diarize: first(form, "diarize") == .Some("true"),
+            filler_words: first(form, "filler_words") == .Some("true"),
+            keyterms,
+            url,
+            file,
+        },
+        audio,
+        safety_identifier: safety_identifier(form),
+    })
+}
+
+priv const FIELDS: [str; 9] = ["model", "file", "url", "language", "diarize", "filler_words", "keyterm", "safety_identifier", "user"]
+
+/// The fields anybody reads, as Hono's validator puts them together: more than one of a name are a list. A file is an
+/// empty list, which no field that has to be text takes either.
+priv fn grouped(parts: [gateway.desk.Part]) -> Vec<gateway.value.Field> {
+    let form: Vec<gateway.value.Field> = []
+    for name in FIELDS {
+        let all: Vec<gateway.value.Value> = []
+        for part in parts { if part.name == name { all.push(if part.filename.is_some() { .List([]) } else { .Text(std.text.from_utf8_lossy(part.value)) }) } }
+        if all.len() == 1 { form.push(gateway.value.named(name, all[0].clone())) } else if all.len() > 1 { form.push(gateway.value.named(name, .List(move all))) }
+    }
+    form
+}
+
+/// Whether the one part of that name is a file.
+priv fn is_file(parts: [gateway.desk.Part], name: str) -> bool {
+    let count: u64 = 0
+    let has_file = false
+    for part in parts {
+        if part.name != name { continue }
+        count += 1
+        has_file = part.filename.is_some()
+    }
+    count == 1 && has_file
+}
+
+/// `firstString`.
+priv fn first(form: Vec<gateway.value.Field>, name: str) -> Option<str> {
+    let .Some(value) = gateway.value.get_in(form, name) else { return .None }
+    let one: view gateway.value.Value = if value is .List(all) && all.len() > 0 { all[0] } else { value }
+    if one is .Text(text) && !text.is_empty() { .Some(text.clone()) } else { .None }
+}
+
+/// An empty `safety_identifier` does not fall back to `user`.
+priv fn safety_identifier(form: Vec<gateway.value.Field>) -> Option<str> {
+    let given: Option<str> = if gateway.value.get_in(form, "safety_identifier").is_some() { first(form, "safety_identifier") } else { first(form, "user") }
+    let .Some(id) = given else { return .None }
+    if std.text.char_count(id) <= 128 { .Some(id) } else { .None }
+}
+
+// What the row says of the request
+
+/// `inputPreview`.
+pub fn preview(ask: Ask) -> str {
+    if ask.options.file is .Some(file) {
+        let name: str = if file.name.is_empty() { "audio" } else { file.name.clone() }
+        return "[audio file: $name (${ask.audio.len()} bytes)]"
+    }
+    "[audio url: ${ask.options.url ?? ""}]"
+}
+
+/// `upstreamRequestSummary`: the request without the audio.
+pub fn summary(provider: str, model: str, ask: Ask) -> Vec<gateway.value.Field> {
+    let o = ask.options
+    let fields: Vec<gateway.value.Field> = [gateway.value.named("model", .Text(model.clone()))]
+    if o.file is .Some(file) {
+        fields.push(gateway.value.named("file", .Object([gateway.value.named("name", .Text(file.name.clone())), gateway.value.named("size", .Number(ask.audio.len().to_f64()))])))
+    }
+    if o.url is .Some(url) { fields.push(gateway.value.named("url", .Text(url.clone()))) }
+    if o.language is .Some(language) {
+        fields.push(gateway.value.named("language", .Text(language.clone())))
+        if provider == "xai" { fields.push(gateway.value.named("format", .Bool(true))) }
+    }
+    if o.diarize { fields.push(gateway.value.named("diarize", .Bool(true))) }
+    if o.filler_words { fields.push(gateway.value.named("filler_words", .Bool(true))) }
+    if !o.keyterms.is_empty() {
+        let terms: Vec<gateway.value.Value> = []
+        for term in o.keyterms { terms.push(.Text(term.clone())) }
+        fields.push(gateway.value.named("keyterm", .List(move terms)))
+    }
+    fields
+}
+
+/// The request as the row keeps it: the summary and who the end user is.
+pub fn raw_request(provider: str, model: str, ask: Ask) -> gateway.value.Value {
+    let fields = summary(provider, model, ask)
+    if ask.safety_identifier is .Some(id) { fields.push(gateway.value.named("safety_identifier", .Text(id.clone()))) }
+    .Object(move fields)
+}
+
+pub fn no_such_model(requested: str) -> Wrong { Wrong { message: "Transcription model not found: $requested", param: .Some("model"), code: "model_not_found" } }
+
+// The answer
+
+/// What the client gets and what the row says of it.
+pub struct Billed {
+    pub body: std.bytes.Bytes,
+    /// `[transcript: … chars, …s audio]`.
+    pub content: gateway.value.Value,
+    pub input_tokens: Option<f64> = .None,
+    pub output_tokens: Option<f64> = .None,
+    pub input_cost: f64,
+    pub output_cost: f64,
+    pub request_cost: f64,
+    pub cost: f64,
+    pub is_estimate: bool,
+    /// The answer does not say how long the audio is.
+    pub lacks_duration: bool,
+}
+
+/// Bills an answer by its tokens or else by the length of the audio, and adds the cost to it. `model` is the name the
+/// client knows the model by.
+pub fn billed(provider: str, facts: gateway.audio.Facts, json: gateway.value.Value, model: str) -> Billed {
+    let fields: Vec<gateway.value.Field> = []
+    let tokens: Option<gateway.transcript_answer.Tokens> = .None
+    let is_object = json is .Object(_) | .List(_)
+    if is_object {
+        tokens = gateway.transcript_answer.tokens_of(provider, json)
+        if gateway.transcript_answer.normalized(provider, json) is .Object(found) { fields = found.clone() }
+    }
+    let seconds: Option<f64> = if gateway.value.get_in(fields, "duration") is .Some(.Number(x)) && x - x == 0.0 { .Some(x) } else { .None }
+    let request_cost = price(facts.request_price).to_f64()
+    let input_cost: f64 = 0.0
+    let output_cost: f64 = 0.0
+    if tokens is .Some(t) {
+        let audio_price = if facts.input_audio_price.is_some() { facts.input_audio_price.clone() } else { facts.input_price.clone() }
+        input_cost = gateway.decimal.of(t.audio).times(price(audio_price)).plus(gateway.decimal.of(t.text).times(price(facts.input_price))).to_f64()
+        output_cost = gateway.decimal.of(t.output).times(price(facts.output_price)).to_f64()
+    } else if seconds is .Some(heard) {
+        let least = facts.min_billed_seconds ?? 0.0
+        let units = if heard > least { heard } else { least }
+        input_cost = (gateway.decimal.of(units).over(gateway.decimal.of(3600.0)) ?? gateway.decimal.zero()).times(price(facts.input_audio_hour_price)).to_f64()
+    }
+    let cost = gateway.decimal.of(input_cost).plus(gateway.decimal.of(output_cost)).plus(gateway.decimal.of(request_cost)).to_f64()
+    let said: gateway.value.Value = .Null
+    if gateway.value.text_in(fields, "text") is .Some(text) {
+        let length: str = if seconds is .Some(x) { gateway.limits.number_text(x) } else { "?" }
+        said = .Text("[transcript: ${gateway.halves.len(text)} chars, ${length}s audio]")
+    }
+    if gateway.value.text_in(fields, "model").is_some() { gateway.value.set(mut fields, "model", .Text(model.clone())) }
+    if tokens is .Some(_) {
+        gateway.usage_cost.with_usage_cost(mut fields, cost, [("input_cost", input_cost), ("output_cost", output_cost), ("request_cost", request_cost)])
+    } else {
+        let quantities: Vec<gateway.value.Field> = if seconds is .Some(x) { [gateway.value.named("type", .Text("duration")), gateway.value.named("seconds", .Number(x))] } else { [] }
+        gateway.usage_cost.with_usage_cost(mut fields, cost, [("audio_input_cost", input_cost), ("request_cost", request_cost)], quantities)
+    }
+    Billed {
+        body: gateway.value.to_json(.Object(move fields)),
+        content: said,
+        input_tokens: if tokens is .Some(t) { .Some(t.audio + t.text) } else { .None },
+        output_tokens: if tokens is .Some(t) { .Some(t.output) } else { .None },
+        input_cost,
+        output_cost,
+        request_cost,
+        cost,
+        is_estimate: tokens.is_none() && seconds.is_none(),
+        lacks_duration: seconds.is_none(),
+    }
+}
+
+priv fn price(text: Option<str>) -> gateway.decimal.Decimal { if text is .Some(found) { gateway.decimal.parse(found) ?? gateway.decimal.zero() } else { gateway.decimal.zero() } }

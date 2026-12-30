@@ -7,7 +7,7 @@ export default function manifest(): MetadataRoute.Manifest {
 		name: BRAND.fullName,
 		short_name: BRAND.name,
 		description:
-			"The members' lounge for AI — chat with 200+ models, generate images, video and audio, and run multi-model group chats.",
+			"Chat with AI models, generate images, video and audio, and run multi-model group chats.",
 		start_url: "/",
 		display: "standalone",
 		background_color: "#ffffff",

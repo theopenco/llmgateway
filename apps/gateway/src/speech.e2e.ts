@@ -28,6 +28,9 @@ describe("e2e speech", getConcurrentTestOptions(), () => {
 		async ({ model, provider }) => {
 			const isMusic = provider.musicGenerations === true;
 			const requestId = generateTestRequestId();
+			const input = isMusic
+				? "A short, calm instrumental piano melody."
+				: "Hello from the LLM Gateway end-to-end speech test.";
 			const res = await app.request("/v1/audio/speech", {
 				method: "POST",
 				headers: {
@@ -37,12 +40,8 @@ describe("e2e speech", getConcurrentTestOptions(), () => {
 				},
 				body: JSON.stringify({
 					model,
-					...(isMusic
-						? { input: "A short, calm instrumental piano melody." }
-						: {
-								input: "Hello from the LLM Gateway end-to-end speech test.",
-								response_format: "wav",
-							}),
+					input,
+					...(isMusic ? {} : { response_format: "wav" }),
 				}),
 			});
 
@@ -80,6 +79,35 @@ describe("e2e speech", getConcurrentTestOptions(), () => {
 				expect(log.hasError).toBe(false);
 				expect(Number(log.cost)).toBeCloseTo(Number(provider.requestPrice), 6);
 			}
+			if (
+				provider.providerId === "alibaba" &&
+				provider.inputCharacterPrice === undefined
+			) {
+				// Token-priced Qwen TTS bills DashScope's reported token usage.
+				const log = await waitForLogByRequestId(requestId);
+				const promptTokens = Number(log.promptTokens);
+				const completionTokens = Number(log.completionTokens);
+				expect(promptTokens).toBeGreaterThan(0);
+				expect(completionTokens).toBeGreaterThan(0);
+				expect(log.estimatedCost).toBe(false);
+				const inputCost = promptTokens * Number(provider.inputPrice);
+				const outputCost =
+					completionTokens *
+					Number(provider.outputAudioPrice ?? provider.outputPrice);
+				expect(Number(log.cost)).toBeCloseTo(inputCost + outputCost, 12);
+			}
+			if (
+				provider.providerId === "mistral" ||
+				provider.providerId === "deepinfra"
+			) {
+				// Billed per input character; the input is ASCII.
+				const log = await waitForLogByRequestId(requestId);
+				expect(log.hasError).toBe(false);
+				expect(Number(log.cost)).toBeCloseTo(
+					input.length * Number(provider.inputCharacterPrice),
+					12,
+				);
+			}
 		},
 	);
 });
@@ -90,35 +118,90 @@ const openaiSpeechModels = speechModels.filter(
 );
 const speechCapabilityCases =
 	process.env.FULL_MODE === "true"
-		? openaiSpeechModels.flatMap((entry) => [
-				...(entry.provider.supportedVoices ?? []).map((voice) => ({
-					...entry,
-					capability: voice,
-					params: { voice, response_format: "wav" },
-				})),
-				...["mp3", "opus", "aac", "flac", "pcm"].map((response_format) => ({
-					...entry,
-					capability: response_format,
-					params: { response_format },
-				})),
-				...[0.25, 4].map((speed) => ({
-					...entry,
-					capability: "speed " + speed,
-					params: { speed, response_format: "wav" },
-				})),
-				...(entry.provider.inputCharacterPrice === undefined
-					? [
-							{
-								...entry,
-								capability: "instructions",
-								params: {
-									instructions: "Speak cheerfully.",
-									response_format: "wav",
+		? openaiSpeechModels
+				.flatMap((entry) => [
+					...(entry.provider.supportedVoices ?? []).map((voice) => ({
+						...entry,
+						capability: voice,
+						params: { voice, response_format: "wav" },
+					})),
+					...["mp3", "opus", "aac", "flac", "pcm"].map((response_format) => ({
+						...entry,
+						capability: response_format,
+						params: { response_format },
+					})),
+					...[0.25, 4].map((speed) => ({
+						...entry,
+						capability: "speed " + speed,
+						params: { speed, response_format: "wav" },
+					})),
+					...(entry.provider.inputCharacterPrice === undefined
+						? [
+								{
+									...entry,
+									capability: "instructions",
+									params: {
+										instructions: "Speak cheerfully.",
+										response_format: "wav",
+									},
 								},
+							]
+						: []),
+				])
+				.concat(
+					speechModels
+						.filter(({ provider }) => provider.providerId === "mistral")
+						.flatMap((entry) => [
+							// One voice per kind.
+							...["gb_jane_neutral", "voice_3150", "fr_marie_happy"].map(
+								(voice) => ({
+									...entry,
+									capability: voice,
+									params: { voice, response_format: "wav" },
+								}),
+							),
+							...["mp3", "opus", "flac", "pcm"].map((response_format) => ({
+								...entry,
+								capability: response_format,
+								params: { response_format },
+							})),
+						]),
+				)
+				.concat(
+					speechModels
+						.filter(({ provider }) => provider.providerId === "deepinfra")
+						.flatMap((entry) => [
+							...(entry.provider.supportedVoices ?? []).map((voice) => ({
+								...entry,
+								capability: voice,
+								params: { voice, response_format: "wav" },
+							})),
+							...["mp3", "opus", "flac", "pcm"].map((response_format) => ({
+								...entry,
+								capability: response_format,
+								params: { response_format },
+							})),
+							...(entry.provider.supportedSpeechLanguages ?? []).map(
+								(language) => ({
+									...entry,
+									capability: "language " + language,
+									params: { language, response_format: "wav" },
+								}),
+							),
+						]),
+				)
+				.concat(
+					speechModels
+						.filter(({ provider }) => provider.speechTextPrompt)
+						.map((entry) => ({
+							...entry,
+							capability: "instructions",
+							params: {
+								instructions: "a calm, warm female narrator",
+								response_format: "wav",
 							},
-						]
-					: []),
-			])
+						})),
+				)
 		: [];
 describe.skipIf(speechCapabilityCases.length === 0)(
 	"e2e OpenAI-compatible speech capabilities",

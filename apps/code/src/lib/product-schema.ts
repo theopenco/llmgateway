@@ -1,4 +1,5 @@
 import { DEV_PLAN_PRICES } from "@llmgateway/shared";
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 
 /**
  * Product + AggregateOffer JSON-LD for the three DevPass plans, shared by the
@@ -10,8 +11,7 @@ export function buildDevPassProductSchema(offerUrl: string) {
 		"@context": "https://schema.org",
 		"@type": "Product",
 		name: "DevPass by LLM Gateway",
-		description:
-			"Flat-rate AI coding plans with access to 200+ models — Claude Opus 4.8, GPT-5.5, Gemini 3.1 Pro, GLM-4.7, and more. Works with Claude Code, OpenCode, Empryo, SoulForge, and any OpenAI-compatible tool.",
+		description: `Monthly AI coding plans with ${MARKETING_STATS.codingModels} coding models. Use one key with compatible OpenAI and Anthropic clients.`,
 		brand: {
 			"@type": "Brand",
 			name: "LLM Gateway",

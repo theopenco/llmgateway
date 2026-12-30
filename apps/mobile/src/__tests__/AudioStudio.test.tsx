@@ -41,14 +41,10 @@ jest.mock("@/api/client", () => ({
 	queryClient: { invalidateQueries: jest.fn() },
 }));
 jest.mock("@/api/audio", () => ({
-	defaultAudioSettings: () => ({
-		voice: "alloy",
-		format: "wav",
-		speed: 1,
-		instructions: "",
-	}),
+	...jest.requireActual("@/api/audio"),
 	generateSpeech: jest.fn(),
 }));
+jest.mock("@/api/gateway", () => ({ gatewayClient: jest.fn() }));
 jest.mock("@/components/AudioResult", () => ({ AudioResult: () => null }));
 jest.useFakeTimers();
 
@@ -80,7 +76,7 @@ test("retains speech when saving history fails and retries without regenerating"
 	);
 	const user = userEvent.setup();
 	await user.press(
-		screen.getByRole("button", { name: "Audio model 1: Choose" }),
+		screen.getByRole("button", { name: "Audio model: Speech model" }),
 	);
 	expect(screen.queryByRole("button", { name: "Auto route" })).toBeNull();
 	expect(
@@ -91,18 +87,17 @@ test("retains speech when saving history fails and retries without regenerating"
 		screen.getByLabelText("Words to speak"),
 		"Welcome to the Lounge",
 	);
-	await user.press(screen.getByRole("button", { name: "Generate speech" }));
+	await user.press(screen.getByRole("button", { name: "Create speech" }));
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"History unavailable",
 	);
-	expect(
-		screen.getByRole("button", { name: "Generate speech" }),
-	).toBeDisabled();
-	await user.press(screen.getByRole("button", { name: "Retry saving audio" }));
+	await user.type(screen.getByLabelText("Words to speak"), "Last orders");
+	expect(screen.getByRole("button", { name: "Create speech" })).toBeDisabled();
+	await user.press(
+		screen.getByRole("button", { name: "Retry saving to history" }),
+	);
 	await waitFor(() =>
-		expect(
-			screen.getByRole("button", { name: "Generate speech" }),
-		).toBeEnabled(),
+		expect(screen.getByRole("button", { name: "Create speech" })).toBeEnabled(),
 	);
 	expect(generateSpeech).toHaveBeenCalledTimes(1);
 	expect(client.POST).toHaveBeenLastCalledWith("/playground/audio-history", {

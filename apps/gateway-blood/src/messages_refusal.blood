@@ -1,0 +1,113 @@
+/// What `/v1/messages` says about a body it does not take: the hook in front of the route in `anthropic.ts` and
+/// `openai-request-detection.ts`.
+namespace gateway.messages_refusal
+
+/// The answer to a body of the wrong shape, always with status 400.
+pub struct Refusal {
+    pub message: str,
+    /// What the log row says why.
+    pub cause: str,
+    /// What is wrong with the body, for the process log.
+    pub issues: str,
+}
+
+/// Explains a body. None when the schema takes it after all.
+pub fn explain(body: gateway.value.Value) -> Option<Refusal> needs { std.sys.Random } fails { gateway.zod.Broken } {
+    let schema = gateway.zod.Schema.load(gateway.messages_rules.BODY)?
+    let hooks = gateway.zod.Hooks { refine: { name, value => is_right(name, value) }, inspect: { _name, _value, _issues => () }, change: { name, value, _issues => adjust(name, mut value) } }
+    let found = gateway.zod.parse(schema, body, hooks)
+    if found.issues.len() == 0 { return .None }
+    let fields = openai_fields(body)
+    if fields.len() > 0 { return .Some(Refusal { message: openai_message(fields), cause: "openai_request_format", issues: gateway.zod.summary(found.issues) }) }
+    .Some(Refusal { message: "Invalid request format: ${worded(found.issues)}", cause: "invalid_request_format", issues: gateway.zod.summary(found.issues) })
+}
+
+/// The only refinement: a block that is known must not pass as one nobody knows.
+priv fn is_right(_name: str, value: gateway.value.Value) -> bool {
+    let .Some(kind) = gateway.value.text_at(value, "type") else { return true }
+    gateway.messages_schema.kind_named(kind) == .Unknown
+}
+
+/// The only change: a choice that is not Anthropic's is dropped before it is checked.
+priv fn adjust(_name: str, mut value: gateway.value.Value) {
+    let is_own = false
+    if gateway.value.text_at(value, "type") is .Some(kind) { is_own = kind == "auto" || kind == "any" || kind == "tool" || kind == "none" }
+    if !is_own { value = .Undefined }
+}
+
+// ---------------------------------------------------------------------------
+// Words
+// ---------------------------------------------------------------------------
+
+priv const MOST_ISSUES: u64 = 12
+
+/// `formatValidationIssues`: every complaint once, and only the first ones.
+priv fn worded(issues: Vec<gateway.zod.Issue>) -> str needs { std.sys.Random } {
+    let lines = gateway.messages.Names.new()
+    let out: str = ""
+    for issue in issues { flatten(issue, "", 0, mut lines, mut out) }
+    if lines.len() > MOST_ISSUES { out.push(", … and ${lines.len() - MOST_ISSUES} more") }
+    out
+}
+
+/// `flattenZodIssues`: what is wrong with a union is in its options.
+priv fn flatten(issue: gateway.zod.Issue, before: str, depth: u64, mut lines: gateway.messages.Names, mut out: str) needs { std.sys.Random } {
+    let path = issue.dotted()
+    if !before.is_empty() { path = if path.is_empty() { before.clone() } else { "$before.$path" } }
+    if issue.code == "invalid_union" && depth < 3 && issue.errors.any({ option => option.len() > 0 }) {
+        for option in issue.errors { for nested in option { flatten(nested, path, depth + 1, mut lines, mut out) } }
+        return
+    }
+    let line = "$path: ${issue.message}"
+    if lines.find(line) is .Some(_) { return }
+    if lines.len() < MOST_ISSUES {
+        if lines.len() > 0 { out.push(", ") }
+        out.push(line)
+    }
+    let _ = lines.add(move line)
+}
+
+// ---------------------------------------------------------------------------
+// Requests for another endpoint
+// ---------------------------------------------------------------------------
+
+/// Parts of a content that only OpenAI's APIs have.
+priv const OPENAI_PARTS: [str; 7] = ["file", "image_url", "input_audio", "input_image", "input_text", "output_text", "refusal"]
+
+/// `detectOpenAiChatCompletionsFields`: where the body looks like a request to OpenAI.
+priv fn openai_fields(body: gateway.value.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    if gateway.value.get(body, "tools") is .Some(tools) && tools is .List(items) {
+        for i in 0..items.len() {
+            if gateway.value.says(items[i], "type", "function") && gateway.value.get(items[i], "function") is .Some(function) && function is .Object(_) {
+                found.push("tools[$i].function")
+            }
+        }
+    }
+    let .Some(messages) = gateway.value.get(body, "messages") else { return found }
+    let .List(items) = messages else { return found }
+    for i in 0..items.len() {
+        let .Some(content) = gateway.value.get(items[i], "content") else { continue }
+        match content {
+            .Null => found.push("messages[$i].content (null)"),
+            .List(parts) => if openai_part(parts) is .Some(kind) { found.push("messages[$i].content[].type \"$kind\"") },
+            _ => (),
+        }
+    }
+    found
+}
+
+priv fn openai_part(parts: Vec<gateway.value.Value>) -> Option<str> {
+    for part in parts { if gateway.value.text_at(part, "type") is .Some(kind) && OPENAI_PARTS.any({ name => name == kind }) { return .Some(kind.to_owned()) } }
+    .None
+}
+
+/// `buildOpenAiRequestRejectionMessage`.
+priv fn openai_message(fields: Vec<str>) -> str {
+    let listed: str = ""
+    for i in 0..fields.len() {
+        if i > 0 { listed.push(", ") }
+        listed.push(fields[i])
+    }
+    "This endpoint implements Anthropic's Messages API, and the request body uses OpenAI Chat Completions structures ($listed) that Anthropic's format has no equivalent for. Send OpenAI-format requests to /v1/chat/completions instead, or convert the body to Anthropic's Messages format."
+}

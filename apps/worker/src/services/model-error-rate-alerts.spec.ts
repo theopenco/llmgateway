@@ -4,6 +4,7 @@ import { redisClient } from "@llmgateway/cache";
 import {
 	db,
 	eq,
+	MAPPING_HISTORY_CUTOVER_SETTING_ID,
 	modelProviderMappingHistory,
 	systemSetting,
 	tables,
@@ -18,8 +19,10 @@ import {
 	checkModelErrorRateAlerts,
 	cooldownKey,
 	findMappingsOverThreshold,
+	queryMappingErrorCounts,
 } from "./model-error-rate-alerts.js";
 
+import type { MappingErrorCounts } from "./model-error-rate-alerts.js";
 import type { ModelErrorRateAlertRule } from "@llmgateway/shared";
 
 const shortRule = DEFAULT_MODEL_ERROR_RATE_ALERT_RULES[0];
@@ -175,8 +178,8 @@ describe("checkModelErrorRateAlerts", () => {
 		now.setSeconds(0, 0);
 		await db.insert(modelProviderMappingHistory).values([
 			{
-				modelId: "gpt-test",
-				providerId: "openai",
+				modelId,
+				providerId,
 				modelProviderMappingId: mappingId,
 				usedMode: "credits",
 				minuteTimestamp: now,
@@ -185,8 +188,8 @@ describe("checkModelErrorRateAlerts", () => {
 			},
 			// BYOK traffic never counts.
 			{
-				modelId: "gpt-test",
-				providerId: "openai",
+				modelId,
+				providerId,
 				modelProviderMappingId: mappingId,
 				usedMode: "api-keys",
 				minuteTimestamp: now,
@@ -238,9 +241,56 @@ describe("checkModelErrorRateAlerts", () => {
 		const body = JSON.parse(String(init.body));
 		expect(body.embeds[0].title).toBe(`High error rate: ${shortRule.label}`);
 		expect(body.embeds[0].fields[0]).toMatchObject({
-			name: "gpt-test / openai",
+			name: `${modelId} / ${providerId}`,
 		});
 		expect(body.embeds[0].fields[0].value).toContain("**50.0%** · 20/40");
+	});
+
+	it("sums regional mappings onto their region-less root", async () => {
+		const regionalId = "mer-alert-mapping-eu";
+		// Deactivated inside the window: its traffic still belongs to the root.
+		await db.insert(tables.modelProviderMapping).values({
+			id: regionalId,
+			modelId,
+			providerId,
+			externalId: modelId,
+			region: "eu",
+			status: "inactive",
+		});
+		try {
+			const now = new Date();
+			now.setSeconds(0, 0);
+			// Exact layout: the root row holds only its own 40 requests.
+			await db.insert(systemSetting).values({
+				id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+				enabled: true,
+				value: new Date(now.getTime() - 3_600_000).toISOString(),
+			});
+			await db.insert(modelProviderMappingHistory).values({
+				modelId,
+				providerId,
+				modelProviderMappingId: regionalId,
+				usedMode: "credits",
+				minuteTimestamp: now,
+				logsCount: 60,
+				upstreamErrorsCount: 40,
+			});
+			await saveSetting(true);
+			await checkModelErrorRateAlerts();
+
+			expect(fetchMock).toHaveBeenCalledOnce();
+			const [, init] = fetchMock.mock.calls[0] as unknown as [
+				string,
+				RequestInit,
+			];
+			const { fields } = JSON.parse(String(init.body)).embeds[0];
+			expect(fields).toHaveLength(1);
+			expect(fields[0].value).toContain("**60.0%** · 60/100");
+		} finally {
+			await db
+				.delete(tables.modelProviderMapping)
+				.where(eq(tables.modelProviderMapping.id, regionalId));
+		}
 	});
 
 	it("releases the cooldown when delivery fails", async () => {
@@ -279,4 +329,105 @@ describe("checkModelErrorRateAlerts", () => {
 		await checkModelErrorRateAlerts();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
+});
+
+describe("queryMappingErrorCounts across the layout cutover", () => {
+	const modelId = "mer-layout-model";
+	const providerId = "mer-layout-provider";
+	const rootId = "mer-layout-root";
+	const regionalId = "mer-layout-eu";
+
+	beforeEach(async () => {
+		await db
+			.insert(tables.provider)
+			.values({ id: providerId, name: "Layout Provider", description: "Test" })
+			.onConflictDoNothing();
+		await db
+			.insert(tables.model)
+			.values({ id: modelId, name: "Layout Model", family: "test" })
+			.onConflictDoNothing();
+		await db.insert(tables.modelProviderMapping).values([
+			{ id: rootId, modelId, providerId, externalId: modelId },
+			{
+				id: regionalId,
+				modelId,
+				providerId,
+				externalId: modelId,
+				region: "eu",
+			},
+		]);
+	});
+
+	afterEach(async () => {
+		await db.delete(systemSetting);
+		await db
+			.delete(modelProviderMappingHistory)
+			.where(eq(modelProviderMappingHistory.modelId, modelId));
+		await db.delete(tables.model).where(eq(tables.model.id, modelId));
+		await db.delete(tables.provider).where(eq(tables.provider.id, providerId));
+	});
+
+	it.each([{ regionInService: true }, { regionInService: false }])(
+		"counts each request once across the cutover (region in service: $regionInService)",
+		async ({ regionInService }) => {
+			const now = new Date();
+			now.setSeconds(0, 0);
+			const before = new Date(now.getTime() - 120_000);
+			await db.insert(systemSetting).values({
+				id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+				enabled: true,
+				value: now.toISOString(),
+			});
+			if (!regionInService) {
+				// Out of service: its legacy traffic still leaves the root's count.
+				await db
+					.update(tables.modelProviderMapping)
+					.set({ status: "inactive" })
+					.where(eq(tables.modelProviderMapping.id, regionalId));
+			}
+			const row = (
+				mappingId: string,
+				minuteTimestamp: Date,
+				logsCount: number,
+				upstreamErrorsCount: number,
+			) => ({
+				modelId,
+				providerId,
+				modelProviderMappingId: mappingId,
+				usedMode: "credits" as const,
+				minuteTimestamp,
+				logsCount,
+				upstreamErrorsCount,
+			});
+			await db.insert(modelProviderMappingHistory).values([
+				// Legacy: the root also holds the 60 regional requests.
+				row(rootId, before, 100, 40),
+				row(regionalId, before, 60, 40),
+				// Exact: each request on one row.
+				row(rootId, now, 10, 0),
+				row(regionalId, now, 10, 10),
+			]);
+
+			const pick = (rows: MappingErrorCounts[], id: string) =>
+				rows.find((counted) => counted.mappingId === id);
+			const rolledUp = await queryMappingErrorCounts(5, { now });
+			expect(pick(rolledUp, rootId)).toMatchObject({
+				logsCount: 120,
+				upstreamErrorsCount: 50,
+			});
+			const perMapping = await queryMappingErrorCounts(5, {
+				now,
+				rollUpRegions: false,
+			});
+			expect(pick(perMapping, rootId)).toMatchObject({
+				logsCount: 50,
+				upstreamErrorsCount: 0,
+			});
+			expect(pick(perMapping, regionalId)).toEqual(
+				regionInService
+					? expect.objectContaining({ logsCount: 70, upstreamErrorsCount: 50 })
+					: undefined,
+			);
+		},
+	);
 });

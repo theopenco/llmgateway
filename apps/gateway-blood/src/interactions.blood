@@ -1,0 +1,485 @@
+/// Google's Interactions API, asked by translating a finished `generateContent` request. It takes tools that are added in the middle
+/// of a conversation. Every request sends the whole conversation, and Google is told to store none of it.
+///
+/// Mirrors `google-interactions.ts` of `packages/actions`. What comes back is read by [[gateway.interactions_answer]].
+namespace gateway.interactions
+
+/// Whether the request goes there on its way to `route`: the caller wants it, the API can say all of it, and the deployment has it.
+pub fn takes(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
+    if !req.wants_interactions || !req.fits_interactions { return false }
+    if route.mapping.google is .Some(traits) { traits.takes_interactions } else { false }
+}
+
+// ---------------------------------------------------------------------------
+// The address
+// ---------------------------------------------------------------------------
+
+/// Where to ask instead of `path`, which is that of `generateContent` with its query (`toGoogleInteractionsUrl`).
+pub fn path_of(path: str) -> str {
+    let mark = path.find("?") catch { std.NotFound { .. } => path.len() }
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    out.push_str(place_of(path[..mark].clone()))
+    if mark == path.len() { return out.into_str_lossy() }
+    let first = true
+    for pair in path[(mark + 1)..].clone().split("&") {
+        if pair.is_empty() { continue }
+        let middle = pair.find("=") catch { std.NotFound { .. } => pair.len() }
+        let name = decoded(pair[..middle])
+        if name.view_of() == b"alt" { continue }
+        out.push_byte(if first { '?' } else { '&' })
+        first = false
+        push_form(mut out, name)
+        out.push_byte('=')
+        if middle < pair.len() { push_form(mut out, decoded(pair[(middle + 1)..])) }
+    }
+    out.into_str_lossy()
+}
+
+/// The path with what names the model and the method gone.
+priv fn place_of(path: str) -> str {
+    let slash = path.len()
+    while slash > 0 && path.byte(slash - 1) != '/' { slash -= 1 }
+    if slash == 0 || slash == path.len() || !path[..slash].ends_with("/models/") { return path.clone() }
+    "${path[..(slash - "/models/".len())]}/interactions"
+}
+
+/// A name or a value of a query, as `URLSearchParams` reads it.
+priv fn decoded(text: str) -> std.bytes.Bytes {
+    let from = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(from.len())
+    let at: u64 = 0
+    while at < from.len() {
+        let c = from[at]
+        if c == '%' && at + 2 < from.len() && digit_of(from[at + 1]) is .Some(high) && digit_of(from[at + 2]) is .Some(low) {
+            out.push_byte(high * 16 + low)
+            at += 3
+            continue
+        }
+        out.push_byte(if c == '+' { ' ' } else { c })
+        at += 1
+    }
+    let valid = std.bytes.is_valid_utf8(out)
+    if valid { return out }
+    let mended = std.bytes.Bytes.with_capacity(out.len() + 8)
+    mended.push_str(std.text.from_utf8_lossy(out))
+    mended
+}
+
+priv fn digit_of(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+
+/// Appends it as `URLSearchParams` writes it, which is not how it was written before.
+priv fn push_form(mut out: std.bytes.Bytes, text: [u8]) {
+    let digits: [u8] = b"0123456789ABCDEF"
+    for c in text {
+        let is_plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '*' || c == '-' || c == '.' || c == '_'
+        if is_plain {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits[(c / 16).to_u64()])
+            out.push_byte(digits[(c % 16).to_u64()])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The body
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Kind { User, System, Output, Result, Closed }
+
+/// A step of the conversation. Its JSON lacks the end while there may be more to come into its list.
+priv struct Step {
+    kind: Kind,
+    json: std.bytes.Bytes,
+    count: u64 = 0,
+}
+
+priv fn Step.new(kind: Kind, head: str) -> Step {
+    let json = std.bytes.Bytes.with_capacity(256)
+    json.push_str(head)
+    Step { kind, json: move json }
+}
+
+/// Gets the list ready for one more.
+priv fn Step.next(mut s: Step) {
+    if s.count > 0 { s.json.push_byte(',') }
+    s.count += 1
+}
+
+/// The calls so far, which wait for their results.
+priv struct Calls {
+    is_answered: Vec<bool> = [],
+    by_id: Line = Line {},
+    by_name: Line = Line {},
+}
+
+/// Calls that share an id, or a name, one behind the other. A conversation can have a hundred thousand of them, so none looks
+/// through all the others.
+priv struct Line {
+    /// The first of each that may still wait, and the last.
+    first: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    last: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    /// Which call stands behind each.
+    behind: Vec<u64> = [],
+}
+
+priv const NOBODY: u64 = std.u64.MAX
+
+/// The next call stands behind those that share its `key`, if it has one.
+priv fn Line.join(mut line: Line, key: Option<str>) {
+    let at = line.behind.len()
+    line.behind.push(NOBODY)
+    let .Some(name) = key else { return }
+    if line.last.get_cloned(name) is .Some(before) { line.behind[before] = at }
+    if (line.first.get_cloned(name) ?? NOBODY) == NOBODY { line.first.insert(name.clone(), at) }
+    line.last.insert(name.clone(), at)
+}
+
+/// The first of those that waits.
+priv fn Line.find(mut line: Line, key: str, is_answered: [bool]) -> Option<u64> {
+    let first = line.first.get_cloned(key)?
+    let at = first
+    while at != NOBODY && is_answered[at] { at = line.behind[at] }
+    if at != first { line.first.insert(key.clone(), at) }
+    if at == NOBODY { .None } else { .Some(at) }
+}
+
+/// The functions, and where each name stands among them.
+priv struct Declarations {
+    list: Vec<Declaration> = [],
+    places: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+}
+
+priv struct Declaration {
+    json: std.bytes.Bytes,
+    is_placed: bool = false,
+}
+
+/// The user's steps at the end, for which tools are declared in one place.
+priv struct Tail {
+    /// So many steps have been looked at.
+    seen: u64 = 0,
+    /// The step before them, and the one among them that declares tools.
+    before: Option<u64> = .None,
+    declares: Option<u64> = .None,
+}
+
+priv fn Tail.look(mut tail: Tail, steps: Vec<Step>) {
+    for at in tail.seen..steps.len() {
+        if steps[at].kind == .User { continue }
+        tail.before = .Some(at)
+        tail.declares = .None
+    }
+    tail.seen = steps.len()
+}
+
+/// Appends the translation of a `generateContent` body ([[gateway.google]] wrote it, with notes for this). In one that `is_marked`
+/// half characters are there as stand-ins ([[gateway.halves]]), and so they are in what is appended.
+pub fn push_body(mut out: std.bytes.Bytes, body: [u8], model: str, stream: bool, is_marked: bool) {
+    let from = out.len()
+    // The arguments of a call may hold half characters and nest as deep as they are long.
+    let has_halves = gateway.value.may_hold_halves(body)
+    let marked = if has_halves { gateway.halves.mark_rest(body, is_marked) } else { std.bytes.Bytes.new() }
+    let json: [u8] = if has_halves { marked.view_of() } else { body }
+    let doc = std.json.Doc.parse_bytes_with(json, std.json.ParseOptions { max_depth: json.len(), surrogates: .Replace }) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let declarations = declarations_in(root)
+    let steps = if root.get("contents") is .Some(contents) { steps_of(contents, mut declarations) } else { [] }
+    out.push_str("{\"model\":")
+    gateway.js.push_str(mut out, model)
+    out.push_str(",\"input\":[")
+    for i in 0..steps.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(steps[i].json)
+        if steps[i].kind != .Closed { out.push_str("]}") }
+    }
+    out.push_str(if stream { "],\"store\":false,\"stream\":true" } else { "],\"store\":false,\"stream\":false" })
+    let first = true
+    for declaration in declarations.list {
+        if declaration.is_placed { continue }
+        out.push_str(if first { ",\"tools\":[" } else { "," })
+        first = false
+        out.push_bytes(declaration.json)
+    }
+    if !first { out.push_byte(']') }
+    let config = root.get("generationConfig")
+    push_config(mut out, config, root.get("toolConfig"))
+    if config is .Some(node) && node.get("responseMimeType") is .Some(kind) {
+        out.push_str(",\"response_format\":{\"type\":\"text\",\"mime_type\":")
+        out.push_bytes(kind.raw_bytes())
+        if node.get("responseJsonSchema") is .Some(schema) {
+            out.push_str(",\"schema\":")
+            out.push_bytes(schema.raw_bytes())
+        }
+        out.push_byte('}')
+    }
+    if root.get("safetySettings") is .Some(settings) { push_safety(mut out, settings) }
+    if root.get("service_tier") is .Some(tier) {
+        out.push_str(",\"service_tier\":")
+        out.push_bytes(tier.raw_bytes())
+    }
+    out.push_byte('}')
+    if has_halves && !is_marked { gateway.halves.unmark(mut out, from) }
+}
+
+/// The functions, a later one in the place of an earlier one of its name.
+priv fn declarations_in(root: std.json.DocNode) -> Declarations {
+    let found = Declarations {}
+    let .Some(tools) = root.get("tools") else { return found }
+    let items = tools.elems()
+    while items.next(tools) is .Some(tool) {
+        let .Some(functions) = tool.get("functionDeclarations") else { continue }
+        let each = functions.elems()
+        while each.next(functions) is .Some(function) {
+            let json = std.bytes.Bytes.with_capacity(256)
+            json.push_str("{\"type\":\"function\",")
+            json.push_bytes(function.raw_bytes()[1..])
+            let name = text_under(function, "name")
+            if found.places.get_cloned(name) is .Some(place) {
+                found.list[place].json = move json
+            } else {
+                found.places.insert(move name, found.list.len())
+                found.list.push(Declaration { json: move json })
+            }
+        }
+    }
+    found
+}
+
+/// Adds the tools that are not declared yet to a list.
+priv fn declare(names: Vec<str>, mut declarations: Declarations, mut into: Step) {
+    for name in names {
+        let .Some(at) = declarations.places.get_cloned(name) else { continue }
+        if declarations.list[at].is_placed { continue }
+        into.next()
+        into.json.push_bytes(declarations.list[at].json)
+        declarations.list[at].is_placed = true
+    }
+}
+
+/// Declares tools for the turn whose last step so far is one of the user's. Google accepts one list of them in a turn, right before
+/// a step of the user's, and none in a turn with a tool's answer, which then takes them itself.
+priv fn declare_in_turn(names: Vec<str>, mut declarations: Declarations, mut tail: Tail, mut steps: Vec<Step>) {
+    if names.is_empty() { return }
+    tail.look(steps)
+    let place = tail.declares
+    if place is .None && tail.before is .Some(before) && steps[before].kind == .Result { place = .Some(before) }
+    if place is .Some(at) {
+        declare(names, mut declarations, mut steps[at])
+        return
+    }
+    let added = Step.new(.System, "{\"type\":\"system_input\",\"added_tools\":[")
+    declare(names, mut declarations, mut added)
+    if added.count == 0 { return }
+    let last = steps.len() - 1
+    steps.insert(last, move added) ?? ()
+    tail.declares = .Some(last)
+    tail.seen = steps.len()
+}
+
+/// The steps of the conversation (`toSteps`). Marks the tools it has declared among them.
+priv fn steps_of(contents: std.json.DocNode, mut declarations: Declarations) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    // Tools added after a turn of the model's, for the user's step that follows.
+    let waiting: Vec<str> = []
+    let calls = Calls {}
+    let tail = Tail {}
+    let turns = contents.elems()
+    while turns.next(contents) is .Some(turn) {
+        let is_model = text_under(turn, "role") == "model"
+        let .Some(parts) = turn.get("parts") else { continue }
+        // The kind of the last step, while more can come into it.
+        let current: Kind = .Closed
+        let items = parts.elems()
+        while items.next(parts) is .Some(part) {
+            let media = part.get("inline_data")
+            let has_text = if part.get("text") is .Some(text) { text.len() > 0 } else { false }
+            if part.get("functionResponse") is .Some(response) {
+                steps.push(result_step(response, part, mut calls))
+                current = .Result
+            } else if is_model {
+                if part.get("thoughtSignature") is .Some(signature) && signature.len() > 0 {
+                    let step = Step.new(.Closed, "{\"type\":\"thought\",\"signature\":")
+                    step.json.push_bytes(signature.raw_bytes())
+                    step.json.push_byte('}')
+                    steps.push(move step)
+                    current = .Closed
+                }
+                if part.get("functionCall") is .Some(call) {
+                    steps.push(call_step(call, calls.is_answered.len()))
+                    calls.is_answered.push(false)
+                    calls.by_id.join(id_of(part))
+                    calls.by_name.join(.Some(text_under(call, "name")))
+                    current = .Closed
+                } else if part.get("thought") is .None && (media is .Some(_) || has_text) {
+                    if current != .Output {
+                        steps.push(Step.new(.Output, "{\"type\":\"model_output\",\"content\":["))
+                        current = .Output
+                    }
+                    push_content(mut steps, part)
+                }
+            } else if current == .Result && media is .Some(_) {
+                // A picture a tool answered with follows its result.
+                push_content(mut steps, part)
+            } else if media is .Some(_) || has_text {
+                if current != .User {
+                    steps.push(Step.new(.User, "{\"type\":\"user_input\",\"content\":["))
+                    current = .User
+                    declare_in_turn(waiting, mut declarations, mut tail, mut steps)
+                    waiting.clear()
+                }
+                push_content(mut steps, part)
+            }
+            let names = names_in(part)
+            if names.is_empty() { continue }
+            if current == .Result {
+                declare(names, mut declarations, mut steps[steps.len() - 1])
+            } else if current == .User {
+                declare_in_turn(names, mut declarations, mut tail, mut steps)
+            } else if is_model {
+                for name in names { waiting.push(name.clone()) }
+            }
+        }
+    }
+    steps
+}
+
+priv fn call_step(call: std.json.DocNode, id: u64) -> Step {
+    let step = Step.new(.Closed, "{\"type\":\"function_call\",\"id\":\"call_$id\",\"name\":")
+    push_raw(mut step.json, call.get("name"), "\"\"")
+    step.json.push_str(",\"arguments\":")
+    push_raw(mut step.json, call.get("args"), "{}")
+    step.json.push_byte('}')
+    step
+}
+
+/// The answer of a tool. It belongs to the call with its id, else to the first one left with its name.
+priv fn result_step(response: std.json.DocNode, part: std.json.DocNode, mut calls: Calls) -> Step {
+    let name = text_under(response, "name")
+    let answered: Option<u64> = if id_of(part) is .Some(id) { calls.by_id.find(id, calls.is_answered) } else { .None }
+    if answered is .None { answered = calls.by_name.find(name, calls.is_answered) }
+    let step = Step.new(.Result, "{\"type\":\"function_result\",\"name\":")
+    gateway.js.push_str(mut step.json, name)
+    step.json.push_str(",\"call_id\":")
+    if answered is .Some(at) {
+        calls.is_answered[at] = true
+        step.json.push_str("\"call_$at\"")
+    } else {
+        gateway.js.push_str(mut step.json, name)
+    }
+    step.json.push_str(",\"result\":[{\"type\":\"text\",\"text\":")
+    step.count = 1
+    let result: Option<std.json.DocNode> = if response.get("response") is .Some(said) { said.get("result") } else { .None }
+    if result is .Some(node) && node.is_str() {
+        step.json.push_bytes(node.raw_bytes())
+    } else if result is .Some(node) && !node.is_null() {
+        gateway.halves.push_quoted(mut step.json, node.raw_bytes())
+    } else {
+        step.json.push_str("\"\\\"\\\"\"")
+    }
+    step.json.push_byte('}')
+    step
+}
+
+/// Adds a part to the last step.
+priv fn push_content(mut steps: Vec<Step>, part: std.json.DocNode) {
+    let last = steps.len() - 1
+    steps[last].next()
+    let .Some(media) = part.get("inline_data") else {
+        steps[last].json.push_str("{\"type\":\"text\",\"text\":")
+        push_raw(mut steps[last].json, part.get("text"), "\"\"")
+        steps[last].json.push_byte('}')
+        return
+    }
+    let mime = text_under(media, "mime_type")
+    let slash = mime.find("/") catch { std.NotFound { .. } => mime.len() }
+    let kind = mime[..slash]
+    steps[last].json.push_str("{\"type\":\"")
+    steps[last].json.push_str(if kind == "image" || kind == "audio" || kind == "video" { kind } else { "document" })
+    steps[last].json.push_str("\",\"mime_type\":")
+    push_raw(mut steps[last].json, media.get("mime_type"), "\"\"")
+    steps[last].json.push_str(",\"data\":")
+    push_raw(mut steps[last].json, media.get("data"), "\"\"")
+    steps[last].json.push_byte('}')
+}
+
+/// `toGenerationConfig`.
+priv fn push_config(mut out: std.bytes.Bytes, config: Option<std.json.DocNode>, tool_config: Option<std.json.DocNode>) {
+    out.push_str(",\"generation_config\":{")
+    let first = true
+    if config is .Some(node) {
+        push_setting(mut out, node, "temperature", "temperature", mut first)
+        push_setting(mut out, node, "topP", "top_p", mut first)
+        push_setting(mut out, node, "maxOutputTokens", "max_output_tokens", mut first)
+        push_setting(mut out, node, "stopSequences", "stop_sequences", mut first)
+        push_setting(mut out, node, "seed", "seed", mut first)
+        if node.get("thinkingConfig") is .Some(thinking) {
+            if thinking.get("thinkingLevel") is .Some(level) {
+                gateway.completion.push_key(mut out, "thinking_level", mut first)
+                gateway.js.push_str(mut out, std.text.lower(level.as_str() ?? ""))
+            }
+            if gateway.completion.is_truthy(thinking.get("includeThoughts")) {
+                gateway.completion.push_key(mut out, "thinking_summaries", mut first)
+                out.push_str("\"auto\"")
+            }
+        }
+    }
+    if tool_config is .Some(node) && node.get("functionCallingConfig") is .Some(calling) && calling.get("mode") is .Some(mode) {
+        gateway.completion.push_key(mut out, "tool_choice", mut first)
+        let names = calling.get("allowedFunctionNames")
+        if names is .Some(_) { out.push_str("{\"allowed_tools\":{\"mode\":") }
+        gateway.js.push_str(mut out, std.text.lower(mode.as_str() ?? ""))
+        if names is .Some(allowed) {
+            out.push_str(",\"tools\":")
+            out.push_bytes(allowed.raw_bytes())
+            out.push_str("}}")
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn push_setting(mut out: std.bytes.Bytes, config: std.json.DocNode, name: str, as_name: str, mut first: bool) {
+    let .Some(value) = config.get(name) else { return }
+    gateway.completion.push_key(mut out, as_name, mut first)
+    out.push_bytes(value.raw_bytes())
+}
+
+priv fn push_safety(mut out: std.bytes.Bytes, settings: std.json.DocNode) {
+    out.push_str(",\"safety_settings\":[")
+    let first = true
+    let items = settings.elems()
+    while items.next(settings) is .Some(setting) {
+        out.push_str(if first { "{\"type\":" } else { ",{\"type\":" })
+        first = false
+        let category = text_under(setting, "category")
+        gateway.js.push_str(mut out, std.text.lower(category.replace("HARM_CATEGORY_", "")))
+        out.push_str(",\"threshold\":")
+        gateway.js.push_str(mut out, std.text.lower(text_under(setting, "threshold")))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn push_raw(mut out: std.bytes.Bytes, node: Option<std.json.DocNode>, otherwise: str) {
+    if node is .Some(value) { out.push_bytes(value.raw_bytes()) } else { out.push_str(otherwise) }
+}
+
+priv fn id_of(part: std.json.DocNode) -> Option<str> { if part.get("callId") is .Some(id) { id.as_str() } else { .None } }
+
+priv fn names_in(part: std.json.DocNode) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(names) = part.get("loadsTools") else { return found }
+    let items = names.elems()
+    while items.next(names) is .Some(name) { found.push(name.as_str() ?? "") }
+    found
+}
+
+priv fn text_under(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" } }

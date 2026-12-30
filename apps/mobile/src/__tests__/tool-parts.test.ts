@@ -1,8 +1,10 @@
 import { client } from "@/api/client";
+import { ApiError } from "@/api/errors";
 import {
 	answerToolCall,
 	readToolParts,
 	uncertainToolOutcome,
+	ToolClaimRejectedError,
 } from "@/api/tool-parts";
 
 import type { ToolPart } from "@/api/tool-parts";
@@ -81,6 +83,22 @@ test("declining saves a denial and never contacts the connector", async () => {
 	});
 	expect(persist).toHaveBeenCalledWith(result);
 	expect(client.POST).not.toHaveBeenCalled();
+});
+
+test("keeps recovery instructions for a claim that moved to another version", async () => {
+	const message = "Reopen the previous version.";
+	jest.mocked(client.POST).mockRejectedValue(new ApiError(message, 409));
+	const result = answerToolCall({
+		parts: [part],
+		messageId: "saved",
+		chatId: "chat",
+		toolCallId: "call",
+		approved: true,
+		signal: signal(),
+		persist: jest.fn(),
+	});
+	await expect(result).rejects.toBeInstanceOf(ToolClaimRejectedError);
+	await expect(result).rejects.toThrow(message);
 });
 
 test("does not execute if the pre-execution save fails", async () => {

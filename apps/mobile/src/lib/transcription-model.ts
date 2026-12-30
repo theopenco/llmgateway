@@ -1,4 +1,4 @@
-import type { CatalogModel } from "@/components/ProviderOptions";
+import type { CatalogModel } from "@/lib/models";
 
 export function supportsRealtimeTranscription(
 	mapping: Pick<

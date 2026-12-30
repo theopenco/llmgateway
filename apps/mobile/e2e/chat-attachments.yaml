@@ -1,52 +1,36 @@
 appId: io.llmgateway.lounge
 ---
-# Run images.yaml first to place its generated PNG in Files.
+# Run images.yaml first to place a picture in Files.
 - evalScript: ${output.chatTitle = "Native attachment " + Date.now()}
 - runFlow: helpers/sign-in.yaml
 - runFlow: helpers/organization.yaml
-- tapOn: "New conversation"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: Auto"
-- tapOn:
-    id: "field-search-models"
-- inputText: "gpt-4o-mini"
-- tapOn: "Done typing"
-- tapOn: "Choose GPT-4o Mini"
-- tapOn: "Attach file"
-- waitForAnimationToEnd:
-    timeout: 5000
-# iOS 26's remote Files picker omits file entries from its accessibility tree.
-- tapOn:
-    point: "18%,30%"
-- assertVisible: "Remove Lounge-.*"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
-- inputText: ${output.chatTitle}
-- tapOn: "Send message"
+- runFlow:
+    file: helpers/new-chat.yaml
+    env:
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- tapOn: "Add to message"
+- tapOn: "Choose file"
+- runFlow: helpers/pick-file.yaml
 - extendedWaitUntil:
-    visible: "Retry last response"
-    timeout: 30000
+    visible: "Remove Lounge-.*"
+    timeout: 15000
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${output.chatTitle}
 - launchApp
 - runFlow: helpers/organization.yaml
 - runFlow:
-    file: helpers/navigate.yaml
+    file: helpers/find-chat.yaml
     env:
-      DESTINATION: "Conversations"
-- tapOn:
-    id: "field-search-conversations"
-- inputText: ${output.chatTitle}
-- tapOn: "Done typing"
-- tapOn: ".*2 messages"
-- scrollUntilVisible:
-    element: "Save Image 1.png"
-    direction: UP
-    timeout: 45000
-- assertVisible: "Save Image 1.png"
-- runFlow:
-    when:
-      visible: "Dismiss keyboard"
-    commands:
-      - tapOn: "Dismiss keyboard"
+      QUERY: ${output.chatTitle}
+- tapOn: ${"Open " + output.chatTitle + ".*"}
+- extendedWaitUntil:
+    visible: "Open Image 1.png"
+    timeout: 20000
+- tapOn: "Open Image 1.png"
+- tapOn: "Close picture"
 - scrollUntilVisible:
     element: "Retry last response"
     direction: DOWN
@@ -67,10 +51,13 @@ appId: io.llmgateway.lounge
 - tapOn: "Done typing"
 - tapOn: "Save and regenerate"
 - extendedWaitUntil:
-    visible: "Retry last response"
+    visible: "Describe this attached image"
+    timeout: 15000
+- scrollUntilVisible:
+    element: "Retry last response"
+    direction: DOWN
     timeout: 30000
 - scrollUntilVisible:
-    element: "Save Image 1.png"
+    element: "Open Image 1.png"
     direction: UP
     timeout: 45000
-- assertVisible: "Save Image 1.png"

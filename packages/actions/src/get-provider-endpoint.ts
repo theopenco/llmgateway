@@ -290,25 +290,61 @@ export function getGoogleVertexPublisherModelPath(
 		: `/v1/${modelPath}`;
 }
 
+export type DecisionWireFormat = "openai" | "system-one" | "gemini";
+
+export function getDecisionWireFormat(
+	provider: string,
+	family?: string,
+): DecisionWireFormat {
+	if (provider === "google-ai-studio") {
+		return "gemini";
+	}
+	return provider === "openai" || (provider === "azure" && family === "openai")
+		? "openai"
+		: "system-one";
+}
+
 /**
  * Path of a provider's typed-decision API, relative to its base URL. The
  * OpenAI-compatible Decisions API is `/v1/decisions`, which Azure serves for
  * its OpenAI models under `/openai`. System One: Azure serves
  * Microsoft-Decision-1 on the Foundry resource behind a TypeSafe-compatible
- * route; TypeSafe serves it at the root.
+ * route; TypeSafe serves it at the root; Perplexity takes the System One body
+ * on `/v1/decisions`; Cloudflare runs `upstreamModel` by its full id in the path.
  */
 export function getDecisionsUpstreamPath(
 	provider: string,
-	wireFormat: "openai" | "system-one" = provider === "openai"
-		? "openai"
-		: "system-one",
+	wireFormat: DecisionWireFormat = getDecisionWireFormat(provider),
+	upstreamModel?: string,
 ): string {
+	if (wireFormat === "gemini") {
+		return "/v1beta/decisions";
+	}
 	if (wireFormat === "openai") {
 		return provider === "azure" ? "/openai/v1/decisions" : "/v1/decisions";
+	}
+	if (provider === "perplexity") {
+		return "/v1/decisions";
+	}
+	if (provider === "cloudflare" && upstreamModel) {
+		return `/run/${upstreamModel}`;
 	}
 	return provider === "azure"
 		? "/providers/microsoft/v1/systemone"
 		: "/v1/systemone";
+}
+
+/**
+ * `model` of a System One body. Cloudflare takes only the last segment of its
+ * model id there (`clef-2` for `@cf/cloudflare/clef-2`).
+ */
+export function getSystemOneModel(
+	provider: string,
+	upstreamModel: string,
+): string {
+	return provider === "cloudflare"
+		? upstreamModel.slice(upstreamModel.lastIndexOf("/") + 1)
+		: upstreamModel;
 }
 
 /**
@@ -336,10 +372,14 @@ export function getAzureOpenAiBaseUrl(resource: string): string {
 
 /**
  * Path prefix of the OpenAI v1 API on a provider's base URL, for endpoints
- * that build their own URL. Azure serves it under /openai/v1.
+ * that build their own URL. Azure serves it under /openai/v1, Cohere under
+ * /compatibility/v1 (its native /v1 is a different API).
  */
 export function getOpenAiV1Prefix(provider: ProviderId): string {
-	return provider === "azure" ? "/openai/v1" : "/v1";
+	if (provider === "azure") {
+		return "/openai/v1";
+	}
+	return provider === "cohere" ? "/compatibility/v1" : "/v1";
 }
 
 /**
@@ -495,9 +535,11 @@ function resolveProviderEndpoint(
 ): string {
 	let externalId = model;
 	let providerMapping: ProviderModelMapping | undefined;
+	let modelFamily: string | undefined;
 	if (model && model !== "custom") {
 		const modelInfo = models.find((m) => m.id === (modelId ?? model));
 		if (modelInfo) {
+			modelFamily = modelInfo.family;
 			const expandedProviderMappings = expandAllProviderRegions(
 				modelInfo.providers,
 			);
@@ -587,7 +629,6 @@ function resolveProviderEndpoint(
 			case "openai":
 			case "google-ai-studio":
 			case "xiaomi":
-			case "runpod":
 			case "fal-ai":
 			case "atlascloud":
 				url =
@@ -852,7 +893,9 @@ function resolveProviderEndpoint(
 	if (apiFormat === "openai-chat-completions") {
 		return appendPath(url, "/v1/chat/completions");
 	}
-	if (apiFormat === "openai-responses") {
+	// Vertex serves partner Responses APIs under the publisher path; its
+	// project and region are resolved in the provider switch below.
+	if (apiFormat === "openai-responses" && provider !== "vertex-openai") {
 		return appendPath(url, "/v1/responses");
 	}
 	if (apiFormat === "anthropic-messages") {
@@ -982,6 +1025,16 @@ function resolveProviderEndpoint(
 					variant,
 				) ??
 				"global";
+			// Partner models served only on the Responses API (Meta Muse) live
+			// under their publisher, with the bare model id in the body.
+			if (apiFormat === "openai-responses") {
+				if (!modelFamily) {
+					throw new Error(
+						`vertex-openai Responses API model "${externalId}" needs a model family to name its publisher`,
+					);
+				}
+				return `${url}/v1/projects/${projectId}/locations/${vertexRegion}/publishers/${modelFamily}/v1/responses`;
+			}
 			return `${url}/v1/projects/${projectId}/locations/${vertexRegion}/endpoints/openapi/chat/completions`;
 		}
 		case "vertex-anthropic": {
@@ -1045,18 +1098,6 @@ function resolveProviderEndpoint(
 				: `${url}/chat/completions`;
 		case "novita":
 			return `${url}/chat/completions`;
-		case "runpod":
-			if (
-				externalId === "kimi-k3" ||
-				externalId === "kimi-k3.1-pro" ||
-				externalId === "kimi-k3.1-pro-highspeed"
-			) {
-				return appendPath(url, "/v2/moonshot-kimi/openai/v1/chat/completions");
-			}
-			if (externalId === "glm-5.3") {
-				return appendPath(url, "/v2/b1dd8hy2hqo1nb/openai/v1/chat/completions");
-			}
-			throw new Error(`Unsupported Runpod model: ${model}`);
 		case "zai":
 			if (imageGenerations) {
 				return `${url}/api/paas/v4/images/generations`;
@@ -1219,8 +1260,14 @@ function resolveProviderEndpoint(
 			if (model && providerMapping?.supportsResponsesApi === true) {
 				return `${url}/v1/responses`;
 			}
+			// Muse Image 2 is served only by the Images API.
+			if (imageGenerations) {
+				return `${url}/v1/images/generations`;
+			}
 			return `${url}/v1/chat/completions`;
 		}
+		case "quiver":
+			return `${url}/v1/responses`;
 		case "minimax":
 			if (imageGenerations) {
 				return `${url}/v1/images/generations`;
@@ -1235,6 +1282,7 @@ function resolveProviderEndpoint(
 		case "atria":
 		case "cloudflare":
 		case "hetzner":
+		case "prime-intellect":
 		case "custom":
 		default:
 			return `${url}/v1/chat/completions`;

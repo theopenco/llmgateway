@@ -417,6 +417,54 @@ describe("Authenticated model discovery", () => {
 		expect(await list()).toEqual([]);
 	});
 
+	test.each([
+		["credits", "?no_training=true", undefined, true],
+		["hybrid", "", undefined, true],
+		["hybrid", "?no_training=true", undefined, false],
+		["credits", "", { enabled: true, blockApiTraining: true }, true],
+		["hybrid", "", { enabled: true, blockApiTraining: true }, false],
+		["api-keys", "", { enabled: true, blockApiTraining: true }, false],
+	] as const)(
+		"with an own Quiver key in %s mode, %j under policy %j lists it: %s",
+		async (mode, query, policy, listed) => {
+			await db.insert(tables.providerKey).values({
+				id: "quiver-key",
+				organizationId: "org-id",
+				provider: "quiver",
+				...encryptProviderKeyForStorage("test-token", "quiver-key", "org-id"),
+			});
+			await harness.setProjectMode(mode);
+			if (policy) {
+				await setPolicy(policy);
+			}
+			const providerIds = (await list(query)).flatMap((model) =>
+				model.providers.map((provider) => provider.providerId),
+			);
+			expect(providerIds.includes("quiver")).toBe(listed);
+		},
+	);
+
+	test.each([
+		["api-keys", false],
+		["hybrid", true],
+	] as const)(
+		"a Quiver key restricted to another model in %s mode lists Arrow 2.5: %s",
+		async (mode, listed) => {
+			await db.insert(tables.providerKey).values({
+				id: "quiver-key",
+				organizationId: "org-id",
+				provider: "quiver",
+				allowedModels: ["arrow-2"],
+				...encryptProviderKeyForStorage("test-token", "quiver-key", "org-id"),
+			});
+			await harness.setProjectMode(mode);
+			await setPolicy({ enabled: true, blockApiTraining: true });
+			expect((await list()).some((model) => model.id === "arrow-2.5")).toBe(
+				listed,
+			);
+		},
+	);
+
 	test("credits projects cannot discover custom models", async () => {
 		await seedCustomModels();
 		await harness.setProjectMode("credits");

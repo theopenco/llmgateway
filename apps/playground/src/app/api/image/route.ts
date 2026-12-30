@@ -1,9 +1,11 @@
 import { generateImage } from "ai";
-import { cookies } from "next/headers";
 
-import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
-import { describeImageGenerationError } from "@/lib/image-gen";
+import {
+	describeImageGenerationError,
+	generatedImageMediaType,
+} from "@/lib/image-gen";
+import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
@@ -86,12 +88,11 @@ export async function POST(req: Request) {
 	const headerApiKey = req.headers.get("x-llmgateway-key") ?? undefined;
 	const noFallbackHeader = req.headers.get("x-no-fallback") ?? undefined;
 
-	const cookieStore = await cookies();
-	const cookieApiKey = getPlaygroundKeyForRequest(cookieStore);
 	const bodyApiKey = typeof apiKey === "string" ? apiKey.trim() : "";
-	const finalApiKey = bodyApiKey || headerApiKey || cookieApiKey;
+	const finalApiKey =
+		bodyApiKey || headerApiKey || (await resolvePlaygroundKey(req));
 	if (!finalApiKey) {
-		return new Response(JSON.stringify({ error: "Missing API key" }), {
+		return new Response(JSON.stringify({ error: missingKeyMessage(req) }), {
 			status: 400,
 		});
 	}
@@ -127,8 +128,6 @@ export async function POST(req: Request) {
 		...(image_config?.output_format === "svg" && { output_format: "svg" }),
 		...(service_tier === "flex" && { service_tier }),
 	};
-	// The AI SDK sniffs raster signatures only, so label SVG documents here.
-	const svgOutput = image_config?.output_format === "svg";
 
 	let generation: ReturnType<typeof generateImage>;
 	try {
@@ -185,9 +184,7 @@ export async function POST(req: Request) {
 					const result = await generation;
 					const images = result.images.map((image) => ({
 						base64: image.base64,
-						mediaType: svgOutput
-							? "image/svg+xml"
-							: image.mediaType || "image/png",
+						mediaType: generatedImageMediaType(image),
 					}));
 					controller.enqueue(encoder.encode(JSON.stringify({ images }) + "\n"));
 				} catch (error: unknown) {

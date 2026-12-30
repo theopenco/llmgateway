@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	LOG_QUEUE,
@@ -54,10 +54,15 @@ describe("getWorkerRole", () => {
 });
 
 describe("startWorker with WORKER_ROLE=log-queue", () => {
+	const forgetConsumers = async () =>
+		await redisClient.del(queueConsumersKey(LOG_QUEUE));
+
+	// Another spec in this Redis database may have left consumers.
+	beforeEach(forgetConsumers);
 	afterEach(async () => {
 		await stopWorker();
 		vi.unstubAllEnvs();
-		await redisClient.del(queueConsumersKey(LOG_QUEUE));
+		await forgetConsumers();
 	});
 
 	it("starts only the log queue loops", async () => {

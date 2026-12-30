@@ -1,0 +1,291 @@
+/// From the head of a WebSocket request to the point where the provider is called: the first half of the handler in
+/// `realtime/server.ts`. Everything a session can be refused for happens here, while the answer can still be plain HTTP.
+///
+/// Whoever gets an [[Opening]] owns a row in `realtime_session` and a lease, and ends both: with [[Opening.failed]] or
+/// [[Opening.aborted]] when no session comes of it, else with the jobs of the session.
+namespace gateway.realtime_door
+
+pub struct Opening {
+    pub about: gateway.realtime.About,
+    pub access: gateway.realtime_target.Access,
+    pub caller: gateway.realtime_errors.Caller,
+}
+
+/// Why there is no session. [[answer]] writes it.
+pub struct Closed {
+    pub refusal: gateway.auth.Refusal,
+    pub request_id: str = "",
+}
+
+pub fn Closed.answer(c: Closed) -> std.bytes.Bytes { gateway.realtime_errors.answer(c.refusal, c.request_id) }
+
+priv fn refused(status: u16, code: str, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, code: .Some(code.clone()), message: message.clone() } }
+
+priv fn unavailable() -> gateway.auth.Refusal { refused(503, "realtime_disabled", "Realtime sessions are temporarily unavailable.") }
+
+priv fn broken() -> gateway.auth.Refusal { refused(500, "internal_error", "Internal server error") }
+
+// The head
+
+/// Of the names read here those Node.js keeps only the first line of.
+priv const SINGLE: [str; 2] = ["authorization", "user-agent"]
+
+/// `req.headers` of Node.js: names in lower case, in the order they first came, with the values of repeated ones.
+priv fn headers_of(c: gateway.desk.Call) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for header in c.headers {
+        let name = std.text.ascii_lower_str(header.name)
+        let at = found.find_index { known => known.0 == name }
+        if at is .Some(i) {
+            if !SINGLE.any({ single => single == name }) { found[i].1 = "${found[i].1}, ${header.value}" }
+        } else {
+            found.push((name, header.value.clone()))
+        }
+    }
+    found
+}
+
+priv fn value_of(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for (known, value) in headers { if known == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// `extractRequestId`: the caller's id if it can stand in a header line, else a new one.
+priv fn request_id_of(mut d: gateway.desk.Desk, headers: Vec<(str, str)>) -> str needs { gateway.desk.Host } {
+    let sent = (value_of(headers, "x-request-id") ?? "").trim()
+    let fits = !sent.is_empty() && sent.len() <= 128
+    for b in std.bytes.of_str(sent) { fits = fits && (std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == ':' || b == '-') }
+    if fits { sent.clone() } else { gateway.desk.short_id(mut d, 40) }
+}
+
+priv const SECRET_PREFIXES: [str; 2] = ["openai-insecure-api-key.", "llmgateway-insecure-api-key."]
+
+/// `extractSubprotocolSecret`: the client secret a browser sends as the name of a subprotocol.
+pub fn secret_in(protocols: str) -> Option<str> {
+    for part in protocols.split(",") {
+        let name = part.trim()
+        for prefix in SECRET_PREFIXES { if name.starts_with(prefix) { return .Some(name[prefix.len()..].clone()) } }
+    }
+    .None
+}
+
+/// `new URL(req.url, "http://localhost")`.
+pub fn url_of(target: str) -> Option<gateway.url.Url> {
+    if !target.starts_with("/") {
+        let whole = gateway.url.parse(target)
+        return if whole.is_some() { whole } else { gateway.url.parse("http://localhost/$target") }
+    }
+    let has_host = target.len() > 1 && (target.byte(1) == '/' || target.byte(1) == '\\')
+    gateway.url.parse(if has_host { "http:$target" } else { "http://localhost$target" })
+}
+
+priv fn param(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for (known, value) in pairs { if known == name { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn is_empty(text: Option<str>) -> bool { if text is .Some(found) { found.is_empty() } else { true } }
+
+/// `getClientSafetyIdentifierParams` of the URL.
+priv fn safety_identifier_in(pairs: Vec<(str, str)>) -> Option<str> {
+    let fields: Vec<gateway.value.Field> = []
+    for name in ["safety_identifier", "user"] { if param(pairs, name) is .Some(value) { fields.push(gateway.value.named(name, .Text(value.clone()))) } }
+    gateway.log_row.safety_identifier(.Object(move fields))
+}
+
+/// Whether the endpoint is the one for Live sessions, `None` when it is neither.
+priv fn is_live_path(path: str) -> Option<bool> {
+    if path == "/v1/live/sessions" { return .Some(true) }
+    if path == "/v1/realtime" { .Some(false) } else { .None }
+}
+
+// The session
+
+/// Checks the request and prepares its session. `is_open` is whether the process still takes new ones.
+pub fn open(mut d: gateway.desk.Desk, c: gateway.desk.Call, is_open: bool) -> Opening needs { gateway.desk.Host } fails { Closed } {
+    let .Some(url) = url_of("${c.path}${c.query}") else { fail Closed { refusal: broken() } }
+    let .Some(is_live) = is_live_path(url.path) else { fail Closed { refusal: refused(404, "not_found", "Unknown WebSocket path") } }
+    let headers = headers_of(c)
+    let pairs = gateway.url.form_pairs(url.query ?? "")
+    let caller = gateway.realtime_errors.Caller {
+        request_id: request_id_of(mut d, headers), requested_model: param(pairs, "model"), user_agent: value_of(headers, "user-agent"),
+        client_safety_identifier: safety_identifier_in(pairs), custom_headers: custom_headers(headers),
+    }
+    let authorization = value_of(headers, "authorization")
+    let x_api_key = value_of(headers, "x-api-key")
+    caller.token = gateway.auth.token_from(bytes_of(authorization), bytes_of(x_api_key))
+    if value_of(headers, "x-source") is .Some(source) && !source.is_empty() { caller.source = gateway.source.normalized(source) }
+    let id = caller.request_id.clone()
+    prepare(mut d, c, url, pairs, headers, is_live, is_open, mut caller) catch {
+        refusal => {
+            gateway.realtime_errors.note(mut d, caller, refusal)
+            fail Closed { refusal: refusal.clone(), request_id: id }
+        },
+    }
+}
+
+priv fn bytes_of(text: Option<str>) -> Option<[u8]> from { text } { if text is .Some(found) { .Some(found) } else { .None } }
+
+/// `customHeadersFrom`, in the order of the request.
+priv fn custom_headers(headers: Vec<(str, str)>) -> Vec<gateway.value.Field> {
+    let found: Vec<gateway.value.Field> = []
+    for (name, value) in headers {
+        if name.starts_with("x-llmgateway-") { gateway.value.set(mut found, name["x-llmgateway-".len()..].clone(), .Text(value.clone())) }
+    }
+    found
+}
+
+/// What a client secret adds to a session.
+priv struct Pinned {
+    transcription_model: Option<str> = .None,
+    instructions: Option<str> = .None,
+    voice: Option<str> = .None,
+}
+
+/// Takes over what the secret stands for.
+priv fn redeem(
+    mut d: gateway.desk.Desk, secret: str, mut intent: Option<str>, mut caller: gateway.realtime_errors.Caller,
+) -> Pinned needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if !secret.starts_with(gateway.realtime_secrets.PREFIX) { fail refused(401, "invalid_client_secret", "The provided realtime client secret is invalid.") }
+    let .Some(record) = gateway.realtime_secrets.find(mut d, secret)? else {
+        fail refused(401, "invalid_client_secret", "The provided realtime client secret is unknown or has expired.")
+    }
+    let own: Option<str> = if record.is_transcription { .Some("transcription") } else { .None }
+    if intent.is_some() && intent != own {
+        fail refused(400, "intent_mismatch", "The requested intent does not match the session type this client secret was minted for.")
+    }
+    if caller.requested_model is .Some(asked) && !asked.is_empty() && !is_same_model(d, asked, record.model, record.is_transcription) {
+        fail refused(400, "model_mismatch", "The requested model does not match the model this client secret was minted for.")
+    }
+    intent = own
+    caller.requested_model = .Some(record.model.clone())
+    caller.token = .Some(record.token.clone())
+    caller.source = record.source.clone()
+    if record.safety_identifier is .Some(name) { caller.client_safety_identifier = .Some(name.clone()) }
+    Pinned { transcription_model: record.transcription_model.clone(), instructions: record.instructions.clone(), voice: record.voice.clone() }
+}
+
+/// `realtimeModelIdsMatch`: whether two names find the same mapping.
+priv fn is_same_model(d: gateway.desk.Desk, asked: str, pinned: str, is_transcription: bool) -> bool needs { gateway.desk.Host } {
+    if asked == pinned { return true }
+    let now = gateway.desk.now_ms(d)
+    let .Some(a) = mapping_of(d.catalogue.realtime, asked, is_transcription, now) else { return false }
+    let .Some(b) = mapping_of(d.catalogue.realtime, pinned, is_transcription, now) else { return false }
+    a.model == b.model && a.provider_id == b.provider_id && a.location == b.location
+}
+
+priv fn mapping_of(entries: [gateway.realtime_catalog.Entry], name: str, is_transcription: bool, now_ms: i64) -> Option<gateway.realtime_catalog.Entry> {
+    let at = if is_transcription { gateway.realtime_catalog.find_transcription_session(entries, name, now_ms) } else { gateway.realtime_catalog.find(entries, name, .Realtime, now_ms) }
+    if at is .Some(i) { .Some(entries[i].clone()) } else { .None }
+}
+
+priv fn prepare(
+    mut d: gateway.desk.Desk, c: gateway.desk.Call, url: gateway.url.Url, pairs: Vec<(str, str)>, headers: Vec<(str, str)>, is_live: bool, is_open: bool,
+    mut caller: gateway.realtime_errors.Caller,
+) -> Opening needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if !is_open || d.cfg.realtime.refuses() { fail unavailable() }
+    if url.href().contains("%00") { fail refused(400, "invalid_request", gateway.refuse.nul_character().message) }
+    if ["token", "client_secret", "api_key"].any({ name => param(pairs, name).is_some() }) {
+        fail refused(400, "credentials_in_query", "Credentials must not be passed as query parameters. Use the Authorization header or the openai-insecure-api-key WebSocket subprotocol.")
+    }
+    let secret = secret_in(value_of(headers, "sec-websocket-protocol") ?? "") ?? ""
+    if caller.token.is_some() && !secret.is_empty() {
+        fail refused(400, "conflicting_credentials", "Provide either an Authorization/x-api-key header or an openai-insecure-api-key subprotocol, not both.")
+    }
+    // Secrets are for the other endpoint only.
+    if is_live && !secret.is_empty() {
+        fail refused(400, "client_secret_unsupported", "Live sessions do not accept realtime client secrets. Use the Authorization header.")
+    }
+    let intent = param(pairs, "intent")
+    let pinned = if secret.is_empty() { Pinned {} } else { redeem(mut d, secret, mut intent, mut caller)? }
+
+    let authorized_at_ms = gateway.desk.now_ms(d)
+    let wish = gateway.realtime_preflight.Wish {
+        token: caller.token.clone(), model: caller.requested_model.clone(), intent: intent.clone(), is_live, client_ip: c.client_ip.clone(),
+    }
+    let admission = gateway.realtime_preflight.run(mut d, wish) catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Realtime preflight failed").cause("the database does not answer"))
+            fail broken()
+        },
+        refusal => fail refusal,
+    }
+    let id = gateway.desk.short_id(mut d)
+    let about = admission.about(id, caller.token ?? "", caller.requested_model ?? "", d.catalogue.realtime, gateway.desk.now_ms(d))
+    about.client_ip = c.client_ip.clone()
+    about.client_safety_identifier = caller.client_safety_identifier.clone()
+    about.source = caller.source.clone()
+    about.user_agent = caller.user_agent.clone()
+    about.authorized_at_ms = authorized_at_ms
+    about.limits = d.cfg.realtime.limits.clone()
+    about.pinned_instructions = pinned.instructions.clone()
+    about.pinned_voice = pinned.voice.clone()
+    about.pinned_transcriber = pinned_transcriber(about, pinned, gateway.desk.now_ms(d))?
+    if about.own.provider_id == "elevenlabs" {
+        let query = gateway.realtime_elevenlabs.extensions(gateway.realtime_elevenlabs.Query { pairs: pairs.clone() }) catch { gateway.realtime_elevenlabs.Refused { code, message } => fail refused(400, code, message) }
+        about.extra_query = gateway.url.form_text(query.pairs)
+    }
+    gateway.realtime_ledger.open(mut d, about) catch {
+        _ => {
+            gateway.desk.tell(d, gateway.journal.error("Failed to create realtime session record").cause("the database does not answer"))
+            fail refused(503, "billing_unavailable", "Realtime sessions are temporarily unavailable.")
+        },
+    }
+    gateway.realtime_leases.acquire(mut d, about.id, about.organization_id, about.api_key_id) catch {
+        refusal => {
+            abandon(mut d, about.id, refusal.code ?? "lease_error")
+            fail refusal
+        },
+    }
+    Opening { about, access: admission.access.clone(), caller: caller.clone() }
+}
+
+/// The only model that may write down what the session hears, as a place in `about.transcribers`.
+priv fn pinned_transcriber(about: gateway.realtime.About, pinned: Pinned, now_ms: i64) -> Option<u64> fails { gateway.auth.Refusal } {
+    if about.kind is .Transcription { return about.transcribers.find_index { entry => entry.model == about.own.model && entry.external_id == about.own.external_id } }
+    if is_empty(pinned.transcription_model) { return .None }
+    let .Some(at) = gateway.realtime_catalog.find_transcriber(about.transcribers, pinned.transcription_model ?? "", about.own.provider_id, now_ms) else {
+        fail refused(400, "transcription_model_not_supported", "The transcription model pinned by this client secret is no longer available.")
+    }
+    if !about.allowed_transcribers.contains(about.transcribers[at].model) {
+        fail refused(403, "transcription_model_not_allowed", "This API key is not allowed to use the transcription model pinned by this client secret.")
+    }
+    .Some(at)
+}
+
+/// `abortSession`: closes the row of a session that never began.
+priv fn abandon(mut d: gateway.desk.Desk, id: str, reason: str) needs { gateway.desk.Host } {
+    gateway.realtime_ledger.close(mut d, id, true, reason, 0, 0) catch { _ => gateway.desk.tell(d, gateway.journal.error("Failed to finalize aborted realtime session record").cause("the database does not answer").text("sessionId", id)) }
+}
+
+priv fn let_go(mut d: gateway.desk.Desk, o: Opening, reason: str) needs { gateway.desk.Host } {
+    gateway.realtime_leases.release(mut d, o.about.id, o.about.organization_id, o.about.api_key_id)
+    abandon(mut d, o.about.id, reason)
+}
+
+/// The provider could not be reached. A `refusal` without a code is any other failure than those that TypeScript names.
+/// Not for ElevenLabs, whose socket the session opens itself: use [[report]].
+pub fn Opening.failed(o: Opening, mut d: gateway.desk.Desk, refusal: Option<gateway.auth.Refusal>) -> Closed needs { gateway.desk.Host } {
+    let_go(mut d, o, "upstream_connect_failed")
+    report(d, o.about, o.access, false)
+    let told = refused(502, "upstream_connect_failed", "Failed to connect to the upstream realtime provider.")
+    if refusal is .Some(named) && named.code.is_some() { told = named.clone() }
+    gateway.realtime_errors.note(mut d, o.caller, told)
+    Closed { refusal: told, request_id: o.caller.request_id.clone() }
+}
+
+/// The process stopped taking sessions meanwhile, or the client's handshake was no good: `reason` is `server_shutdown`,
+/// `upgrade_failed` or `upgrade_aborted`. The answer is for a shutdown.
+pub fn Opening.aborted(o: Opening, mut d: gateway.desk.Desk, reason: str) -> Closed needs { gateway.desk.Host } {
+    let_go(mut d, o, reason)
+    Closed { refusal: unavailable(), request_id: o.caller.request_id.clone() }
+}
+
+/// Notes for later requests whether the credential reached its provider.
+pub fn report(d: gateway.desk.Desk, about: gateway.realtime.About, access: gateway.realtime_target.Access, is_connected: bool) needs { gateway.desk.Host } {
+    if is_connected {
+        gateway.svc_keys.report_key_success(d, access.credential, about.own.model)
+    } else {
+        gateway.svc_keys.report_key_error(d, access.credential, 0, "", about.own.model)
+    }
+}

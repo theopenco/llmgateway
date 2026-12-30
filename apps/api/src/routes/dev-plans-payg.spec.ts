@@ -782,6 +782,37 @@ describe("dev-plan PAYG top-up", () => {
 		).toBe(`dev-plan-topup:${ORG_ID}:attempt-def-456`);
 	});
 
+	it("re-gates a replayed purchaseId after a velocity rejection", async () => {
+		vi.stubEnv("GATEWAY_TOPUP_VELOCITY_ENABLED", "true");
+		vi.stubEnv("GATEWAY_SPEND_TIER_0_TOPUP_DAILY_CAP_USD", "20");
+		await insertOrg();
+
+		// A rejected attempt reserves nothing, so a replay must gate again.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const res = await topUpRequest(
+				{ amount: 25, purchaseId: "attempt-over-cap" },
+				token,
+			);
+			expect(res.status).toBe(429);
+		}
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+	});
+
+	it("does not charge a duplicate while the first attempt is still gating", async () => {
+		await insertOrg();
+		const marker = `topup_velocity:devpass_gate:${ORG_ID}:attempt-racing`;
+		await redisClient.set(marker, "pending", "EX", 60);
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-racing" },
+			token,
+		);
+		expect(res.status).toBe(409);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+		// The duplicate leaves the first attempt's marker alone.
+		expect(await redisClient.get(marker)).toBe("pending");
+	});
+
 	it("rejects a top-up without a purchaseId", async () => {
 		await insertOrg();
 

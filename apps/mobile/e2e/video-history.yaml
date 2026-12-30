@@ -1,83 +1,36 @@
 appId: io.llmgateway.lounge
 ---
+# Run video-comparison.yaml first; this renames and deletes one of its videos.
 - evalScript: ${output.renamedVideo = "Renamed video " + Date.now()}
 - runFlow: helpers/sign-in.yaml
 - runFlow: helpers/organization.yaml
 - runFlow:
     file: helpers/navigate.yaml
     env:
-      DESTINATION: "Videos"
-- scrollUntilVisible:
-    element:
-      id: "field-search-videos"
-    direction: DOWN
-    centerElement: true
+      DESTINATION: "Video Studio"
+- tapOn: "Your videos"
 - tapOn:
-    id: "field-search-videos"
+    id: "field-search-your-videos"
 - inputText: "Native video comparison"
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element:
-      text: "Native video comparison .*"
-      below:
-        id: "field-search-videos"
-      index: 0
-    direction: DOWN
+- pressKey: Enter
 - tapOn:
-    text: "Native video comparison .*"
-    below:
-      id: "field-search-videos"
+    text: "Options for Native video comparison .*"
     index: 0
-- scrollUntilVisible:
-    element:
-      text: "Share video"
-      index: 0
-    direction: DOWN
-    centerElement: true
-- tapOn:
-    text: "Share video"
-    index: 0
-- waitForAnimationToEnd:
-    timeout: 5000
-- assertVisible: "Copy"
-- tapOn:
-    point: 50%, 30%
-- scrollUntilVisible:
-    element: "Rename video"
-    direction: DOWN
-    centerElement: true
-- tapOn:
-    text: "Rename video"
-    index: 0
-- eraseText
+- tapOn: "Rename"
+- eraseText: 80
 - inputText: ${output.renamedVideo}
 - tapOn: "OK"
-- scrollUntilVisible:
-    element:
-      id: "field-search-videos"
-    direction: UP
-    centerElement: true
+- tapOn: "Clear search"
 - tapOn:
-    id: "field-search-videos"
-- eraseText
+    id: "field-search-your-videos"
 - inputText: ${output.renamedVideo}
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element:
-      text: ${output.renamedVideo}
-      below:
-        id: "field-search-videos"
-    direction: DOWN
-- assertVisible:
-    text: ${output.renamedVideo}
-    below:
-      id: "field-search-videos"
-- scrollUntilVisible:
-    element: "Delete video"
-    direction: DOWN
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: ${"Open " + output.renamedVideo}
+    timeout: 10000
+- tapOn: ${"Options for " + output.renamedVideo}
+- tapOn: "Delete"
 - tapOn: "Delete video"
-- tapOn: "Delete generation"
-- assertNotVisible:
-    text: ${output.renamedVideo}
-    below:
-      id: "field-search-videos"
+- extendedWaitUntil:
+    visible: "Nothing matches"
+    timeout: 10000

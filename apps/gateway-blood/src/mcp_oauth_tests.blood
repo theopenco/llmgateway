@@ -1,0 +1,232 @@
+/// Holds gateway.mcp_oauth against testdata/oauth.json: what the compiled TypeScript answered and stored.
+namespace gateway.mcp_oauth_tests
+
+priv struct Missing { what: str }
+
+priv fn golden() -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text("testdata/oauth.json")?)?
+    doc
+}
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Missing } {
+    let .Some(found) = node.get(name) else { fail Missing { what: name.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> Option<str> { if node.get(name) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn text_at(node: std.json.DocNode, at: u64) -> str { if node.at(at) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn secrets(root: std.json.DocNode) -> Vec<str> fails { Missing } {
+    let list = part(root, "secrets")?
+    [text_at(list, 0), text_at(list, 1)]
+}
+
+/// The value and the seconds to live of the entry that was stored under this name.
+priv fn stored(added: std.json.DocNode, key: str) -> Option<(str, u64)> {
+    let items = added.elems()
+    while items.next(added) is .Some(item) {
+        if text_at(item, 0) == key && item.at(1) is .Some(entry) {
+            let ttl: u64 = if entry.get("ttl") is .Some(seconds) { seconds.as_u64() ?? 0 } else { 0 }
+            return .Some((text(entry, "value") ?? "", ttl))
+        }
+    }
+    .None
+}
+
+/// The first bytes of a sealed text are its nonce.
+priv fn nonce_of(sealed: str) -> [u8; 12] fails { std.Malformed } {
+    let nonce: [u8; 12] = [0; 12]
+    let bytes = std.enc.base64_decode_vec(sealed[..16], .UrlNoPad)?
+    for i in 0u64..12 { nonce[i] = bytes[i] }
+    nonce
+}
+
+test "metadata names the address the client used" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "metadata")?
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let base = gateway.mcp_oauth.base_url("gw.example:8080", text_at(item, 1))
+            let got = if text_at(item, 0).contains("server") { gateway.mcp_oauth.server_metadata(base) } else { gateway.mcp_oauth.resource_metadata(base) }
+            std.test.assert_eq(text_at(item, 1), got.to_str()?, text_at(item, 2))
+        }
+        assert list.len() == 12
+    }
+}
+
+test "registrations are answered and stored alike" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let keyring = secrets(doc.root())?
+        let api_key = text(doc.root(), "key") ?? ""
+        let list = part(doc.root(), "registrations")?
+        let count: u64 = 0
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let body = text(item, "body") ?? ""
+            let want = text(item, "text") ?? ""
+            let status: u64 = part(item, "status")?.as_u64() ?? 0
+            let bearer: Option<str> = if text(item, "authorization") is .Some(header) { gateway.auth.token_from(.Some(header), .None) } else { .None }
+            let read = gateway.mcp_oauth.read_registration(body)
+            let answer = gateway.mcp_oauth.invalid_registration()
+            if read is .Some(registration) {
+                let key = if registration.api_key is .Some(own) { own.clone() } else { bearer ?? "" }
+                if key.is_empty() {
+                    answer = gateway.mcp_oauth.missing_key()
+                } else if key != api_key {
+                    answer = gateway.mcp_oauth.inactive_key()
+                } else {
+                    count += 1
+                    let told = std.json.Doc.parse(want)?
+                    let id = text(told.root(), "client_id") ?? ""
+                    let secret = text(told.root(), "client_secret") ?? ""
+                    assert id.starts_with(gateway.mcp_oauth.CLIENT_PREFIX) && secret.starts_with(gateway.mcp_oauth.SECRET_PREFIX)
+                    let name = gateway.mcp_oauth.state_keys(.Client, id, keyring)[0].clone()
+                    let .Some(entry) = stored(part(item, "added")?, name) else { fail Missing { what: move name } }
+                    let .Some(record) = gateway.mcp_oauth.read_client(entry.0) else { fail Missing { what: "record" } }
+                    std.test.assert_eq("the key", gateway.mcp_oauth.unseal(record.sealed, secret, keyring) ?? "none", api_key)
+                    assert gateway.mcp_oauth.unseal(record.sealed, "other", keyring) is .None
+                    let sealed = gateway.mcp_oauth.seal(api_key, secret, keyring[0], nonce_of(record.sealed)?) ?? ""
+                    std.test.assert_eq("sealed again", sealed, record.sealed)
+                    let mine = gateway.mcp_oauth.Client { name: registration.name.clone(), redirect_uris: registration.redirect_uris.clone(), sealed: move sealed }
+                    std.test.assert_eq("stored", mine.json().to_str()?, entry.0)
+                    assert entry.1 == gateway.mcp_oauth.CLIENT_SECONDS || entry.1 + 1 == gateway.mcp_oauth.CLIENT_SECONDS
+                    let issued: i64 = part(told.root(), "client_id_issued_at")?.as_i64() ?? 0
+                    answer = gateway.mcp_oauth.registered(id, secret, mine, issued * 1_000 + 999)
+                }
+            }
+            std.test.assert_eq(body, answer.body.to_str()?, want)
+            assert answer.status == status
+        }
+        assert count >= 8
+    }
+}
+
+test "clients are only sent to addresses they registered" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let root = doc.root()
+        let first = part(root, "registrations")?
+        let .Some(item) = first.at(0) else { fail Missing { what: "registration" } }
+        let .Some(entry) = part(item, "added")?.at(0) else { fail Missing { what: "entry" } }
+        let .Some(kept) = entry.at(1) else { fail Missing { what: "value" } }
+        let .Some(client) = gateway.mcp_oauth.read_client(text(kept, "value") ?? "") else { fail Missing { what: "client" } }
+        let list = part(root, "authorize")?
+        let items = list.elems()
+        while items.next(list) is .Some(case) {
+            let uri = text(case, "redirect_uri") ?? ""
+            if gateway.mcp_oauth.is_registered(uri, client) {
+                std.test.assert_eq(uri, gateway.mcp_oauth.redirect(uri, .Some("a b&c"), .None), text(case, "location") ?? "refused")
+            } else {
+                std.test.assert_eq(uri, gateway.mcp_oauth.wrong_redirect().body.to_str()?, text(case, "text") ?? "")
+                assert text(case, "location") is .None
+            }
+        }
+        let keyring = secrets(root)?
+        let codes = part(root, "withCode")?
+        let each = codes.elems()
+        while each.next(codes) is .Some(case) {
+            let params = part(case, "params")?
+            let proven = gateway.mcp_oauth.is_proven(text(params, "code_challenge"), text(params, "code_challenge_method"))
+            let .Some(location) = text(case, "location") else {
+                let answer = if text(params, "client_id") is .None || text(params, "redirect_uri") is .None { gateway.mcp_oauth.missing_redirect() } else { gateway.mcp_oauth.unregistered() }
+                std.test.assert_eq("refused", answer.body.to_str()?, text(case, "text") ?? "")
+                continue
+            }
+            let uri = text(params, "redirect_uri") ?? ""
+            let code: Option<str> = if proven { .Some("${location[(location.len() - 43)..]}") } else { .None }
+            std.test.assert_eq("location", gateway.mcp_oauth.redirect(uri, text(params, "state"), code), location)
+            if code is .Some(value) {
+                let .Some(found) = stored(part(case, "added")?, gateway.mcp_oauth.state_keys(.Code, value, keyring)[0]) else { fail Missing { what: "code" } }
+                let record = gateway.mcp_oauth.Code { client_id: text(params, "client_id") ?? "", challenge: text(params, "code_challenge") ?? "", redirect_uri: move uri }
+                std.test.assert_eq("code", record.json().to_str()?, found.0)
+                assert gateway.mcp_oauth.may_exchange(record, record.client_id, [("code_verifier", text(root, "verifier") ?? "")])
+                assert !gateway.mcp_oauth.may_exchange(record, record.client_id, [("code_verifier", "no")])
+                assert !gateway.mcp_oauth.may_exchange(record, "other", [("code_verifier", text(root, "verifier") ?? "")])
+            }
+        }
+    }
+}
+
+test "clients prove themselves as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let root = doc.root()
+        let client = part(root, "client")?
+        let id = text(client, "client_id") ?? ""
+        let secret = text(client, "client_secret") ?? ""
+        let list = part(root, "credentials")?
+        let items = list.elems()
+        while items.next(list) is .Some(case) {
+            let given = part(case, "params")?
+            let params: Vec<(str, str)> = []
+            let fields = given.fields()
+            while fields.next(given) is .Some(field) { params.push((field.key_str(), field.value.as_str() ?? "")) }
+            let authorization = text(case, "authorization") ?? ""
+            let read = gateway.mcp_oauth.read_credentials(authorization, params)
+            let fits = read is .Some(pair) && pair.0 == id && pair.1 == secret
+            assert fits == (part(case, "status")?.as_u64() == .Some(200))
+        }
+        let bodies = part(root, "bodies")?
+        let each = bodies.elems()
+        while each.next(bodies) is .Some(case) {
+            let answer = match gateway.mcp_oauth.read_grant_type(gateway.mcp_oauth.read_params(text_at(case, 0), text_at(case, 1))) {
+                .Wrong(wrong) => wrong.clone(),
+                .Fine(_) => gateway.mcp_oauth.unknown_client(),
+            }
+            std.test.assert_eq(text_at(case, 1), answer.body.to_str()?, text_at(case, 3))
+            assert case.at(2) is .Some(status) && status.as_u64() == .Some(answer.status)
+        }
+    }
+}
+
+test "tokens are answered and stored alike" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let root = doc.root()
+        let keyring = secrets(root)?
+        let api_key = text(root, "key") ?? ""
+        let client = text(part(root, "client")?, "client_id") ?? ""
+        let list = part(root, "life")?
+        let given: u64 = 0
+        let items = list.elems()
+        while items.next(list) is .Some(step) {
+            let name = text(step, "name") ?? ""
+            let body = text(step, "text") ?? ""
+            let answer: Option<gateway.mcp_oauth.Answer> = match name {
+                "wrong verifier" | "again" => .Some(gateway.mcp_oauth.invalid_code()),
+                "used refresh" => .Some(gateway.mcp_oauth.invalid_refresh()),
+                "revoke nothing" => .Some(gateway.mcp_oauth.missing_token()),
+                "revoke as nobody" => .Some(gateway.mcp_oauth.unknown_client()),
+                _ => .None,
+            }
+            if answer is .Some(refusal) { std.test.assert_eq(name, refusal.body.to_str()?, body) }
+            if name != "exchange" && name != "refresh" { continue }
+            given += 1
+            let told = std.json.Doc.parse(body)?
+            let access = text(told.root(), "access_token") ?? ""
+            let refresh = text(told.root(), "refresh_token") ?? ""
+            std.test.assert_eq(name, gateway.mcp_oauth.tokens(access, .Some(refresh.clone())).body.to_str()?, body)
+            for pair in [(gateway.mcp_oauth.Kind.Access, access.clone()), (gateway.mcp_oauth.Kind.Refresh, refresh.clone())] {
+                let .Some(entry) = stored(part(step, "added")?, gateway.mcp_oauth.state_keys(pair.0, pair.1, keyring)[0]) else { fail Missing { what: "grant" } }
+                let .Some(grant) = gateway.mcp_oauth.read_grant(entry.0) else { fail Missing { what: "grant" } }
+                std.test.assert_eq("grant", grant.json().to_str()?, entry.0)
+                assert grant.client_id == client
+                std.test.assert_eq("the key", gateway.mcp_oauth.unseal(grant.sealed, pair.1, keyring) ?? "none", api_key)
+                let most = if pair.0 == .Access { gateway.mcp_oauth.ACCESS_SECONDS } else { gateway.mcp_oauth.REFRESH_SECONDS }
+                assert entry.1 <= most && entry.1 + 2 >= most
+            }
+        }
+        assert given == 2
+        let e = gateway.ids.Entropy.new()
+        let fresh = gateway.mcp_oauth.new_credential("x_", mut e)
+        assert fresh.len() == 45 && fresh != gateway.mcp_oauth.new_credential("x_", mut e)
+        // Sealed with an older secret of the keyring.
+        let sealed = gateway.mcp_oauth.seal("k", "c", keyring[1], gateway.mcp_oauth.new_nonce(mut e)) ?? ""
+        assert gateway.mcp_oauth.unseal(sealed, "c", keyring) is .Some("k")
+        assert gateway.mcp_oauth.unseal("a.b", "c", keyring) is .None && gateway.mcp_oauth.unseal("a.b.c", "c", keyring) is .None
+    }
+}

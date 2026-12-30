@@ -1,0 +1,57 @@
+/// A program that says how long prompts take to count, to compare with `golden/canceled/tokens-time.mjs`. The gateway does not
+/// contain it.
+namespace gateway.tokens_probe
+
+priv fn text_with(part: str, units: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(units * 3)
+    let wide = gateway.halves.len(part)
+    for _ in 0..units / wide { out.push_str(part) }
+    out.into_str_lossy()
+}
+
+priv fn letters(units: u64) -> str {
+    let all: [u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(units)
+    let state: u64 = 7
+    for _ in 0..units {
+        state = state * 48271 % 2147483647
+        out.push_byte(all[state % 64])
+    }
+    out.into_str_lossy()
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let since = std.sys.Clock.now()
+    let .Some(table) = gateway.tokens.load("tokens.bin") else {
+        std.sys.Stdio.eprintln("probe: no tokens.bin here")
+        return 1
+    }
+    std.sys.Stdio.eprintln("read in ${(std.sys.Clock.now() - since) / 1000} us")
+    let long: u64 = 10 * 1024 * 1024
+    let texts: Vec<(str, str)> = [
+        ("english", text_with(" All human beings are born free and equal in dignity and rights. They are endowed with reason and conscience.", long)),
+        ("chinese", text_with("人人生而自由，在尊严和权利上一律平等。他们赋有理性和良心，并应以兄弟关系的精神相对待。", long)),
+        ("base64", letters(long)),
+        ("dashes", text_with("-", long)),
+        ("nfd", text_with("Mo\u{323}i ngu\u{31b}o\u{31b}\u{300}i \u{111}e\u{302}\u{300}u sinh ra tu\u{31b}\u{323} do va\u{300} bi\u{300}nh \u{111}a\u{306}\u{309}ng. ", long)),
+        ("marks", text_with("\u{301}\u{323}", 262_144)),
+        ("caseless", text_with("中A", 262_144)),
+    ]
+    for entry in texts {
+        let kinds: [(str, gateway.prompt_count.Tokenizer); 2] = [("published", .Published), ("other", .Other)]
+        for kind in kinds {
+            let best: u64 = std.u64.MAX
+            let least: u64 = 0
+            for _ in 0..5 {
+                let began = std.sys.Clock.now()
+                let group = gateway.prompt_count.Group {}
+                group.add(entry.1.clone())
+                let counts = gateway.prompt_count.count(table, [group], kind.1, std.u64.MAX) catch { gateway.prompt_count.Late { .. } => return 1 }
+                least = counts[0].least
+                best = std.num.min(best, std.sys.Clock.now() - began)
+            }
+            std.sys.Stdio.eprintln("${entry.0} ${kind.0} $least: ${best / 1000} us")
+        }
+    }
+    0
+}

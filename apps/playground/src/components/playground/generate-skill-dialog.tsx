@@ -15,9 +15,12 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useCreateSkill } from "@/hooks/useSkills";
 import { useApi } from "@/lib/fetch-client";
 import { getErrorMessage } from "@/lib/utils";
+
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { Skill } from "@/hooks/useSkills";
 
@@ -37,6 +40,7 @@ export function GenerateSkillDialog({
 	const api = useApi();
 	const generateSkill = api.useMutation("post", "/skills/generate");
 	const createSkill = useCreateSkill();
+	const refusalText = useRefusalText();
 
 	const handleOpenChange = (nextOpen: boolean) => {
 		if (!nextOpen) {
@@ -70,7 +74,9 @@ export function GenerateSkillDialog({
 				handleOpenChange(false);
 			}
 		} catch (error) {
-			toast.error(getErrorMessage(error));
+			const message = getErrorMessage(error);
+			reportRefusalMessage(message);
+			toast.error(refusalText(message));
 		}
 	};
 

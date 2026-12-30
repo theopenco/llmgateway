@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { app } from "@/app.js";
 import { forwardedCustomHeaders } from "@/chat/tools/extract-custom-headers.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
+import { parseBearerToken } from "@/lib/extract-api-token.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
 import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
@@ -59,8 +60,7 @@ import type { Context } from "hono";
 export const aisdk = new Hono<ServerTypes>();
 
 function bearerToken(authorization: string | undefined): string | undefined {
-	const [scheme, token] = (authorization ?? "").split(" ");
-	return scheme?.toLowerCase() === "bearer" && token ? token : undefined;
+	return parseBearerToken(authorization) ?? undefined;
 }
 
 /**

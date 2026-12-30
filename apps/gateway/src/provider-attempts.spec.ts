@@ -13,7 +13,7 @@ const transcription = {
 	path: "/v1/audio/transcriptions",
 	body: () => {
 		const form = new FormData();
-		form.append("model", "grok-stt-1-0");
+		form.append("model", "grok-stt-2-0");
 		form.append(
 			"file",
 			new File(["sample"], "sample.mp3", { type: "audio/mpeg" }),

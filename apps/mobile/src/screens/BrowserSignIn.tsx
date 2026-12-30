@@ -1,8 +1,10 @@
 import { useMutation } from "@tanstack/react-query";
-import { Text } from "react-native";
+import { Text, View } from "react-native";
 
 import { completeBrowserSignIn } from "@/auth/browser-sign-in";
-import { Button, ErrorNotice, Screen, styles } from "@/components/ui";
+import { Lobby } from "@/components/Lobby";
+import { Button, Card, ErrorNotice, Screen, styles } from "@/components/ui";
+import { fonts } from "@/lib/theme";
 
 import type { BrowserSignInRequest } from "@/auth/browser-sign-in";
 
@@ -24,37 +26,45 @@ export function BrowserSignIn({
 		onSuccess: (token) => onSignedIn(token),
 	});
 	return (
-		<Screen fullScreen>
-			<Text style={styles.title}>Sign in with your browser</Text>
-			<Text style={styles.body}>
-				Use your preferred sign-in method on the LLM Gateway website.
-			</Text>
-			<Text style={styles.muted}>
-				Make sure the browser shows this code before you approve:
-			</Text>
-			<Text
-				selectable
-				testID="browser-sign-in-code"
-				accessibilityLabel={`Sign-in code: ${request.userCode}`}
-				style={styles.title}
-			>
-				{request.userCode.slice(0, 4)}–{request.userCode.slice(4)}
-			</Text>
-			<ErrorNotice error={finish.error} />
-			{!finish.error && (
-				<Button
-					title="Continue in browser"
-					busy={finish.isPending}
-					onPress={() => finish.mutate()}
-				/>
-			)}
-			<Button
-				title="Get a new code"
-				secondary
-				disabled={finish.isPending}
-				onPress={onRestart}
+		<Screen fullScreen width={480} contentStyle={{ paddingTop: 10 }}>
+			<Lobby
+				compact
+				headline="Single sign-on"
+				message="Sign in with your organization on the LLM Gateway website, then come back here."
 			/>
-			<Button title="Cancel sign-in" secondary onPress={onCancel} />
+			<Card style={{ alignItems: "center", paddingVertical: 24 }}>
+				<Text style={styles.muted}>
+					Approve only if the browser shows this code
+				</Text>
+				<Text
+					selectable
+					testID="browser-sign-in-code"
+					accessibilityLabel={`Sign-in code: ${request.userCode}`}
+					style={[
+						styles.display,
+						{ fontFamily: fonts.mono, fontWeight: "700", letterSpacing: 2 },
+					]}
+				>
+					{request.userCode.slice(0, 4)}–{request.userCode.slice(4)}
+				</Text>
+			</Card>
+			<ErrorNotice error={finish.error} />
+			<View style={{ gap: 10 }}>
+				{!finish.error && (
+					<Button
+						title="Continue in browser"
+						busy={finish.isPending}
+						onPress={() => finish.mutate()}
+					/>
+				)}
+				<Button
+					title="Get a new code"
+					secondary
+					disabled={finish.isPending}
+					onPress={onRestart}
+				/>
+				<Button title="Cancel sign-in" quiet onPress={onCancel} />
+			</View>
 		</Screen>
 	);
 }

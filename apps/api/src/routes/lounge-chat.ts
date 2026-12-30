@@ -29,11 +29,15 @@ import {
 	inspectGatewayStream,
 	LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 	withSseKeepalive,
+	stepUsage,
 } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
 
 import type { ServerTypes } from "@/vars.js";
-import type { GatewaySourceCitation } from "@llmgateway/shared/lounge-stream";
+import type {
+	GatewaySourceCitation,
+	ReplyUsage,
+} from "@llmgateway/shared/lounge-stream";
 import type { ToolSet, UIMessageChunk } from "ai";
 
 export const loungeChat = new OpenAPIHono<ServerTypes>();
@@ -130,10 +134,27 @@ loungeChat.openapi(
 					"Resolve pending tool calls before continuing the conversation",
 			});
 		}
-		const tools: ToolSet = {};
-		for (const definition of await listConnectorTools(user.id, [
+		const definitions = await listConnectorTools(user.id, [
 			...new Set(body.connectors),
-		])) {
+		]).catch((error: unknown) => {
+			if (
+				c.req.header("x-lounge-connector-fallback") !== "true" ||
+				messages.at(-1)?.role !== "user" ||
+				c.req.raw.signal.aborted ||
+				(error instanceof HTTPException &&
+					error.status < 500 &&
+					error.status !== 409)
+			) {
+				throw error;
+			}
+			logger.warn(
+				"Lounge connector discovery failed; continuing without tools",
+				{ errorName: error instanceof Error ? error.name : "UnknownError" },
+			);
+			return [];
+		});
+		const tools: ToolSet = {};
+		for (const definition of definitions) {
 			// Clients execute only after approval; this route never runs connector tools.
 			tools[
 				`${definition.connectorId.replaceAll("-", "_")}__${definition.name}`
@@ -187,7 +208,16 @@ loungeChat.openapi(
 		const result = streamText({
 			model: llmgateway.chat(body.model, { usage: { include: true } }),
 			messages: await convertToModelMessages(messages),
-			tools,
+			// Skills, project context and custom instructions arrive as one.
+			allowSystemInMessages: true,
+			...(definitions.length
+				? { tools }
+				: body.connectors.length
+					? {
+							system:
+								"Connected apps are unavailable for this turn. If the task needs one, explain that you cannot access it. Do not invent results.",
+						}
+					: {}),
 			toolApproval: () => "user-approval",
 			experimental_toolApprovalSecret: getLoungeToolApprovalSecret(user.id),
 			experimental_download: deferDownloadsToGateway,
@@ -209,9 +239,19 @@ loungeChat.openapi(
 				AbortSignal.timeout(300_000),
 			]),
 		});
+		let usage: ReplyUsage | undefined;
 		const emitted = new Set<string>();
 		const uiStream = result
 			.toUIMessageStream({
+				messageMetadata: ({ part }) => {
+					if (part.type === "finish-step") {
+						usage = stepUsage(part);
+					}
+					if (part.type === "finish" && usage) {
+						return { usage };
+					}
+					return undefined;
+				},
 				originalMessages: messages,
 				sendReasoning: true,
 				sendSources: true,

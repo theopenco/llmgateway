@@ -105,6 +105,15 @@ already spent is not clawed back, and the margin claw-back stops at your unpaid
 margin balance, which never goes below zero. Each partial refund is booked on
 its own.
 
+### Disputes and fraud
+
+You carry the losses from end-user payments that are disputed or fraudulent: the
+payment amount and the dispute fee, not only your margin on that payment. We stay
+the merchant of record and can refund a problem payment early, to reduce the risk
+of a dispute. If an end-user is unhappy or a payment looks wrong to you, email
+[contact@llmgateway.io](mailto:contact@llmgateway.io) right away. See section 4 of
+the [Terms of Use](https://llmgateway.io/legal/terms).
+
 <Callout type="warn">
 	We can only send a receipt to an address we have. Mint sessions with
 	`customer: { externalId: "user_123", email: "user@example.com" }` — a bare
@@ -123,16 +132,19 @@ its own.
 	through Stripe's sandbox (use Stripe [test cards](https://docs.stripe.com/testing),
 	no real charges), and its wallets are fully segregated from live ones — the same
 	end-user gets independent test and live wallets. To keep sandbox money from
-	buying real inference, **test-mode wallets can only call free models**: use the
-	`auto` route (it picks a free model automatically) or a free model id; paid
-	models return a `403`. Pair a test secret key on your backend with
+	buying real inference, **test-mode wallets can only call free models**. Check
+	the [catalogue](https://llmgateway.io/models) first: `auto` requires a matching free model, and there may be none. Paid models return a `403`. Pair a test secret key on your backend with
 	`mode="test"` on `<LLMGatewayProvider>` (see below) — the two must match.
 	Test-mode top-ups never receive the developer-funded top-up bonus, and a
 	`sk_test_…` key cannot manage webhook endpoints or use Stripe Connect
 	onboarding/payouts (both return `403` — use a live secret key).
 </Callout>
 
-Session tokens can use speech generation, but charges come only from the bound end-user wallet; project BYOK settings, organization credits, and chat-plan allowances do not subsidize that wallet. Session expiry, customer/wallet state, allowed origin, model scope, and sandbox restrictions are checked before provider dispatch.
+Session tokens can use speech generation, but charges come from the bound end-user wallet; project BYOK settings, organization credits, and chat-plan allowances are not used to admit a request. Session expiry, customer/wallet state, allowed origin, model scope, and sandbox restrictions are checked before provider dispatch.
+
+A video is refused with `402` before it is submitted when the wallet cannot cover its estimated cost plus the videos and other requests it still has in progress. In the same way, a video leaves less of the wallet for its other requests. A finished video counts until the wallet has paid for it, for at most two hours after it was created. A wallet pays at most its balance and does not go below zero through usage. If a request costs more than the wallet holds, the rest is charged to your organization: to its plan allowance first, then to its credits. The part of it that a DevPass plan pays for premium models counts toward the plan's weekly premium allowance. With pay-as-you-go on, premium usage over that allowance is charged to credits. Of the usage that is billed together, the wallet's balance pays for premium usage first.
+
+That rest counts toward your organization's [spend caps](/resources/rate-limits) like its own requests; what the wallet pays does not. Once a cap is reached, a chat, messages, responses or image request whose estimated cost the wallet does not cover is refused with a retryable `429` if the [hold mode](/resources/rate-limits) is `enforce`. The response names neither the cap nor your organization.
 
 For `/v1/responses`, end-user sessions must provide direct input. Their responses are never stored and always report `store: false`, whatever the request sets, so zero data retention does not reject a session request that omits `store`. SDK requests to `/v1/responses/compact` are also direct-input only and never persist compaction state; that endpoint does not accept a `store` option. Session tokens cannot retrieve stored responses or use `previous_response_id` or `item_reference` inputs, because stored Responses state is project-scoped rather than wallet-scoped. Keep conversation history in your app and resend it as direct input.
 
@@ -362,6 +374,10 @@ const { url } = await lg.connect.createOnboardingLink({
 const status = await lg.connect.status(); // { onboarded, payoutsEnabled, marginBalance }
 const payout = await lg.connect.payout(); // transfer the accrued margin out
 ```
+
+Payouts, automatic ones included, are made only while the organization is active and not under review. During a review the margin stays on its balance. Pay out the remaining margin before deleting the organization; afterwards it can no longer be paid out.
+
+If Stripe does not confirm a transfer, `payout()` fails with `502` and the amount stays reserved. The payout is then retried for up to 23 hours while payouts are allowed. After about a day it is checked with Stripe: if the transfer was made, the payout is completed, otherwise the amount returns to the margin balance.
 
 ## Security model
 

@@ -1,3 +1,78 @@
+import Decimal from "decimal.js";
+
+export interface ReplyUsage {
+	inputTokens?: number;
+	cachedInputTokens?: number;
+	outputTokens?: number;
+	totalCost?: number;
+	steps?: number;
+	pricedSteps?: number;
+}
+function usageNumber(value: unknown) {
+	return typeof value === "number" && Number.isFinite(value)
+		? value
+		: undefined;
+}
+export function readReplyUsage(value: unknown): ReplyUsage | undefined {
+	if (!isRecord(value)) {
+		return undefined;
+	}
+	const usage = {
+		inputTokens: usageNumber(value.inputTokens),
+		cachedInputTokens: usageNumber(value.cachedInputTokens),
+		outputTokens: usageNumber(value.outputTokens),
+		totalCost: usageNumber(value.totalCost),
+		steps: usageNumber(value.steps),
+		pricedSteps: usageNumber(value.pricedSteps),
+	};
+	return Object.values(usage).some((number) => number !== undefined)
+		? usage
+		: undefined;
+}
+export function stepUsage(part: {
+	providerMetadata?: unknown;
+	usage: {
+		inputTokens?: number;
+		inputTokenDetails?: { cacheReadTokens?: number };
+		outputTokens?: number;
+	};
+}): ReplyUsage {
+	const provider = isRecord(part.providerMetadata)
+		? part.providerMetadata.llmgateway
+		: undefined;
+	const usage =
+		isRecord(provider) && isRecord(provider.usage) ? provider.usage : undefined;
+	const details = usage?.promptTokensDetails;
+	return {
+		inputTokens: usageNumber(usage?.promptTokens) ?? part.usage.inputTokens,
+		cachedInputTokens:
+			(isRecord(details) ? usageNumber(details.cachedTokens) : undefined) ??
+			part.usage.inputTokenDetails?.cacheReadTokens,
+		outputTokens:
+			usageNumber(usage?.completionTokens) ?? part.usage.outputTokens,
+		totalCost: usageNumber(usage?.cost),
+	};
+}
+export function addStepUsage(
+	previous: ReplyUsage | undefined,
+	step: ReplyUsage,
+): ReplyUsage {
+	const sum = (left?: number, right?: number) =>
+		left === undefined && right === undefined
+			? undefined
+			: new Decimal(left ?? 0).plus(right ?? 0).toNumber();
+	return {
+		inputTokens: sum(previous?.inputTokens, step.inputTokens),
+		cachedInputTokens: sum(previous?.cachedInputTokens, step.cachedInputTokens),
+		outputTokens: sum(previous?.outputTokens, step.outputTokens),
+		totalCost: sum(previous?.totalCost, step.totalCost),
+		steps: (previous?.steps ?? (previous ? 1 : 0)) + 1,
+		pricedSteps:
+			(previous?.pricedSteps ?? (previous?.totalCost === undefined ? 0 : 1)) +
+			(step.totalCost === undefined ? 0 : 1),
+	};
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null;
 }

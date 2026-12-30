@@ -22,7 +22,7 @@ test("keeps the original until a copy is saved, then removes temporary data", as
 		expect(FileSystem.unlink).not.toHaveBeenCalled();
 		return [{ uri: "file:///saved.png", name: "saved.png", error: null }];
 	});
-	await exportImage(image, "save");
+	await exportImage(image, "files");
 	expect(saveDocuments).toHaveBeenCalledWith({
 		sourceUris: [expect.stringMatching(/^file:\/\/\/cache\/Lounge-.*\.png$/)],
 		copy: true,
@@ -32,7 +32,7 @@ test("keeps the original until a copy is saved, then removes temporary data", as
 
 test("cancellation clears the temporary copy without an error", async () => {
 	jest.mocked(saveDocuments).mockRejectedValue({ code: "canceled" });
-	await expect(exportImage(image, "save")).resolves.toBeUndefined();
+	await expect(exportImage(image, "files")).resolves.toBe(false);
 	expect(FileSystem.unlink).toHaveBeenCalledTimes(1);
 });
 
@@ -40,7 +40,7 @@ test("reports per-file save errors and removes the temporary copy", async () => 
 	jest
 		.mocked(saveDocuments)
 		.mockResolvedValue([{ uri: "", name: null, error: "Disk full" }]);
-	await expect(exportImage(image, "save")).rejects.toThrow("Disk full");
+	await expect(exportImage(image, "files")).rejects.toThrow("Disk full");
 	expect(FileSystem.unlink).toHaveBeenCalledTimes(1);
 });
 

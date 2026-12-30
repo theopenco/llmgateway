@@ -8,6 +8,7 @@ import {
 	sql,
 	tables,
 } from "@llmgateway/db";
+import { isOnLegalHold } from "@llmgateway/shared/flagged-payload";
 
 /**
  * How long an organization has to be free of spend activity before its owner
@@ -28,7 +29,12 @@ export interface OrganizationDeletionBlockers {
 	blockingCredits: boolean;
 	/** The org had spend activity within the idle window. */
 	recentActivity: boolean;
+	/** The org is on legal hold after a child-safety report. */
+	legalHold: boolean;
 }
+
+export const LEGAL_HOLD_ORGANIZATION_DELETE_MESSAGE =
+	"This organization cannot be deleted at this time. Please contact support.";
 
 export function hasBlockingCredits(credits: string | null): boolean {
 	// `!(credits < max)` so an unparseable balance (NaN) also blocks: refusing
@@ -83,9 +89,11 @@ export async function hasRecentActivity(
 export async function getOrganizationDeletionBlockers(org: {
 	id: string;
 	credits: string | null;
+	legalHoldUntil: Date | null;
 }): Promise<OrganizationDeletionBlockers> {
 	return {
 		blockingCredits: hasBlockingCredits(org.credits),
 		recentActivity: await hasRecentActivity(org.id),
+		legalHold: isOnLegalHold(org.legalHoldUntil),
 	};
 }

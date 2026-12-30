@@ -3,12 +3,19 @@ import { shortid } from "@llmgateway/db";
 
 import {
 	buildWebSearchCallItem,
+	getDataImageBase64,
+	isSvgInText,
 	normalizeAnnotationsToResponses,
 	normalizeEchoedTools,
 	resolveReasoningContext,
+	resolveReasoningEffort,
 	stripEncryptedReasoningContent,
 	webSearchSourceUrls,
 } from "./convert-chat-to-responses.js";
+import {
+	toResponsesInputTokensDetails,
+	type ResponsesInputTokensDetails,
+} from "./input-tokens-details.js";
 import { toResponsesToolCallItem } from "./tool-registry.js";
 
 import type { ResponsesEchoRequest } from "./convert-chat-to-responses.js";
@@ -32,6 +39,29 @@ interface MessageItemState {
 	contentPartStarted: boolean;
 	reasoningDetails?: Array<Record<string, unknown>>;
 	annotations: Record<string, unknown>[];
+	// The item carries a refusal (delta.refusal) instead of output text.
+	refusal?: boolean;
+}
+
+function buildMessageContent(
+	message: MessageItemState,
+	text: string,
+): Record<string, unknown>[] {
+	return [
+		message.refusal
+			? { type: "refusal", refusal: text }
+			: { type: "output_text", text, annotations: message.annotations },
+	];
+}
+
+interface StreamingToolCall {
+	id: string;
+	callId: string;
+	upstreamId?: string;
+	extraContent?: GoogleExtraContent;
+	name: string;
+	arguments: string;
+	outputIndex: number;
 }
 
 interface StreamingState {
@@ -67,6 +97,11 @@ interface StreamingState {
 		outputIndex: number;
 		item?: Record<string, unknown>;
 	}>;
+	imageGenerationCalls: Array<{
+		id: string;
+		outputIndex: number;
+		result: string;
+	}>;
 	messageId: string;
 	reasoningId: string;
 	fullReasoning: string[];
@@ -82,28 +117,23 @@ interface StreamingState {
 	reasoningStarted: boolean;
 	finishReason: string | null;
 	sequenceNumber: number;
-	toolCalls: Map<
-		number,
-		{
-			id: string;
-			callId: string;
-			extraContent?: GoogleExtraContent;
-			name: string;
-			arguments: string;
-			outputIndex: number;
-		}
-	>;
+	// Every tool call of the stream, in the order it was opened.
+	toolCalls: StreamingToolCall[];
+	// The call that currently owns each upstream `index`.
+	toolCallsByIndex: Map<number, StreamingToolCall>;
 	request?: ResponsesEchoRequest;
 	toolRegistry?: ToolRegistry;
 	servedServiceTier?: string;
 	// Effective reasoning context the provider applied, surfaced by the
 	// streaming translator on the terminal chunk.
 	usedReasoningContext?: string;
+	// Metadata of the chunk that reports the reasoning effort sent upstream.
+	effortMetadata?: Record<string, unknown>;
 	usage: {
 		input_tokens: number;
 		output_tokens: number;
 		total_tokens: number;
-		input_tokens_details?: { cached_tokens: number };
+		input_tokens_details?: ResponsesInputTokensDetails;
 		output_tokens_details?: { reasoning_tokens: number };
 		cost?: number;
 		cost_details?: {
@@ -137,6 +167,7 @@ export function createStreamingState(
 		createdAt: Math.floor(Date.now() / 1000),
 		outputItemIndex: 0,
 		messageItems: [],
+		imageGenerationCalls: [],
 		webSearchUrlsSeen: new Set(),
 		webSearchUrls: [],
 		webSearchCalls: [],
@@ -147,7 +178,8 @@ export function createStreamingState(
 		reasoningStarted: false,
 		finishReason: null,
 		sequenceNumber: 0,
-		toolCalls: new Map(),
+		toolCalls: [],
+		toolCallsByIndex: new Map(),
 		request,
 		toolRegistry,
 		usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
@@ -175,8 +207,8 @@ function buildResponsePayload(
 		input_tokens: state.usage.input_tokens,
 		output_tokens: state.usage.output_tokens,
 		total_tokens: state.usage.total_tokens,
-		input_tokens_details: {
-			cached_tokens: state.usage.input_tokens_details?.cached_tokens ?? 0,
+		input_tokens_details: state.usage.input_tokens_details ?? {
+			cached_tokens: 0,
 		},
 		output_tokens_details: {
 			reasoning_tokens:
@@ -220,7 +252,10 @@ function buildResponsePayload(
 		top_logprobs: req?.top_logprobs ?? 0,
 		temperature: req?.temperature ?? 1,
 		reasoning: {
-			effort: req?.reasoning?.effort ?? null,
+			effort: resolveReasoningEffort(
+				state.effortMetadata,
+				req?.reasoning?.effort,
+			),
 			summary: req?.reasoning?.summary ?? null,
 			...(req?.reasoning?.mode && { mode: req.reasoning.mode }),
 			...(resolveReasoningContext(state.usedReasoningContext) ?? {}),
@@ -303,10 +338,14 @@ export function processStreamChunk(
 		state.usedReasoningContext = chunk.reasoning_context;
 	}
 
+	const metadata = chunk.metadata as Record<string, unknown> | undefined;
+	if (metadata?.used_reasoning_effort !== undefined) {
+		state.effortMetadata = metadata;
+	}
+
 	if (typeof chunk.service_tier === "string") {
 		state.servedServiceTier = chunk.service_tier;
 	} else {
-		const metadata = chunk.metadata as Record<string, unknown> | undefined;
 		if (metadata && typeof metadata.requested_service_tier === "string") {
 			state.servedServiceTier =
 				typeof metadata.used_service_tier === "string"
@@ -319,11 +358,16 @@ export function processStreamChunk(
 		| Array<{
 				delta?: {
 					content?: string | null;
+					refusal?: string | null;
 					reasoning?: string | null;
 					reasoning_details?: Array<Record<string, unknown>>;
 					phase?: string;
 					message_start?: boolean;
 					annotations?: Array<Record<string, unknown>>;
+					images?: Array<{
+						image_url?: { url?: string };
+						url?: string;
+					}>;
 					tool_calls?: Array<{
 						index: number;
 						id?: string;
@@ -444,20 +488,30 @@ export function processStreamChunk(
 		closeWebSearchCall(state, events);
 
 		for (const tc of delta.tool_calls) {
-			const existing = state.toolCalls.get(tc.index);
-			if (!existing) {
+			const existing = state.toolCallsByIndex.get(tc.index);
+			// Some upstreams reuse an index for another call, announced by a new
+			// id and its function name.
+			const reusesIndex =
+				!!tc.id &&
+				!!tc.function?.name &&
+				!!existing?.upstreamId &&
+				tc.id !== existing.upstreamId;
+			if (!existing || reusesIndex) {
 				const callId = tc.id ?? `call_${shortid(24)}`;
 				const name = tc.function?.name ?? "";
 				const fcId = `fc_${shortid(24)}`;
 				const tcOutputIndex = state.outputItemIndex++;
-				state.toolCalls.set(tc.index, {
+				const call: StreamingToolCall = {
 					id: fcId,
 					callId,
+					upstreamId: tc.id,
 					extraContent: tc.extra_content,
 					name,
 					arguments: tc.function?.arguments ?? "",
 					outputIndex: tcOutputIndex,
-				});
+				};
+				state.toolCalls.push(call);
+				state.toolCallsByIndex.set(tc.index, call);
 				events.push(
 					emitEvent(state, "response.output_item.added", {
 						type: "response.output_item.added",
@@ -472,7 +526,22 @@ export function processStreamChunk(
 						}),
 					}),
 				);
+				// Opening argument text rides on the first chunk; freeform tool input
+				// is emitted whole when the call closes.
+				if (call.arguments && !state.toolRegistry?.customNames.has(name)) {
+					events.push(
+						emitEvent(state, "response.function_call_arguments.delta", {
+							type: "response.function_call_arguments.delta",
+							item_id: fcId,
+							output_index: tcOutputIndex,
+							delta: call.arguments,
+						}),
+					);
+				}
 			} else {
+				if (tc.id && !existing.upstreamId) {
+					existing.upstreamId = tc.id;
+				}
 				if (tc.extra_content) {
 					existing.extraContent = tc.extra_content;
 				}
@@ -519,9 +588,22 @@ export function processStreamChunk(
 		}
 	}
 
-	// Handle content delta
-	if (delta.content) {
-		let current = openMessage;
+	// Handle content and refusal deltas; a chunk may carry both, and they never
+	// share a message item.
+	for (const [deltaText, isRefusal] of [
+		[delta.content, false],
+		[delta.refusal, true],
+	] as const) {
+		if (!deltaText) {
+			continue;
+		}
+		const lastMessage = state.pendingNewMessage
+			? undefined
+			: state.messageItems[state.messageItems.length - 1];
+		let current =
+			lastMessage && !!lastMessage.refusal === isRefusal
+				? lastMessage
+				: undefined;
 		// Start a new message item on first content, or when a boundary marker
 		// (or differing phase) announced that a new message item begins.
 		if (!current) {
@@ -544,6 +626,7 @@ export function processStreamChunk(
 					: {}),
 				parts: [],
 				contentPartStarted: false,
+				...(isRefusal ? { refusal: true } : {}),
 				...(state.pendingGoogleDetails
 					? { reasoningDetails: state.pendingGoogleDetails }
 					: {}),
@@ -578,14 +661,15 @@ export function processStreamChunk(
 					item_id: current.id,
 					output_index: current.outputIndex,
 					content_index: 0,
-					part: { type: "output_text", text: "", annotations: [] },
+					part: current.refusal
+						? { type: "refusal", refusal: "" }
+						: { type: "output_text", text: "", annotations: [] },
 				}),
 			);
 			// Annotations stored before the content part opened go out now.
-			for (const [
-				annotationIndex,
-				annotation,
-			] of current.annotations.entries()) {
+			for (const [annotationIndex, annotation] of current.refusal
+				? []
+				: current.annotations.entries()) {
 				events.push(
 					emitEvent(state, "response.output_text.annotation.added", {
 						type: "response.output_text.annotation.added",
@@ -599,14 +683,17 @@ export function processStreamChunk(
 			}
 		}
 
-		current.parts.push(delta.content);
+		current.parts.push(deltaText);
+		const deltaEvent = current.refusal
+			? "response.refusal.delta"
+			: "response.output_text.delta";
 		events.push(
-			emitEvent(state, "response.output_text.delta", {
-				type: "response.output_text.delta",
+			emitEvent(state, deltaEvent, {
+				type: deltaEvent,
 				item_id: current.id,
 				output_index: current.outputIndex,
 				content_index: 0,
-				delta: delta.content,
+				delta: deltaText,
 			}),
 		);
 	}
@@ -615,7 +702,12 @@ export function processStreamChunk(
 	// attach to the message item currently receiving content, or wait for the
 	// first one.
 	if (delta.annotations?.length) {
-		const current = state.messageItems[state.messageItems.length - 1];
+		// A chunk with text and a refusal opens the text item, then the
+		// refusal item; its citations belong to the text.
+		const last = state.messageItems[state.messageItems.length - 1];
+		const previous = state.messageItems[state.messageItems.length - 2];
+		const current =
+			last?.refusal && previous && !previous.refusal ? previous : last;
 		for (const url of webSearchSourceUrls(
 			normalizeAnnotationsToResponses(delta.annotations),
 		)) {
@@ -624,7 +716,7 @@ export function processStreamChunk(
 				state.webSearchUrls.push(url);
 			}
 		}
-		if (!current && state.toolCalls.size === 0) {
+		if (!current && state.toolCalls.length === 0) {
 			openWebSearchCall(state, events);
 		}
 		if (!current) {
@@ -638,7 +730,7 @@ export function processStreamChunk(
 			)) {
 				const annotationIndex = current.annotations.length;
 				current.annotations.push(annotation);
-				if (current.contentPartStarted) {
+				if (current.contentPartStarted && !current.refusal) {
 					events.push(
 						emitEvent(state, "response.output_text.annotation.added", {
 							type: "response.output_text.annotation.added",
@@ -651,6 +743,56 @@ export function processStreamChunk(
 					);
 				}
 			}
+		}
+	}
+
+	// Handle generated images (e.g. Gemini image models emitting delta.images).
+	if (delta.images?.length) {
+		const text = state.messageItems
+			.filter((message) => !message.refusal)
+			.flatMap((message) => message.parts)
+			.join("");
+		for (const image of delta.images) {
+			const url = image.image_url?.url ?? image.url;
+			if (typeof url !== "string") {
+				continue;
+			}
+			const base64 = getDataImageBase64(url);
+			if (!base64 || isSvgInText(url, base64, text)) {
+				continue;
+			}
+			flushPendingReasoningItem(state, events);
+			closeWebSearchCall(state, events);
+			const call = {
+				id: `ig_${shortid(24)}`,
+				outputIndex: state.outputItemIndex++,
+				result: base64,
+			};
+			state.imageGenerationCalls.push(call);
+			events.push(
+				emitEvent(state, "response.output_item.added", {
+					type: "response.output_item.added",
+					output_index: call.outputIndex,
+					item: {
+						type: "image_generation_call",
+						id: call.id,
+						status: "in_progress",
+						result: null,
+					},
+				}),
+			);
+			events.push(
+				emitEvent(state, "response.output_item.done", {
+					type: "response.output_item.done",
+					output_index: call.outputIndex,
+					item: {
+						type: "image_generation_call",
+						id: call.id,
+						status: "completed",
+						result: call.result,
+					},
+				}),
+			);
 		}
 	}
 
@@ -847,7 +989,7 @@ export function buildFinalOutputItems(
 		});
 	}
 
-	for (const tc of state.toolCalls.values()) {
+	for (const tc of state.toolCalls) {
 		indexed.push({
 			index: tc.outputIndex,
 			item: toResponsesToolCallItem(state.toolRegistry, {
@@ -871,18 +1013,24 @@ export function buildFinalOutputItems(
 				type: "message",
 				id: message.id,
 				role: "assistant",
-				content: [
-					{
-						type: "output_text",
-						text: message.parts.join(""),
-						annotations: message.annotations,
-					},
-				],
+				content: buildMessageContent(message, message.parts.join("")),
 				...(message.phase ? { phase: message.phase } : {}),
 				...(message.reasoningDetails
 					? { reasoning_details: message.reasoningDetails }
 					: {}),
 				status: "completed",
+			},
+		});
+	}
+
+	for (const image of state.imageGenerationCalls) {
+		indexed.push({
+			index: image.outputIndex,
+			item: {
+				type: "image_generation_call",
+				id: image.id,
+				status: "completed",
+				result: image.result,
 			},
 		});
 	}
@@ -944,13 +1092,16 @@ export function createCompletionEvents(
 	for (const message of state.messageItems) {
 		const text = message.parts.join("");
 		if (message.contentPartStarted) {
+			const doneEvent = message.refusal
+				? "response.refusal.done"
+				: "response.output_text.done";
 			events.push(
-				emitEvent(state, "response.output_text.done", {
-					type: "response.output_text.done",
+				emitEvent(state, doneEvent, {
+					type: doneEvent,
 					item_id: message.id,
 					output_index: message.outputIndex,
 					content_index: 0,
-					text,
+					...(message.refusal ? { refusal: text } : { text }),
 				}),
 			);
 			events.push(
@@ -959,11 +1110,7 @@ export function createCompletionEvents(
 					item_id: message.id,
 					output_index: message.outputIndex,
 					content_index: 0,
-					part: {
-						type: "output_text",
-						text,
-						annotations: message.annotations,
-					},
+					part: buildMessageContent(message, text)[0],
 				}),
 			);
 		}
@@ -975,13 +1122,7 @@ export function createCompletionEvents(
 					type: "message",
 					id: message.id,
 					role: "assistant",
-					content: [
-						{
-							type: "output_text",
-							text,
-							annotations: message.annotations,
-						},
-					],
+					content: buildMessageContent(message, text),
 					...(message.phase ? { phase: message.phase } : {}),
 					...(message.reasoningDetails
 						? { reasoning_details: message.reasoningDetails }
@@ -993,7 +1134,7 @@ export function createCompletionEvents(
 	}
 
 	// Emit output_item.done for each tool call
-	for (const tc of state.toolCalls.values()) {
+	for (const tc of state.toolCalls) {
 		const item = toResponsesToolCallItem(state.toolRegistry, {
 			id: tc.id,
 			callId: tc.callId,
@@ -1143,10 +1284,8 @@ function applyChunkUsage(state: StreamingState, rawUsage: unknown): void {
 		(usage.total_tokens as number) ?? state.usage.total_tokens;
 	const ptd = usage.prompt_tokens_details as
 		Record<string, unknown> | undefined;
-	if (ptd?.cached_tokens !== undefined) {
-		state.usage.input_tokens_details = {
-			cached_tokens: ptd.cached_tokens as number,
-		};
+	if (ptd !== undefined) {
+		state.usage.input_tokens_details = toResponsesInputTokensDetails(ptd);
 	}
 	const ctd = usage.completion_tokens_details as
 		Record<string, unknown> | undefined;

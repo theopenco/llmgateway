@@ -8,6 +8,7 @@ import {
 	INLINE_IMAGE_PROBE,
 	mappingTarget,
 	modelVerificationEnvironmentToken,
+	providerVerificationCredentialFingerprint,
 } from "@llmgateway/actions";
 import { db, eq, like, tables } from "@llmgateway/db";
 import { models as catalogueModels } from "@llmgateway/models";
@@ -18,6 +19,11 @@ import {
 	scheduleDailyModelVerifications,
 	modelVerificationConcurrency,
 } from "./daily-model-verifications.js";
+import {
+	runInferencePilot,
+	pilotSlot,
+	dispatchProofPoll,
+} from "./inference-pilot.js";
 import {
 	deliverModelVerificationRegressions,
 	regressedVerificationChecks,
@@ -216,6 +222,126 @@ async function baseline(current: Verification, draftId?: string) {
 		completedAt: new Date(now.getTime() - day),
 	});
 }
+
+describe("Airside inference proof window", () => {
+	it("budgets 500 daily probes in groups of at least 30 for thirty UTC days", () => {
+		const start = Date.UTC(2026, 1, 1);
+		const sizes = Array.from({ length: 16 }, (_, i) => {
+			const offset = (i * day) / 16;
+			return pilotSlot("2026-02-01", new Date(start + offset))!.size;
+		});
+		expect(Math.min(...sizes)).toBeGreaterThanOrEqual(30);
+		expect(sizes.reduce((a, b) => a + b, 0)).toBe(500);
+		expect(pilotSlot("2026-02-01", new Date(start - 1))).toBeNull();
+		expect(pilotSlot("2026-02-01", new Date(Date.UTC(2026, 1, 31)))).toBeNull();
+	});
+	it("holds the listing and credential through proof GET dispatch, not the response", async () => {
+		const { mapping, draftId } = await seed("airside");
+		const key = await db.query.providerKey.findFirst({
+			where: { provider: { eq: mapping.providerId } },
+		});
+		const binding = {
+			proofMappingId: mapping.id,
+			providerKeyId: key!.id,
+			draftModelId: draftId!,
+			target: {
+				...mappingTarget(mapping),
+				credentialFingerprint: providerVerificationCredentialFingerprint(key!),
+			},
+		};
+		const listing = tables.providerDraftModel;
+		const credential = tables.providerKey;
+		const whereListing = eq(listing.id, binding.draftModelId);
+		const whereKey = eq(credential.id, binding.providerKeyId);
+		let respond!: (response: Response) => void;
+		const reply = new Promise<Response>((resolve) => {
+			respond = resolve;
+		});
+		const start = vi.fn((token: string) => {
+			expect(token === "test-provider-key").toBe(true);
+			return reply;
+		});
+		const poll = () => dispatchProofPoll(binding, start);
+		const transaction = db.transaction.bind(db);
+		const spy = vi
+			.spyOn(db, "transaction")
+			.mockImplementationOnce(async (fn) => {
+				const committed = await transaction(async (tx) => {
+					const result = await fn(tx);
+					expect(start).toHaveBeenCalledTimes(1);
+					expect(
+						await db
+							.select({ id: listing.id })
+							.from(listing)
+							.where(whereListing)
+							.for("update", { skipLocked: true }),
+					).toHaveLength(0);
+					expect(
+						await db
+							.select({ id: credential.id })
+							.from(credential)
+							.where(whereKey)
+							.for("update", { skipLocked: true }),
+					).toHaveLength(0);
+					return result;
+				});
+				respond(new Response());
+				return committed;
+			});
+		try {
+			expect((await poll()).ok).toBe(true);
+		} finally {
+			spy.mockRestore();
+		}
+		await db.update(listing).set({ pausedAt: new Date() }).where(whereListing);
+		await expect(poll()).rejects.toThrow("Deployment changed");
+		await db.update(listing).set({ pausedAt: null }).where(whereListing);
+		await db
+			.update(credential)
+			.set(
+				encryptProviderKeyForStorage(
+					"rotated-test-key",
+					binding.providerKeyId,
+					null,
+				),
+			)
+			.where(whereKey);
+		await expect(poll()).rejects.toThrow("Deployment changed");
+		expect(start).toHaveBeenCalledTimes(1);
+	});
+	it("claims a slot only once and rejects evidence after the listing is paused", async () => {
+		const { mapping, draftId } = await seed("airside");
+		const config = {
+			mappingId: mapping.id,
+			externalId: mapping.externalId,
+			providerId: mapping.providerId,
+			baseUrl: "https://provider.example.com",
+			checkpoint: "fixture@v1",
+			verifierImage: "sha256:" + "f".repeat(64),
+			commitment: "a".repeat(64),
+			start: now.toISOString().slice(0, 10),
+		};
+		const run = vi.fn(async () => {
+			await db
+				.update(tables.providerDraftModel)
+				.set({ pausedAt: new Date() })
+				.where(eq(tables.providerDraftModel.id, draftId!));
+			return { status: "passed" as const, proofLatencyMs: 1000 };
+		});
+		await Promise.all([
+			runInferencePilot(config, now, run),
+			runInferencePilot(config, now, run),
+		]);
+		expect(run).toHaveBeenCalledTimes(1);
+		const rows = await db.query.providerInferenceProof.findMany({
+			where: { draftModelId: { eq: draftId! } },
+		});
+		expect(rows.map((row) => row.status)).toEqual(["unavailable"]);
+		expect(rows[0].probeCount).toBe(0);
+		await runInferencePilot(config, new Date(now.getTime() + day), run);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+});
 
 describe("daily model verification scheduling", () => {
 	it("verifies only Airside listings unless the catalogue toggle is on", async () => {

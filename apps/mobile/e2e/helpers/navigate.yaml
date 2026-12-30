@@ -1,25 +1,16 @@
 appId: io.llmgateway.lounge
 ---
 - runFlow: open-sidebar.yaml
-- scrollUntilVisible:
-    element: "New conversation"
-    direction: UP
-    timeout: 15000
 - runFlow:
     when:
-      true: ${["Compare models", "Group discussion", "Canvas", "Audio Studio", "Decision Studio", "Live transcription", "Skills", "Connectors", "Shared conversations", "Sandbox Escape"].includes(DESTINATION)}
+      true: ${["Points and profile", "Leaderboard", "Shared conversations", "Workspaces", "Connectors", "Privacy and safety", "Light appearance", "Dark appearance", "System appearance", "Sign out", "Delete account"].includes(DESTINATION)}
     commands:
+      - tapOn: "Your settings"
+      - extendedWaitUntil:
+          visible: "Your Lounge"
+          timeout: 10000
       - scrollUntilVisible:
-          element: "All tools|Fewer tools"
+          element: ${DESTINATION}
           direction: DOWN
           timeout: 15000
-      - runFlow:
-          when:
-            visible: "All tools"
-          commands:
-            - tapOn: "All tools"
-- scrollUntilVisible:
-    element: ${DESTINATION}
-    direction: DOWN
-    timeout: 15000
 - tapOn: ${DESTINATION}

@@ -21,6 +21,7 @@ import { cn } from "@/lib/utils";
 
 import {
 	applyDeclaredCompliance,
+	getOwnKeyTrainingNote,
 	providers as providerDefinitions,
 	type ProviderId,
 } from "@llmgateway/models";
@@ -105,6 +106,7 @@ export function Hero({
 	const config = getConfig();
 	const airworthyUrl = `${config.airsideUrl}/airworthy`;
 	const staticProvider = providerDefinitions.find((p) => p.id === providerId);
+	const ownKeyTrainingNote = getOwnKeyTrainingNote(staticProvider);
 	const baseProvider = staticProvider ?? {
 		id: providerId,
 		name: dynamicProvider?.name ?? providerId,
@@ -334,6 +336,11 @@ export function Hero({
 								</>
 							)}
 						</div>
+						{ownKeyTrainingNote ? (
+							<p className="mt-3 text-sm text-muted-foreground">
+								{ownKeyTrainingNote}
+							</p>
+						) : null}
 						{provider.additionalLinks &&
 							provider.additionalLinks.length > 0 && (
 								<div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 border-t pt-3 text-sm text-muted-foreground">

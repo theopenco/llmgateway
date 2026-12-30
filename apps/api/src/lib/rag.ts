@@ -88,7 +88,7 @@ export function cosineSimilarity(a: number[], b: number[]): number {
 
 interface EmbeddingResponse {
 	data?: { embedding: number[]; index: number }[];
-	error?: { message?: string };
+	error?: { message?: string; code?: string | null };
 }
 
 // Embed texts through the gateway's OpenAI-compatible /embeddings endpoint,
@@ -116,13 +116,25 @@ export async function embedTexts(
 
 		if (!res.ok) {
 			let message = `Embedding request failed with status ${res.status}`;
+			let ownKeyRefused = false;
 			try {
 				const json = (await res.json()) as EmbeddingResponse;
 				if (json.error?.message) {
 					message = json.error.message;
 				}
+				// The gateway marks a failure on the caller's own provider key with
+				// this code, and one the same key would meet again with the header.
+				// Rate limits and timeouts on that key come without the header.
+				ownKeyRefused =
+					json.error?.code === "provider_key_error" &&
+					res.headers.get("x-should-retry") === "false";
 			} catch {
 				// Keep the generic message when the error body isn't JSON.
+			}
+			if (ownKeyRefused) {
+				throw new HTTPException(400, {
+					message: `Your provider key was refused. ${message}`,
+				});
 			}
 			// Gateway 4xx responses (e.g. 402 insufficient credits) are expected
 			// user-facing conditions — forward the status instead of wrapping it

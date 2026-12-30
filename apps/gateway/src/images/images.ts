@@ -13,20 +13,31 @@ import {
 	extractCustomHeaders,
 	forwardedCustomHeaders,
 } from "@/chat/tools/extract-custom-headers.js";
+import { resolveAirsideModel } from "@/chat/tools/resolve-airside-model.js";
+import { getAvailableCredits } from "@/chat/tools/resolve-provider-context.js";
+import {
+	assertApiKeyWithinUsageLimits,
+	assertMemberProjectAccess,
+	assertMemberWithinBudget,
+	assertProjectWithinBudget,
+} from "@/lib/api-key-usage-limits.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
 import {
+	findActiveProviderKeys,
 	findApiKeyByToken,
 	findOrganizationById,
 	findProjectById,
 } from "@/lib/cached-queries.js";
 import { getEffectiveRetentionLevel } from "@/lib/compliance.js";
+import { applyEndUserSession } from "@/lib/end-user-session.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
 import { ExpectedHTTPException } from "@/lib/expected-http-exception.js";
-import { parseApiToken } from "@/lib/extract-api-token.js";
+import { extractApiToken, parseApiToken } from "@/lib/extract-api-token.js";
 import { openInProcessJsonSlot } from "@/lib/in-process-json.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
+import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import { resolveRequestId } from "@/lib/request-id.js";
 import {
@@ -35,18 +46,29 @@ import {
 	formSafetyIdentifierFields,
 } from "@/lib/safety-identifier.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
+import { assertCreditsAvailable } from "@/speech/speech.js";
 
 import {
 	imageFormatFromBase64,
+	logRefusedUrl,
 	parseDataUrl,
 	processImageUrl,
+	setRefusedUrlOrganization,
 } from "@llmgateway/actions";
 import { logger, toError } from "@llmgateway/logger";
 import { models, providers } from "@llmgateway/models";
+import {
+	assertSafeUserUrl,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	hasOtherUrlScheme,
+} from "@llmgateway/shared";
 import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
 
 import { isValidBase64ImageDataUrl } from "./data-url.js";
-import { getImageConstraintError } from "./image-constraints.js";
+import {
+	getImageConstraintError,
+	parseImageModel,
+} from "./image-constraints.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ImageFormat } from "@llmgateway/actions";
@@ -113,7 +135,7 @@ const imageGenerationsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure), Seedream 5.5 and Gemini Nano Banana 3. `transparent` requires `png` output (or `webp` on GPT Image). Ignored by other models.",
+				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure), Seedream 5.5 and Gemini Nano Banana 3. `transparent` requires `png` output (or `webp` on GPT Image). QuiverAI Arrow receives it as a prompt hint. Ignored by other models.",
 			example: "transparent",
 		}),
 		output_format: z
@@ -121,7 +143,7 @@ const imageGenerationsRequestSchema = z
 			.optional()
 			.openapi({
 				description:
-					"The file format of the generated image for GPT Image models and Seedream 5.5 (`png` or `jpeg`). `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
+					"The file format of the generated image for GPT Image models and Seedream 5.5 (`png` or `jpeg`). `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, QuiverAI Arrow, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
 				example: "svg",
 			}),
 		svg: svgOptionsSchema.nullable().optional().openapi({
@@ -341,7 +363,10 @@ function sizeToAspectRatio(size: string): string | undefined {
  * Build the prompt text for the chat completions model.
  * Incorporates quality and style hints so the model knows what to generate.
  */
-function buildImagePrompt(request: ImageGenerationsRequest): string {
+function buildImagePrompt(
+	request: ImageGenerationsRequest,
+	backgroundInPrompt: boolean,
+): string {
 	let prompt = `Generate an image based on the following description: ${request.prompt}`;
 
 	if (request.style === "vivid") {
@@ -352,6 +377,14 @@ function buildImagePrompt(request: ImageGenerationsRequest): string {
 
 	if (request.quality === "hd" || request.quality === "high") {
 		prompt += "\n\nQuality: high quality, detailed.";
+	}
+
+	if (
+		backgroundInPrompt &&
+		request.background &&
+		request.background !== "auto"
+	) {
+		prompt += `\n\nBackground: ${request.background}.`;
 	}
 
 	if (request.n && request.n > 1) {
@@ -465,6 +498,16 @@ async function extractImagesFromChatResponse(
 		// is mapped to the OpenAI-canonical "content_filter" before it reaches here),
 		// so there is nothing to warn about.
 		if (chatResponse.choices?.[0]?.finish_reason === "content_filter") {
+			// A gateway child-safety block fails like videos and embeddings, so the
+			// client sees its help resources; other blocks return no images.
+			if (
+				chatResponse.choices[0].message?.content ===
+				GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+			) {
+				throw new HTTPException(403, {
+					message: GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				});
+			}
 			return [];
 		}
 
@@ -608,6 +651,7 @@ async function resolveImageClientErrorLogContext(
 
 	const organization = await findOrganizationById(project.organizationId);
 
+	setRefusedUrlOrganization(project.organizationId);
 	const requestId = resolveRequestId(c);
 
 	return {
@@ -617,6 +661,111 @@ async function resolveImageClientErrorLogContext(
 		requestId,
 		retentionLevel: getEffectiveRetentionLevel(organization, apiKey),
 	};
+}
+
+// Checks the caller in the order of the sibling endpoints, before the request's
+// images are loaded. No image model is free, so the budgets apply without
+// exemption.
+async function assertCallerMayEdit(c: Context) {
+	const apiKey = await findApiKeyByToken(extractApiToken(c));
+	if (!apiKey) {
+		throw new HTTPException(401, {
+			message:
+				"Unauthorized: Invalid LLMGateway API token. The token could not be found. Go to the LLMGateway 'API Keys' page to generate a new token.",
+		});
+	}
+	if (apiKey.status !== "active") {
+		throw new HTTPException(401, {
+			message:
+				"Unauthorized: This LLMGateway API token is not active (it may be disabled or deleted). Go to the LLMGateway 'API Keys' page to generate a new token.",
+		});
+	}
+
+	const project = await findProjectById(apiKey.projectId);
+	if (!project) {
+		throw new HTTPException(500, { message: "Could not find project" });
+	}
+	if (project.status === "deleted") {
+		throw new HTTPException(410, {
+			message: "Project has been archived and is no longer accessible",
+		});
+	}
+	await assertMemberProjectAccess(apiKey, project.organizationId);
+	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
+	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(project, apiKey);
+
+	const organization = await findOrganizationById(project.organizationId);
+	if (!organization) {
+		throw new HTTPException(500, { message: "Could not find organization" });
+	}
+	assertOrganizationUsable(organization);
+	return {
+		apiKey,
+		...(await applyEndUserSession(c, apiKey, project, organization)),
+	};
+}
+
+// Refuses an edit nobody can pay for, by the rules the chat handler applies to
+// the provider it picks. The provider is not known yet here, so one own key for
+// any provider of the model counts, or any own key when the model is unknown.
+async function assertEditCanBePaid(
+	c: Context,
+	model: string,
+	{
+		apiKey,
+		project,
+		organization,
+		wallet,
+	}: Awaited<ReturnType<typeof assertCallerMayEdit>>,
+): Promise<void> {
+	const keys =
+		project.mode === "credits"
+			? []
+			: await findActiveProviderKeys(project.organizationId);
+	let hasOwnKey = keys.length > 0;
+	if (hasOwnKey) {
+		const { modelId } = parseImageModel(model);
+		const modelInfo = models.find((m) => m.id === modelId);
+		if (modelInfo && modelId !== "auto" && modelId !== "custom") {
+			const airside = await resolveAirsideModel(model);
+			const candidates =
+				airside?.modelInfoResult.activeProviders ?? modelInfo.providers;
+			const providerIds = new Set<string>(candidates.map((p) => p.providerId));
+			hasOwnKey = keys.some((key) => providerIds.has(key.provider));
+		}
+	}
+
+	if (!hasOwnKey) {
+		if (project.mode === "api-keys") {
+			throw new HTTPException(400, {
+				message:
+					"No API key set for a provider of this model. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.",
+			});
+		}
+		const hybrid = project.mode === "hybrid";
+		await assertCreditsAvailable(
+			c,
+			organization,
+			{ free: false },
+			hybrid
+				? "No API key set for provider and organization has insufficient credits"
+				: `Organization ${organization.id} has insufficient credits`,
+			(renewalDate) =>
+				`${hybrid ? "No API key set for provider. " : ""}Dev Plan credit limit reached. Upgrade your plan or wait for renewal on ${renewalDate}.`,
+			wallet !== null,
+		);
+	}
+
+	if (
+		getEffectiveRetentionLevel(organization, apiKey) === "retain" &&
+		getAvailableCredits(organization).totalAvailableCredits <= 0
+	) {
+		throw new HTTPException(402, {
+			message:
+				"Organization has insufficient credits for data retention. Data retention requires credits for storage costs ($0.01 per 1M tokens). Please add credits or disable data retention in organization settings.",
+		});
+	}
 }
 
 // Defense in depth: the chat handler already blocks image-emitting models on
@@ -778,7 +927,10 @@ const svgOutputModelIds = models
 // SVG output is only served by mappings declaring `svgOutput`. A model
 // requested without a provider prefix must declare it on every active mapping,
 // so routing cannot land on one that rejects the format.
-function modelSupportsSvgOutput(model: string): boolean {
+function everyMappingDeclares(
+	model: string,
+	flag: "svgOutput" | "svgOnly",
+): boolean {
 	const { providerId, modelId } = parseImageModelRef(model);
 	const now = new Date();
 	const mappings = providerMappings(modelId).filter(
@@ -786,7 +938,17 @@ function modelSupportsSvgOutput(model: string): boolean {
 			(!providerId || p.providerId === providerId) &&
 			(!p.deactivatedAt || p.deactivatedAt > now),
 	);
-	return mappings.length > 0 && mappings.every((p) => p.svgOutput === true);
+	return mappings.length > 0 && mappings.every((p) => p[flag] === true);
+}
+
+// A model that only draws SVG returns it without being asked.
+function defaultOutputFormat(
+	request: Pick<ImageGenerationsRequest, "output_format">,
+	model: string,
+): void {
+	if (everyMappingDeclares(model, "svgOnly")) {
+		request.output_format ??= "svg";
+	}
 }
 
 function getSvgOutputError(
@@ -797,9 +959,12 @@ function getSvgOutputError(
 	model: string,
 ): string | undefined {
 	if (request.output_format !== "svg") {
+		if (everyMappingDeclares(model, "svgOnly")) {
+			return `Model ${model} returns only SVG. Omit output_format or set it to "svg".`;
+		}
 		return request.svg ? "svg requires output_format=svg." : undefined;
 	}
-	if (!modelSupportsSvgOutput(model)) {
+	if (!everyMappingDeclares(model, "svgOutput")) {
 		return `Model ${model} does not support SVG output. Use one of: ${svgOutputModelIds.join(", ")}.`;
 	}
 	if ((request.n ?? 1) !== 1) {
@@ -1000,6 +1165,7 @@ images.openapi(generations, async (c): Promise<any> => {
 
 	assertImageModel(model);
 
+	defaultOutputFormat(request, model);
 	const svgOutputError = getSvgOutputError(request, model);
 	if (svgOutputError) {
 		await logImageClientError(
@@ -1033,7 +1199,10 @@ images.openapi(generations, async (c): Promise<any> => {
 	}
 
 	// Build the chat completions request
-	const chatPrompt = buildImagePrompt(request);
+	const chatPrompt = buildImagePrompt(
+		request,
+		everyMappingDeclares(model, "svgOnly"),
+	);
 	const aspectRatio =
 		request.aspect_ratio ??
 		(request.size ? sizeToAspectRatio(request.size) : undefined);
@@ -1193,7 +1362,7 @@ const imageEditsRequestSchema = z
 			.optional()
 			.openapi({
 				description:
-					"Output image format. `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
+					"Output image format. `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, QuiverAI Arrow, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
 				example: "png",
 			}),
 		svg: svgOptionsSchema.nullable().optional().openapi({
@@ -1344,9 +1513,45 @@ function routesOnlyToNativeOutputOptionProviders(model: string): boolean {
 	);
 }
 
+// Meta's Images API (Muse Image 2) takes `output_format` as a request field
+// and has no compression control. Muse Image 1 runs on the Responses API,
+// where neither is a field.
+function isMetaImagesApiMapping(mapping: ProviderModelMapping): boolean {
+	return (
+		mapping.providerId === "meta" &&
+		mapping.imageGenerations === true &&
+		mapping.supportsResponsesApi !== true
+	);
+}
+
+// Whether every active mapping the request can route to handles the output
+// encoding (format and compression) outside the prompt. Such a model would
+// otherwise read the hint as part of the image description.
+function routesOnlyToOutputEncodingFields(model: string): boolean {
+	if (routesOnlyToNativeOutputOptionProviders(model)) {
+		return true;
+	}
+	const { providerId, modelId } = parseImageModelRef(model);
+	const now = new Date();
+	const mappings = providerMappings(modelId).filter(
+		(p) =>
+			(!providerId || p.providerId === providerId) &&
+			(!p.deactivatedAt || p.deactivatedAt > now),
+	);
+	return (
+		mappings.length > 0 &&
+		mappings.every(
+			(p) =>
+				nativeOutputOptionProviders.has(p.providerId) ||
+				isMetaImagesApiMapping(p),
+		)
+	);
+}
+
 function buildEditPrompt(
 	request: ImageEditsRequest,
 	nativeOutputOptions: boolean,
+	outputEncodingFields: boolean,
 ): string {
 	let prompt = `Edit the provided image(s) based on the following description: ${request.prompt}`;
 
@@ -1366,11 +1571,11 @@ function buildEditPrompt(
 		prompt += "\n\nQuality: prioritize speed over detail.";
 	}
 
-	if (!nativeOutputOptions && request.output_format) {
+	if (!outputEncodingFields && request.output_format) {
 		prompt += `\n\nOutput format: ${request.output_format}.`;
 	}
 
-	if (!nativeOutputOptions && request.output_compression !== undefined) {
+	if (!outputEncodingFields && request.output_compression !== undefined) {
 		prompt += `\n\nOutput compression: ${request.output_compression}.`;
 	}
 
@@ -1521,6 +1726,7 @@ async function processImageEdit(
 		moderation: request.moderation,
 	};
 
+	const caller = await assertCallerMayEdit(c);
 	await assertNotDevPlan(getLogContext);
 
 	// Validate the model before fetching any source images so a request that is
@@ -1529,6 +1735,7 @@ async function processImageEdit(
 	const model = resolveImageRequestModel(request.model);
 
 	assertImageModel(model);
+	defaultOutputFormat(request, model);
 	const svgOutputError = getSvgOutputError(request, model);
 	if (svgOutputError) {
 		await logImageClientError(
@@ -1564,12 +1771,16 @@ async function processImageEdit(
 			message: "markup requires an OpenAI or Azure image model.",
 		});
 	}
+	await assertEditCanBePaid(c, model, caller);
 
 	const { imageResults, imageCount } = await (async () => {
 		try {
 			const imageUrls: string[] = [];
 			for (const [index, image] of request.images.entries()) {
-				if (!isSupportedInputImageUrl(image.image_url)) {
+				if (
+					!isSupportedInputImageUrl(image.image_url) &&
+					!hasOtherUrlScheme(image.image_url)
+				) {
 					throw new HTTPException(400, {
 						message: `images[${index}].image_url must be an https URL or a base64 data URL`,
 					});
@@ -1581,8 +1792,12 @@ async function processImageEdit(
 			const imageResults = await Promise.all(
 				imageUrls.map(async (url, index) => {
 					try {
+						if (hasOtherUrlScheme(url)) {
+							assertSafeUserUrl(url);
+						}
 						return await processImageUrl(url, isProd);
 					} catch (error) {
+						logRefusedUrl(error);
 						const errorMessage =
 							error instanceof Error
 								? error.message
@@ -1627,6 +1842,7 @@ async function processImageEdit(
 	const chatPrompt = buildEditPrompt(
 		request,
 		routesOnlyToNativeOutputOptionProviders(model),
+		routesOnlyToOutputEncodingFields(model),
 	);
 	contentParts.push({
 		type: "text",

@@ -10,6 +10,7 @@ import {
 	userEvent,
 	waitFor,
 } from "@testing-library/react-native";
+import { Alert } from "react-native";
 import { useVideoPlayer } from "react-native-video";
 
 import { api } from "@/api/client";
@@ -18,7 +19,6 @@ import { VideoResult } from "@/components/VideoResult";
 import type { UseQueryOptions } from "@tanstack/react-query";
 import type { VideoPlayer } from "react-native-video";
 
-jest.mock("@react-navigation/native", () => ({ useIsFocused: () => true }));
 jest.mock("@/api/client", () => ({ api: { useQuery: jest.fn() } }));
 jest.mock("@/lib/export-file", () => ({ exportRemoteFile: jest.fn() }));
 jest.mock("react-native-video", () => ({
@@ -89,10 +89,16 @@ async function setup() {
 					jobId: "job",
 					videoUrl: null,
 				}}
+				prompt="A tree"
+				onHidden={jest.fn()}
 			/>
 		</QueryClientProvider>,
 	);
 	return userEvent.setup();
+}
+async function refresh(user: ReturnType<typeof userEvent.setup>) {
+	await user.press(screen.getByRole("button", { name: "Video options" }));
+	await user.press(screen.getByRole("menuitem", { name: "Refresh" }));
 }
 
 test("refresh retries failed playback even when the content URL is unchanged", async () => {
@@ -100,25 +106,26 @@ test("refresh retries failed playback even when the content URL is unchanged", a
 	player.play.mockImplementationOnce(() => {
 		throw new Error("Playback failed");
 	});
-	await user.press(screen.getByRole("button", { name: "Play" }));
-	expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
-	await user.press(screen.getByRole("button", { name: "Refresh video" }));
+	await user.press(screen.getByRole("button", { name: "Play video" }));
+	expect(screen.getByRole("alert")).toHaveTextContent("Playback failed");
+	expect(screen.queryByRole("button", { name: "Play video" })).toBeNull();
+	await refresh(user);
 	await waitFor(() =>
-		expect(screen.getByRole("button", { name: "Play" })).toBeEnabled(),
+		expect(screen.getByRole("button", { name: "Play video" })).toBeEnabled(),
 	);
 	expect(mockQuery.refetch).toHaveBeenCalledWith({ throwOnError: true });
-	await user.press(screen.getByRole("button", { name: "Play" }));
+	await user.press(screen.getByRole("button", { name: "Play video" }));
 	expect(player.play).toHaveBeenCalledTimes(2);
 });
 
 test("reports refresh failures and keeps the existing playback available", async () => {
 	const user = await setup();
 	mockQuery.refetch.mockRejectedValueOnce(new Error("Connection unavailable"));
-	await user.press(screen.getByRole("button", { name: "Refresh video" }));
+	await refresh(user);
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"Connection unavailable",
 	);
-	expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
+	expect(screen.getByRole("button", { name: "Play video" })).toBeEnabled();
 });
 
 test("polls completed jobs until playback is ready without a manual refresh", async () => {
@@ -134,18 +141,18 @@ test("polls completed jobs until playback is ready without a manual refresh", as
 	poll(fetchJob);
 	await setup();
 	await waitFor(() =>
-		expect(screen.getByText("queued · 0%")).toBeOnTheScreen(),
+		expect(screen.getByText("Waiting for a turn")).toBeOnTheScreen(),
 	);
 	await act(() => jest.advanceTimersByTimeAsync(3000));
 	await waitFor(() =>
-		expect(screen.getByText("Preparing playback…")).toBeOnTheScreen(),
+		expect(screen.getByText("Preparing playback")).toBeOnTheScreen(),
 	);
-	expect(screen.queryByRole("button", { name: "Play" })).toBeNull();
+	expect(screen.queryByRole("button", { name: "Play video" })).toBeNull();
 	await act(() => jest.advanceTimersByTimeAsync(3000));
 	await waitFor(() =>
-		expect(screen.getByRole("button", { name: "Play" })).toBeEnabled(),
+		expect(screen.getByRole("button", { name: "Play video" })).toBeEnabled(),
 	);
-	expect(screen.queryByText("Preparing playback…")).toBeNull();
+	expect(screen.queryByText("Preparing playback")).toBeNull();
 	await act(() => jest.advanceTimersByTimeAsync(9000));
 	expect(fetchJob).toHaveBeenCalledTimes(3);
 });
@@ -158,7 +165,7 @@ test("stops waiting for an unavailable playback link and allows refresh recovery
 	poll(fetchJob);
 	const user = await setup();
 	await waitFor(() =>
-		expect(screen.getByText("Preparing playback…")).toBeOnTheScreen(),
+		expect(screen.getByText("Preparing playback")).toBeOnTheScreen(),
 	);
 	await act(() => jest.advanceTimersByTimeAsync(63_000));
 	await waitFor(() =>
@@ -166,7 +173,7 @@ test("stops waiting for an unavailable playback link and allows refresh recovery
 			"The playback link is not available. Refresh the video to try again.",
 		),
 	);
-	expect(screen.queryByText("Preparing playback…")).toBeNull();
+	expect(screen.queryByText("Preparing playback")).toBeNull();
 	const attempts = fetchJob.mock.calls.length;
 	await act(() => jest.advanceTimersByTimeAsync(9000));
 	expect(fetchJob).toHaveBeenCalledTimes(attempts);
@@ -177,37 +184,97 @@ test("stops waiting for an unavailable playback link and allows refresh recovery
 			progress: 100,
 			content: [{ url: "https://example.com/recovered.mp4" }],
 		});
-	await user.press(screen.getByRole("button", { name: "Refresh video" }));
+	await user.press(screen.getByRole("button", { name: "Refresh" }));
 	await waitFor(() =>
-		expect(screen.getByText("Preparing playback…")).toBeOnTheScreen(),
+		expect(screen.getByText("Preparing playback")).toBeOnTheScreen(),
 	);
 	await act(() => jest.advanceTimersByTimeAsync(3000));
 	await waitFor(() =>
-		expect(screen.getByRole("button", { name: "Play" })).toBeEnabled(),
+		expect(screen.getByRole("button", { name: "Play video" })).toBeEnabled(),
 	);
 	expect(screen.queryByRole("alert")).toBeNull();
 });
 
-test.each<VideoJob>([
-	{ status: "failed", progress: 100 },
-	{ status: "canceled", progress: 100 },
-	{ status: "expired", progress: 100 },
-	{
-		status: "completed",
-		progress: 100,
-		error: { message: "Video unavailable" },
-	},
-])("does not keep polling a terminal job: %j", async (job) => {
+test.each<[string, VideoJob]>([
+	["Failed", { status: "failed", progress: 100 }],
+	["Cancelled", { status: "canceled", progress: 100 }],
+	["Expired", { status: "expired", progress: 100 }],
+	[
+		"Video unavailable",
+		{
+			status: "completed",
+			progress: 100,
+			error: { message: "Video unavailable" },
+		},
+	],
+	[
+		"This workspace has no allowance left for this model.",
+		{
+			status: "failed",
+			progress: 100,
+			error: { message: "Organization org has insufficient credits" },
+		},
+	],
+])("does not keep polling a job that ended: %s", async (text, job) => {
 	const fetchJob = jest.fn<Promise<VideoJob>, []>().mockResolvedValue(job);
 	poll(fetchJob);
 	await setup();
-	await waitFor(() =>
-		expect(screen.getByText(`${job.status} · 100%`)).toBeOnTheScreen(),
-	);
-	if (job.error) {
-		expect(screen.getByRole("alert")).toHaveTextContent(job.error.message);
-	}
-	expect(screen.queryByText("Preparing playback…")).toBeNull();
+	await waitFor(() => expect(screen.getByText(text)).toBeOnTheScreen());
+	expect(screen.queryByText("Preparing playback")).toBeNull();
 	await act(() => jest.advanceTimersByTimeAsync(9000));
 	expect(fetchJob).toHaveBeenCalledTimes(1);
+});
+
+test("confirms the additional price before finishing a Kling draft in its project", async () => {
+	const finish = jest.fn();
+	const alert = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
+	query.mockReturnValue({
+		...mockQuery,
+		data: {
+			...mockQuery.data,
+			model: "kling-v4-5-preview",
+			draft: { projectId: "project", seconds: 10, estimatedCostUsd: 2.2386 },
+		},
+	});
+	const result = {
+		modelId: "atlascloud/kling-v4-5-preview",
+		modelName: "Kling 4.5 Preview",
+		jobId: "draft",
+		videoUrl: null,
+	};
+	try {
+		const user = userEvent.setup();
+		const root = await render(
+			<QueryClientProvider client={new QueryClient()}>
+				<VideoResult
+					result={result}
+					prompt="A tree"
+					projectId="other"
+					onFinishDraft={finish}
+					onHidden={jest.fn()}
+				/>
+			</QueryClientProvider>,
+		);
+		expect(screen.queryByText("Finish draft at 1080p")).toBeNull();
+		await root.rerender(
+			<QueryClientProvider client={new QueryClient()}>
+				<VideoResult
+					result={result}
+					prompt="A tree"
+					projectId="project"
+					onFinishDraft={finish}
+					onHidden={jest.fn()}
+				/>
+			</QueryClientProvider>,
+		);
+		await user.press(
+			screen.getByRole("button", { name: "Finish draft at 1080p" }),
+		);
+		expect(finish).not.toHaveBeenCalled();
+		expect(alert.mock.calls[0][1]).toContain("$2.24");
+		alert.mock.calls[0][2]?.[1].onPress?.();
+		expect(finish).toHaveBeenCalledWith("draft");
+	} finally {
+		alert.mockRestore();
+	}
 });

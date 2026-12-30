@@ -52,6 +52,18 @@ test("runs five turns in rotation and gives each model the previous argument", a
 	).toContain("Argument 1");
 });
 
+test("names every turn, across discussions, and sends the name along", async () => {
+	const first = options();
+	const second = options();
+	await runDebate(first.args);
+	await runDebate(second.args);
+	const ids = [...first.result, ...second.result].map((turn) => turn.id);
+	expect(new Set(ids).size).toBe(10);
+	expect(
+		jest.mocked(streamCompletion).mock.calls.map(([call]) => call.requestId),
+	).toEqual(ids);
+});
+
 test("stops before calling another model and preserves the partial turn", async () => {
 	const { args, controller, result } = options();
 	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {

@@ -16,6 +16,7 @@ import { logGatewayClientError } from "@/lib/client-error-log.js";
 import { getEffectiveRetentionLevel } from "@/lib/compliance.js";
 import {
 	buildAnthropicErrorBody,
+	extractAnthropicErrorDetails,
 	getAnthropicErrorType,
 } from "@/lib/error-response.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
@@ -50,10 +51,12 @@ import {
 	anthropicCustomToolSchema,
 	lowerMidConversationBlocks,
 } from "./content-blocks.js";
+import { readLeadingStreamError } from "./leading-stream-error.js";
 import {
 	buildOpenAiRequestRejectionMessage,
 	detectOpenAiChatCompletionsFields,
 } from "./openai-request-detection.js";
+import { serverToolUsage } from "./server-tool-usage.js";
 import { buildAnthropicErrorEvent } from "./streaming-error-translation.js";
 import { mapAnthropicThinkingToReasoning } from "./thinking-to-reasoning.js";
 import {
@@ -283,6 +286,9 @@ const anthropicRequestSchema = z.object({
 		description: "Sampling temperature between 0 and 1",
 		example: 0.7,
 	}),
+	top_p: z.number().min(0).max(1).optional().openapi({
+		description: "Nucleus sampling threshold between 0 and 1",
+	}),
 	stop_sequences: z.array(z.string()).optional().openapi({
 		description: "Custom text sequences that stop generation",
 	}),
@@ -352,19 +358,26 @@ const anthropicRequestSchema = z.object({
 			effort: z
 				.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
 				.optional(),
+			format: z
+				.object({
+					type: z.string(),
+					schema: z.record(z.string(), z.unknown()).optional(),
+				})
+				.passthrough()
+				.nullish(),
 		})
 		.passthrough()
 		.optional()
 		.openapi({
 			description:
-				"Anthropic output configuration. `effort` controls adaptive reasoning depth on Opus 4.7+ models.",
+				"Anthropic output configuration. `effort` controls adaptive reasoning depth on Opus 4.7+ models. `format` requests structured output matching a JSON schema.",
 		}),
 	safeguards: z
 		.array(z.object({ type: z.string() }).passthrough())
 		.optional()
 		.openapi({
 			description:
-				"Anthropic server-side safeguard review, sent by Claude Code in auto mode with its paired `anthropic-beta` value. Forwarded to the Anthropic API only; the verdicts come back as `safeguard_results`.",
+				"Anthropic server-side safeguard review, sent by Claude Code in auto mode with its paired `anthropic-beta` value. Forwarded only to Claude on Anthropic, Amazon Bedrock, Google Vertex AI and Microsoft Foundry; the verdicts come back as `safeguard_results`.",
 		}),
 });
 
@@ -571,36 +584,6 @@ function exposeThinking<T extends { type: string }>(block: T): T {
 		) as unknown as T;
 	}
 	return block;
-}
-
-// `usage.server_tool_use` for a turn: its successful web search and web fetch
-// results, which is what Anthropic and the gateway's billing count.
-function serverToolUsage(
-	blocks: Array<{ type: string; content?: unknown }>,
-): Record<string, number> | undefined {
-	let webSearchRequests = 0;
-	let webFetchRequests = 0;
-	for (const block of blocks) {
-		if (
-			block.type === "web_search_tool_result" &&
-			Array.isArray(block.content)
-		) {
-			webSearchRequests++;
-		} else if (
-			block.type === "web_fetch_tool_result" &&
-			(block.content as { type?: unknown } | undefined)?.type ===
-				"web_fetch_result"
-		) {
-			webFetchRequests++;
-		}
-	}
-	if (webSearchRequests === 0 && webFetchRequests === 0) {
-		return undefined;
-	}
-	return {
-		web_search_requests: webSearchRequests,
-		...(webFetchRequests > 0 && { web_fetch_requests: webFetchRequests }),
-	};
 }
 
 // Shaped like Anthropic's ids (no hyphens) for clients that validate them.
@@ -1298,6 +1281,7 @@ anthropic.openapi(messages, async (c) => {
 		messages: openaiMessages,
 		max_tokens: anthropicRequest.max_tokens,
 		temperature: anthropicRequest.temperature,
+		top_p: anthropicRequest.top_p,
 		stream: anthropicRequest.stream,
 	};
 
@@ -1318,6 +1302,17 @@ anthropic.openapi(messages, async (c) => {
 	// dropped, so a 400 here would break previously-working requests.
 	if (anthropicRequest.stop_sequences?.length) {
 		openaiRequest.stop = anthropicRequest.stop_sequences.slice(0, 4);
+	}
+
+	// Anthropic structured outputs map onto chat completions `response_format`.
+	// `strict` stays unset: OpenAI strict mode rejects schemas with optional
+	// properties, which Anthropic accepts.
+	const outputFormat = anthropicRequest.output_config?.format;
+	if (outputFormat?.type === "json_schema" && outputFormat.schema) {
+		openaiRequest.response_format = {
+			type: "json_schema",
+			json_schema: { name: "response", schema: outputFormat.schema },
+		};
 	}
 
 	// Translate Anthropic reasoning controls (extended `thinking` and adaptive
@@ -1387,6 +1382,9 @@ anthropic.openapi(messages, async (c) => {
 			...(c.req.header("x-no-cache") !== undefined
 				? { "x-no-cache": c.req.header("x-no-cache")! }
 				: {}),
+			...(c.req.header("x-google-interactions") !== undefined
+				? { "x-google-interactions": c.req.header("x-google-interactions")! }
+				: {}),
 			// Signal to the inner /v1/chat/completions handler that the caller used
 			// Anthropic's explicit-budget thinking API (`thinking.type: "enabled"`).
 			// On adaptive-only models the budget maps to an unsupported
@@ -1398,6 +1396,8 @@ anthropic.openapi(messages, async (c) => {
 				: {}),
 		},
 		body: JSON.stringify(openaiRequest),
+		// The client's disconnect cancels the upstream call in the chat handler.
+		signal: c.req.raw.signal,
 	});
 	forwardRateLimitHeaders(c, response);
 
@@ -1428,13 +1428,15 @@ anthropic.openapi(messages, async (c) => {
 			typeof parsedError.error.message === "string"
 				? parsedError.error.message
 				: errorData || response.statusText;
+		// Anthropic's machine-readable error detail, kept as-is. Claude Code reads
+		// `error.details.error_code` (e.g. `auto_mode_gateway_check_retired` once
+		// the API stops accepting its fallback auto mode classifier requests).
+		const innerDetails = extractAnthropicErrorDetails(parsedError);
 
-		// Keep safeguard preflight rejections as HTTP 400s, including for
-		// streaming clients: no successful stream without the requested review.
-		if (
-			anthropicRequest.stream &&
-			!(anthropicSafeguards && response.status === 400)
-		) {
+		// A 4xx (including safeguard preflight rejections) stays a plain HTTP
+		// error for streaming clients too, as on Anthropic: nothing has been
+		// streamed yet. Only server-side failures become an `error` event.
+		if (anthropicRequest.stream && response.status >= 500) {
 			// Derive the Anthropic error type from the HTTP status so streamed
 			// errors match the non-streaming path.
 			const errorEvent = buildAnthropicErrorEvent({
@@ -1442,6 +1444,7 @@ anthropic.openapi(messages, async (c) => {
 				error: {
 					type: getAnthropicErrorType(response.status),
 					message: innerMessage,
+					...(innerDetails && { details: innerDetails }),
 				},
 			});
 			return streamSSE(c, async (stream) => {
@@ -1460,6 +1463,7 @@ anthropic.openapi(messages, async (c) => {
 			buildAnthropicErrorBody({
 				message: innerMessage,
 				status: response.status,
+				details: innerDetails,
 			}),
 			response.status as 400 | 401 | 402 | 403 | 404 | 429 | 500,
 		);
@@ -1478,14 +1482,32 @@ anthropic.openapi(messages, async (c) => {
 
 	// Handle streaming response
 	if (anthropicRequest.stream) {
+		// An upstream 4xx shows up as the inner stream's first event; answer it
+		// with that status instead of opening a stream, as Anthropic does.
+		const leading = response.body
+			? await readLeadingStreamError(response.body)
+			: undefined;
+		if (leading?.kind === "error") {
+			const errorEvent = buildAnthropicErrorEvent(leading.event);
+			return c.json(
+				buildAnthropicErrorBody({
+					message: errorEvent.error.message,
+					status: leading.status,
+					details: errorEvent.error.details,
+				}),
+				leading.status as 400 | 401 | 402 | 403 | 404 | 413 | 429,
+			);
+		}
+		const streamBody = leading?.body;
+
 		return streamSSE(
 			c,
 			async (stream) => {
-				if (!response.body) {
+				if (!streamBody) {
 					throw new HTTPException(500, { message: "No response body" });
 				}
 
-				const reader = response.body.getReader();
+				const reader = streamBody.getReader();
 				const decoder = new TextDecoder();
 
 				// SSE keepalive to prevent proxy/load balancer and client idle
@@ -1517,6 +1539,9 @@ anthropic.openapi(messages, async (c) => {
 					// Web-search blocks are emitted complete (start + stop in one
 					// go), so the end-of-stream stop flush must skip them.
 					stopped?: boolean;
+					// Rebuilt from citations rather than returned by the provider;
+					// not a search to count (serverToolUsage).
+					synthesized?: boolean;
 				}> = [];
 				// Dedupe web-search citations across annotation chunks.
 				const seenCitationKeys = new Set<string>();
@@ -1543,14 +1568,21 @@ anthropic.openapi(messages, async (c) => {
 				let currentTextBlockIndex: number | null = null;
 				let currentThinkingBlockIndex: number | null = null;
 				const toolCallBlockIndex = new Map<number, number>();
+				const toolCallUpstreamId = new Map<number, string>();
+				// Tool calls seen before their name arrived; a tool_use block
+				// cannot start with an empty name.
+				const pendingToolCalls = new Map<
+					number,
+					{ id: string; name: string; input: string }
+				>();
 				let currentEventType: string | null = null;
 				let stopReason: string | null = null;
+				let sawRefusal = false;
 				// Routing metadata from the inner final usage chunk.
 				let responseMetadata: Record<string, unknown> | undefined;
 				// Anthropic's server-side safeguard verdicts, re-emitted on the
 				// final message_delta where Claude Code reads them.
 				let safeguardResults: unknown;
-				let contentBlockStopsSent = false;
 				let messageDeltaSent = false;
 
 				const extractUsage = (chunk: any) => {
@@ -1635,15 +1667,14 @@ anthropic.openapi(messages, async (c) => {
 					return index;
 				};
 
+				// Stops every open block. Runs again at stream end, so a block
+				// started after an earlier flush still gets its stop, once.
 				const sendContentBlockStops = async () => {
-					if (contentBlockStopsSent) {
-						return;
-					}
-					contentBlockStopsSent = true;
 					for (let i = 0; i < contentBlocks.length; i++) {
 						if (contentBlocks[i].stopped) {
 							continue;
 						}
+						contentBlocks[i].stopped = true;
 						await stream.writeSSE({
 							data: JSON.stringify({
 								type: "content_block_stop",
@@ -1986,6 +2017,7 @@ anthropic.openapi(messages, async (c) => {
 											id: serverToolUseId,
 											name: "web_search",
 											stopped: true,
+											synthesized: true,
 										});
 										await stream.writeSSE({
 											data: JSON.stringify({
@@ -2013,6 +2045,7 @@ anthropic.openapi(messages, async (c) => {
 											type: "web_search_tool_result",
 											content: webSearchResults,
 											stopped: true,
+											synthesized: true,
 										});
 										await stream.writeSSE({
 											data: JSON.stringify({
@@ -2128,12 +2161,19 @@ anthropic.openapi(messages, async (c) => {
 									});
 								}
 
-								// Handle content delta
-								if (delta.content) {
+								// Handle content delta; a refusal streams as text and ends
+								// the turn with stop_reason "refusal".
+								if (typeof delta.refusal === "string" && delta.refusal) {
+									sawRefusal = true;
+								}
+								for (const text of [delta.content, delta.refusal]) {
+									if (typeof text !== "string" || !text) {
+										continue;
+									}
 									const textIndex = await ensureTextBlock();
 									const textBlock = contentBlocks[textIndex];
 									if (textBlock && textBlock.text !== undefined) {
-										textBlock.text += delta.content;
+										textBlock.text += text;
 									}
 
 									// Send content_block_delta event
@@ -2141,7 +2181,7 @@ anthropic.openapi(messages, async (c) => {
 										data: JSON.stringify({
 											type: "content_block_delta",
 											index: textIndex,
-											delta: { type: "text_delta", text: delta.content },
+											delta: { type: "text_delta", text },
 										}),
 										event: "content_block_delta",
 									});
@@ -2155,15 +2195,64 @@ anthropic.openapi(messages, async (c) => {
 										}
 
 										let blockIndex = toolCallBlockIndex.get(toolCall.index);
-										if (blockIndex === undefined) {
+										// Some upstreams reuse an index for another call,
+										// announced by a new id and its function name. A call still
+										// waiting for its name keeps its buffer and takes the new id.
+										const upstreamId = toolCallUpstreamId.get(toolCall.index);
+										const reusesIndex =
+											blockIndex !== undefined &&
+											!!toolCall.id &&
+											!!toolCall.function?.name &&
+											!!upstreamId &&
+											toolCall.id !== upstreamId;
+										if (
+											toolCall.id &&
+											(reusesIndex || blockIndex === undefined || !upstreamId)
+										) {
+											toolCallUpstreamId.set(toolCall.index, toolCall.id);
+										}
+
+										let argumentsDelta = toolCall.function?.arguments ?? "";
+										if (blockIndex === undefined || reusesIndex) {
+											const pending = (reusesIndex
+												? undefined
+												: pendingToolCalls.get(toolCall.index)) ?? {
+												id: `tool_${toolCall.index}`,
+												name: "",
+												input: "",
+											};
+											pending.id = toolCall.id ?? pending.id;
+											pending.name += toolCall.function?.name ?? "";
+											pending.input += argumentsDelta;
+											if (!pending.name) {
+												pendingToolCalls.set(toolCall.index, pending);
+												continue;
+											}
+											pendingToolCalls.delete(toolCall.index);
+											argumentsDelta = pending.input;
+
+											// Close the call this index belonged to, so clients that
+											// track the open block see it end before the next starts.
+											if (
+												blockIndex !== undefined &&
+												!contentBlocks[blockIndex].stopped
+											) {
+												contentBlocks[blockIndex].stopped = true;
+												await stream.writeSSE({
+													data: JSON.stringify({
+														type: "content_block_stop",
+														index: blockIndex,
+													}),
+													event: "content_block_stop",
+												});
+											}
+
 											blockIndex = contentBlocks.length;
 											toolCallBlockIndex.set(toolCall.index, blockIndex);
-											const id = toolCall.id ?? `tool_${toolCall.index}`;
-											const name = toolCall.function?.name ?? "";
 											contentBlocks.push({
 												type: "tool_use",
-												id,
-												name,
+												id: pending.id,
+												name: pending.name,
 												input: "",
 											});
 
@@ -2173,8 +2262,8 @@ anthropic.openapi(messages, async (c) => {
 													index: blockIndex,
 													content_block: {
 														type: "tool_use",
-														id,
-														name,
+														id: pending.id,
+														name: pending.name,
 														input: {},
 													},
 												}),
@@ -2182,14 +2271,14 @@ anthropic.openapi(messages, async (c) => {
 											});
 										}
 
-										if (toolCall.function?.arguments) {
+										if (argumentsDelta) {
 											const toolBlock = contentBlocks[blockIndex] as {
 												type: "tool_use";
 												id: string;
 												name: string;
 												input: string;
 											};
-											toolBlock.input += toolCall.function.arguments;
+											toolBlock.input += argumentsDelta;
 
 											await stream.writeSSE({
 												data: JSON.stringify({
@@ -2197,7 +2286,7 @@ anthropic.openapi(messages, async (c) => {
 													index: blockIndex,
 													delta: {
 														type: "input_json_delta",
-														partial_json: toolCall.function.arguments,
+														partial_json: argumentsDelta,
 													},
 												}),
 												event: "content_block_delta",
@@ -2210,7 +2299,10 @@ anthropic.openapi(messages, async (c) => {
 								// but defer message_delta until the final usage chunk
 								// (or stream end) so usage is included.
 								if (choice.finish_reason) {
-									stopReason = determineStopReason(choice.finish_reason);
+									stopReason = determineStopReason(
+										choice.finish_reason,
+										sawRefusal,
+									);
 									await sendContentBlockStops();
 								}
 							}
@@ -2353,19 +2445,23 @@ anthropic.openapi(messages, async (c) => {
 		: mapAnnotationsToWebSearchResults(
 				openaiResponse.choices?.[0]?.message?.annotations,
 			);
+	// Blocks rebuilt from citations, which serverToolUsage does not count.
+	const synthesizedBlocks = new Set<object>();
 	if (responseWebSearchResults.length > 0) {
 		const serverToolUseId = generateServerToolUseId();
-		content.push({
+		const toolUse = {
 			type: "server_tool_use",
 			id: serverToolUseId,
 			name: "web_search",
 			input: {},
-		});
-		content.push({
+		};
+		const toolResult = {
 			type: "web_search_tool_result",
 			tool_use_id: serverToolUseId,
 			content: responseWebSearchResults,
-		});
+		};
+		synthesizedBlocks.add(toolUse).add(toolResult);
+		content.push(toolUse, toolResult);
 	}
 
 	// Anthropic's server tool blocks come back verbatim from the inner response.
@@ -2375,11 +2471,24 @@ anthropic.openapi(messages, async (c) => {
 		content.push(...responseNativeBlocks);
 	}
 
+	const responseRefusal = openaiResponse.choices?.[0]?.message?.refusal;
+	const refused =
+		typeof responseRefusal === "string" && responseRefusal.trim() !== "";
+	// Anthropic has no refusal block; the refusal is the turn's text, in the
+	// model's order.
+	const refusalFirst =
+		openaiResponse.choices?.[0]?.message?.refusal_before_content === true;
+	if (refused && refusalFirst) {
+		content.push({ type: "text", text: responseRefusal });
+	}
 	if (openaiResponse.choices?.[0]?.message?.content) {
 		content.push({
 			type: "text",
 			text: openaiResponse.choices[0].message.content,
 		});
+	}
+	if (refused && !refusalFirst) {
+		content.push({ type: "text", text: responseRefusal });
 	}
 
 	// Handle tool calls
@@ -2430,7 +2539,10 @@ anthropic.openapi(messages, async (c) => {
 	const nativeContent = openaiResponse.choices?.[0]?.message?.anthropic_content;
 	const responseContent: Array<{ type: string; name?: unknown }> =
 		Array.isArray(nativeContent) ? nativeContent.map(exposeThinking) : content;
-	const serverToolUseUsage = serverToolUsage(responseContent);
+	const serverToolUseUsage = serverToolUsage(
+		responseContent,
+		synthesizedBlocks,
+	);
 
 	const anthropicResponse = {
 		id: toAnthropicMessageId(openaiResponse.id),
@@ -2440,6 +2552,7 @@ anthropic.openapi(messages, async (c) => {
 		content: responseContent,
 		stop_reason: determineStopReason(
 			openaiResponse.choices?.[0]?.finish_reason,
+			refused,
 		),
 		stop_sequence: null,
 		usage: {
@@ -2574,10 +2687,12 @@ function toolResultToOpenAIParts(
 
 function determineStopReason(
 	finishReason: string | undefined,
+	// The turn carried a chat `refusal`; it ends as Anthropic's "refusal".
+	refused = false,
 ): "end_turn" | "max_tokens" | "stop_sequence" | "tool_use" | "refusal" | null {
 	switch (finishReason) {
 		case "stop":
-			return "end_turn";
+			return refused ? "refusal" : "end_turn";
 		case "length":
 			return "max_tokens";
 		case "tool_calls":
@@ -2589,6 +2704,6 @@ function determineStopReason(
 		// message_stop events in the streaming path, leaving clients with a
 		// malformed stream.
 		default:
-			return "end_turn";
+			return refused ? "refusal" : "end_turn";
 	}
 }

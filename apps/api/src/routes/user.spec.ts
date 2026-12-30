@@ -258,6 +258,14 @@ describe("user account deletion", () => {
 			});
 		});
 
+		it("removes the contact once a rate-limited list answers again", async () => {
+			list.failure = "rate-limited";
+			list.failures = 1;
+
+			expect((await deleteAccount()).status).toBe(200);
+			expect(list.contacts.size).toBe(0);
+		});
+
 		it("deletes the account while the list is down", async () => {
 			list.failure = "down";
 
@@ -637,7 +645,7 @@ describe("user accounts and email editability", () => {
 		expect(json.user.emailVerified).toBe(true);
 	});
 
-	it("PATCH /user/me should reject a case variant of another account's email", async () => {
+	it("PATCH /user/me should not take a case variant of another account's email", async () => {
 		await db.insert(tables.user).values({
 			id: "taken-user-id",
 			name: "Taken",
@@ -657,7 +665,9 @@ describe("user accounts and email editability", () => {
 			}),
 		});
 
-		expect(res.status).toBe(400);
+		// The same answer as for a free address, so it does not tell.
+		expect(res.status).toBe(200);
+		expect(await db.query.verification.findMany()).toEqual([]);
 
 		const stored = await db.query.user.findFirst({
 			where: { id: { eq: "test-user-id" } },
@@ -667,7 +677,7 @@ describe("user accounts and email editability", () => {
 		await db.delete(tables.user).where(eq(tables.user.id, "taken-user-id"));
 	});
 
-	it("PATCH /user/me should reject an email already used by another account", async () => {
+	it("PATCH /user/me should not take an email already used by another account", async () => {
 		await db.insert(tables.user).values({
 			id: "taken-user-id",
 			name: "Taken",
@@ -687,7 +697,9 @@ describe("user accounts and email editability", () => {
 			}),
 		});
 
-		expect(res.status).toBe(400);
+		// The same answer as for a free address, so it does not tell.
+		expect(res.status).toBe(200);
+		expect(await db.query.verification.findMany()).toEqual([]);
 
 		const stored = await db.query.user.findFirst({
 			where: { id: { eq: "test-user-id" } },

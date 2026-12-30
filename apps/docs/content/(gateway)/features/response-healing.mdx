@@ -195,6 +195,9 @@ When a response is healed, the healing method is logged for debugging. The follo
 	greater than 1).
 </Callout>
 
+A model refusal (`message.refusal` or `delta.refusal`) is never healed: it is
+returned unchanged, and `content` stays `null`.
+
 Healing also runs automatically — without the `plugins` entry — for a few
 providers and models whose native JSON mode is known to emit malformed output;
 in those cases the gateway repairs `response_format` JSON responses on its own.

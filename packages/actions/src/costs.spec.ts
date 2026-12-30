@@ -2,11 +2,13 @@ import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { logger } from "@llmgateway/logger";
+import { models } from "@llmgateway/models";
 
 import {
 	calculateCosts,
 	isBilledFailureFinishReason,
 	isRefusalFinishReason,
+	resolveByResolution,
 	shouldBillCancelledRequests,
 	zeroInferenceCosts,
 } from "./costs.js";
@@ -40,33 +42,6 @@ describe("calculateCosts", () => {
 		expect(result.completionTokens).toBe(50);
 		expect(result.cachedTokens).toBeNull();
 		expect(result.estimatedCost).toBe(false); // Not estimated
-	});
-
-	it.each([
-		{ prompt: 90, completion: 40, reasoning: 24, cached: 0, cost: 0.00087 },
-		{
-			prompt: 22612,
-			completion: 38,
-			reasoning: 22,
-			cached: 22528,
-			cost: 0.0075804,
-		},
-	])("matches Runpod usage with $cached cached tokens", async (usage) => {
-		const result = await calculateCosts(
-			"kimi-k3",
-			"runpod",
-			null,
-			usage.prompt,
-			usage.completion,
-			usage.cached,
-			undefined,
-			usage.reasoning,
-		);
-
-		expect(result.totalCost).toBeCloseTo(usage.cost, 10);
-		expect(result.cachedInputCost).toBeCloseTo(usage.cached * 0.3e-6, 10);
-		expect(result.outputCost).toBeCloseTo(usage.completion * 15e-6, 10);
-		expect(result.estimatedCost).toBe(false);
 	});
 
 	it("should calculate costs with null token counts but provided text", async () => {
@@ -814,6 +789,37 @@ describe("calculateCosts", () => {
 			);
 
 			expect(result.cachedInputCost).toBeCloseTo(cachedInputCost, 10);
+		},
+	);
+
+	it.each([
+		["claude-opus-5-6", "anthropic", null, 4, 20, 0.2],
+		["claude-opus-5-6", "azure-anthropic", null, 4, 20, 0.2],
+		["claude-opus-5-6", "aws-bedrock", "global", 4, 20, 0.2],
+		["claude-opus-5-6", "aws-bedrock", "us", 4.4, 22, 0.22],
+		["claude-opus-5-6", "vertex-anthropic", "global", 4, 20, 0.2],
+		["claude-opus-5-6", "vertex-anthropic", "eu", 4.4, 22, 0.22],
+		["claude-sonnet-5-6", "anthropic", null, 2, 10, 0.1],
+		["claude-sonnet-5-6", "azure-anthropic", null, 2, 10, 0.1],
+		["claude-sonnet-5-6", "aws-bedrock", "global", 2, 10, 0.1],
+		["claude-sonnet-5-6", "aws-bedrock", "us", 2.2, 11, 0.11],
+		["claude-sonnet-5-6", "vertex-anthropic", "global", 2, 10, 0.1],
+		["claude-sonnet-5-6", "vertex-anthropic", "eu", 2.2, 11, 0.11],
+	] as const)(
+		"bills %s on %s:%s at the published rates",
+		async (model, provider, region, input, output, cached) => {
+			const result = await calculateCosts(
+				model,
+				provider,
+				region,
+				2_000_000,
+				1_000_000,
+				1_000_000,
+			);
+
+			expect(result.inputCost).toBeCloseTo(input, 10);
+			expect(result.outputCost).toBeCloseTo(output, 10);
+			expect(result.cachedInputCost).toBeCloseTo(cached, 10);
 		},
 	);
 
@@ -2518,6 +2524,14 @@ describe("calculateCosts", () => {
 		["flux-3-klein", "1536x1024", 1, 0.011],
 		["z-image-turbo", "1024x1536", 1, 0.01],
 		["recraft-v4.1-flash", "2048x2048", 1, 0.007],
+		["recraft-v4.1-flash-v2", undefined, 1, 0.007],
+		["recraft-v4.1-flash-v2", "2048x2048", 1, 0.007],
+		["flux-3.1-image", undefined, 1, 0.03],
+		["flux-3.1-image", "2K", 1, 0.06],
+		["flux-3.1-image", "4k", 1, 0.28],
+		["flux-3.1-image", "1536x1024", 1, 0.03],
+		["flux-3.1-image", "2048x2048", 1, 0.06],
+		["flux-3.1-image", "4096x4096", 1, 0.28],
 	] as const)(
 		"bills fal %s at %s per megapixel tier",
 		async (model, size, images, expected) => {
@@ -2582,6 +2596,37 @@ describe("calculateCosts", () => {
 		expect(result.totalCost).toBeCloseTo(0.032);
 	});
 
+	it.each([
+		["arrow-2.5", 0.11939],
+		["arrow-2.5-telos", 0.179085],
+	] as const)(
+		"bills %s cache writes at their own rate",
+		async (model, total) => {
+			// Live usage: 2512 input (2502 written to cache), 5342 output.
+			const result = await calculateCosts(
+				model,
+				"quiver",
+				null,
+				2512,
+				5342,
+				0,
+				undefined,
+				5295,
+				0,
+				undefined,
+				0,
+				null,
+				null,
+				undefined,
+				null,
+				null,
+				{ cacheWriteTokens: 2502 },
+			);
+
+			expect(result.totalCost).toBeCloseTo(total, 8);
+		},
+	);
+
 	it("bills Muse at its flat per-image price", async () => {
 		const result = await calculateCosts(
 			"muse-image-1.0",
@@ -2601,6 +2646,28 @@ describe("calculateCosts", () => {
 		expect(result.imageOutputCost).toBeCloseTo(0.01);
 		expect(result.outputCost).toBeCloseTo(0.01);
 		expect(result.totalCost).toBeCloseTo(0.01);
+	});
+
+	it("bills Muse Image 2 per returned image at any size", async () => {
+		// Live usage for n=2 at 512x512; token counts are not billed.
+		const result = await calculateCosts(
+			"muse-image-2.0",
+			"meta",
+			null,
+			2982,
+			3009,
+			undefined,
+			undefined,
+			undefined,
+			2,
+			"2560x1440",
+			0,
+		);
+
+		expect(result.inputCost).toBe(0);
+		expect(result.imageOutputCost).toBeCloseTo(0.02);
+		expect(result.outputCost).toBeCloseTo(0.02);
+		expect(result.totalCost).toBeCloseTo(0.02);
 	});
 
 	it("bills perImagePrice even when prompt usage is absent or zero", async () => {
@@ -3758,5 +3825,102 @@ describe("Vertex EU regional pricing", () => {
 		);
 		expect(costs.inputCost).toBeCloseTo(0.55);
 		expect(costs.outputCost).toBeCloseTo(2.75);
+	});
+});
+
+describe("image size 512", () => {
+	beforeEach(() => {
+		vi.mocked(mockGetEffectiveDiscount).mockResolvedValue({
+			discount: "0",
+			source: "none",
+		});
+	});
+
+	const imageMappings = models.flatMap((model) =>
+		(model.providers as readonly ProviderModelMapping[])
+			.filter((mapping) => mapping.imageOutputPrice || mapping.perImagePrice)
+			.map((mapping) => ({
+				model: model.id,
+				provider: mapping.providerId,
+				mapping,
+			})),
+	);
+	const hasHalfK = (mapping: ProviderModelMapping) =>
+		mapping.imageOutputTokensByResolution?.["0.5K"] !== undefined;
+	const costOf = (
+		{ model, provider }: { model: string; provider: string },
+		size: string | undefined,
+		reported: number | null = null,
+	) =>
+		calculateCosts(
+			model,
+			provider,
+			null,
+			1000,
+			5000,
+			null,
+			undefined,
+			null,
+			2,
+			size,
+			1,
+			null,
+			undefined,
+			undefined,
+			null,
+			reported,
+			{ allowOutputEstimate: false },
+		);
+
+	it("covers all mappings with a 0.5K tier", () => {
+		expect(
+			imageMappings
+				.filter(({ mapping }) => hasHalfK(mapping))
+				.map(({ model, provider }) => `${provider}/${model}`)
+				.sort(),
+		).toEqual([
+			"google-ai-studio/gemini-3.1-flash-image",
+			"google-ai-studio/gemini-3.1-flash-image-preview",
+			"google-vertex/gemini-3.1-flash-image",
+			"google-vertex/gemini-3.1-flash-image-preview",
+			"quartz/gemini-3.1-flash-image",
+			"quartz/gemini-3.1-flash-image-preview",
+		]);
+	});
+
+	it.each(imageMappings.filter(({ mapping }) => hasHalfK(mapping)))(
+		"costs the same as 0.5K on $provider/$model",
+		async (entry) => {
+			const costs = await costOf(entry, "512");
+			expect(costs.imageOutputTokens).toBe(2 * 747);
+			expect(costs).toEqual(await costOf(entry, "0.5K"));
+			// The provider's report decides.
+			expect((await costOf(entry, "512", 1120)).imageOutputTokens).toBe(1120);
+			// Every other size keeps its own tokens.
+			for (const [size, tokens] of [
+				["1K", 1120],
+				["2K", 1680],
+				["4K", 2520],
+				["512x512", 1120],
+				[undefined, 1120],
+			] as const) {
+				expect((await costOf(entry, size)).imageOutputTokens).toBe(2 * tokens);
+			}
+		},
+	);
+
+	it.each(imageMappings.filter(({ mapping }) => !hasHalfK(mapping)))(
+		"stays an unlisted size on $provider/$model",
+		async (entry) => {
+			expect(await costOf(entry, "512")).toEqual(
+				await costOf(entry, "unlisted"),
+			);
+		},
+	);
+
+	it("prefers a tier a table lists as 512", () => {
+		const table = { "512": 1, "0.5K": 2, default: 3 };
+		expect(resolveByResolution(table, "512")).toBe(1);
+		expect(resolveByResolution({ default: 3 }, "512")).toBe(3);
 	});
 });

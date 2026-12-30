@@ -23,7 +23,7 @@ export default function PrivacyPage() {
 			<p>
 				<strong>Effective Date:</strong> April 26, 2026
 				<br />
-				<strong>Last Updated:</strong> November 30, 2026
+				<strong>Last Updated:</strong> December 24, 2026
 			</p>
 			<LegalSummary variant="privacy" />
 			<p>
@@ -118,7 +118,12 @@ export default function PrivacyPage() {
 				sexual exploitation, sexual content, or cyber abuse, may be kept as an
 				encrypted copy, readable only by authorized staff with full
 				administrative access, generally for 90 days, or one year after a report
-				to NCMEC.
+				to NCMEC. When a request that contains images shows signs of sexual
+				content involving a minor, or our screening flags an image or video (for
+				example, because it matches a list of known child sexual abuse
+				material), the images or flagged videos, including linked ones, are kept
+				as well, encrypted and up to a size limit; other flagged requests keep
+				only hashes of their images.
 			</p>
 			<h3>c. Cookies and Local Storage</h3>
 			<p>
@@ -195,12 +200,21 @@ export default function PrivacyPage() {
 					<strong>Request payloads</strong> — not retained; prompts and
 					responses are discarded once the request completes. The exceptions are
 					the Responses API described in Section&nbsp;1b, whose stored responses
-					are kept for up to 30 days and then deleted, and flagged content, kept
-					as described in Section&nbsp;1b and the Base Policy
+					are kept for up to 30 days and then deleted, flagged content, kept as
+					described in Section&nbsp;1b and the Base Policy, and image and video
+					hashes (never the files), kept for 30 days as described in the Base
+					Policy
 				</li>
 				<li>
 					<strong>Logs and audit trails</strong> — kept for security and
-					integrity for up to 12 months
+					integrity for up to 12 months, except sign-in records
+				</li>
+				<li>
+					<strong>Sign-in records</strong> (the IP addresses and browser details
+					used to sign in to your account) — kept for up to 24 months after they
+					were last used or, if your account is deactivated, after the
+					deactivation, whichever is later, unless the law requires us to keep
+					them longer or another case described in the Base Policy applies
 				</li>
 			</ul>
 			<hr />

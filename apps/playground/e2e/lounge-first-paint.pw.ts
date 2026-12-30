@@ -32,3 +32,28 @@ test("a pending session does not show the signed-out welcome", async ({
 	await expect(page.getByRole("combobox").first()).toBeVisible();
 	await expect(page.getByRole("dialog")).toHaveCount(0);
 });
+
+test("comparison links show five prompts per chat before hydration", async ({
+	browser,
+	baseURL,
+}) => {
+	const context = await browser.newContext({
+		baseURL,
+		javaScriptEnabled: false,
+	});
+	await context.addCookies([
+		{ name: "better-auth.session_token", value: "test-session", url: baseURL! },
+	]);
+	const page = await context.newPage();
+	await page.goto("/?model=auto,auto,auto&compare=1");
+	const chats = page.getByRole("log");
+	await expect(chats).toHaveCount(3);
+	for (const chat of await chats.all()) {
+		const prompts = chat
+			.getByRole("group", { name: "Prompt suggestions" })
+			.getByRole("button");
+		await expect(prompts).toHaveCount(5);
+		await expect(prompts.first()).toHaveCSS("opacity", "1");
+	}
+	await context.close();
+});

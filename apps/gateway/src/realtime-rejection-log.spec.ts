@@ -3,6 +3,9 @@ import { createServer, request } from "node:http";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { processLogQueue } from "worker";
 
+import { memberHasEffectiveProjectAccess } from "@/lib/cached-queries.js";
+
+import { DbCircuitOpenError } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
@@ -12,7 +15,18 @@ import { logRealtimeTurnDenial } from "./realtime/turn-denial-log.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
 
+import type * as CachedQueries from "@/lib/cached-queries.js";
 import type { AddressInfo } from "node:net";
+
+vi.mock("@/lib/cached-queries.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof CachedQueries>();
+	return {
+		...actual,
+		memberHasEffectiveProjectAccess: vi.fn(
+			actual.memberHasEffectiveProjectAccess,
+		),
+	};
+});
 
 const model = "gpt-realtime-2.1-mini";
 const restrictedMessage = "Access is restricted for your organization";
@@ -20,6 +34,7 @@ const restrictedMessage = "Access is restricted for your organization";
 interface UpgradeResult {
 	status: number;
 	requestId: string | undefined;
+	retryAfter: string | undefined;
 	body: string;
 }
 
@@ -58,6 +73,7 @@ async function upgrade(
 					resolve({
 						status: res.statusCode ?? 0,
 						requestId: typeof requestId === "string" ? requestId : undefined,
+						retryAfter: res.headers["retry-after"],
 						body,
 					});
 				});
@@ -127,6 +143,23 @@ describe("realtime rejection logs", () => {
 		expect(log.errorDetails).toMatchObject({ statusCode: 403 });
 		expect(log.errorDetails?.responseText).toContain(restrictedMessage);
 		expect(response.requestId).toBe(log.requestId);
+	});
+
+	test("says when to retry an upgrade whose project access is unreadable", async () => {
+		vi.stubEnv("DB_CIRCUIT_OPEN_MS", "7000");
+		vi.mocked(memberHasEffectiveProjectAccess).mockRejectedValueOnce(
+			new DbCircuitOpenError(),
+		);
+		const response = await upgrade();
+		expect(response).toMatchObject({ status: 503, retryAfter: "7" });
+		expect(JSON.parse(response.body).error.type).toBe("api_error");
+	});
+
+	test("refuses a NUL character in the query", async () => {
+		const response = await upgrade("test-token", `model=${model}%00`);
+		expect(response.status).toBe(400);
+		expect(response.body).toContain("NUL character");
+		await readLog();
 	});
 
 	test("logs an upgrade from an account under review", async () => {

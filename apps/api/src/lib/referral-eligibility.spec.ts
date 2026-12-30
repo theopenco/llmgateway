@@ -8,7 +8,6 @@ import {
 	checkReferralAllowed,
 	checkReferrerEligibility,
 	clawBackReferralEarnings,
-	normalizeEmailForComparison,
 } from "./referral-eligibility.js";
 
 const REFERRER_ORG = "ref-elig-referrer";
@@ -21,6 +20,7 @@ async function seedReferrer(opts: {
 	refunded?: string;
 	status?: "active" | "inactive" | "deleted";
 	riskFlagged?: boolean;
+	referralUnlocked?: boolean;
 	memberEmail?: string;
 	memberIp?: string;
 }) {
@@ -30,6 +30,7 @@ async function seedReferrer(opts: {
 		billingEmail: "owner@acme-referrer.test",
 		status: opts.status ?? "active",
 		riskFlagged: opts.riskFlagged ?? false,
+		referralUnlocked: opts.referralUnlocked ?? false,
 	});
 	await db.insert(tables.user).values({
 		id: MEMBER_ID,
@@ -73,20 +74,6 @@ async function seedReferrer(opts: {
 
 const newUser = (email: string) => ({ id: NEW_USER_ID, email });
 
-describe("normalizeEmailForComparison", () => {
-	test("collapses gmail dots, plus tags and googlemail", () => {
-		expect(normalizeEmailForComparison("Jo.Hn+abuse@GoogleMail.com")).toBe(
-			"john@gmail.com",
-		);
-	});
-
-	test("keeps dots for other domains but drops plus tags", () => {
-		expect(normalizeEmailForComparison("jo.hn+x@acme.test")).toBe(
-			"jo.hn@acme.test",
-		);
-	});
-});
-
 describe("referral eligibility", () => {
 	beforeEach(async () => {
 		await deleteAll();
@@ -115,6 +102,20 @@ describe("referral eligibility", () => {
 		await seedReferrer({ paid: "150", refunded: "100" });
 		expect(await checkReferrerEligibility(REFERRER_ORG)).toMatchObject({
 			eligible: false,
+		});
+	});
+
+	test("accepts an admin-unlocked referrer without paid top-ups", async () => {
+		await seedReferrer({ referralUnlocked: true });
+		expect(await checkReferrerEligibility(REFERRER_ORG)).toEqual({
+			eligible: true,
+		});
+	});
+
+	test("still refuses an unlocked referrer that is risk-flagged", async () => {
+		await seedReferrer({ referralUnlocked: true, riskFlagged: true });
+		expect(await checkReferrerEligibility(REFERRER_ORG)).toMatchObject({
+			reason: "referrer_risk_flagged",
 		});
 	});
 
@@ -226,7 +227,8 @@ describe("referral eligibility", () => {
 		expect(Number(referrer?.credits)).toBeCloseTo(9.8);
 		expect(Number(referrer?.referralEarnings)).toBeCloseTo(0.3);
 
-		await clawBackReferralEarnings(REFERRED_ORG, 1000);
+		const clamped = await clawBackReferralEarnings(REFERRED_ORG, 1000);
+		expect(clamped?.amount.toString()).toBe("0.3");
 		referrer = await db.query.organization.findFirst({
 			where: { id: { eq: REFERRER_ORG } },
 		});

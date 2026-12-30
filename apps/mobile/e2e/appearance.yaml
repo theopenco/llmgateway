@@ -1,10 +1,12 @@
 appId: io.llmgateway.lounge
 ---
 - runFlow: helpers/sign-in.yaml
-- runFlow:
-    file: helpers/navigate.yaml
-    env:
-      DESTINATION: "Your profile"
+- runFlow: helpers/open-sidebar.yaml
+- tapOn: "Your settings"
+- scrollUntilVisible:
+    element: "System appearance"
+    direction: DOWN
+    centerElement: true
 - assertVisible:
     id: appearance-system
     text: "radio button, checked"
@@ -12,12 +14,14 @@ appId: io.llmgateway.lounge
 - assertVisible:
     id: appearance-light
     text: "radio button, checked"
-- takeScreenshot: artifacts/appearance-profile-light
+- takeScreenshot: artifacts/appearance-settings-light
 - launchApp
-- runFlow:
-    file: helpers/navigate.yaml
-    env:
-      DESTINATION: "Your profile"
+- runFlow: helpers/open-sidebar.yaml
+- tapOn: "Your settings"
+- scrollUntilVisible:
+    element: "System appearance"
+    direction: DOWN
+    centerElement: true
 - assertVisible:
     id: appearance-light
     text: "radio button, checked"
@@ -25,12 +29,14 @@ appId: io.llmgateway.lounge
 - assertVisible:
     id: appearance-dark
     text: "radio button, checked"
-- takeScreenshot: artifacts/appearance-profile-dark
+- takeScreenshot: artifacts/appearance-settings-dark
 - launchApp
-- runFlow:
-    file: helpers/navigate.yaml
-    env:
-      DESTINATION: "Your profile"
+- runFlow: helpers/open-sidebar.yaml
+- tapOn: "Your settings"
+- scrollUntilVisible:
+    element: "System appearance"
+    direction: DOWN
+    centerElement: true
 - assertVisible:
     id: appearance-dark
     text: "radio button, checked"
@@ -38,15 +44,23 @@ appId: io.llmgateway.lounge
     element: "Sign out"
     direction: DOWN
 - tapOn: "Sign out"
-- assertVisible: "Enter the Lounge"
+- extendedWaitUntil:
+    visible: "Enter the Lounge"
+    timeout: 15000
 - takeScreenshot: artifacts/appearance-sign-in-dark
-- scrollUntilVisible:
-    element: "Appearance"
-    direction: DOWN
-- tapOn: "Appearance"
+- tapOn:
+    id: "field-email"
+- inputText: "admin@example.com"
+- pressKey: Enter
+- inputText: "admin@example.com"
+- pressKey: Enter
+- runFlow: helpers/consent.yaml
+- runFlow: helpers/open-sidebar.yaml
+- tapOn: "Your settings"
 - scrollUntilVisible:
     element: "System appearance"
     direction: DOWN
+    centerElement: true
 - assertVisible:
     id: appearance-dark
     text: "radio button, checked"
@@ -54,4 +68,3 @@ appId: io.llmgateway.lounge
 - assertVisible:
     id: appearance-light
     text: "radio button, checked"
-- takeScreenshot: artifacts/appearance-sign-in-light

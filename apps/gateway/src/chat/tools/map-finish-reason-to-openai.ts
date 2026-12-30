@@ -37,6 +37,26 @@ export function mapFinishReasonToOpenai(
 		return "length";
 	}
 
+	// Claude models after 5.5 stop with `schema_enforcement_failed` when
+	// structured output or a strict tool call never matched its schema. The
+	// output is cut short or missing, so report it as incomplete: "stop" would
+	// tell clients the JSON is safe to parse.
+	if (finishReason === "schema_enforcement_failed") {
+		return "length";
+	}
+
+	// Mistral stops with `model_length` and Z.ai (direct or through Novita) with
+	// `sensitive`. The provider parsers already map them, but `chat.ts` keeps the
+	// raw upstream reason for logging and passes it here for the final chunk
+	// of a healed JSON stream, so map them here as well.
+	if (finishReason === "model_length") {
+		return "length";
+	}
+
+	if (finishReason === "sensitive") {
+		return "content_filter";
+	}
+
 	switch (finishReason) {
 		case "stop":
 		case "length":
@@ -123,4 +143,23 @@ export function mapFinishReasonToOpenai(
 			}
 			return finishReason;
 	}
+}
+
+/**
+ * Finish reason stored on a non-streaming log row. Clients get the canonical
+ * value, but the log keeps Mistral's `model_length` and Z.ai/Novita's
+ * `sensitive`, as streaming rows do, so exact finish-reason filters still
+ * match. Every other value is stored as is.
+ */
+export function finishReasonForLog(
+	finishReason: string | null,
+	rawFinishReason: string | null | undefined,
+): string | null {
+	if (
+		(rawFinishReason === "model_length" || rawFinishReason === "sensitive") &&
+		finishReason === mapFinishReasonToOpenai(rawFinishReason, null)
+	) {
+		return rawFinishReason;
+	}
+	return finishReason;
 }

@@ -1,0 +1,560 @@
+/// Errors that concern the platform's own account at a provider, in words a customer can act on: the port
+/// of lib/provider-account-errors.ts, lib/account-wording.ts, lib/stealth-provider-errors.ts and
+/// `isOwnMessage` of packages/shared/src/customer-log.ts. On the platform's keys a provider's failure gets
+/// one neutral sentence, and a refused request keeps its reason unless that names our account. On the
+/// customer's own key everything stays. The log row always keeps the provider's text.
+namespace gateway.account_errors
+
+pub const NEUTRAL: str = "The upstream provider could not complete this request. Please retry later."
+pub const REJECTION: str = "The upstream provider rejected this request."
+
+// ---------------------------------------------------------------------------
+// Words about our account
+// ---------------------------------------------------------------------------
+
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `[A-Za-z0-9]`.
+priv fn is_plain(c: u8) -> bool { is_digit(c) || (low(c) >= 'a' && low(c) <= 'z') }
+
+/// `\w`.
+priv fn is_word(c: u8) -> bool { is_plain(c) || c == '_' }
+
+/// Where `word`, which is in lower case, ends if it stands at `at`, however it is written.
+priv fn past(text: [u8], at: u64, word: [u8]) -> Option<u64> {
+    if at > text.len() || word.len() > text.len() - at { return .None }
+    for i in 0..word.len() { if low(text[at + i]) != word[i] { return .None } }
+    .Some(at + word.len())
+}
+
+/// `\b` behind a word character.
+priv fn ends_word(text: [u8], at: u64) -> bool { at >= text.len() || !is_word(text[at]) }
+
+priv fn past_space(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let width = gateway.completion.space_at(text[i..])
+        if width == 0 { break }
+        i += width
+    }
+    i
+}
+
+/// `at` moved past everything `goes_on` takes, if that is at least `least` bytes.
+priv fn run(text: [u8], at: u64, least: u64, goes_on: u8 -> bool) -> Option<u64> {
+    let i = at
+    while i < text.len() && goes_on(text[i]) { i += 1 }
+    if i - at >= least { .Some(i) } else { .None }
+}
+
+/// Where the wording that begins at `at` ends: `ACCOUNT_WORDING_PATTERN`.
+priv fn wording_at(text: [u8], at: u64) -> Option<u64> {
+    if at > 0 && is_word(text[at - 1]) { return .None }
+    match low(text[at]) {
+        'a' => {
+            let i = past(text, at, "api")?
+            if i < text.len() && (text[i] == ' ' || text[i] == '_' || text[i] == '-') { i += 1 }
+            let end = past(text, i, "key")?
+            if ends_word(text, end) { .Some(end) } else { .None }
+        },
+        'b' => {
+            let end = past(text, at, "billing")?
+            if ends_word(text, end) { .Some(end) } else { .None }
+        },
+        'c' => {
+            let end = past(text, at, "credit balance")?
+            if ends_word(text, end) { .Some(end) } else { .None }
+        },
+        'o' => {
+            let i = past(text, at, "org")?
+            account_id(text, i)
+        },
+        'p' => {
+            let i = past(text, at, "proj")?
+            let .Some(whole) = past(text, i, "ect") else { return account_id(text, i) }
+            let slash: Option<u64> = if past(text, whole, "/") is .Some(end) { .Some(end) } else { past(text, whole, "s/") }
+            if slash is .Some(name) { return run(text, name, 1, { c => is_word(c) || c == '-' }) }
+            let spaced = past(text, whole, " ")?
+            let named = past_space(text, past(text, spaced, "number") ?? past(text, spaced, "id") ?? spaced)
+            if named < text.len() && (text[named] == ':' || text[named] == '#') { named = past_space(text, named + 1) }
+            run(text, named, 6, { c => is_digit(c) })
+        },
+        _ => .None,
+    }
+}
+
+/// `[-_][A-Za-z0-9]{8,}`.
+priv fn account_id(text: [u8], at: u64) -> Option<u64> {
+    if at >= text.len() || (text[at] != '-' && text[at] != '_') { return .None }
+    run(text, at + 1, 8, { c => is_plain(c) })
+}
+
+/// Whether the text has words about keys, billing or projects at all.
+pub fn has_wording(text: [u8]) -> bool {
+    for at in 0..text.len() { if wording_at(text, at) is .Some(_) { return true } }
+    false
+}
+
+/// A longer list is not a quoted name.
+priv const MAX_WORDINGS: u64 = 20
+
+/// Whether a provider's text names our account. Providers quote the request, so a wording that also stands
+/// in it, such as a tool field `billing`, does not count: `excused` are those, see [[excused]].
+pub fn names_account(text: [u8], excused: [str]) -> bool {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(end) = wording_at(text, at) else {
+            at += 1
+            continue
+        }
+        let wording = std.text.from_utf8_lossy(text[at..end])
+        if !excused.any({ known => known == wording }) { return true }
+        if !found.contains(wording) { found.push(move wording) }
+        if found.len() > MAX_WORDINGS { return true }
+        at = end
+    }
+    false
+}
+
+/// The wordings in the names and texts of a request, the body as the customer sent it. That is one walk through
+/// all of it, so only ask for a provider's text that [[has_wording]].
+pub fn excused(body: [u8]) -> Vec<str> {
+    let doc = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { surrogates: .Replace }) catch { std.json.Bad { .. } => return [] }
+    let known = std.BTreeSet.new<str>()
+    collect(doc.root(), mut known)
+    known.to_vec_cloned()
+}
+
+/// The parser has bounded how deep this goes.
+priv fn collect(node: std.json.DocNode, mut known: std.BTreeSet<str>) {
+    match node.kind() {
+        .Str => if node.as_str_bytes() is .Some(text) { note(text, mut known) },
+        .Array => {
+            let items = node.elems()
+            while items.next(node) is .Some(item) { collect(item, mut known) }
+        },
+        .Object => {
+            let fields = node.fields()
+            while fields.next(node) is .Some(field) {
+                note(field.key(), mut known)
+                collect(field.value, mut known)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn note(text: [u8], mut known: std.BTreeSet<str>) {
+    for at in 0..text.len() { if wording_at(text, at) is .Some(end) { let _ = known.insert(std.text.from_utf8_lossy(text[at..end])) } }
+}
+
+// ---------------------------------------------------------------------------
+// The gateway's own words
+// ---------------------------------------------------------------------------
+
+/// Texts the gateway and the worker write themselves on a provider's row.
+priv const OWN_MESSAGES: [str; 25] = [
+    "Response finished successfully but returned no content or tool calls",
+    "Stream ended before a terminal finish reason or [DONE] event",
+    "Upstream sent a malformed AWS EventStream frame",
+    "No response body from provider",
+    "URL redirects are not allowed for security reasons. Use the final URL directly.",
+    "Provider response body must be a JSON object",
+    "Tencent image response contained no JSON frames",
+    "Provider returned an error instead of a completion",
+    "Upstream image stream ended without a completed event",
+    "Upstream completed event missing b64_json field",
+    "The operation was aborted due to timeout",
+    "Internal inference upstream failed",
+    "Speech event exceeded size limit",
+    "Invalid speech event JSON",
+    "Invalid speech event",
+    "Invalid speech audio encoding",
+    "Speech stream error",
+    "Speech audio received after completion",
+    "Speech stream ended before completion",
+    "Speech response exceeded the downstream buffer limit",
+    "The model did not return any audio.",
+    "The model did not return any audio. The content may have been filtered.",
+    "Expected audio from provider",
+    "fal result did not include a video",
+    "Google AI Studio returned no video output",
+]
+
+priv const FAILED_VIDEOS: [str; 5] = [
+    "Alibaba video generation failed", "ByteDance video generation failed", "Google AI Studio video generation failed",
+    "MiniMax video generation failed", "Video generation failed",
+]
+
+/// `isOwnMessage`: whether the gateway or the worker wrote this text about an attempt with `status`, so that
+/// customers may read it.
+pub fn is_own_message(status: u64, text: str) -> bool {
+    if names_account_status(text) { return false }
+    if OWN_MESSAGES.any({ own => text == own }) || FAILED_VIDEOS.any({ own => text == own }) { return true }
+    if text == gateway.failure.redacted(status) { return true }
+    counts(text, "Video generation timed out after ", " seconds without reaching a terminal state")
+        || counts(text, "Audio download failed with status ", "")
+        || counts(text, "Streaming buffer exceeded ", "MB limit")
+        || counts(text, "Response body is larger than ", " MB")
+        || gives_up(text)
+}
+
+/// `\b(?:401|402|403|429)\b`.
+priv fn names_account_status(text: [u8]) -> bool {
+    if text.len() < 3 { return false }
+    for at in 0..(text.len() - 2) {
+        if text[at] != '4' || (at > 0 && is_word(text[at - 1])) || !ends_word(text, at + 3) { continue }
+        for code in ["401", "402", "403", "429"] { if std.bytes.eq(text[at..(at + 3)], code) { return true } }
+    }
+    false
+}
+
+/// Whether the text is `before`, a whole number and `after`.
+priv fn counts(text: str, before: str, after: str) -> bool {
+    if !text.starts_with(before) || !text.ends_with(after) || text.len() <= before.len() + after.len() { return false }
+    let bytes: [u8] = text
+    bytes[before.len()..(text.len() - after.len())].all({ c => is_digit(c) })
+}
+
+/// What the gateway says of a finish reason that stands for a failure.
+priv fn gives_up(text: str) -> bool {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    if past_exactly(bytes, 0, "The provider answered ") is .Some(number) {
+        let .Some(end) = run(bytes, number, 1, { c => is_digit(c) }) else { return false }
+        at = past_exactly(bytes, end, " but ended the response early with") ?? 0
+    } else {
+        at = past_exactly(bytes, 0, "Upstream provider terminated the stream with") ?? 0
+    }
+    if at == 0 { return false }
+    let .Some(start) = past_exactly(bytes, at, " finish_reason \"") else { return false }
+    for reason in ["abort", "error", "network_error", "timeout", "upstream_error", "gateway_error"] {
+        if past_exactly(bytes, start, reason) is .Some(end) && past_exactly(bytes, end, "\"") is .Some(last) {
+            // One full stop may follow, and `$` stands at the very end.
+            return last == bytes.len() || (last + 1 == bytes.len() && bytes[last] == '.')
+        }
+    }
+    false
+}
+
+priv fn past_exactly(text: [u8], at: u64, word: [u8]) -> Option<u64> {
+    if at <= text.len() && std.bytes.starts_with(text[at..], word) { .Some(at + word.len()) } else { .None }
+}
+
+/// `clientFacingUpstreamFailureMessage`: what a client is told of a connection that failed. The network's
+/// own words can hold the provider's host, so only the owner of the key gets them.
+pub fn failure_message(prefix: str, message: str, platform: bool, stealth: bool) -> str {
+    if stealth || (platform && !is_own_message(502, message)) { prefix.clone() } else { "$prefix: $message" }
+}
+
+// ---------------------------------------------------------------------------
+// What to hide
+// ---------------------------------------------------------------------------
+
+/// What a customer reads in place of a provider's text.
+@derive(Copy, Eq, Show)
+pub enum Hidden {
+    /// The text itself.
+    Nothing,
+    /// [[NEUTRAL]]: the failure is ours or the provider's.
+    Failure,
+    /// [[REJECTION]]: the request was refused, in words about our account.
+    Refusal,
+}
+
+/// `None` when the provider's text may stay.
+pub fn Hidden.message(h: Hidden) -> Option<str> {
+    match h {
+        .Nothing => .None,
+        .Failure => .Some(NEUTRAL.clone()),
+        .Refusal => .Some(REJECTION.clone()),
+    }
+}
+
+/// Codes and types that name a fault of the request. Inside a stream they come without a status, so that
+/// [[gateway.retry.reason_of]] takes them for a failure upstream.
+priv const REQUEST_CODES: [str; 18] = [
+    "context_length_exceeded", "string_above_max_length", "invalid_prompt", "invalid_value", "invalid_input_image", "invalid_base64_image",
+    "invalid_image", "invalid_image_format", "invalid_image_mode", "invalid_image_url", "image_generation_user_error", "image_too_large",
+    "image_too_small", "image_parse_error", "image_file_too_large", "image_file_not_found", "image_content_policy_violation", "unsupported_image_media_type",
+]
+priv const MORE_REQUEST_CODES: [str; 2] = ["empty_image_file", "failed_to_download_image"]
+
+priv fn is_request_code(code: str) -> bool {
+    code.starts_with("InvalidParameter") || code.starts_with("DataInspection") || REQUEST_CODES.any({ known => code == known }) || MORE_REQUEST_CODES.any({ known => code == known })
+}
+
+/// `platformErrorMessage`. `codes` are the provider's `code` and `type` of an error inside a stream or a 200.
+pub fn platform_message(reason: gateway.retry.Reason, text: [u8], platform: bool, codes: [str], excused: [str]) -> Hidden {
+    if !platform || reason is .ContentFilter || gateway.retry.is_identifier_blocked(gateway.retry.Text.of(text)) { return .Nothing }
+    if !(reason is .ClientError) && !codes.any({ code => is_request_code(code) }) { return .Failure }
+    if names_account(text, excused) { .Refusal } else { .Nothing }
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_str()
+}
+
+/// `platformEmbeddedErrorMessage`: the same for an error object that came without an HTTP status. `text` is
+/// what it came in.
+pub fn embedded_message(error: std.json.DocNode, text: [u8], platform: bool, stealth: bool, excused: [str]) -> Hidden {
+    if !platform { return .Nothing }
+    let reason = gateway.retry.reason_of(gateway.retry.infer_status(error, text), text)
+    let codes: Vec<str> = []
+    for key in ["code", "type"] { if text_at(error, key) is .Some(code) { codes.push(move code) } }
+    // The text of a stealth provider can carry its name, so nothing excuses it.
+    let none: [str] = []
+    platform_message(reason, text, true, codes, if stealth { none } else { excused })
+}
+
+/// What stays of an error whose text is hidden.
+pub struct Kept {
+    pub code: Option<str> = .None,
+    pub param: Option<str> = .None,
+    /// Anthropic's `details.error_code`.
+    pub detail: Option<str> = .None,
+}
+
+/// Whether a provider's code, its own words joined by underscores, is clean.
+priv fn clean_code(code: Option<str>) -> Option<str> {
+    let given = code?
+    if given.is_empty() || names_account(given, []) || names_account(given.replace("_", " "), []) { return .None }
+    .Some(given.clone())
+}
+
+/// `hiddenErrorFields`: a refused request keeps the provider's `code`, `param` and `details.error_code`, so
+/// that clients still see which part of it is wrong. A stealth provider's code can carry its name.
+pub fn hidden_fields(hidden: Hidden, code: Option<str>, param: Option<str>, detail: Option<str>, stealth: bool, excused: [str]) -> Kept {
+    if !(hidden is .Refusal) || stealth { return Kept {} }
+    let named: Option<str> = .None
+    if param is .Some(name) && !name.is_empty() && !names_account(name, excused) { named = .Some(name.clone()) }
+    Kept { code: clean_code(code), param: named, detail: clean_code(detail) }
+}
+
+/// [[hidden_fields]] of an error object, `code` in place of its own if there is one.
+pub fn fields_of(hidden: Hidden, error: std.json.DocNode, code: Option<str>, stealth: bool, excused: [str]) -> Kept {
+    let own = if code is .Some(_) { code.clone() } else { text_at(error, "code") }
+    hidden_fields(hidden, own, text_at(error, "param"), detail_in(error), stealth, excused)
+}
+
+/// `error.details.error_code`.
+priv fn detail_in(error: std.json.DocNode) -> Option<str> {
+    let .Some(details) = error.get("details") else { return .None }
+    if details.is_object() { text_at(details, "error_code") } else { .None }
+}
+
+/// `parseProviderError`: the error object of a provider's error body or stream event, as JSON.
+pub fn error_in(text: str) -> Option<str> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if root.get("error") is .Some(error) && (error.is_object() || error.is_array()) { return .Some(gateway.completion.printed(error)) }
+    let kind = text_at(root, "type") ?? ""
+    if kind == "response.failed" && root.get("response") is .Some(response) && response.get("error") is .Some(error) && (error.is_object() || error.is_array()) {
+        return .Some(gateway.completion.printed(error))
+    }
+    if kind == "response.failed" || kind == "error" { .Some(gateway.completion.printed(root)) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// The error a stream ends with
+// ---------------------------------------------------------------------------
+
+/// A failure inside a stream.
+pub struct Broken {
+    pub reason: gateway.retry.Reason,
+    /// The gateway lost its patience, which clients read as `upstream_timeout`.
+    pub timed_out: bool = false,
+    pub status: u64,
+    pub message: str,
+    pub code: str,
+    /// The provider's own `type`, which can name a fault of the request too.
+    pub provider_type: str = "",
+    /// JSON, or empty.
+    pub param: str = "",
+    /// What the provider sent. Empty for a failure the gateway noticed itself, whose code is then its own.
+    pub text: str,
+    /// Anthropic's details as JSON, or empty.
+    pub details: str = "",
+}
+
+/// The fields of the `error` a client gets for it.
+pub struct Told {
+    pub message: str,
+    pub code: str,
+    /// JSON.
+    pub param: str = "null",
+    pub text: str,
+    /// JSON, or empty.
+    pub details: str = "",
+}
+
+/// Text as JSON.
+pub fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    gateway.js.push_str(mut out, text)
+    out.into_str_lossy()
+}
+
+/// `type` of that error.
+pub fn Broken.kind(b: Broken) -> view str { if b.timed_out { "upstream_timeout" } else { b.reason.name() } }
+
+/// `streamErrorBody`.
+pub fn stream_body(b: Broken, platform: bool, stealth: bool, excused: [str]) -> Told {
+    // What a provider sends is JSON. A text that is the message itself, as for a broken frame, is the gateway's.
+    if b.text == b.message && is_own_message(502, b.text) { return Told { message: b.message.clone(), code: b.code.clone(), text: b.text.clone() } }
+    let codes = [b.code.clone(), b.provider_type.clone()]
+    let text = b.text.clone()
+    let hidden = platform_message(b.reason, text, platform, codes, excused)
+    let error: Option<str> = if hidden is .Refusal { error_in(b.text) } else { .None }
+    let source: str = if error is .Some(found) { found.clone() } else { "null" }
+    let doc = std.json.Doc.parse(source) catch { std.json.Bad { .. } => std.json.Doc.new() }
+    if error is .Some(found) {
+        // The fields around the error, not the error, may name our account.
+        let alone = "{\"error\":$found}"
+        if platform_message(b.reason, alone, platform, codes, excused) is .Nothing {
+            text = move alone
+            hidden = .Nothing
+        }
+    }
+    if hidden.message() is .Some(message) && (!text.is_empty() || !is_own_message(502, b.message)) {
+        let param: Option<str> = .None
+        if !b.param.is_empty() && b.param != "null" {
+            if (try std.json.Doc.parse(b.param)) is .Ok(value) { param = value.root().as_str() }
+        } else if error is .Some(_) {
+            param = text_at(doc.root(), "param")
+        }
+        let detail: Option<str> = .None
+        if !b.details.is_empty() {
+            if (try std.json.Doc.parse(b.details)) is .Ok(value) { detail = text_at(value.root(), "error_code") }
+        } else if error is .Some(_) {
+            detail = detail_in(doc.root())
+        }
+        let kept = hidden_fields(hidden, .Some(b.code.clone()), param, detail, stealth, excused)
+        return Told {
+            message: message.clone()
+            code: if text.is_empty() { b.code.clone() } else { kept.code ?? b.kind().to_owned() }
+            param: if kept.param is .Some(name) { quoted(name) } else { "null" }
+            text: if text.is_empty() { "" } else { message.clone() }
+            details: if kept.detail is .Some(code) { "{\"error_code\":${quoted(code)}}" } else { "" }
+        }
+    }
+    if stealth {
+        // The provider's code can carry its name.
+        let words = gateway.failure.redacted(b.status)
+        return Told { message: words.clone(), code: b.kind().to_owned(), text: words }
+    }
+    Told { message: b.message.clone(), code: b.code.clone(), param: if b.param.is_empty() { "null" } else { b.param.clone() }, text, details: b.details.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Errors inside a good answer
+// ---------------------------------------------------------------------------
+
+/// Whether an answer or an event may hold what [[hide_fields]] and [[push_field]] look for.
+pub fn may_hide(json: [u8]) -> bool {
+    std.bytes.find(json, 0, json.len(), b"\"error\"") < json.len() || std.bytes.find(json, 0, json.len(), b"\"base_resp\"") < json.len()
+}
+
+/// Appends the value of the field `error` of a 200 answer, of one of its choices or of a piece of a stream, as a
+/// customer on one of the platform's keys may read it (`hideProviderErrorFields`).
+pub fn push_error(mut out: std.bytes.Bytes, error: std.json.DocNode, stealth: bool, excused: [str]) {
+    if !gateway.completion.is_truthy(.Some(error)) {
+        gateway.completion.push_value(mut out, error)
+        return
+    }
+    let is_object = error.is_object() || error.is_array()
+    let text = "{\"error\":${gateway.completion.printed(error)}}"
+    let hidden: Hidden = .Nothing
+    if is_object {
+        hidden = embedded_message(error, text, true, stealth, excused)
+    } else {
+        // `String(error)` is the message of one that is no object.
+        let said = error.as_str() ?? gateway.completion.printed(error)
+        let made = "{\"message\":${quoted(said)}}"
+        let doc = std.json.Doc.parse(made) catch { std.json.Bad { .. } => std.json.Doc.new() }
+        hidden = embedded_message(doc.root(), text, true, stealth, excused)
+    }
+    let .Some(message) = hidden.message() else {
+        gateway.completion.push_value(mut out, error)
+        return
+    }
+    if !is_object {
+        gateway.js.push_str(mut out, message)
+        return
+    }
+    let kept = fields_of(hidden, error, .None, stealth, excused)
+    out.push_str("{\"message\":")
+    gateway.js.push_str(mut out, message)
+    out.push_str(",\"type\":\"upstream_error\",\"code\":")
+    gateway.js.push_str(mut out, kept.code ?? "upstream_error")
+    if kept.param is .Some(param) {
+        out.push_str(",\"param\":")
+        gateway.js.push_str(mut out, param)
+    }
+    if kept.detail is .Some(code) { out.push_str(",\"details\":{\"error_code\":${quoted(code)}}") }
+    out.push_byte('}')
+}
+
+/// Appends MiniMax's `base_resp`. A code that is not about the request reads as 1000, its code for an unknown
+/// error.
+pub fn push_base_resp(mut out: std.bytes.Bytes, value: std.json.DocNode) {
+    let code: f64 = if value.is_object() && value.get("status_code") is .Some(node) && node.is_number() { node.as_f64() ?? 0.0 } else { 0.0 }
+    if code == 0.0 || code == 1026.0 || code == 1027.0 || code == 1042.0 || code == 2013.0 {
+        gateway.completion.push_value(mut out, value)
+        return
+    }
+    out.push_str("{\"status_code\":1000,\"status_msg\":\"$NEUTRAL\"}")
+}
+
+/// A whole answer as a customer on one of the platform's keys may read it.
+pub fn hide_fields(json: [u8], stealth: bool, excused: [str]) -> Option<std.bytes.Bytes> {
+    if !may_hide(json) { return .None }
+    let doc = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    out.push_byte('{')
+    let first = true
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if field.key_eq("error") {
+            push_error(mut out, field.value, stealth, excused)
+        } else if field.key_eq("base_resp") {
+            push_base_resp(mut out, field.value)
+        } else if field.key_eq("choices") && field.value.is_array() {
+            push_choices(mut out, field.value, stealth, excused)
+        } else {
+            gateway.completion.push_value(mut out, field.value)
+        }
+    }
+    out.push_byte('}')
+    .Some(move out)
+}
+
+priv fn push_choices(mut out: std.bytes.Bytes, choices: std.json.DocNode, stealth: bool, excused: [str]) {
+    out.push_byte('[')
+    let first_choice = true
+    let items = choices.elems()
+    while items.next(choices) is .Some(choice) {
+        if !first_choice { out.push_byte(',') }
+        first_choice = false
+        if !choice.is_object() || choice.get("error") is .None {
+            gateway.completion.push_value(mut out, choice)
+            continue
+        }
+        out.push_byte('{')
+        let first = true
+        let fields = choice.fields()
+        while fields.next(choice) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            if field.key_eq("error") { push_error(mut out, field.value, stealth, excused) } else { gateway.completion.push_value(mut out, field.value) }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}

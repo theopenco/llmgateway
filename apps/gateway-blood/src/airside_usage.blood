@@ -1,0 +1,643 @@
+/// What the answer of a carrier says it used, and what an internal call hides of it. The answer itself goes on as it is, so nothing here
+/// may fail over a shape nobody expected. Mirrors the pure functions of `internal/airside-inference.ts`.
+namespace gateway.airside_usage
+
+/// Counts that are none, or no whole number, are `None`.
+pub struct Usage {
+    pub input: Option<f64> = .None,
+    pub output: Option<f64> = .None,
+    pub cached: Option<f64> = .None,
+    pub audio: Option<f64> = .None,
+    pub cached_audio: Option<f64> = .None,
+    pub images: Option<f64> = .None,
+    pub reasoning: Option<f64> = .None,
+    pub written: Option<f64> = .None,
+    pub written_1h: Option<f64> = .None,
+    pub searches: f64 = 0.0,
+    pub search_events: f64 = 0.0,
+    pub billed_searches: Option<f64> = .None,
+    /// UTF-16 units of all that was answered.
+    pub units: u64 = 0,
+    pub content: str = "",
+    pub thoughts: str = "",
+    pub failed: bool = false,
+}
+
+// Reading values as JavaScript does
+
+/// `value?.[a]?.[b]…`
+pub fn at(value: gateway.value.Value, path: [str]) -> Option<view gateway.value.Value> from { value } {
+    let found: view gateway.value.Value = value
+    for key in path {
+        let next = gateway.value.get(found, key)
+        if next is .Some(under) { found = under } else { return .None }
+    }
+    .Some(found)
+}
+
+pub fn first(value: Option<view gateway.value.Value>) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = value else { return .None }
+    let .List(items) = found else { return .None }
+    if items.is_empty() { .None } else { .Some(items[0]) }
+}
+
+/// A number that arithmetic goes on with: `None` for null and nothing, not a number for anything else that is none.
+pub fn number(value: Option<view gateway.value.Value>) -> Option<f64> {
+    let .Some(found) = value else { return .None }
+    match found {
+        .Number(n) => .Some(n),
+        .Null | .Undefined => .None,
+        _ => .Some(std.f64.NAN),
+    }
+}
+
+/// `a ?? b`
+priv fn either(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a.is_some() { a } else { b } }
+
+/// `safeCount`
+pub fn count(n: Option<f64>) -> Option<f64> {
+    let .Some(x) = n else { return .None }
+    if x >= 0.0 && x <= 9_007_199_254_740_991.0 && x.floor() == x { .Some(x) } else { .None }
+}
+
+priv fn text(value: Option<view gateway.value.Value>) -> str {
+    let .Some(found) = value else { return "" }
+    if found is .Text(said) { said.clone() } else { "" }
+}
+
+/// Whether a name of [[usage]] or [[gateway.airside_stream]] stands for Google's API, or Anthropic's.
+pub fn is_google(provider: str) -> bool { provider == "google-ai-studio" || provider == "google-vertex" || provider == "quartz" }
+
+pub fn is_anthropic(provider: str) -> bool { provider == "anthropic" || provider == "vertex-anthropic" || provider == "azure-anthropic" }
+
+// Tokens
+
+/// What `extractTokenUsage` finds, before anybody looks whether these are counts.
+priv struct Tokens {
+    prompt: Option<f64> = .None,
+    completion: Option<f64> = .None,
+    total: Option<f64> = .None,
+    tool_use: f64 = 0.0,
+    reasoning: Option<f64> = .None,
+    cached: Option<f64> = .None,
+    written: Option<f64> = .None,
+    written_1h: Option<f64> = .None,
+    audio: Option<f64> = .None,
+    cached_audio: Option<f64> = .None,
+    images: Option<f64> = .None,
+}
+
+/// `extractTokenUsage`
+priv fn tokens_of(data: gateway.value.Value, provider: str) -> Tokens {
+    let t = Tokens {}
+    if is_google(provider) {
+        if at(data, ["usageMetadata"]) is .Some(meta) && gateway.value.is_truthy(meta) { read_google(meta, mut t) }
+    } else if provider == "aws-bedrock" {
+        if at(data, ["usage"]) is .Some(usage) && gateway.value.is_truthy(usage) {
+            let read = number(at(usage, ["cacheReadInputTokens"])) ?? 0.0
+            let written = number(at(usage, ["cacheWriteInputTokens"])) ?? 0.0
+            t.prompt = .Some((number(at(usage, ["inputTokens"])) ?? 0.0) + read + written)
+            t.completion = number(at(usage, ["outputTokens"]))
+            t.cached = .Some(read)
+            t.written = .Some(written)
+            t.written_1h = some_above_zero(details(usage, "cacheDetails", "ttl", "1h", "inputTokens"))
+            t.total = number(at(usage, ["totalTokens"]))
+        }
+    } else if is_anthropic(provider) {
+        let usage = at(data, ["message", "usage"])
+        if usage is .None || (usage is .Some(it) && it is .Null) { usage = at(data, ["usage"]) }
+        if usage is .Some(found) && gateway.value.is_truthy(found) { read_anthropic(found, mut t) }
+    } else if provider == "alibaba" {
+        if at(data, ["usage"]) is .Some(usage) && gateway.value.is_truthy(usage) {
+            read_openai(usage, mut t)
+            t.written = some_above_zero(number(at(usage, ["prompt_tokens_details", "cache_creation_input_tokens"])))
+        }
+    } else if provider == "sakana" {
+        if at(data, ["usage"]) is .Some(usage) && gateway.value.is_truthy(usage) {
+            let prompt = (number(at(usage, ["prompt_tokens"])) ?? 0.0) + (number(at(usage, ["prompt_tokens_details", "orchestration_input_tokens"])) ?? 0.0)
+            let completion = (number(at(usage, ["completion_tokens"])) ?? 0.0) + (number(at(usage, ["completion_tokens_details", "orchestration_output_tokens"])) ?? 0.0)
+            t.prompt = .Some(prompt)
+            t.completion = .Some(completion)
+            t.reasoning = number(at(usage, ["completion_tokens_details", "reasoning_tokens"]))
+            t.cached = .Some((number(at(usage, ["prompt_tokens_details", "cached_tokens"])) ?? 0.0) + (number(at(usage, ["prompt_tokens_details", "orchestration_input_cached_tokens"])) ?? 0.0))
+            t.total = .Some(number(at(usage, ["total_tokens"])) ?? prompt + completion)
+        }
+    } else if at(data, ["response", "usage"]) is .Some(usage) && gateway.value.is_truthy(usage) {
+        t.prompt = number(at(usage, ["input_tokens"]))
+        t.completion = number(at(usage, ["output_tokens"]))
+        t.total = number(at(usage, ["total_tokens"]))
+        t.reasoning = number(at(usage, ["output_tokens_details", "reasoning_tokens"]))
+        t.cached = number(at(usage, ["input_tokens_details", "cached_tokens"]))
+        t.written = some_above_zero(either(number(at(usage, ["input_tokens_details", "cache_write_tokens"])), number(at(usage, ["input_tokens_details", "cache_creation_input_tokens"]))))
+    } else if at(data, ["usage"]) is .Some(usage) && gateway.value.is_truthy(usage) {
+        read_openai(usage, mut t)
+        t.written = some_above_zero(number(at(usage, ["prompt_tokens_details", "cache_write_tokens"])))
+    }
+    t.completion = with_reasoning(t)
+    t
+}
+
+priv fn some_above_zero(n: Option<f64>) -> Option<f64> { if (n ?? 0.0) > 0.0 { n } else { .None } }
+
+/// `normalizeCompletionTokens`: some report thoughts beside the answer, which shows in the total.
+priv fn with_reasoning(t: Tokens) -> Option<f64> {
+    let .Some(prompt) = t.prompt else { return t.completion }
+    let .Some(completion) = t.completion else { return t.completion }
+    let .Some(reasoning) = t.reasoning else { return t.completion }
+    let .Some(total) = t.total else { return t.completion }
+    if reasoning > 0.0 && total - t.tool_use == prompt + completion + reasoning { .Some(completion + reasoning) } else { t.completion }
+}
+
+priv fn read_openai(usage: gateway.value.Value, mut t: Tokens) {
+    t.prompt = number(at(usage, ["prompt_tokens"]))
+    t.completion = number(at(usage, ["completion_tokens"]))
+    t.total = number(at(usage, ["total_tokens"]))
+    t.reasoning = either(number(at(usage, ["reasoning_tokens"])), number(at(usage, ["completion_tokens_details", "reasoning_tokens"])))
+    t.cached = number(at(usage, ["prompt_tokens_details", "cached_tokens"]))
+}
+
+priv fn read_anthropic(usage: gateway.value.Value, mut t: Tokens) {
+    if ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "cache_creation"].any({ key => gateway.value.get(usage, key).is_some() }) {
+        let written = number(at(usage, ["cache_creation_input_tokens"])) ?? 0.0
+        let read = number(at(usage, ["cache_read_input_tokens"])) ?? 0.0
+        t.prompt = .Some((number(at(usage, ["input_tokens"])) ?? 0.0) + written + read)
+        t.cached = .Some(read)
+        t.written = .Some(written)
+        t.written_1h = some_above_zero(number(at(usage, ["cache_creation", "ephemeral_1h_input_tokens"])))
+    }
+    t.completion = number(at(usage, ["output_tokens"]))
+    t.reasoning = either(number(at(usage, ["output_tokens_details", "thinking_tokens"])), number(at(usage, ["reasoning_output_tokens"])))
+    if t.prompt is .Some(prompt) && t.completion is .Some(completion) { t.total = .Some(prompt + completion) }
+}
+
+priv fn read_google(meta: gateway.value.Value, mut t: Tokens) {
+    t.prompt = number(at(meta, ["promptTokenCount"]))
+    t.reasoning = number(at(meta, ["thoughtsTokenCount"]))
+    t.cached = number(at(meta, ["cachedContentTokenCount"]))
+    t.audio = details(meta, "promptTokensDetails", "modality", "AUDIO", "tokenCount")
+    t.images = details(meta, "promptTokensDetails", "modality", "IMAGE", "tokenCount")
+    t.cached_audio = details(meta, "cacheTokensDetails", "modality", "AUDIO", "tokenCount")
+    t.tool_use = number(at(meta, ["toolUsePromptTokenCount"])) ?? 0.0
+    let said = number(at(meta, ["candidatesTokenCount"]))
+    let candidates = if said is .Some(n) { visible_tokens(n, t.reasoning, t.prompt, number(at(meta, ["totalTokenCount"])), t.tool_use) } else { 0.0 }
+    let completion = candidates + (t.reasoning ?? 0.0)
+    t.completion = .Some(completion)
+    t.total = .Some((t.prompt ?? 0.0) + completion + t.tool_use)
+}
+
+/// `adjustGoogleCandidateTokens`: some deployments count thoughts among the candidates.
+pub fn visible_tokens(candidates: f64, reasoning: Option<f64>, prompt: Option<f64>, total: Option<f64>, tool_use: f64) -> f64 {
+    let .Some(thoughts) = reasoning else { return candidates }
+    let .Some(asked) = prompt else { return candidates }
+    let .Some(all) = total else { return candidates }
+    let used = if tool_use > 0.0 { tool_use } else { 0.0 }
+    if thoughts > 0.0 && candidates > 0.0 && all > 0.0 && asked + candidates + used == all { std.num.max(0.0, candidates - thoughts) } else { candidates }
+}
+
+/// The sum of `amount` over the entries of a list whose `key` is `wanted`, none when there is no such entry.
+pub fn details(from: gateway.value.Value, list: str, key: str, wanted: str, amount: str) -> Option<f64> {
+    let sum: Option<f64> = .None
+    let .Some(found) = gateway.value.get(from, list) else { return sum }
+    let .List(items) = found else { return sum }
+    for item in items {
+        if !gateway.value.says(item, key, wanted) { continue }
+        let .Some(n) = number(gateway.value.get(item, amount)) else { continue }
+        if n != 0.0 { sum = .Some((sum ?? 0.0) + n) }
+    }
+    sum
+}
+
+// What was said
+
+/// `tokenCount`: how long a list of token ids is.
+priv fn ids_in(value: Option<view gateway.value.Value>) -> Option<f64> {
+    let .Some(found) = value else { return .None }
+    let .List(ids) = found else { return .None }
+    if ids.is_empty() || ids.any({ id => (count(number(.Some(id))) ?? 4_294_967_296.0) > 4_294_967_295.0 }) { return .None }
+    .Some(ids.len().to_f64())
+}
+
+/// `toolArguments`
+priv fn arguments_in(calls: Option<view gateway.value.Value>) -> str {
+    let said: str = ""
+    let .Some(found) = calls else { return said }
+    let .List(items) = found else { return said }
+    for call in items { said.push(text(at(call, ["function", "arguments"]))) }
+    said
+}
+
+/// `textFromContent(…).trim()`
+priv fn text_in(content: Option<view gateway.value.Value>) -> str {
+    let .Some(found) = content else { return "" }
+    let said: str = ""
+    match found {
+        .Text(whole) => said = whole.clone(),
+        .List(parts) => for part in parts { said.push(if gateway.value.text_at(part, "text") is .Some(it) { it.to_owned() } else { text(gateway.value.get(part, "output_text")) }) },
+        _ => {},
+    }
+    std.text.from_utf8_lossy(gateway.completion.trimmed(said))
+}
+
+/// `extractAssistantText`
+priv fn answer_in(body: gateway.value.Value) -> str {
+    for content in [
+        at_first(body, "choices", ["message", "content"]),
+        at_first(body, "candidates", ["content", "parts"]),
+        text_in(at(body, ["output", "message", "content"])),
+        text_in(at(body, ["content"])),
+    ] { if !content.is_empty() { return content.clone() } }
+    if at(body, ["output"]) is .Some(output) && output is .List(items) {
+        for item in items {
+            let said = text_in(gateway.value.get(item, "content"))
+            if !said.is_empty() { return said }
+        }
+    }
+    ""
+}
+
+priv fn at_first(body: gateway.value.Value, list: str, path: [str]) -> str {
+    let .Some(item) = first(gateway.value.get(body, list)) else { return "" }
+    text_in(at(item, path))
+}
+
+/// `completionTextParts`: what clients can see of the answer and what it was thinking.
+priv fn said_in(data: gateway.value.Value, provider: str, is_stream: bool) -> (str, str) {
+    if is_stream { return streamed(data, provider) }
+    if at(data, ["choices"]) is .Some(found) && found is .List(choices) {
+        let content: str = ""
+        let thoughts: str = ""
+        for choice in choices {
+            content.push(text_in(at(choice, ["message", "content"])))
+            content.push(arguments_in(at(choice, ["message", "tool_calls"])))
+            let thought = at(choice, ["message", "reasoning_content"])
+            if thought is .None || (thought is .Some(it) && it is .Null) { thought = at(choice, ["message", "reasoning"]) }
+            thoughts.push(text(thought))
+        }
+        return (content, thoughts)
+    }
+    let content = answer_in(data)
+    let thoughts: str = ""
+    let list = at(data, ["output"])
+    if !(list is .Some(it) && it is .List(_)) { list = at(data, ["content"]) }
+    if list is .Some(found) && found is .List(items) {
+        for item in items {
+            content.push(text(gateway.value.get(item, "arguments")))
+            if gateway.value.says(item, "type", "tool_use") && gateway.value.get(item, "input") is .Some(input) && gateway.value.is_truthy(input) {
+                content.push(gateway.value.to_json(input).into_str_lossy())
+            }
+            thoughts.push(text(gateway.value.get(item, "thinking")))
+        }
+    }
+    (content, thoughts)
+}
+
+/// `extractContent`, `extractReasoning` and `extractToolCalls` of one event, with the events of the Responses API.
+priv fn streamed(data: gateway.value.Value, provider: str) -> (str, str) {
+    let content: str = ""
+    let thoughts: str = ""
+    let kind = text(gateway.value.get(data, "type"))
+    if is_google(provider) {
+        if first(at(data, ["candidates"])) is .Some(candidate) && at(candidate, ["content", "parts"]) is .Some(found) && found is .List(parts) {
+            let calls: str = ""
+            for part in parts {
+                let is_thought = if gateway.value.get(part, "thought") is .Some(thought) { gateway.value.is_truthy(thought) } else { false }
+                if is_thought { thoughts.push(text(gateway.value.get(part, "text"))) } else { content.push(text(gateway.value.get(part, "text"))) }
+                if gateway.value.get(part, "functionCall") is .Some(call) && gateway.value.is_truthy(call) { calls.push(arguments_of(gateway.value.get(call, "args"))) }
+            }
+            return ("$content${delta_of(data, kind, true)}$calls", "$thoughts${delta_of(data, kind, false)}")
+        }
+    } else if is_anthropic(provider) {
+        content = text(at(data, ["delta", "text"]))
+        content.push(delta_of(data, kind, true))
+        if kind == "content_block_delta" {
+            content.push(text(at(data, ["delta", "partial_json"])))
+            if at(data, ["delta"]) is .Some(delta) && gateway.value.says(delta, "type", "thinking_delta") { thoughts = text(gateway.value.get(delta, "thinking")) }
+        }
+        thoughts.push(delta_of(data, kind, false))
+        return (content, thoughts)
+    } else {
+        let choices = at(data, ["choices"])
+        if choices is .Some(found) && found is .List(items) { for choice in items { content.push(text(at(choice, ["delta", "content"]))) } }
+        content.push(delta_of(data, kind, true))
+        if provider == "aws-bedrock" {
+            if first(choices) is .Some(choice) { thoughts = text(at(choice, ["delta", "reasoning"])) }
+            if gateway.value.says(data, "__aws_event_type", "contentBlockDelta") && at(data, ["delta", "toolUse"]) is .Some(tool) && gateway.value.is_truthy(tool) {
+                content.push(if gateway.value.text_at(tool, "input") is .Some(input) { input.to_owned() } else { arguments_of(gateway.value.get(tool, "input")) })
+            }
+        } else {
+            if first(choices) is .Some(choice) { content.push(arguments_in(at(choice, ["delta", "tool_calls"]))) }
+            if choices is .Some(found) && found is .List(items) { for choice in items { thoughts.push(thought_in(gateway.value.get(choice, "delta"))) } }
+        }
+        thoughts.push(delta_of(data, kind, false))
+        return (content, thoughts)
+    }
+    (delta_of(data, kind, true), delta_of(data, kind, false))
+}
+
+/// `JSON.stringify(args ?? {})`
+pub fn arguments_of(args: Option<view gateway.value.Value>) -> str {
+    let .Some(given) = args else { return "{}" }
+    if given is .Null { "{}" } else { gateway.value.to_json(given).into_str_lossy() }
+}
+
+/// `delta?.reasoning ?? delta?.reasoning_content ?? extractReasoningDetailsText(delta?.reasoning_details) ?? ""`
+priv fn thought_in(delta: Option<view gateway.value.Value>) -> str {
+    let .Some(found) = delta else { return "" }
+    for key in ["reasoning", "reasoning_content"] { if gateway.value.get(found, key) is .Some(said) && !(said is .Null) { return text(.Some(said)) } }
+    details_text(gateway.value.get(found, "reasoning_details"))
+}
+
+/// `extractReasoningDetailsText`, empty for none.
+pub fn details_text(details: Option<view gateway.value.Value>) -> str {
+    let .Some(found) = details else { return "" }
+    match found {
+        .Text(said) => said.clone(),
+        .List(items) => {
+            let said: str = ""
+            for item in items { said.push(if item is .Text(whole) { whole.clone() } else { text(gateway.value.get(item, "text")) }) }
+            said
+        },
+        _ => "",
+    }
+}
+
+/// The text of an event of the Responses API, visible or thought.
+priv fn delta_of(data: gateway.value.Value, kind: str, is_visible: bool) -> str {
+    let fits = if is_visible { kind == "response.output_text.delta" || kind == "response.function_call_arguments.delta" } else { kind == "response.reasoning_text.delta" || kind == "response.reasoning_summary_text.delta" }
+    if fits { text(gateway.value.get(data, "delta")) } else { "" }
+}
+
+// Searches
+
+/// `reportedWebSearchCount`
+priv fn reported_in(response: gateway.value.Value) -> f64 {
+    let most = 0.0
+    if at(response, ["usage"]) is .Some(usage) {
+        for path in [["server_tool_use", "web_search_requests"].to_vec(), ["num_search_queries"].to_vec()] {
+            if at(usage, path) is .Some(found) && found is .Number(n) && n > most { most = n }
+        }
+    }
+    if most == 0.0 && at(response, ["choices"]) is .Some(found) && found is .List(choices) {
+        if choices.any({ choice => cites(at(choice, ["message", "annotations"])) || cites(at(choice, ["delta", "annotations"])) }) { most = 1.0 }
+    }
+    most
+}
+
+priv fn cites(annotations: Option<view gateway.value.Value>) -> bool {
+    let .Some(found) = annotations else { return false }
+    if found is .List(items) { items.any({ item => gateway.value.says(item, "type", "url_citation") }) } else { false }
+}
+
+/// `billedServerToolUseCount`
+priv fn billed_in(usage: Option<view gateway.value.Value>) -> Option<f64> {
+    let .Some(found) = usage else { return .None }
+    let sum: Option<f64> = .None
+    let .Some(uses) = gateway.value.get(found, "server_tool_use") else { return sum }
+    for key in ["tool_search", "tool_fetch"] { if gateway.value.get(uses, key) is .Some(use_count) && use_count is .Number(n) { sum = .Some((sum ?? 0.0) + std.num.max(n, 0.0)) } }
+    sum
+}
+
+priv struct Searches {
+    billed: Option<f64>,
+    reported: f64,
+    events: f64,
+}
+
+/// `nativeSearchUsage`
+priv fn searches_in(data: gateway.value.Value) -> Searches {
+    let response = data.clone()
+    for key in ["message", "response"] { if gateway.value.get(data, key) is .Some(inner) && !(inner is .Null) { response = inner.to_owned() } }
+    let reported = std.num.max(reported_in(data), reported_in(response))
+    let items = gateway.value.get(response, "output")
+    if !(items is .Some(it) && it is .List(_)) { items = gateway.value.get(response, "content") }
+    if items is .Some(found) && found is .List(list) {
+        let n: f64 = 0.0
+        for item in list {
+            let has_results = gateway.value.get(item, "content") is .Some(content) && content is .List(_)
+            if gateway.value.says(item, "type", "web_search_call") || (gateway.value.says(item, "type", "web_search_tool_result") && has_results) { n += 1.0 }
+        }
+        reported = std.num.max(reported, n)
+    }
+    if gateway.value.get(data, "candidates") is .Some(found) && found is .List(candidates) {
+        for candidate in candidates {
+            let queries = at(candidate, ["groundingMetadata", "webSearchQueries"])
+            let n = if queries is .Some(all) && all is .List(asked) {
+                asked.len().to_f64()
+            } else if first(at(candidate, ["groundingMetadata", "groundingChunks"])).is_some() {
+                1.0
+            } else {
+                0.0
+            }
+            reported = std.num.max(reported, n)
+        }
+    }
+    let has_results = at(data, ["content_block", "content"]) is .Some(content) && content is .List(_)
+    let is_block = gateway.value.says(data, "type", "content_block_start") && at(data, ["content_block"]) is .Some(block) && gateway.value.says(block, "type", "web_search_tool_result") && has_results
+    Searches { billed: count(billed_in(gateway.value.get(response, "usage"))), reported, events: if is_block || gateway.value.says(data, "type", "response.web_search_call.completed") { 1.0 } else { 0.0 } }
+}
+
+// A whole answer, or an event of it
+
+/// `airsideInferenceUsage`. `probe_tokens` is how many token ids a probe sent, whose answer has token ids as well.
+pub fn usage(said: str, provider: str, content_type: str, probe_tokens: Option<f64> = .None) -> Usage {
+    let u = Usage {}
+    let is_stream = content_type.contains("text/event-stream")
+    if is_stream && names_failure(said) { u.failed = true }
+    let frames: Vec<str> = if is_stream { gateway.image_answer.payloads(said) } else { [said.clone()] }
+    for frame in frames {
+        // `JSON.parse` takes no byte order mark.
+        if frame.starts_with("\u{feff}") { continue }
+        let data: gateway.value.Value = gateway.value.parse(frame) catch { std.json.Bad { .. } => continue }
+        if !(data is .Object(_) || data is .List(_)) { continue }
+        if gateway.value.says(data, "type", "response.failed") || is_error(frame) { u.failed = true }
+        let t = tokens_of(data, provider)
+        let (content, thoughts) = said_in(data, provider, is_stream)
+        u.units += gateway.halves.len(content) + gateway.halves.len(thoughts)
+        u.content.push(content)
+        u.thoughts.push(thoughts)
+        let native = native_usage(data)
+        u.input = either(either(count(t.prompt), count(number(gateway.value.get(native, "input_tokens")))), u.input)
+        u.output = either(either(count(t.completion), count(number(gateway.value.get(native, "output_tokens")))), u.output)
+        if probe_tokens is .Some(sent) && !u.failed {
+            u.input = either(u.input, .Some(sent))
+            if at(data, ["choices"]) is .Some(found) && found is .List(choices) && choices.len() == 1 { u.output = either(u.output, ids_in(gateway.value.get(choices[0], "token_ids"))) }
+        }
+        u.cached = either(count(t.cached), u.cached)
+        let detail = or_null_keyed(native, "prompt_tokens_details", "input_tokens_details")
+        u.audio = either(either(count(t.audio), count(number(gateway.value.get(detail, "audio_tokens")))), u.audio)
+        u.cached_audio = either(either(count(t.cached_audio), count(number(at(detail, ["cached_tokens_details", "audio_tokens"])))), u.cached_audio)
+        u.images = either(either(count(t.images), count(number(gateway.value.get(detail, "image_tokens")))), u.images)
+        u.reasoning = either(count(t.reasoning), u.reasoning)
+        u.written = either(count(t.written), u.written)
+        u.written_1h = either(count(t.written_1h), u.written_1h)
+        let searched = searches_in(data)
+        u.billed_searches = either(searched.billed, u.billed_searches)
+        u.searches = std.num.max(u.searches, count(.Some(searched.reported)) ?? 0.0)
+        u.search_events += searched.events
+    }
+    u
+}
+
+/// The most a row keeps of what was answered.
+priv const MOST_KEPT: u64 = 8_000
+
+/// `capLoggedOutput`
+pub fn kept(said: str) -> str { gateway.halves.first_units(said, MOST_KEPT) }
+
+/// Takes in what the next event of a stream says.
+pub fn Usage.add(mut u: Usage, next: Usage) {
+    u.input = either(next.input, u.input)
+    u.output = either(next.output, u.output)
+    u.cached = either(next.cached, u.cached)
+    u.audio = either(next.audio, u.audio)
+    u.cached_audio = either(next.cached_audio, u.cached_audio)
+    u.images = either(next.images, u.images)
+    u.reasoning = either(next.reasoning, u.reasoning)
+    u.written = either(next.written, u.written)
+    u.written_1h = either(next.written_1h, u.written_1h)
+    u.searches = std.num.max(next.searches, u.searches)
+    u.search_events += next.search_events
+    u.billed_searches = either(next.billed_searches, u.billed_searches)
+    u.units += next.units
+    u.content = kept("${u.content}${next.content}")
+    u.thoughts = kept("${u.thoughts}${next.thoughts}")
+    if next.failed { u.failed = true }
+}
+
+/// `value[a] ?? value[b]` as an object, empty for anything else.
+priv fn or_null_keyed(value: gateway.value.Value, a: str, b: str) -> gateway.value.Value {
+    for key in [a.clone(), b.clone()] { if gateway.value.get(value, key) is .Some(found) && !(found is .Null) { return found.to_owned() } }
+    .Null
+}
+
+priv fn native_usage(data: gateway.value.Value) -> gateway.value.Value {
+    if gateway.value.get(data, "usage") is .Some(found) && !(found is .Null) { return found.to_owned() }
+    gateway.value.or_undefined(gateway.value.get(or_null_keyed(data, "response", "message"), "usage"))
+}
+
+/// `/^event:\s*(?:error|response\.failed)\s*$/m`
+priv fn names_failure(said: str) -> bool {
+    let bytes: [u8] = said
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(bytes, at, bytes.len(), b"event:")
+        if at == bytes.len() { return false }
+        let begins_line = at == 0 || bytes[at - 1] == '\n' || bytes[at - 1] == '\r'
+        at += 6
+        if !begins_line { continue }
+        let rest = gateway.completion.trimmed_start(bytes[at..])
+        for name in ["error", "response.failed"] {
+            if !std.bytes.starts_with(rest, name) { continue }
+            let end = std.bytes.find_byte2(rest, name.len(), rest.len(), '\n', '\r')
+            if gateway.completion.is_blank(rest[name.len()..end]) { return true }
+        }
+    }
+}
+
+/// Whether `parseTrailingUpstreamError` finds an error in a JSON text.
+priv fn is_error(frame: str) -> bool {
+    let found: gateway.value.Value = gateway.value.parse(frame) catch { std.json.Bad { .. } => return false }
+    let .Some(message) = at(found, ["error", "message"]) else { return false }
+    if message is .Text(said) { !said.is_empty() } else { false }
+}
+
+// The request
+
+/// What of a request counts for its bill (`nativeInputAccounting`).
+pub struct Asked {
+    pub images: u64 = 0,
+    pub caches: bool = false,
+    pub token_ids: Option<f64> = .None,
+}
+
+pub fn asked(body: gateway.value.Value) -> Asked {
+    let found = Asked { token_ids: ids_in(gateway.value.get(body, "prompt")) }
+    if gateway.value.text_at(body, "cachedContent") is .Some(name) && name.len() > 0 { found.caches = true }
+    for key in ["messages", "contents", "input", "system", "systemInstruction"] { if gateway.value.get(body, key) is .Some(value) { look_into(value, mut found) } }
+    found
+}
+
+/// [[gateway.value.parse]] reads no text that nests deep enough to be a danger here.
+priv fn look_into(value: gateway.value.Value, mut found: Asked) {
+    match value {
+        .List(items) => for item in items { look_into(item, mut found) },
+        .Object(fields) => {
+            if gateway.value.get(value, "cache_control").is_some() || gateway.value.get(value, "cachePoint").is_some() { found.caches = true }
+            if is_image(value) { found.images += 1 }
+            for field in fields { look_into(field.value, mut found) }
+        },
+        _ => {},
+    }
+}
+
+priv fn is_image(part: gateway.value.Value) -> bool {
+    if gateway.value.says(part, "type", "image_url") || gateway.value.says(part, "type", "input_image") {
+        if gateway.value.text_at(part, "image_url").is_some() || gateway.value.text_at(part, "file_id").is_some() { return true }
+        if gateway.value.get(part, "image_url") is .Some(image) && gateway.value.text_at(image, "url").is_some() { return true }
+    }
+    if gateway.value.says(part, "type", "image") && gateway.value.get(part, "source").is_some() { return true }
+    let .Some(inline) = gateway.value.get(part, "inlineData") else { return false }
+    let .Some(mime) = gateway.value.text_at(inline, "mimeType") else { return false }
+    mime.starts_with("image/") && gateway.value.text_at(inline, "data").is_some()
+}
+
+/// `requestTextForEstimate`
+pub fn text_asked(body: gateway.value.Value) -> str {
+    let said: str = ""
+    for key in ["messages", "contents", "input"] {
+        let .Some(found) = gateway.value.get(body, key) else { continue }
+        let .List(items) = found else { continue }
+        for item in items {
+            let content = gateway.value.get(item, "content")
+            if content is .None || (content is .Some(it) && it is .Null) { content = gateway.value.get(item, "parts") }
+            said.push(text_in(content))
+            said.push(text(gateway.value.get(item, "output")))
+        }
+    }
+    said.push(text_in(gateway.value.get(body, "system")))
+    said.push(text_in(gateway.value.get(body, "instructions")))
+    if gateway.value.get(body, "input") is .Some(input) && input is .Text(_) { said.push(text_in(.Some(input))) }
+    said.push(text_in(at(body, ["systemInstruction", "parts"])))
+    said
+}
+
+// What an answer must not give away
+
+/// `redactUpstream`: the key of the carrier, however the answer repeats it.
+pub fn redacted(said: str, endpoint: str, headers: Vec<(str, str)>) -> str {
+    let secrets: Vec<str> = []
+    for (name, value) in headers {
+        if !is_secret_header(name) { continue }
+        secrets.push(value.clone())
+        secrets.push(without_bearer(value))
+    }
+    if gateway.url.parse(endpoint) is .Some(url) && url.query is .Some(query) {
+        for (name, value) in gateway.url.form_pairs(query) {
+            let small = std.text.ascii_lower_str(name)
+            if ["key", "token", "secret"].any({ word => small.contains(word) }) { secrets.push(value.clone()) }
+        }
+    }
+    let clean = said.clone()
+    for secret in secrets {
+        if secret.is_empty() { continue }
+        let quoted = std.bytes.Bytes.new()
+        gateway.js.push_str(mut quoted, secret)
+        let encoded = std.bytes.Bytes.new()
+        gateway.endpoint.push_encoded(mut encoded, secret)
+        for form in [secret.clone(), std.text.from_utf8_lossy(quoted.view_of()[1..(quoted.len() - 1)]), encoded.into_str_lossy()] { if !form.is_empty() { clean = clean.replace(form, "[REDACTED_TOKEN]") } }
+    }
+    clean
+}
+
+/// `/authorization|api[-_]?key|token/i`
+priv fn is_secret_header(name: str) -> bool {
+    let small = std.text.ascii_lower_str(name)
+    ["authorization", "apikey", "api-key", "api_key", "token"].any({ word => small.contains(word) })
+}
+
+/// `value.replace(/^Bearer\s+/i, "")`
+priv fn without_bearer(value: str) -> str {
+    if value.len() < 7 || !std.bytes.eq_ignore_ascii_case(value, 0, 6, "bearer") { return value.clone() }
+    let rest = gateway.completion.trimmed_start(value[6..])
+    if rest.len() == value.len() - 6 { value.clone() } else { std.text.from_utf8_lossy(rest) }
+}

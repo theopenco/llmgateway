@@ -1,4 +1,5 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -12,6 +13,7 @@ import { createRoute } from "@/utils/create-route.js";
 import { getOrCreateChatOrg } from "@/utils/personal-org.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
+import { publishCreditChanges } from "@llmgateway/cache";
 import { db, tables, eq, and } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -222,7 +224,7 @@ chatPlans.openapi(cancel, async (c) => {
 			personalOrg.chatPlanStripeSubscriptionId,
 		);
 		if (immediate) {
-			await db
+			const cancelled = await db
 				.update(tables.organization)
 				.set({
 					chatPlan: "none",
@@ -243,7 +245,11 @@ chatPlans.openapi(cancel, async (c) => {
 							personalOrg.chatPlanStripeSubscriptionId,
 						),
 					),
-				);
+				)
+				.returning({ id: tables.organization.id });
+			if (cancelled.length) {
+				void publishCreditChanges([personalOrg.id]);
+			}
 		}
 
 		await logAuditEvent({
@@ -515,6 +521,7 @@ chatPlans.openapi(changeTier, async (c) => {
 					subscriptionPaymentStatus: "current",
 				})
 				.where(eq(tables.organization.id, personalOrg.id));
+			void publishCreditChanges([personalOrg.id]);
 		} else {
 			// Downgrade: takes effect immediately with no proration. The allowance
 			// is granted up front, so crediting unused time would refund credits
@@ -540,6 +547,7 @@ chatPlans.openapi(changeTier, async (c) => {
 					chatPlanCreditsLimit: newCreditsLimit.toString(),
 				})
 				.where(eq(tables.organization.id, personalOrg.id));
+			void publishCreditChanges([personalOrg.id]);
 
 			await db.insert(tables.transaction).values({
 				organizationId: personalOrg.id,
@@ -640,6 +648,7 @@ const getStatus = createRoute({
 						subscriptionPaymentStatus: z.enum(["current", "past_due"]),
 						regularCredits: z.string(),
 						organizationId: z.string().nullable(),
+						organizationUpdatedAt: z.string().nullable(),
 					}),
 				},
 			},
@@ -684,12 +693,16 @@ chatPlans.openapi(getStatus, async (c) => {
 			subscriptionPaymentStatus: "current" as const,
 			regularCredits: "0",
 			organizationId: null,
+			organizationUpdatedAt: null,
 		});
 	}
 
-	const creditsUsed = parseFloat(personalOrg.chatPlanCreditsUsed);
-	const creditsLimit = parseFloat(personalOrg.chatPlanCreditsLimit);
-	const creditsRemaining = Math.max(0, creditsLimit - creditsUsed);
+	const creditsRemaining = Decimal.max(
+		0,
+		new Decimal(personalOrg.chatPlanCreditsLimit).minus(
+			personalOrg.chatPlanCreditsUsed,
+		),
+	);
 
 	return c.json({
 		hasPersonalOrg: true,
@@ -697,7 +710,9 @@ chatPlans.openapi(getStatus, async (c) => {
 		chatPlanCycle: personalOrg.chatPlanCycle,
 		chatPlanCreditsUsed: personalOrg.chatPlanCreditsUsed,
 		chatPlanCreditsLimit: personalOrg.chatPlanCreditsLimit,
-		chatPlanCreditsRemaining: creditsRemaining.toFixed(2),
+		chatPlanCreditsRemaining: creditsRemaining.toFixed(
+			Math.max(2, creditsRemaining.decimalPlaces()),
+		),
 		chatPlanBillingCycleStart:
 			personalOrg.chatPlanBillingCycleStart?.toISOString() ?? null,
 		chatPlanCancelled: personalOrg.chatPlanCancelled,
@@ -705,5 +720,6 @@ chatPlans.openapi(getStatus, async (c) => {
 		subscriptionPaymentStatus: personalOrg.subscriptionPaymentStatus,
 		regularCredits: personalOrg.credits,
 		organizationId: personalOrg.id,
+		organizationUpdatedAt: personalOrg.updatedAt.toISOString(),
 	});
 });

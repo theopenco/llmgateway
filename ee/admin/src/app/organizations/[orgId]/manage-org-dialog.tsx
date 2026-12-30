@@ -60,6 +60,8 @@ interface ManageOrgDialogProps {
 	// hidden and the save leaves both values untouched.
 	contentFilterTierOverride?: number | null;
 	contentFilterLogOnly?: boolean;
+	// Undefined leaves the exemption untouched on save.
+	contentFilterExempt?: boolean;
 	planExpiresAt: string | null;
 	planStartedAt: string | null;
 	isTrialActive: boolean;
@@ -127,6 +129,7 @@ export function ManageOrgDialog({
 	trustTierOverride,
 	contentFilterTierOverride,
 	contentFilterLogOnly,
+	contentFilterExempt,
 	planExpiresAt,
 	planStartedAt,
 	isTrialActive,
@@ -174,6 +177,7 @@ export function ManageOrgDialog({
 					: String(contentFilterTierOverride),
 			);
 			setContentFilterLogOnlyValue(contentFilterLogOnly ?? false);
+			setContentFilterExemptValue(contentFilterExempt ?? false);
 			setStartedAtValue(toDateInputValue(planStartedAt));
 			setExpiresAtValue(toDateInputValue(planExpiresAt));
 			setTrialActiveValue(isTrialActive);
@@ -233,6 +237,9 @@ export function ManageOrgDialog({
 	);
 	const [contentFilterLogOnlyValue, setContentFilterLogOnlyValue] = useState(
 		contentFilterLogOnly ?? false,
+	);
+	const [contentFilterExemptValue, setContentFilterExemptValue] = useState(
+		contentFilterExempt ?? false,
 	);
 	const [startedAtValue, setStartedAtValue] = useState(
 		toDateInputValue(planStartedAt),
@@ -408,6 +415,9 @@ export function ManageOrgDialog({
 									: Number(contentFilterTierValue),
 							contentFilterLogOnly: contentFilterLogOnlyValue,
 						}
+					: {}),
+				...(contentFilterExempt !== undefined
+					? { contentFilterExempt: contentFilterExemptValue }
 					: {}),
 				planStartedAt: startedAtValue === "" ? null : startedAtValue,
 				planExpiresAt: expiresAtValue === "" ? null : expiresAtValue,
@@ -890,6 +900,27 @@ export function ManageOrgDialog({
 									</p>
 								</div>
 							</div>
+
+							{contentFilterExempt !== undefined ? (
+								<div className="flex items-center gap-3">
+									<Switch
+										id="manageContentFilterExempt"
+										checked={contentFilterExemptValue}
+										onCheckedChange={setContentFilterExemptValue}
+									/>
+									<div className="space-y-0.5">
+										<Label htmlFor="manageContentFilterExempt">
+											Content filter: exempt
+										</Label>
+										<p className="text-xs text-muted-foreground">
+											Run no content filter for this organization: no moderation
+											call, verdict, flagged payload or child-safety review.
+											Only for organizations covered by a provider
+											zero-data-retention agreement.
+										</p>
+									</div>
+								</div>
+							) : null}
 						</>
 					) : null}
 

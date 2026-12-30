@@ -27,8 +27,12 @@ import { useApi } from "@/lib/fetch-client";
 import {
 	LOUNGE_ACTIVITIES,
 	loungeActivity,
+	DAILY_POINT_CAPS,
+	LOUNGE_LEVEL_TITLES,
 } from "@llmgateway/shared/lounge-points";
 import { formatNumber } from "@llmgateway/shared/number-format";
+
+import type { LoungePointKind } from "@llmgateway/shared/lounge-points";
 
 const BREAKDOWN_ICONS: Record<string, typeof MessageSquare> = {
 	chat_message: MessageSquare,
@@ -319,22 +323,38 @@ export function LoungeProfileClient() {
 					How to earn points
 				</h2>
 				<ul className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-					{Object.values(LOUNGE_ACTIVITIES).map((hint) => (
+					{Object.entries(LOUNGE_ACTIVITIES).map(([kind, hint]) => (
 						<li
 							key={hint.action}
 							className="flex items-center justify-between rounded-lg border px-3 py-2 text-xs"
 						>
-							<span className="text-muted-foreground">{hint.action}</span>
+							<span className="text-muted-foreground">
+								{hint.action}
+								<span className="block">
+									Up to {DAILY_POINT_CAPS[kind as LoungePointKind]} points/day
+								</span>
+							</span>
 							<span className="font-semibold text-lounge-gold">
 								+{hint.points}
 							</span>
 						</li>
 					))}
 				</ul>
-				<p className="mt-2 text-[11px] text-muted-foreground">
-					Daily caps apply per activity, and streaks grow for every day you show
-					up.
+				<p className="mt-3 text-xs text-muted-foreground">
+					Streaks grow for each day you earn points.
 				</p>
+				<details className="mt-3 text-sm">
+					<summary className="cursor-pointer font-medium">
+						Level thresholds
+					</summary>
+					<ol className="mt-2 grid gap-2 sm:grid-cols-2">
+						{LOUNGE_LEVEL_TITLES.map((title, i) => (
+							<li key={title}>
+								Level {i + 1} · {title} · {formatNumber(100 * i * i)} points
+							</li>
+						))}
+					</ol>
+				</details>
 			</section>
 		</main>
 	);

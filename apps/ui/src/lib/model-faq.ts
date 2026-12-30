@@ -1,7 +1,18 @@
 import { perMillion, applyDiscount } from "@/lib/discount";
+import {
+	describeMediaPricing,
+	describeOffers,
+	listMediaOffers,
+} from "@/lib/media-pricing";
 
+import {
+	describeInputLengths,
+	spellVideoLengths,
+} from "@llmgateway/shared/media-pricing";
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { isVideoReferenceInputSilent } from "@llmgateway/shared/video-generation-config";
 
+import type { MediaOffer, MediaOfferSource } from "@/lib/media-pricing";
 import type { ModelDefinition } from "@llmgateway/models";
 
 export interface ModelFaq {
@@ -9,14 +20,9 @@ export interface ModelFaq {
 	answer: string;
 }
 
-interface FaqProviderInfo {
-	providerId: string;
-	providerInfo?: { name: string } | undefined;
+interface FaqProviderInfo extends MediaOfferSource {
 	contextSize?: number | null;
-	inputPrice?: string | number | null;
-	outputPrice?: string | number | null;
 	ocrPagePrice?: string | number | null;
-	discount?: string | null;
 	tools?: boolean | null;
 	jsonOutput?: boolean | null;
 	jsonOutputSchema?: boolean | null;
@@ -33,6 +39,73 @@ function formatReleaseDate(date: Date): string {
 		day: "numeric",
 		timeZone: "UTC",
 	});
+}
+
+/** What /v1/images/edits accepts, whatever the model takes. */
+const MAX_EDIT_IMAGES = 16;
+
+const orList = new Intl.ListFormat("en-US", { type: "disjunction" });
+
+function imageEditAnswer(displayName: string, maxImages: number): string {
+	if (maxImages === 0) {
+		return `No. ${displayName} generates images from text prompts only.`;
+	}
+	if (maxImages === 1) {
+		return "Yes. Send the image to /v1/images/edits, or as an image part in a chat request.";
+	}
+	const channels =
+		maxImages > MAX_EDIT_IMAGES
+			? `as image parts in a chat request, or up to ${MAX_EDIT_IMAGES} in a JSON request to /v1/images/edits`
+			: "in a JSON request to /v1/images/edits, or as image parts in a chat request";
+	return `Yes. Send up to ${maxImages} reference images ${channels}, to edit or combine them.`;
+}
+
+function videoLengthAnswer(
+	{ mapping, pricing }: MediaOffer,
+	maxVideoDurationSeconds: number | undefined,
+): string {
+	if (mapping.videoDurationFollowsAudio) {
+		return `Clips are as long as the audio track${maxVideoDurationSeconds ? `, up to ${maxVideoDurationSeconds} seconds` : ""}.`;
+	}
+	const resolutionsByLength = new Map<string, string[]>();
+	for (const { label, seconds } of pricing.rows) {
+		const length = spellVideoLengths(seconds) ?? "any length";
+		resolutionsByLength.set(length, [
+			...(resolutionsByLength.get(length) ?? []),
+			label,
+		]);
+	}
+	return [
+		`Clips can be ${Array.from(
+			resolutionsByLength,
+			([length, labels]) => `${length} long at ${orList.format(labels)}`,
+		).join(", and ")}.`,
+		...describeInputLengths(mapping),
+	].join(" ");
+}
+
+function videoAudioAnswer(
+	displayName: string,
+	{ mapping, pricing }: MediaOffer,
+): string {
+	if (mapping.videoDurationFollowsAudio) {
+		return "No. It lip-syncs to the audio track you send, and the clip plays that track.";
+	}
+	if (pricing.audio === "never") {
+		return `No. ${displayName} generates silent video.`;
+	}
+	if (pricing.audio === "always") {
+		return "Yes. Every clip includes audio, and it cannot be turned off.";
+	}
+	return [
+		"Yes. Audio is on by default and can be turned off.",
+		pricing.columns.some(({ id }) => id === "silent")
+			? "Silent clips have their own rates."
+			: "The price is the same either way.",
+		...(isVideoReferenceInputSilent(mapping.modelId)
+			? ["Clips made from a reference video are silent."]
+			: []),
+	].join(" ");
 }
 
 // Builds the FAQ shown on a model detail page (and its FAQPage JSON-LD)
@@ -52,10 +125,12 @@ export function buildModelFaqs(
 	faqs.push({
 		question: `What is ${displayName}?`,
 		answer: `${
-			modelDef.description ??
+			modelDef.description?.replace(/[^.!?]$/, "$&.") ??
 			`${displayName} is an AI model available through LLM Gateway.`
 		} You can access it through LLM Gateway's OpenAI-compatible API with automatic provider routing, fallback, and cost analytics.`,
 	});
+
+	const media = listMediaOffers(modelDef.id, modelDef.output, providers);
 
 	const discountedPerMillion = (
 		price: FaqProviderInfo["inputPrice"],
@@ -80,6 +155,11 @@ export function buildModelFaqs(
 			question: `How much does ${displayName} cost?`,
 			answer: `${displayName} is currently free to use through LLM Gateway.`,
 		});
+	} else if (media.length > 0) {
+		faqs.push({
+			question: `How much does ${displayName} cost?`,
+			answer: describeMediaPricing(displayName, media),
+		});
 	} else if (ocrPagePrices.length > 0) {
 		faqs.push({
 			question: `How much does ${displayName} cost?`,
@@ -100,7 +180,32 @@ export function buildModelFaqs(
 	}
 
 	const maxContext = Math.max(...providers.map((p) => p.contextSize ?? 0));
-	if (maxContext > 0) {
+	const editOffers = media.filter(
+		({ mapping }) => typeof mapping.maxInputImages === "number",
+	);
+	if (media[0]?.pricing.kind === "video") {
+		faqs.push(
+			{
+				question: `How long can ${displayName} videos be?`,
+				answer: describeOffers(media, (offer) => [
+					videoLengthAnswer(offer, modelDef.maxVideoDurationSeconds),
+				]),
+			},
+			{
+				question: `Does ${displayName} generate audio?`,
+				answer: describeOffers(media, (offer) => [
+					videoAudioAnswer(displayName, offer),
+				]),
+			},
+		);
+	} else if (editOffers.length > 0) {
+		faqs.push({
+			question: `Can ${displayName} edit images?`,
+			answer: describeOffers(editOffers, ({ mapping }) => [
+				imageEditAnswer(displayName, mapping.maxInputImages ?? 0),
+			]),
+		});
+	} else if (media.length === 0 && maxContext > 0) {
 		faqs.push({
 			question: `What is the context length of ${displayName}?`,
 			answer: `${displayName} supports a context window of up to ${formatNumber(maxContext)} tokens on its largest provider deployment.`,
@@ -114,6 +219,21 @@ export function buildModelFaqs(
 		});
 	}
 
+	if (media.length === 0) {
+		faqs.push(toolFaq(displayName, providers));
+	}
+
+	if (modelDef.releasedAt) {
+		faqs.push({
+			question: `When was ${displayName} released?`,
+			answer: `${displayName} was released on ${formatReleaseDate(modelDef.releasedAt)}.`,
+		});
+	}
+
+	return faqs;
+}
+
+function toolFaq(displayName: string, providers: FaqProviderInfo[]): ModelFaq {
 	const hasTools = providers.some((p) => p.tools);
 	// STRICT ONLY: schema-enforced structured outputs. Soft jsonOutput
 	// (response_format json_object / nudged) carries no schema guarantee and
@@ -122,7 +242,7 @@ export function buildModelFaqs(
 	// enforcement, so a mapping without jsonOutputSchema rejects json_schema.
 	const hasStrictJson = providers.some((p) => p.jsonOutputSchema);
 	const hasSoftJson = providers.some((p) => p.jsonOutput);
-	faqs.push({
+	return {
 		question: `Does ${displayName} support tool calling and structured outputs?`,
 		answer:
 			hasTools && hasStrictJson
@@ -136,16 +256,7 @@ export function buildModelFaqs(
 						: hasSoftJson
 							? `${displayName} supports soft JSON output, but not tool calling or strict JSON output schema.`
 							: `No. ${displayName} does not currently support tool calling or structured JSON outputs through LLM Gateway.`,
-	});
-
-	if (modelDef.releasedAt) {
-		faqs.push({
-			question: `When was ${displayName} released?`,
-			answer: `${displayName} was released on ${formatReleaseDate(modelDef.releasedAt)}.`,
-		});
-	}
-
-	return faqs;
+	};
 }
 
 export function buildFaqSchema(faqs: ModelFaq[]) {

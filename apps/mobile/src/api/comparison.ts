@@ -1,3 +1,5 @@
+import { nanoid } from "nanoid/non-secure";
+
 import { chatContext } from "@/api/chat-context";
 import {
 	completionMessage,
@@ -10,9 +12,10 @@ import { rememberProjectExchange } from "@/api/project-memory";
 import { generateReply, saveReply } from "@/api/reply";
 import { pendingTool } from "@/api/tool-parts";
 
+import type { ActiveSkill } from "@/api/chat-context";
 import type { Attachment } from "@/api/chat-messages";
 import type { Message } from "@/api/completion";
-import type { Reply } from "@/api/reply";
+import type { Reply, TurnOptions } from "@/api/reply";
 import type { ChatSettings } from "@/lib/preferences";
 
 export interface ComparisonPanel {
@@ -24,6 +27,9 @@ export async function loadComparison(id: string) {
 	const root = await client.GET("/chats/{id}", { params: { path: { id } } });
 	if (!root.data) {
 		throw new Error("Could not load this comparison.");
+	}
+	if (!root.data.chat.comparisonEnabled) {
+		return [readChat(root.data)];
 	}
 	const children = await Promise.all(
 		root.data.comparisonChatIds.map(async (childId) => {
@@ -81,30 +87,43 @@ export async function completeComparisonPanel({
 	prompt,
 	attachments,
 	settings,
+	options,
+	skills,
 	signal,
+	onAsked,
 	onReply,
 	onSaved,
 	retry = false,
 	primary = false,
+	snapshot,
 }: {
 	panel: ComparisonPanel;
 	projectId: string;
 	prompt: string;
 	attachments: Attachment[];
 	settings: ChatSettings;
+	options?: TurnOptions;
+	skills?: readonly ActiveSkill[];
 	signal: AbortSignal;
+	/** The question is in this model's conversation. */
+	onAsked: () => void;
 	onReply: (reply: Reply) => void;
 	onSaved: () => void;
 	retry?: boolean;
 	primary?: boolean;
+	snapshot?: ReturnType<typeof readChat>;
 }) {
-	const saved = await client.GET("/chats/{id}", {
-		params: { path: { id: panel.id } },
-	});
-	if (!saved.data) {
-		throw new Error("Could not load the model's conversation.");
+	let history = snapshot;
+	if (!history || history.chat.id !== panel.id) {
+		const saved = await client.GET("/chats/{id}", {
+			params: { path: { id: panel.id } },
+			signal,
+		});
+		if (!saved.data) {
+			throw new Error("Could not load the model's conversation.");
+		}
+		history = readChat(saved.data);
 	}
-	const history = readChat(saved.data);
 
 	if (history.chat.status === "archived") {
 		throw new Error("Restore this comparison before continuing.");
@@ -128,6 +147,7 @@ export async function completeComparisonPanel({
 		content,
 		projectId,
 		history.chat.projectId ?? undefined,
+		skills,
 	);
 	if (signal.aborted) {
 		return;
@@ -136,8 +156,9 @@ export async function completeComparisonPanel({
 		params: { path: { id: panel.id } },
 		body: { model: panel.model, webSearch: settings.webSearch },
 	});
+	let replyToId = user?.id;
 	if (!retry) {
-		await client.POST("/chats/{id}/messages", {
+		const savedPrompt = await client.POST("/chats/{id}/messages", {
 			params: { path: { id: panel.id } },
 			body: {
 				role: "user",
@@ -145,7 +166,14 @@ export async function completeComparisonPanel({
 				...storedAttachments(files),
 			},
 		});
+		replyToId = savedPrompt.data?.message.id;
 	}
+	if (!replyToId) {
+		throw new Error(
+			"Could not save this prompt. Reload the comparison and try again.",
+		);
+	}
+	onAsked();
 	const system = [settings.systemPrompt, context].filter(Boolean).join("\n\n");
 	const previous = retry
 		? history.messages.slice(0, userIndex)
@@ -161,10 +189,17 @@ export async function completeComparisonPanel({
 		),
 		completionMessage("user", content, files),
 	];
-	const options = { projectId, model: panel.model, settings, signal, onReply };
+	const turn = {
+		projectId,
+		model: panel.model,
+		settings,
+		options,
+		signal,
+		onReply,
+	};
 	const reply = primary
 		? await generateLoungeReply({
-				...options,
+				...turn,
 				plainMessages,
 				messages: [
 					...(system
@@ -187,14 +222,18 @@ export async function completeComparisonPanel({
 					}),
 				],
 			})
-		: await generateReply({ ...options, messages: plainMessages });
-	const lastAssistant = retry
-		? history.messages
-				.slice(userIndex + 1)
-				.find((message) => message.role === "assistant")
-		: undefined;
-	onReply(reply);
-	await saveReply(panel.id, reply, lastAssistant?.id);
+		: await generateReply({ ...turn, messages: plainMessages });
+	if (reply.empty) {
+		if (signal.aborted) {
+			return;
+		}
+		if (reply.error) {
+			throw reply.error;
+		}
+	}
+	const replyId = nanoid();
+	onReply({ ...reply, replyToId, replyId });
+	await saveReply(panel.id, reply, replyId, replyToId);
 	void rememberProjectExchange({
 		knowledgeProjectId: history.chat.projectId,
 		billingProjectId: projectId,

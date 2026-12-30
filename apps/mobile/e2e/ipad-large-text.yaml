@@ -1,52 +1,54 @@
 appId: io.llmgateway.lounge
 ---
+# Sign in on the iPad first, then set its text size to the largest.
+- runFlow: helpers/models.yaml
 - setOrientation: PORTRAIT
 - launchApp
-- tapOn: New conversation
-- scrollUntilVisible:
-    element: "Model: Auto"
-    direction: UP
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: Auto"
-- scrollUntilVisible:
-    element:
-      id: field-search-models
-    direction: DOWN
+- extendedWaitUntil:
+    visible: "New conversation"
+    timeout: 20000
+- tapOn: "New conversation"
+- tapOn: "Model: .*"
 - tapOn:
-    id: field-search-models
-- inputText: gpt-4o-mini
-- tapOn: Done typing
+    id: "field-search-models"
+- inputText: ${output.textId}
+- pressKey: Enter
 - scrollUntilVisible:
-    element: Providers for GPT-4o Mini
+    element: ${"Providers for " + output.textName}
     direction: DOWN
     timeout: 30000
-- takeScreenshot: lounge-ipad-large-models
-- tapOn: Providers for GPT-4o Mini
+- takeScreenshot: artifacts/ipad-large-models
+- tapOn: ${"Providers for " + output.textName}
 - scrollUntilVisible:
-    element: Use OpenAI
+    element: "Use xAI"
     direction: DOWN
-- takeScreenshot: lounge-ipad-large-providers
-- tapOn: Use OpenAI
-- scrollUntilVisible:
-    element: "Model: openai/gpt-4o-mini"
-    direction: UP
-- assertVisible: "Model: openai/gpt-4o-mini"
-- takeScreenshot: lounge-ipad-large-chat
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
+- takeScreenshot: artifacts/ipad-large-providers
+- tapOn: "Use xAI"
+- extendedWaitUntil:
+    visible: '${"Model: " + output.textName + ", pinned to xai"}'
+    timeout: 10000
+- takeScreenshot: artifacts/ipad-large-chat
+- tapOn:
+    id: "field-message"
 - inputText: "Large text draft stays visible"
-- assertVisible: "Large text draft stays visible"
-- takeScreenshot: lounge-ipad-large-keyboard
-- tapOn: Dismiss keyboard
+- assertVisible:
+    id: "field-message"
+    text: ".*Large text draft stays visible.*"
+- takeScreenshot: artifacts/ipad-large-keyboard
+- runFlow: helpers/hide-keyboard.yaml
 - setOrientation: LANDSCAPE_LEFT
-- assertVisible: Send message
-- takeScreenshot: lounge-ipad-large-landscape
-- assertVisible: "Large text draft stays visible"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
+- assertVisible: "Send message"
+- takeScreenshot: artifacts/ipad-large-landscape
+- assertVisible:
+    id: "field-message"
+    text: ".*Large text draft stays visible.*"
+- tapOn:
+    id: "field-message"
 - inputText: " after rotation"
-- assertVisible: ".*after rotation.*"
-- assertVisible: Send message
-- takeScreenshot: lounge-ipad-large-landscape-keyboard
+- assertVisible:
+    id: "field-message"
+    text: ".*after rotation.*"
+- assertVisible: "Send message"
+- takeScreenshot: artifacts/ipad-large-landscape-keyboard
 - setOrientation: PORTRAIT
-- tapOn: Dismiss keyboard
+- runFlow: helpers/hide-keyboard.yaml

@@ -3,16 +3,38 @@ import { useState } from "react";
 import { Alert, Text, View } from "react-native";
 
 import { api, client, queryClient } from "@/api/client";
-import { ensureGatewayKey } from "@/api/gateway-key";
+import { readableMessage } from "@/api/errors";
+import { addKnowledgeFile } from "@/api/knowledge";
+import { ProjectForm } from "@/components/ProjectForm";
+import { toast } from "@/components/Toast";
 import {
 	Button,
+	Card,
 	ErrorNotice,
 	Field,
+	Icon,
+	IconButton,
+	ListRow,
+	ListSection,
 	Loading,
 	Screen,
+	SectionTitle,
+	Sheet,
 	styles,
 } from "@/components/ui";
+import { useHeaderActions } from "@/hooks/use-header-actions";
+import { relativeDate } from "@/lib/chat-dates";
 import { pickKnowledgeFile } from "@/lib/knowledge-files";
+
+import { MAX_KNOWLEDGE_PDF_SIZE_LABEL } from "@llmgateway/shared/knowledge-file";
+
+import type { ProjectDraft } from "@/components/ProjectForm";
+
+const fileStates: Record<string, string> = {
+	processing: "Reading",
+	ready: "Ready",
+	error: "Could not be read",
+};
 
 export function ProjectDetail({
 	id,
@@ -26,15 +48,25 @@ export function ProjectDetail({
 	onNewChat: () => void;
 }) {
 	const params = { path: { id } };
-	const detail = api.useQuery("get", "/chat-projects/{id}", { params });
+	const detail = api.useQuery(
+		"get",
+		"/chat-projects/{id}",
+		{ params },
+		{
+			refetchInterval: (query) =>
+				query.state.data?.files.some((file) => file.status === "processing")
+					? 3000
+					: false,
+		},
+	);
 	const memories = api.useQuery("get", "/chat-projects/{id}/memories", {
 		params,
 	});
 	const chats = api.useQuery("get", "/chats", {
 		params: { query: { projectId: id } },
 	});
-	const [memory, setMemory] = useState("");
-	const [memoryId, setMemoryId] = useState<string>();
+	const [editing, setEditing] = useState<ProjectDraft>();
+	const [memory, setMemory] = useState<{ id?: string; content: string }>();
 	const refreshFiles = async () => {
 		await queryClient.invalidateQueries({
 			queryKey: ["get", "/chat-projects/{id}"],
@@ -53,16 +85,13 @@ export function ProjectDetail({
 			if (!file) {
 				return;
 			}
-			const token = await ensureGatewayKey(billingProjectId);
-			await client.POST("/chat-projects/{id}/files", {
-				params,
-				body: {
-					name: file.name,
-					mimeType: file.mimeType,
-					contentBase64: file.base64,
-				},
-				headers: { "x-llmgateway-key": token },
+			await addKnowledgeFile({
+				projectId: id,
+				billingProjectId,
+				file,
+				listed: detail.data?.files.map((entry) => entry.id) ?? [],
 			});
+			toast(`Added ${file.name}`, "document");
 		},
 		onSettled: refreshFiles,
 	});
@@ -72,155 +101,259 @@ export function ProjectDetail({
 		{ onSuccess: refreshFiles },
 	);
 	const saveMemory = useMutation({
-		mutationFn: async () => {
-			if (memoryId) {
+		mutationFn: async (entry: { id?: string; content: string }) => {
+			const body = { content: entry.content.trim() };
+			if (entry.id) {
 				await client.PATCH("/chat-projects/{id}/memories/{memoryId}", {
-					params: { path: { id, memoryId } },
-					body: { content: memory.trim() },
+					params: { path: { id, memoryId: entry.id } },
+					body,
 				});
 			} else {
-				await client.POST("/chat-projects/{id}/memories", {
-					params,
-					body: { content: memory.trim() },
-				});
+				await client.POST("/chat-projects/{id}/memories", { params, body });
 			}
-			setMemory("");
-			setMemoryId(undefined);
+			setMemory(undefined);
 			await refreshMemories();
 		},
 	});
+	const openMemory = (entry: { id?: string; content: string }) => {
+		saveMemory.reset();
+		setMemory(entry);
+	};
 	const deleteMemory = api.useMutation(
 		"delete",
 		"/chat-projects/{id}/memories/{memoryId}",
 		{ onSuccess: refreshMemories },
 	);
-	return (
-		<Screen>
-			<Text style={styles.title}>{detail.data?.project.name ?? "Project"}</Text>
-			{detail.isPending && <Loading />}
-			<ErrorNotice
-				error={
-					detail.error ??
-					memories.error ??
-					chats.error ??
-					upload.error ??
-					deleteFile.error ??
-					saveMemory.error ??
-					deleteMemory.error
+	const project = detail.data?.project;
+	const headerActions = useHeaderActions(
+		project && (
+			<IconButton
+				name="edit"
+				iconSize={20}
+				accessibilityLabel="Edit project"
+				onPress={() =>
+					setEditing({
+						id,
+						name: project.name,
+						description: project.description,
+						instructions: project.instructions,
+					})
 				}
 			/>
-			<Text style={styles.muted}>{detail.data?.project.description}</Text>
-			{!!detail.data?.project.instructions && (
-				<Text style={styles.body}>{detail.data.project.instructions}</Text>
-			)}
-			<Button title="Start project conversation" onPress={onNewChat} />
-			<Text style={styles.heading}>Knowledge files</Text>
-			<Text style={styles.muted}>
-				Add PDF, XLSX, text, or source-code files up to 10 MB. Each file can
-				contain up to 500,000 characters of extracted text.
-			</Text>
-			<Button
-				title="Add knowledge file"
-				busy={upload.isPending}
-				onPress={() => upload.mutate()}
-			/>
-			{detail.data?.files.map((file) => (
-				<View key={file.id} style={styles.card}>
-					<Text style={styles.body}>{file.name}</Text>
-					<Text style={styles.muted}>
-						{file.status} · {file.chunkCount} excerpts
+		),
+		[project],
+	);
+	return (
+		<Screen>
+			{headerActions}
+			<View style={{ gap: 6 }}>
+				<Text role="heading" style={styles.display}>
+					{project?.name ?? "Project"}
+				</Text>
+				{!!project?.description && (
+					<Text style={[styles.muted, { fontSize: 16, lineHeight: 23 }]}>
+						{project.description}
 					</Text>
-					{!!file.error && <Text style={styles.error}>{file.error}</Text>}
-					<Button
-						title={`Remove ${file.name}`}
-						secondary
-						disabled={deleteFile.isPending}
-						onPress={() =>
-							Alert.alert("Remove knowledge file?", file.name, [
-								{ text: "Cancel", style: "cancel" },
-								{
-									text: "Remove",
-									style: "destructive",
-									onPress: () =>
-										deleteFile.mutate({
-											params: { path: { id, fileId: file.id } },
-										}),
-								},
-							])
-						}
-					/>
-				</View>
-			))}
-			<Text style={styles.heading}>Project memory</Text>
-			<Text style={styles.muted}>
-				Facts carry across this project's conversations. Add them here or let
-				the assistant learn them as you chat.
-			</Text>
-			<Field
-				label="Memory"
-				value={memory}
-				onChangeText={setMemory}
-				multiline
-				maxLength={1000}
+				)}
+			</View>
+			{detail.isPending && <Loading />}
+			<ErrorNotice
+				error={detail.error ?? memories.error ?? chats.error}
+				onRetry={() => {
+					void detail.refetch();
+					void memories.refetch();
+					void chats.refetch();
+				}}
 			/>
 			<Button
-				title={memoryId ? "Update memory" : "Add memory"}
-				disabled={!memory.trim()}
-				busy={saveMemory.isPending}
-				onPress={() => saveMemory.mutate()}
+				title="Start a conversation"
+				accessibilityLabel="Start project conversation"
+				icon="new-chat"
+				gold
+				onPress={onNewChat}
 			/>
-			{memoryId && (
-				<Button
-					title="Cancel editing memory"
-					secondary
-					onPress={() => {
-						setMemoryId(undefined);
-						setMemory("");
-					}}
-				/>
+			{!!project?.instructions && (
+				<Card>
+					<Text style={styles.eyebrow}>Instructions</Text>
+					<Text numberOfLines={8} style={styles.body}>
+						{project.instructions}
+					</Text>
+				</Card>
 			)}
-			{memories.data?.memories.map((item) => (
-				<View key={item.id} style={styles.card}>
-					<Text style={styles.body}>{item.content}</Text>
-					{item.source === "auto" && (
-						<Text style={styles.muted}>Learned from a conversation</Text>
-					)}
-					<Button
-						title="Edit memory"
-						secondary
-						onPress={() => {
-							setMemoryId(item.id);
-							setMemory(item.content);
-						}}
-					/>
+			{!!chats.data?.chats.length && (
+				<ListSection title="Conversations">
+					{chats.data.chats.map((chat) => (
+						<ListRow
+							key={chat.id}
+							icon="chat"
+							title={chat.title}
+							subtitle={relativeDate(chat.updatedAt)}
+							onPress={() => onChat(chat.id)}
+						/>
+					))}
+				</ListSection>
+			)}
+			<View style={{ gap: 10 }}>
+				<SectionTitle
+					title="Knowledge"
+					action={
+						<Button
+							title="Add file"
+							accessibilityLabel="Add knowledge file"
+							icon="plus"
+							secondary
+							compact
+							busy={upload.isPending}
+							onPress={() => upload.mutate()}
+						/>
+					}
+				/>
+				<ErrorNotice error={upload.error ?? deleteFile.error} />
+				{detail.data?.files.length ? (
+					<ListSection>
+						{detail.data.files.map((file) => (
+							<ListRow
+								key={file.id}
+								icon="document"
+								title={file.name}
+								subtitle={
+									file.error
+										? readableMessage(file.error)
+										: `${fileStates[file.status] ?? file.status} · ${file.chunkCount} ${file.chunkCount === 1 ? "excerpt" : "excerpts"}`
+								}
+								trailing={
+									<IconButton
+										name="trash"
+										size={38}
+										iconSize={17}
+										color="muted"
+										accessibilityLabel={`Remove ${file.name}`}
+										disabled={deleteFile.isPending}
+										onPress={() =>
+											Alert.alert("Remove this file?", file.name, [
+												{ text: "Cancel", style: "cancel" },
+												{
+													text: "Remove",
+													style: "destructive",
+													onPress: () =>
+														deleteFile.mutate({
+															params: { path: { id, fileId: file.id } },
+														}),
+												},
+											])
+										}
+									/>
+								}
+							/>
+						))}
+					</ListSection>
+				) : (
+					<Text style={styles.muted}>
+						Add PDFs up to {MAX_KNOWLEDGE_PDF_SIZE_LABEL}, or CSV, text, and
+						code up to 10 MB, and every conversation here can draw on them.
+					</Text>
+				)}
+			</View>
+			<View style={{ gap: 10 }}>
+				<SectionTitle
+					title="Memory"
+					action={
+						<Button
+							title="Add"
+							accessibilityLabel="Add memory"
+							icon="plus"
+							secondary
+							compact
+							onPress={() => openMemory({ content: "" })}
+						/>
+					}
+				/>
+				<ErrorNotice error={deleteMemory.error} />
+				{memories.data?.memories.length ? (
+					<ListSection>
+						{memories.data.memories.map((item) => (
+							<ListRow
+								key={item.id}
+								leading={<Icon name="brain" size={18} color="gold" />}
+								title={item.content}
+								accessibilityLabel={`Edit memory: ${item.content}`}
+								subtitle={
+									item.source === "auto"
+										? "Learned from a conversation"
+										: undefined
+								}
+								chevron={false}
+								onPress={() =>
+									openMemory({ id: item.id, content: item.content })
+								}
+							/>
+						))}
+					</ListSection>
+				) : (
+					<Text style={styles.muted}>
+						Facts carry across conversations here. Add them yourself, or let the
+						assistant learn as you chat.
+					</Text>
+				)}
+			</View>
+			<ProjectForm
+				project={editing}
+				organizationId=""
+				onClose={() => setEditing(undefined)}
+			/>
+			<Sheet
+				visible={!!memory}
+				title={memory?.id ? "Edit memory" : "New memory"}
+				closeLabel="Cancel"
+				closeDisabled={saveMemory.isPending}
+				onClose={() => setMemory(undefined)}
+			>
+				<Field
+					label="Memory"
+					placeholder="We prefer metric units"
+					value={memory?.content ?? ""}
+					onChangeText={(content) =>
+						setMemory((current) => current && { ...current, content })
+					}
+					multiline
+					autoFocus
+					maxLength={1000}
+					style={{ minHeight: 120 }}
+				/>
+				<ErrorNotice error={saveMemory.error} />
+				<Button
+					title={memory?.id ? "Update memory" : "Add memory"}
+					disabled={!memory?.content.trim()}
+					busy={saveMemory.isPending}
+					onPress={() => memory && saveMemory.mutate(memory)}
+				/>
+				{!!memory?.id && (
 					<Button
 						title="Delete memory"
-						secondary
-						onPress={() =>
-							Alert.alert("Delete memory?", item.content, [
+						icon="trash"
+						destructive
+						disabled={saveMemory.isPending}
+						onPress={() => {
+							const memoryId = memory.id;
+							Alert.alert("Delete memory?", memory.content, [
 								{ text: "Cancel", style: "cancel" },
 								{
 									text: "Delete",
 									style: "destructive",
-									onPress: () =>
-										deleteMemory.mutate({
-											params: { path: { id, memoryId: item.id } },
-										}),
+									onPress: () => {
+										if (memoryId) {
+											setMemory(undefined);
+											deleteMemory.mutate({
+												params: { path: { id, memoryId } },
+											});
+										}
+									},
 								},
-							])
-						}
+							]);
+						}}
 					/>
-				</View>
-			))}
-			<Text style={styles.heading}>Project conversations</Text>
-			{chats.data?.chats.map((chat) => (
-				<Button
-					key={chat.id}
-					title={chat.title}
-					secondary
-					onPress={() => onChat(chat.id)}
-				/>
-			))}
+				)}
+			</Sheet>
 		</Screen>
 	);
 }

@@ -2,11 +2,13 @@ import { createServer, type Server } from "node:http";
 
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
 import { models } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "./lib/provider-account-errors.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { waitForLogByRequestId } from "./test-utils/test-helpers.js";
 
@@ -131,7 +133,7 @@ describe("stealth provider error redaction (routes)", () => {
 		process.env.LLM_QUARTZ_API_KEY = "quartz-env-key";
 		process.env.LLM_QUARTZ_BASE_URL = leakyServerUrl;
 		process.env.LLM_QUARTZ_PROJECT = "test-project";
-		// openai is the non-stealth control: same leaky mock, no redaction.
+		// openai is the non-stealth control: same leaky mock.
 		process.env.LLM_OPENAI_API_KEY = "openai-env-key";
 		process.env.LLM_OPENAI_BASE_URL = leakyServerUrl;
 	});
@@ -212,12 +214,8 @@ describe("stealth provider error redaction (routes)", () => {
 		const text = await res.text();
 		expectNoLeak(text);
 		const json = JSON.parse(text);
-		expect(json.error.message).toBe(
-			`Error from provider ${STEALTH_PROVIDER}: 500 Internal Server Error`,
-		);
-		expect(json.error.responseText).toBe(
-			"Upstream provider error (500 Internal Server Error)",
-		);
+		expect(json.error.message).toBe(PLATFORM_PROVIDER_ERROR_MESSAGE);
+		expect(json.error.responseText).toBe(PLATFORM_PROVIDER_ERROR_MESSAGE);
 
 		await expectRedactedLog(requestId);
 	});
@@ -243,9 +241,7 @@ describe("stealth provider error redaction (routes)", () => {
 
 		const text = await readSseText(res.body);
 		expectNoLeak(text);
-		expect(text).toContain(
-			`Error from provider ${STEALTH_PROVIDER}: 500 Internal Server Error`,
-		);
+		expect(text).toContain(PLATFORM_PROVIDER_ERROR_MESSAGE);
 
 		await expectRedactedLog(requestId);
 	});
@@ -272,7 +268,7 @@ describe("stealth provider error redaction (routes)", () => {
 		const text = await readSseText(res.body);
 		expectNoLeak(text);
 		expect(text).toContain("event: error");
-		expect(text).toContain("Upstream provider error (");
+		expect(text).toContain(PLATFORM_PROVIDER_ERROR_MESSAGE);
 
 		await expectRedactedLog(requestId);
 	});
@@ -328,15 +324,29 @@ describe("stealth provider error redaction (routes)", () => {
 		// survive into the client SSE.
 		expectNoLeak(text);
 		expect(text).toContain("event: error");
-		expect(text).toContain("Upstream provider error (");
+		expect(text).toContain(
+			"Upstream stream terminated unexpectedly before completion",
+		);
 
 		const log = await waitForLogByRequestId(requestId);
 		expect(log.hasError).toBe(true);
 		expectNoLeak(JSON.stringify(log.errorDetails));
 	});
 
-	test("a non-stealth provider still receives the mid-stream read fault detail", async () => {
+	test("the customer's own non-stealth key still receives the mid-stream read fault detail", async () => {
 		await setupCreditsApiKey("nonstealth-token-stream-readfault");
+		await harness.setProjectMode("api-keys");
+		await db.insert(tables.providerKey).values({
+			id: "nonstealth-own-key",
+			provider: "openai",
+			organizationId: "org-id",
+			baseUrl: leakyServerUrl,
+			...encryptProviderKeyForStorage(
+				"nonstealth-own-token",
+				"nonstealth-own-key",
+				"org-id",
+			),
+		});
 
 		const res = await app.request("/v1/chat/completions", {
 			method: "POST",
@@ -353,9 +363,8 @@ describe("stealth provider error redaction (routes)", () => {
 			}),
 		});
 
-		// The redaction must stay scoped to stealth providers: everyone else keeps
-		// the buffered upstream body and the underlying failure detail, which is
-		// what makes these errors debuggable.
+		// On their own key customers keep the buffered upstream body and the
+		// underlying failure detail, which is what makes these errors debuggable.
 		const text = await readSseText(res.body);
 		expect(text).toContain(TRUNCATED_LEAKY_MARKER);
 		expect(text).toContain("UND_ERR_SOCKET");

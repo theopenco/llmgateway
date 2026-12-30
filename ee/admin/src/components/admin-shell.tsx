@@ -8,7 +8,9 @@ import {
 	BarChart3,
 	Building2,
 	Cpu,
+	Droplet,
 	Eye,
+	Flag,
 	FlaskConical,
 	Gauge,
 	GitMerge,
@@ -113,6 +115,12 @@ const navItems: NavItem[] = [
 		icon: Zap,
 		match: "prefix",
 	},
+	{
+		href: "/blood-gateway",
+		label: "Blood gateway",
+		icon: Droplet,
+		match: "prefix",
+	},
 	{ href: "/discounts", label: "Discounts", icon: Percent, match: "exact" },
 	{
 		href: "/rate-limits",
@@ -207,6 +215,12 @@ const navItems: NavItem[] = [
 		match: "prefix",
 	},
 	{
+		href: "/sign-in-flags",
+		label: "Sign-in Flags",
+		icon: ShieldAlert,
+		match: "prefix",
+	},
+	{
 		href: "/limit-hits",
 		label: "Limit Hits",
 		icon: ShieldAlert,
@@ -217,6 +231,12 @@ const navItems: NavItem[] = [
 		label: "Content Filter",
 		icon: ShieldCheck,
 		match: "exact",
+	},
+	{
+		href: "/abuse-reports",
+		label: "Abuse Reports",
+		icon: Flag,
+		match: "prefix",
 	},
 	{ href: "/settings", label: "Settings", icon: Settings, match: "exact" },
 ];

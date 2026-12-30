@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 
+import { completionsRequestSchema } from "@/chat/schemas/completions.js";
+
 import { responsesRequestSchema } from "./schemas.js";
 import {
 	convertChatResponseToResponses,
@@ -353,6 +355,21 @@ describe("convertResponsesInputToMessages", () => {
 				],
 			},
 		]);
+	});
+
+	it.each([
+		["image/png", "iVBORw0KGgo="],
+		["image/jpeg", "/9j/4AAQSkY="],
+	])("labels a replayed %s image with its own type", (mimeType, result) => {
+		const input = [
+			{ type: "image_generation_call", id: "ig_123", result },
+			{ role: "user", content: "Make the background blue" },
+		] as Parameters<typeof convertResponsesInputToMessages>[0];
+
+		expect(convertResponsesInputToMessages(input)[0]!.content).toContainEqual({
+			type: "image_url",
+			image_url: { url: `data:${mimeType};base64,${result}` },
+		});
 	});
 
 	it("keeps an explicit prompt cache breakpoint on a replayed output_text part", () => {
@@ -2769,6 +2786,520 @@ describe("Gemini signature deltas in Responses streams", () => {
 		expect(output[1]).toMatchObject({
 			content: [{ type: "output_text", text: "" }],
 			reasoning_details: [detail],
+		});
+	});
+});
+
+describe("streaming tool calls with a reused index", () => {
+	it("keeps the second call as its own function_call item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const send = (toolCall: object) =>
+			processStreamChunk(
+				{ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] },
+				state,
+			);
+
+		send({
+			id: "call_first",
+			function: { name: "get_weather", arguments: '{"city":"Rome"}' },
+		});
+		send({
+			id: "call_second",
+			function: { name: "get_weather", arguments: "" },
+		});
+		send({ function: { arguments: '{"city":"Oslo"}' } });
+
+		expect(buildFinalOutputItems(state)).toMatchObject([
+			{ call_id: "call_first", arguments: '{"city":"Rome"}' },
+			{ call_id: "call_second", arguments: '{"city":"Oslo"}' },
+		]);
+	});
+
+	it("keeps a repeated id, or a changed id without a name, on the current call", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const send = (toolCall: object) =>
+			processStreamChunk(
+				{ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] },
+				state,
+			);
+
+		send({
+			id: "call_first",
+			function: { name: "get_weather", arguments: '{"city":' },
+		});
+		send({
+			id: "call_first",
+			function: { name: "get_weather", arguments: '"Rome"' },
+		});
+		send({ id: "call_other", function: { arguments: "}" } });
+
+		expect(buildFinalOutputItems(state)).toMatchObject([
+			{ call_id: "call_first", arguments: '{"city":"Rome"}' },
+		]);
+		expect(buildFinalOutputItems(state)).toHaveLength(1);
+	});
+});
+
+describe("streaming tool call argument deltas", () => {
+	it("emits the opening argument text of a new call as a delta", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			{
+				id: "call_first",
+				function: { name: "get_weather", arguments: '{"city":' },
+			},
+			{ function: { arguments: '"Rome"}' } },
+			{
+				id: "call_second",
+				function: { name: "get_weather", arguments: '{"city":' },
+			},
+			{ function: { arguments: '"Oslo"}' } },
+		].flatMap((toolCall) =>
+			processStreamChunk(
+				{ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] },
+				state,
+			),
+		);
+
+		const argsByItem = new Map<string, string>();
+		for (const event of events) {
+			if (event.event !== "response.function_call_arguments.delta") {
+				continue;
+			}
+			const payload = JSON.parse(event.data) as {
+				item_id: string;
+				delta: string;
+			};
+			argsByItem.set(
+				payload.item_id,
+				(argsByItem.get(payload.item_id) ?? "") + payload.delta,
+			);
+		}
+
+		expect([...argsByItem.values()]).toEqual([
+			'{"city":"Rome"}',
+			'{"city":"Oslo"}',
+		]);
+	});
+});
+
+describe("Responses usage carries the prompt's cache writes and audio", () => {
+	const promptTokensDetails = {
+		cached_tokens: 2000,
+		cache_write_tokens: 6000,
+		cache_creation_tokens: 6000,
+		cache_creation: {
+			ephemeral_5m_input_tokens: 4000,
+			ephemeral_1h_input_tokens: 2000,
+		},
+		audio_tokens: 1500,
+	};
+	const expected = {
+		cached_tokens: 2000,
+		cache_write_tokens: 6000,
+		cache_creation: {
+			ephemeral_5m_input_tokens: 4000,
+			ephemeral_1h_input_tokens: 2000,
+		},
+		audio_tokens: 1500,
+	};
+
+	it("passes them through on a non-streaming reply", () => {
+		const result = convertChatResponseToResponses(
+			{
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content: "Hi" },
+						finish_reason: "stop",
+					},
+				],
+				usage: {
+					prompt_tokens: 10000,
+					completion_tokens: 100,
+					total_tokens: 10100,
+					prompt_tokens_details: promptTokensDetails,
+				},
+			},
+			"anthropic/claude-sonnet-4-5",
+		);
+
+		expect(result.usage!.input_tokens_details).toEqual(expected);
+	});
+
+	it("passes them through on the completed event of a stream", () => {
+		const state = createStreamingState(
+			"claude-sonnet-4-5",
+			"resp_usage_details",
+		);
+		processStreamChunk({ choices: [{ delta: { content: "Hi" } }] }, state);
+		processStreamChunk(
+			{
+				choices: [{ delta: {}, finish_reason: "stop" }],
+				usage: {
+					prompt_tokens: 10000,
+					completion_tokens: 100,
+					total_tokens: 10100,
+					prompt_tokens_details: promptTokensDetails,
+				},
+			},
+			state,
+		);
+		const completed = createCompletionEvents(state).find(
+			(e) => e.event === "response.completed",
+		)!;
+
+		expect(
+			JSON.parse(completed.data).response.usage.input_tokens_details,
+		).toEqual(expected);
+	});
+
+	it("leaves out what the chat usage did not report", () => {
+		const result = convertChatResponseToResponses(
+			{
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content: "Hi" },
+						finish_reason: "stop",
+					},
+				],
+				usage: {
+					prompt_tokens: 10,
+					completion_tokens: 5,
+					total_tokens: 15,
+					prompt_tokens_details: {
+						cached_tokens: 0,
+						cache_write_tokens: 0,
+						audio_tokens: 0,
+					},
+				},
+			},
+			"openai/gpt-4o-mini",
+		);
+
+		expect(result.usage!.input_tokens_details).toEqual({ cached_tokens: 0 });
+	});
+});
+
+describe("model refusals in Responses output", () => {
+	it("returns a non-streaming refusal as a refusal content part", () => {
+		const result = convertChatResponseToResponses(
+			{
+				id: "chatcmpl-1",
+				choices: [
+					{
+						index: 0,
+						message: {
+							role: "assistant",
+							content: null,
+							refusal: "I can't help with that.",
+						},
+						finish_reason: "stop",
+					},
+				],
+			},
+			"openai/gpt-4o-mini",
+		);
+
+		expect(result.status).toBe("completed");
+		expect(result.output).toHaveLength(1);
+		const item = result.output[0] as any;
+		expect(item.type).toBe("message");
+		expect(item.content).toEqual([
+			{ type: "refusal", refusal: "I can't help with that." },
+		]);
+	});
+
+	it("streams a refusal delta as refusal events and a refusal output item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { refusal: "I can't " } }] },
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: { refusal: "help." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		const deltas = parsed.filter((e) => e.type === "response.refusal.delta");
+		expect(deltas.map((e) => e.delta).join("")).toBe("I can't help.");
+		expect(parsed.some((e) => e.type === "response.output_text.delta")).toBe(
+			false,
+		);
+		const done = parsed.find((e) => e.type === "response.refusal.done");
+		expect(done.refusal).toBe("I can't help.");
+
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(completed.response.output).toHaveLength(1);
+		expect(completed.response.output[0].content).toEqual([
+			{ type: "refusal", refusal: "I can't help." },
+		]);
+	});
+
+	it("replays a refusal from an earlier turn as assistant text", () => {
+		const refusal = { type: "refusal", refusal: "I can't help." };
+		const parsed = responsesRequestSchema.parse({
+			model: "gpt-5",
+			input: [
+				{ type: "message", role: "user", content: "hi" },
+				{ type: "message", role: "assistant", content: [refusal] },
+				{
+					type: "function_call",
+					call_id: "call_1",
+					name: "lookup",
+					arguments: "{}",
+				},
+				{ type: "message", role: "assistant", content: [refusal] },
+				{ type: "function_call_output", call_id: "call_1", output: "ok" },
+			],
+		});
+
+		const messages = convertResponsesInputToMessages(parsed.input);
+
+		expect(messages[1].content).toEqual([
+			{ type: "text", text: "I can't help." },
+		]);
+		expect(messages[2].content).toBe("I can't help.");
+		expect(
+			completionsRequestSchema.safeParse({ model: "gpt-5", messages }).success,
+		).toBe(true);
+	});
+
+	it("keeps text and a refusal from the same chunk in separate items", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { content: "Partial.", refusal: "I can't." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		expect(
+			parsed
+				.filter((e) => e.type === "response.output_text.delta")
+				.map((e) => e.delta),
+		).toEqual(["Partial."]);
+		expect(
+			parsed
+				.filter((e) => e.type === "response.refusal.delta")
+				.map((e) => e.delta),
+		).toEqual(["I can't."]);
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(
+			completed.response.output.map((item: any) => item.content[0].type),
+		).toEqual(["output_text", "refusal"]);
+	});
+
+	it("attaches a mixed chunk's citations to its text item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{
+					choices: [
+						{
+							delta: {
+								content: "Partial.",
+								refusal: "I can't.",
+								annotations: [
+									{
+										type: "url_citation",
+										url_citation: { url: "https://example.com" },
+									},
+								],
+							},
+						},
+					],
+				},
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		const textItemId = parsed.find(
+			(e) => e.type === "response.output_text.delta",
+		).item_id;
+		const added = parsed.filter(
+			(e) => e.type === "response.output_text.annotation.added",
+		);
+		expect(added.map((e) => e.item_id)).toEqual([textItemId]);
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(completed.response.output[0].content[0].annotations).toHaveLength(1);
+	});
+
+	it("emits no text annotation for a late annotation on a refusal item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { refusal: "I can't help." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{
+					choices: [
+						{
+							delta: {
+								annotations: [
+									{
+										type: "url_citation",
+										url_citation: { url: "https://example.com" },
+									},
+								],
+							},
+						},
+					],
+				},
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		expect(
+			parsed.some((e) => e.type === "response.output_text.annotation.added"),
+		).toBe(false);
+		const completed = parsed.find((e) => e.type === "response.completed");
+		const message = completed.response.output.find(
+			(item: any) => item.type === "message",
+		);
+		expect(message.content).toEqual([
+			{ type: "refusal", refusal: "I can't help." },
+		]);
+	});
+});
+
+describe("streaming image generation in Responses output", () => {
+	it("emits image_generation_call items from streaming delta.images", () => {
+		const state = createStreamingState(
+			"google-ai-studio/gemini-2.5-flash-image",
+		);
+		const pngBase64 = "iVBORw0KGgoAAAANSUhEUg==";
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { content: "Here is your image." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{
+					choices: [
+						{
+							delta: {
+								images: [
+									{
+										type: "image_url",
+										image_url: { url: `data:image/png;base64,${pngBase64}` },
+									},
+									{
+										type: "image_url",
+										image_url: { url: "https://example.com/ignored.png" },
+									},
+								],
+							},
+						},
+					],
+				},
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		const added = parsed.find(
+			(e) =>
+				e.type === "response.output_item.added" &&
+				e.item.type === "image_generation_call",
+		);
+		const done = parsed.find(
+			(e) =>
+				e.type === "response.output_item.done" &&
+				e.item.type === "image_generation_call",
+		);
+		expect(added).toBeDefined();
+		expect(done).toBeDefined();
+		expect(added.output_index).toBe(1);
+		expect(done.output_index).toBe(1);
+		expect(added.item).toMatchObject({
+			type: "image_generation_call",
+			status: "in_progress",
+			result: null,
+		});
+		expect(done.item).toEqual({
+			type: "image_generation_call",
+			id: added.item.id,
+			status: "completed",
+			result: pngBase64,
+		});
+
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(completed.response.output.map((i: any) => i.type)).toEqual([
+			"message",
+			"image_generation_call",
+		]);
+		expect(completed.response.output[1]).toEqual(done.item);
+	});
+
+	it("skips a streamed SVG image that the text already contains", () => {
+		const state = createStreamingState("quiver/arrow-2.5");
+		const svg = '<svg viewBox="0 0 8 8"><text>né</text></svg>';
+		const text = `\`\`\`svg\n${svg}\n\`\`\``;
+		const deltas = [
+			{ content: text.slice(0, 20) },
+			{ content: text.slice(20) },
+			{
+				images: [
+					{
+						type: "image_url",
+						image_url: {
+							url: `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`,
+						},
+					},
+				],
+			},
+		];
+		const events = [
+			...deltas.flatMap((delta) =>
+				processStreamChunk({ choices: [{ delta }] }, state),
+			),
+			...createCompletionEvents(state),
+		].map((e) => JSON.parse(e.data));
+
+		expect(
+			events
+				.filter((e) => e.type === "response.output_item.added")
+				.map((e) => e.item.type),
+		).toEqual(["message"]);
+		const completed = events.find((e) => e.type === "response.completed");
+		expect(completed.response.output).toHaveLength(1);
+		expect(completed.response.output[0]).toMatchObject({
+			type: "message",
+			content: [{ type: "output_text", text }],
 		});
 	});
 });

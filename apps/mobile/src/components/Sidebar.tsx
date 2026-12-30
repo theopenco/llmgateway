@@ -1,94 +1,336 @@
-import { useState } from "react";
-import { Modal, Pressable, ScrollView, Text, View } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { useMutation } from "@tanstack/react-query";
+import { Pressable, SectionList, StyleSheet, Text, View } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 
 import { api } from "@/api/client";
+import { ChatRow, useChatActions } from "@/components/ChatRow";
+import { toast } from "@/components/Toast";
 import {
+	Avatar,
 	colors,
 	ErrorNotice,
 	Icon,
 	IconButton,
 	Loading,
+	LoungeMark,
+	Menu,
 	styles,
 } from "@/components/ui";
+import { groupChats } from "@/lib/chat-dates";
 import { usePalette } from "@/lib/colors";
+import { haptic } from "@/lib/haptics";
+import { studios } from "@/lib/studios";
+import { fonts, radius } from "@/lib/theme";
+import { selectWorkspace } from "@/lib/workspace";
 
+import { formatNumber } from "@llmgateway/shared/number-format";
+
+import type { StudioRoute } from "@/lib/studios";
 import type { Workspace } from "@/lib/workspace";
-import type { ComponentProps } from "react";
 
-const destinations = [
-	{ route: "History", title: "Conversations", icon: "history" },
-	{ route: "Projects", title: "Projects", icon: "folder" },
-	{ route: "ImageStudio", title: "Images", icon: "image" },
-	{ route: "VideoStudio", title: "Videos", icon: "grid" },
-	{ route: "VoiceCalls", title: "Voice calls", icon: "waveform" },
-] as const;
-const tools = [
-	{ route: "Comparison", title: "Compare models", icon: "sparkles" },
-	{ route: "GroupConversation", title: "Group discussion", icon: "user" },
-	{ route: "Canvas", title: "Canvas", icon: "grid" },
-	{ route: "AudioStudio", title: "Audio Studio", icon: "waveform" },
-	{ route: "DecisionStudio", title: "Decision Studio", icon: "sparkles" },
-	{ route: "Transcription", title: "Live transcription", icon: "mic" },
-	{ route: "Skills", title: "Skills", icon: "sparkles" },
-	{ route: "Connectors", title: "Connectors", icon: "globe" },
-	{ route: "SharedConversations", title: "Shared conversations", icon: "user" },
-	{ route: "Escape", title: "Sandbox Escape", icon: "grid" },
-] as const;
-type Destination =
-	| (typeof destinations)[number]["route"]
-	| (typeof tools)[number]["route"]
-	| "Profile"
-	| "Workspaces";
+export type SidebarRoute =
+	StudioRoute | "History" | "Settings" | "Points" | "Workspaces";
 
-function Row({
-	title,
-	icon,
-	onPress,
+function Header({
+	closable,
+	onClose,
+	onSearch,
+	onNewChat,
 }: {
-	title: string;
-	icon: ComponentProps<typeof Icon>["name"];
-	onPress: () => void;
+	closable: boolean;
+	onClose: () => void;
+	onSearch: () => void;
+	onNewChat: () => void;
 }) {
 	return (
-		<Pressable
-			role="button"
-			aria-label={title}
-			onPress={onPress}
-			style={({ pressed }) => ({
-				flexDirection: "row",
-				alignItems: "center",
-				gap: 14,
-				minHeight: 50,
-				paddingHorizontal: 12,
-				paddingVertical: 10,
-				borderRadius: 14,
-				backgroundColor: pressed ? colors.surface : "transparent",
-			})}
+		<View
+			style={[
+				styles.row,
+				{ paddingLeft: 18, paddingRight: 8, paddingVertical: 6, gap: 10 },
+			]}
 		>
-			<Icon name={icon} size={21} />
-			<Text style={[styles.body, { flex: 1, fontWeight: "500" }]}>{title}</Text>
-		</Pressable>
+			<LoungeMark size={30} />
+			<View style={{ flex: 1 }}>
+				<Text
+					maxFontSizeMultiplier={1.3}
+					style={{
+						fontFamily: fonts.display,
+						fontSize: 21,
+						lineHeight: 24,
+						color: colors.text,
+					}}
+				>
+					Lounge
+				</Text>
+				<Text
+					numberOfLines={1}
+					adjustsFontSizeToFit
+					maxFontSizeMultiplier={1.2}
+					style={{
+						fontSize: 9.5,
+						letterSpacing: 1.6,
+						color: colors.muted,
+						fontWeight: "600",
+					}}
+				>
+					BY LLM GATEWAY
+				</Text>
+			</View>
+			<IconButton
+				name="search"
+				iconSize={20}
+				accessibilityLabel="Search conversations"
+				onPress={onSearch}
+			/>
+			<IconButton
+				name="new-chat"
+				iconSize={21}
+				accessibilityLabel="Start a new conversation"
+				onPress={onNewChat}
+			/>
+			{closable && (
+				<IconButton
+					name="close"
+					iconSize={16}
+					color="muted"
+					accessibilityLabel="Close sidebar"
+					onPress={onClose}
+				/>
+			)}
+		</View>
+	);
+}
+
+function StudioGrid({
+	onNavigate,
+}: {
+	onNavigate: (route: SidebarRoute) => void;
+}) {
+	return (
+		<View
+			role="navigation"
+			aria-label="Studios"
+			style={{
+				flexDirection: "row",
+				flexWrap: "wrap",
+				paddingHorizontal: 10,
+				paddingBottom: 8,
+			}}
+		>
+			{studios.map((studio) => (
+				<Pressable
+					key={studio.route}
+					role="button"
+					aria-label={studio.title}
+					onPress={() => onNavigate(studio.route)}
+					style={({ pressed }) => ({
+						width: "25%",
+						alignItems: "center",
+						gap: 5,
+						paddingVertical: 7,
+						borderRadius: radius.medium,
+						backgroundColor: pressed ? colors.surface : "transparent",
+					})}
+				>
+					<View
+						style={{
+							width: 46,
+							height: 46,
+							borderRadius: 15,
+							borderCurve: "continuous",
+							alignItems: "center",
+							justifyContent: "center",
+							backgroundColor: colors.surface,
+						}}
+					>
+						<Icon name={studio.icon} size={22} color="gold" weight="medium" />
+					</View>
+					<Text
+						numberOfLines={1}
+						maxFontSizeMultiplier={1.25}
+						style={{ fontSize: 11.5, color: colors.text, fontWeight: "500" }}
+					>
+						{studio.short}
+					</Text>
+				</Pressable>
+			))}
+		</View>
+	);
+}
+
+function Footer({
+	workspace,
+	onNavigate,
+}: {
+	workspace: Workspace;
+	onNavigate: (route: SidebarRoute) => void;
+}) {
+	const palette = usePalette();
+	const user = api.useQuery("get", "/user/me", {});
+	const points = api.useQuery("get", "/lounge/points/me", {});
+	const organizations = api.useQuery("get", "/orgs", {
+		params: { query: { includeChat: "true" } },
+	});
+	const select = useMutation({
+		mutationFn: selectWorkspace,
+		onSuccess: (next) => toast(`Switched to ${next.name}`),
+		onError: () => onNavigate("Workspaces"),
+	});
+	const stats = points.data?.stats;
+	const member = user.data?.user;
+	return (
+		<View
+			style={{
+				borderTopWidth: StyleSheet.hairlineWidth,
+				borderTopColor: palette.subtle,
+				paddingHorizontal: 10,
+				paddingTop: 8,
+				paddingBottom: 6,
+				gap: 4,
+			}}
+		>
+			<Menu
+				label="Switch workspace"
+				value={workspace.name}
+				title="Workspace"
+				actions={[
+					...(organizations.data?.organizations ?? []).map((organization) => ({
+						title:
+							organization.kind === "chat"
+								? "Personal Lounge"
+								: organization.name,
+						icon: (organization.kind === "chat" ? "user" : "building") as
+							"user" | "building",
+						checked: organization.id === workspace.organizationId,
+						section: "workspaces",
+						disabled: select.isPending,
+						onPress: () => {
+							if (organization.id !== workspace.organizationId) {
+								haptic("selection");
+								select.mutate(organization.id);
+							}
+						},
+					})),
+					{
+						title: "About workspaces…",
+						section: "more",
+						onPress: () => onNavigate("Workspaces"),
+					},
+				]}
+			>
+				<View
+					style={{
+						flexDirection: "row",
+						alignItems: "center",
+						gap: 8,
+						minHeight: 40,
+						paddingHorizontal: 10,
+					}}
+				>
+					<Icon name="building" size={16} color="muted" />
+					<Text
+						numberOfLines={1}
+						style={[styles.muted, { flex: 1, color: colors.text }]}
+					>
+						{workspace.name}
+					</Text>
+					<Icon
+						name="chevron-up-down"
+						size={12}
+						color="muted"
+						weight="semibold"
+					/>
+				</View>
+			</Menu>
+			<View style={[styles.row, { gap: 4 }]}>
+				<Pressable
+					role="button"
+					aria-label="Your settings"
+					onPress={() => onNavigate("Settings")}
+					style={({ pressed }) => ({
+						flex: 1,
+						flexDirection: "row",
+						alignItems: "center",
+						gap: 11,
+						minHeight: 54,
+						paddingHorizontal: 8,
+						borderRadius: radius.medium,
+						backgroundColor: pressed ? colors.surface : "transparent",
+					})}
+				>
+					<Avatar name={member?.name} size={38} />
+					<View style={{ flex: 1 }}>
+						<Text numberOfLines={1} style={styles.label}>
+							{member?.name ?? "Your account"}
+						</Text>
+						<Text numberOfLines={1} style={styles.caption}>
+							{stats
+								? `Level ${stats.level} · ${stats.levelTitle}`
+								: member?.email}
+						</Text>
+					</View>
+					<Icon name="settings" size={19} color="muted" />
+				</Pressable>
+				{stats && (
+					<Pressable
+						role="button"
+						aria-label={`${formatNumber(stats.totalPoints)} points, ${stats.currentStreak} day streak`}
+						onPress={() => onNavigate("Points")}
+						style={({ pressed }) => ({
+							flexDirection: "row",
+							alignItems: "center",
+							gap: 5,
+							minHeight: 36,
+							paddingHorizontal: 11,
+							borderRadius: radius.pill,
+							backgroundColor: colors.goldSoft,
+							opacity: pressed ? 0.6 : 1,
+						})}
+					>
+						<Icon
+							name={stats.currentStreak > 1 ? "flame" : "trophy"}
+							size={15}
+							color="gold"
+							weight="semibold"
+						/>
+						<Text
+							style={{
+								fontSize: 13.5,
+								fontWeight: "700",
+								color: colors.gold,
+								fontVariant: ["tabular-nums"],
+							}}
+						>
+							{formatNumber(stats.totalPoints)}
+						</Text>
+					</Pressable>
+				)}
+			</View>
+		</View>
 	);
 }
 
 export function Sidebar({
-	visible,
+	active,
+	closable,
+	currentChatId,
 	workspace,
 	onClose,
 	onNewChat,
 	onChat,
 	onNavigate,
 }: {
-	visible: boolean;
+	/** Loads the lists only once the sidebar is on screen. */
+	active: boolean;
+	closable: boolean;
+	currentChatId?: string;
 	workspace: Workspace;
 	onClose: () => void;
 	onNewChat: () => void;
 	onChat: (id: string) => void;
-	onNavigate: (route: Destination) => void;
+	onNavigate: (route: SidebarRoute) => void;
 }) {
-	const [showTools, setShowTools] = useState(false);
-	const palette = usePalette();
+	const actions = useChatActions();
 	const recent = api.useQuery(
 		"get",
 		"/chats/search",
@@ -97,145 +339,102 @@ export function Sidebar({
 				query: {
 					organizationId: workspace.organizationId,
 					status: "active",
-					limit: 12,
+					limit: 40,
 					offset: 0,
 				},
 			},
 		},
-		{ enabled: visible },
+		{ enabled: active },
 	);
+	const chats = recent.data?.chats ?? [];
 	return (
-		<Modal
-			visible={visible}
-			transparent
-			animationType="fade"
-			onRequestClose={onClose}
+		<SafeAreaView
+			edges={["top", "bottom", "left"]}
+			style={{ flex: 1, backgroundColor: colors.background }}
 		>
-			<SafeAreaProvider style={{ flex: 1, flexDirection: "row" }}>
-				<Pressable
-					accessible={false}
-					onPress={onClose}
-					style={{
-						position: "absolute",
-						inset: 0,
-						backgroundColor: "rgba(0,0,0,0.35)",
-					}}
-				/>
-				<SafeAreaView
-					style={{
-						width: "88%",
-						maxWidth: 380,
-						backgroundColor: colors.background,
-					}}
-				>
-					<View
+			<Header
+				closable={closable}
+				onClose={onClose}
+				onSearch={() => onNavigate("History")}
+				onNewChat={onNewChat}
+			/>
+			<SectionList
+				style={{ flex: 1 }}
+				sections={groupChats(chats)}
+				keyExtractor={(chat) => chat.id}
+				stickySectionHeadersEnabled={false}
+				contentContainerStyle={{ paddingBottom: 12 }}
+				ListHeaderComponent={<StudioGrid onNavigate={onNavigate} />}
+				renderSectionHeader={({ section }) => (
+					<Text
+						role="heading"
 						style={[
-							styles.row,
-							{ paddingHorizontal: 18, justifyContent: "space-between" },
+							styles.eyebrow,
+							{ paddingHorizontal: 20, paddingTop: 14, paddingBottom: 4 },
 						]}
 					>
-						<Text style={[styles.heading, { fontSize: 22, flexShrink: 1 }]}>
-							The Lounge
-						</Text>
-						<IconButton
-							name="close"
-							accessibilityLabel="Close sidebar"
-							onPress={onClose}
+						{section.title}
+					</Text>
+				)}
+				renderItem={({ item }) => (
+					<View style={{ paddingHorizontal: 8 }}>
+						<ChatRow
+							chat={item}
+							selected={item.id === currentChatId}
+							actions={actions}
+							onPress={() => onChat(item.id)}
 						/>
 					</View>
-					<ScrollView contentContainerStyle={{ padding: 14, gap: 2 }}>
-						<Row title="New conversation" icon="new-chat" onPress={onNewChat} />
-						{destinations.map((item) => (
-							<Row
-								key={item.route}
-								{...item}
-								onPress={() => onNavigate(item.route)}
-							/>
-						))}
-						<Row
-							title={showTools ? "Fewer tools" : "All tools"}
-							icon="grid"
-							onPress={() => setShowTools(!showTools)}
-						/>
-						{showTools &&
-							tools.map((item) => (
-								<Row
-									key={item.route}
-									{...item}
-									onPress={() => onNavigate(item.route)}
-								/>
-							))}
+				)}
+				ListEmptyComponent={
+					recent.isPending ? (
+						<Loading />
+					) : recent.error ? undefined : (
 						<Text
 							style={[
 								styles.muted,
-								{ paddingHorizontal: 12, marginTop: 28, marginBottom: 8 },
+								{ paddingHorizontal: 20, paddingVertical: 14 },
 							]}
 						>
-							Recent conversations
+							Your conversations will appear here.
 						</Text>
-						<ErrorNotice error={recent.error} />
-						{recent.isPending && <Loading />}
-						{recent.data?.chats.map((chat) => (
-							<Pressable
-								key={chat.id}
-								role="button"
-								aria-label={`Open ${chat.title}`}
-								onPress={() => onChat(chat.id)}
-								style={({ pressed }) => ({
-									padding: 12,
-									minHeight: 46,
-									borderRadius: 12,
-									backgroundColor: pressed ? colors.surface : "transparent",
-								})}
-							>
-								<Text numberOfLines={2} style={styles.body}>
-									{chat.title}
-								</Text>
-							</Pressable>
-						))}
-						{recent.data?.chats.length === 0 && (
-							<Text style={[styles.muted, { padding: 12 }]}>
-								Your conversations will appear here.
-							</Text>
-						)}
-					</ScrollView>
-					<View
-						style={{
-							borderTopWidth: 0.5,
-							borderTopColor: palette.subtle,
-							padding: 14,
-						}}
-					>
-						<Row
-							title="Your profile"
-							icon="user"
-							onPress={() => onNavigate("Profile")}
+					)
+				}
+				ListFooterComponent={
+					<View style={{ paddingHorizontal: 12, paddingTop: 8, gap: 8 }}>
+						<ErrorNotice
+							error={recent.error ?? actions.error}
+							onRetry={recent.isError ? () => void recent.refetch() : undefined}
 						/>
-						<Pressable
-							role="button"
-							aria-label={`Switch workspace. Current workspace: ${workspace.name}`}
-							onPress={() => onNavigate("Workspaces")}
-							style={{
-								paddingHorizontal: 12,
-								paddingVertical: 10,
-								minHeight: 44,
-								flexDirection: "row",
-								alignItems: "center",
-								gap: 8,
-							}}
-						>
-							<Text
-								accessibilityLabel={`Current workspace: ${workspace.name}`}
-								numberOfLines={1}
-								style={[styles.muted, { flex: 1 }]}
+						{!!recent.data && (
+							<Pressable
+								role="button"
+								aria-label="All conversations"
+								onPress={() => onNavigate("History")}
+								style={({ pressed }) => [
+									styles.row,
+									{
+										minHeight: 44,
+										paddingHorizontal: 8,
+										gap: 8,
+										opacity: pressed ? 0.6 : 1,
+									},
+								]}
 							>
-								{workspace.name}
-							</Text>
-							<Icon name="chevron-down" size={16} color="muted" />
-						</Pressable>
+								<Icon name="history" size={16} color="muted" />
+								<Text style={styles.muted}>All conversations</Text>
+								<Icon
+									name="chevron-right"
+									size={11}
+									color="muted"
+									weight="semibold"
+								/>
+							</Pressable>
+						)}
 					</View>
-				</SafeAreaView>
-			</SafeAreaProvider>
-		</Modal>
+				}
+			/>
+			<Footer workspace={workspace} onNavigate={onNavigate} />
+		</SafeAreaView>
 	);
 }

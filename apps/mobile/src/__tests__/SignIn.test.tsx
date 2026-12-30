@@ -11,13 +11,14 @@ import {
 	startBrowserSignIn,
 	completeBrowserSignIn,
 } from "@/auth/browser-sign-in";
-import { auth, signIn } from "@/auth/session";
+import { auth, signIn, signUp } from "@/auth/session";
 import { config } from "@/config";
 import { SignIn } from "@/screens/SignIn";
 
 jest.mock("../auth/session", () => ({
 	signIn: jest.fn(),
-	auth: { signUp: { email: jest.fn() }, requestPasswordReset: jest.fn() },
+	signUp: jest.fn(),
+	auth: { requestPasswordReset: jest.fn() },
 }));
 jest.mock("@/auth/browser-sign-in", () => ({
 	startBrowserSignIn: jest.fn(),
@@ -75,10 +76,10 @@ test("shows a sign-in failure without leaving the screen", async () => {
 });
 
 test("validates signup and asks for email verification before sign-in", async () => {
-	(auth.signUp.email as jest.Mock).mockResolvedValue({ error: null });
+	jest.mocked(signUp).mockResolvedValue(null);
 	const onSignedIn = await renderSignIn();
 	const user = userEvent.setup();
-	await user.press(screen.getByRole("button", { name: "Create an account" }));
+	await user.press(screen.getByRole("radio", { name: "Create an account" }));
 	await user.type(screen.getByLabelText("Name"), "  New member  ");
 	await user.type(screen.getByLabelText("Email"), "member@example.test");
 	await user.type(screen.getByLabelText("Password"), "short");
@@ -86,11 +87,10 @@ test("validates signup and asks for email verification before sign-in", async ()
 	await user.clear(screen.getByLabelText("Password"));
 	await user.type(screen.getByLabelText("Password"), "a-long-demo-password");
 	await user.press(screen.getByRole("button", { name: "Create account" }));
-	expect(auth.signUp.email).toHaveBeenCalledWith({
-		name: "New member",
+	expect(signUp).toHaveBeenCalledWith({
+		name: "  New member  ",
 		email: "member@example.test",
 		password: "a-long-demo-password",
-		callbackURL: config.webUrl,
 	});
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"Check your email to verify your account, then sign in.",
@@ -101,13 +101,25 @@ test("validates signup and asks for email verification before sign-in", async ()
 	expect(onSignedIn).not.toHaveBeenCalled();
 });
 
+test("a new member goes straight in when the server signs them in", async () => {
+	jest.mocked(signUp).mockResolvedValue("new-session");
+	const onSignedIn = await renderSignIn();
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("radio", { name: "Create an account" }));
+	await user.type(screen.getByLabelText("Name"), "New member");
+	await user.type(screen.getByLabelText("Email"), "member@example.test");
+	await user.type(screen.getByLabelText("Password"), "a-long-demo-password");
+	await user.press(screen.getByRole("button", { name: "Create account" }));
+	await waitFor(() => expect(onSignedIn).toHaveBeenCalledWith("new-session"));
+});
+
 test("retains signup fields when registration fails", async () => {
-	(auth.signUp.email as jest.Mock).mockResolvedValue({
-		error: { message: "Could not create your account." },
-	});
+	jest
+		.mocked(signUp)
+		.mockRejectedValue(new Error("Could not create your account."));
 	await renderSignIn();
 	const user = userEvent.setup();
-	await user.press(screen.getByRole("button", { name: "Create an account" }));
+	await user.press(screen.getByRole("radio", { name: "Create an account" }));
 	await user.type(screen.getByLabelText("Name"), "New member");
 	await user.type(screen.getByLabelText("Email"), "member@example.test");
 	await user.type(screen.getByLabelText("Password"), "a-long-demo-password");
@@ -167,7 +179,7 @@ test("shows the matching code before opening the browser and can cancel", async 
 	const onSignedIn = await renderSignIn();
 	const user = userEvent.setup();
 	await user.press(
-		screen.getByRole("button", { name: "Sign in with browser" }),
+		screen.getByRole("button", { name: "Continue with single sign-on" }),
 	);
 	expect(
 		await screen.findByLabelText("Sign-in code: DEMO1234"),
@@ -188,7 +200,9 @@ test("reports browser setup failures without hiding email sign-in", async () => 
 	await renderSignIn();
 	await userEvent
 		.setup()
-		.press(screen.getByRole("button", { name: "Sign in with browser" }));
+		.press(
+			screen.getByRole("button", { name: "Continue with single sign-on" }),
+		);
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"Browser sign-in unavailable",
 	);
@@ -208,7 +222,7 @@ test("opens the browser only on confirmation and returns the approved session", 
 	const onSignedIn = await renderSignIn();
 	const user = userEvent.setup();
 	await user.press(
-		screen.getByRole("button", { name: "Sign in with browser" }),
+		screen.getByRole("button", { name: "Continue with single sign-on" }),
 	);
 	await user.press(
 		await screen.findByRole("button", { name: "Continue in browser" }),
@@ -240,7 +254,7 @@ test("offers a new code after a declined browser sign-in", async () => {
 	const onSignedIn = await renderSignIn();
 	const user = userEvent.setup();
 	await user.press(
-		screen.getByRole("button", { name: "Sign in with browser" }),
+		screen.getByRole("button", { name: "Continue with single sign-on" }),
 	);
 	await user.press(
 		await screen.findByRole("button", { name: "Continue in browser" }),
@@ -277,7 +291,7 @@ test("aborts a browser sign-in when its screen unmounts", async () => {
 	const onSignedIn = await renderSignIn();
 	const user = userEvent.setup();
 	await user.press(
-		screen.getByRole("button", { name: "Sign in with browser" }),
+		screen.getByRole("button", { name: "Continue with single sign-on" }),
 	);
 	await user.press(
 		await screen.findByRole("button", { name: "Continue in browser" }),

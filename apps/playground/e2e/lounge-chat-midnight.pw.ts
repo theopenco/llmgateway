@@ -27,14 +27,14 @@ test("refreshes chat groups and timestamps across midnight without new data", as
 	await page.waitForURL(/[?&]model=auto(?:&|$)/);
 	await page.clock.install({ time: new Date("2026-03-08T23:55:00-04:00") });
 	await page.reload();
-	const sidebarChat = page.getByRole("button", { name: /Midnight notes/ });
-	await expect(sidebarChat).toContainText("Just now");
+	const sidebarChat = page.getByRole("button", { name: /^Midnight notes/ });
+	await expect(sidebarChat).toContainText("10m ago");
 	await expect(page.getByText("Today", { exact: true })).toBeVisible();
 	await page.getByRole("button", { name: /Search Chats/ }).click();
 	const dialog = page.getByRole("dialog", { name: "Search chats" });
 	await expect(dialog.getByText("Today", { exact: true })).toBeVisible();
-	const result = dialog.getByRole("button", { name: /Midnight notes/ });
-	await expect(result).toContainText("Just now");
+	const result = dialog.getByRole("option", { name: /Midnight notes/ });
+	await expect(result).toContainText("10m ago");
 	await page.clock.fastForward(6 * 60 * 1000);
 	await expect(dialog.getByText("Today", { exact: true })).toHaveCount(0);
 	await expect(result).toContainText("Yesterday");

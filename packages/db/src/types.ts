@@ -9,6 +9,12 @@ export const errorDetails = z.object({
 	statusText: z.string(),
 	responseText: z.string(),
 	cause: z.string().optional(),
+	/**
+	 * What the API told the customer about a failed video job on a platform
+	 * credential: this text, the rejection message or the neutral one. Read and
+	 * removed by `toCustomerLog`.
+	 */
+	customerText: z.enum(["stored", "rejection", "neutral"]).optional(),
 });
 
 export const toolFunction = z.object({
@@ -203,6 +209,7 @@ type SerializedOrganizationBase = Omit<
 	// Admin-only content filter pin and enforcement override.
 	| "contentFilterTierOverride"
 	| "contentFilterLogOnly"
+	| "contentFilterExempt"
 	// Admin-only provider/model access restriction.
 	| "providerAccessRestriction"
 	// Served by GET /orgs/{id}/compliance-alerts.
@@ -224,6 +231,8 @@ type SerializedOrganizationBase = Omit<
 	| "chatPlanExpiresAt"
 	| "chatPlanCardFingerprint"
 	| "lastTopUpAmount"
+	// Served by GET /orgs/{id}/credit-alerts.
+	| "creditAlertRecipients"
 	// LLM SDK internals — not part of the dashboard-facing API surface.
 	| "endUserMarginBalance"
 	| "stripeConnectAccountId"
@@ -233,6 +242,13 @@ type SerializedOrganizationBase = Omit<
 	// Internal abuse-review state, surfaced in the admin dashboard only. The
 	// enforcement messages on top-up and inference already explain the block.
 	| "riskFlagged"
+	// Admin-only referral minimum override; GET /orgs/{id}/referral-stats
+	// reports the resulting eligibility.
+	| "referralUnlocked"
+	// Admin-only opt-in to the Blood gateway.
+	| "bloodGatewayEnabled"
+	// Trust & safety state, admin dashboard only.
+	| "legalHoldUntil"
 	// GET /orgs returns the effective list instead.
 	| "enterpriseFeatures"
 > & {

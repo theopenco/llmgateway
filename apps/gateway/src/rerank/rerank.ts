@@ -1,4 +1,5 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import { buildRoutingAttempt } from "@/chat/tools/build-routing-attempt.js";
@@ -37,6 +38,7 @@ import {
 	findOrganizationById,
 	findProjectById,
 	findProviderKey,
+	listOrganizationProviderKeys,
 } from "@/lib/cached-queries.js";
 import {
 	assertProviderCompliant,
@@ -47,6 +49,7 @@ import {
 	assertTestWalletModelAllowed,
 } from "@/lib/end-user-session.js";
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
+import { CodedHTTPException } from "@/lib/error-response.js";
 import {
 	rateLimitHeaders,
 	standardErrorResponses,
@@ -59,6 +62,8 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
+import { resolveModelDeployment } from "@/lib/resolve-model-deployment.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
@@ -71,14 +76,23 @@ import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 
 import {
+	bedrockKeyCanServeRegion,
+	bedrockKeyStaysInEurope,
+	buildRerankRequest,
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
 	providerKeyLabel,
 	readProviderKey,
+	toBedrockRegionBaseUrl,
 	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
-import { models as modelDefinitions, type Provider } from "@llmgateway/models";
+import {
+	getProviderDefinition,
+	getProviderEnvValue,
+	models as modelDefinitions,
+	type Provider,
+} from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -189,9 +203,10 @@ function findRerankMapping(modelId: string): {
 			if (requestedProvider && candidate.providerId !== requestedProvider) {
 				continue;
 			}
-			if (model.id === modelKey) {
+			const deployment = resolveModelDeployment(model, candidate, modelKey);
+			if (deployment) {
 				return {
-					mapping: candidate,
+					mapping: deployment,
 					modelDef: model,
 					modelDefId: model.id,
 					explicitProvider: requestedProvider !== undefined,
@@ -200,6 +215,34 @@ function findRerankMapping(modelId: string): {
 		}
 	}
 	return null;
+}
+
+const SEARCH_UNIT_DOCUMENT_CHUNKS = 100;
+const SEARCH_UNIT_CHUNK_TOKENS = 512;
+
+/**
+ * Search units a rerank request bills under per-query pricing: one per 100
+ * document chunks, where a document longer than 512 tokens together with the
+ * query counts as several chunks. Tokens are estimated at four characters each.
+ */
+export function countRerankSearchUnits(
+	query: string,
+	documents: string[],
+): number {
+	const queryChars = query.length;
+	const chunks = documents.reduce(
+		(sum, document) =>
+			sum +
+			Math.max(
+				1,
+				Math.ceil(
+					Math.ceil((queryChars + document.length) / 4) /
+						SEARCH_UNIT_CHUNK_TOKENS,
+				),
+			),
+		0,
+	);
+	return Math.max(1, Math.ceil(chunks / SEARCH_UNIT_DOCUMENT_CHUNKS));
 }
 
 async function assertCreditsAvailableForRerank(
@@ -483,6 +526,17 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 	});
 
 	const isDeepInfra = providerId === "deepinfra";
+	const isBedrock = providerId === "aws-bedrock";
+	const regionBaseUrl = rerankMapping.region
+		? getProviderDefinition(providerId)?.regionConfig?.endpointMap[
+				rerankMapping.region
+			]
+		: undefined;
+
+	// Bedrock serves a rerank model from fixed regions, whatever the key says.
+	const bedrockRegion = isBedrock ? rerankMapping.region : undefined;
+	const mayServeRegion = (key: InferSelectModel<typeof tables.providerKey>) =>
+		bedrockKeyCanServeRegion(key, bedrockRegion);
 
 	interface RerankAttempt {
 		providerKey: InferSelectModel<typeof tables.providerKey> | undefined;
@@ -516,12 +570,44 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 
 		const excludedProviderKeyIds = failedKeys.providerKeyIdsFor(
 			providerId,
-			undefined,
+			rerankMapping.region,
 		);
 		const excludedEnvKeyIndices = failedKeys.envKeyIndicesFor(
 			providerId,
-			undefined,
+			rerankMapping.region,
 		);
+
+		const findOwnKey = async () => {
+			const byokFilter = buildByokKeyFilter(modelDefId);
+			const key = await findProviderKey(
+				project.organizationId,
+				providerId,
+				upstreamModel,
+				excludedProviderKeyIds,
+				(row) => byokFilter(row) && mayServeRegion(row),
+			);
+			if (key || !bedrockRegion) {
+				return key;
+			}
+			// Counts failed, rate-limited and disallowed keys too: hybrid mode must
+			// not send their requests out of Europe with our credential.
+			const ownKeys = await listOrganizationProviderKeys(
+				project.organizationId,
+				providerId,
+			);
+			if (
+				ownKeys.some(
+					(row) =>
+						byokFilter(row) && bedrockKeyStaysInEurope(row, bedrockRegion),
+				)
+			) {
+				throw new CodedHTTPException(400, {
+					message: `Model "${modelDefId}" runs in ${bedrockRegion}. Your ${providerId} key is set to a European region or address, so the request was not sent there. Use another key or another model.`,
+					code: "model_not_available_in_region",
+				});
+			}
+			return undefined;
+		};
 
 		const resolveCredits = async () => {
 			const platformCredential = await resolvePlatformCredential(
@@ -531,10 +617,26 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					model: modelDefId,
 					variant: envVariant,
 					organizationId: project.organizationId,
-					region: undefined,
+					region: rerankMapping.region,
+					includeUnpinned: true,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
 					excludedProviderKeyIds,
+					filter: mayServeRegion,
+					envFilter: (configIndex) => {
+						const setting = (key: string) =>
+							getProviderEnvValue(
+								providerId as Provider,
+								key,
+								configIndex,
+								undefined,
+								envVariant,
+							);
+						return bedrockKeyCanServeRegion(
+							{ baseUrl: setting("baseUrl"), region: setting("region") },
+							bedrockRegion,
+						);
+					},
 				},
 			);
 			managedKeyInner = platformCredential.managedKey;
@@ -544,13 +646,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 		};
 
 		if (project.mode === "api-keys") {
-			providerKeyInner = await findProviderKey(
-				project.organizationId,
-				providerId,
-				upstreamModel,
-				excludedProviderKeyIds,
-				buildByokKeyFilter(modelDefId),
-			);
+			providerKeyInner = await findOwnKey();
 			if (!providerKeyInner) {
 				throw new HTTPException(400, {
 					message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
@@ -569,13 +665,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 
 			await resolveCredits();
 		} else if (project.mode === "hybrid") {
-			providerKeyInner = await findProviderKey(
-				project.organizationId,
-				providerId,
-				upstreamModel,
-				excludedProviderKeyIds,
-				buildByokKeyFilter(modelDefId),
-			);
+			providerKeyInner = await findOwnKey();
 			if (providerKeyInner) {
 				usedToken = readProviderKey(providerKeyInner);
 			} else {
@@ -602,14 +692,18 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 			});
 		}
 
-		const resolvedBaseUrl = trimTrailingSlashes(
+		const configuredBaseUrl =
 			providerKeyInner?.baseUrl ??
-				getCredentialSetting(
-					providerId as Provider,
-					"baseUrl",
-					{ providerKey: providerKeyInner, managedKey: managedKeyInner },
-					{ configIndex, variant: envVariant },
-				) ??
+			getCredentialSetting(
+				providerId as Provider,
+				"baseUrl",
+				{ providerKey: providerKeyInner, managedKey: managedKeyInner },
+				{ configIndex, variant: envVariant },
+			);
+		const resolvedBaseUrl = trimTrailingSlashes(
+			(configuredBaseUrl &&
+				toBedrockRegionBaseUrl(configuredBaseUrl, bedrockRegion)) ??
+				regionBaseUrl ??
 				getProviderDefaultBaseUrl(providerId),
 		);
 		if (!resolvedBaseUrl) {
@@ -618,37 +712,20 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 			});
 		}
 
-		let upstreamUrl: string;
-		let requestBody: Record<string, unknown>;
+		const { url: upstreamUrl, body: requestBody } = buildRerankRequest(
+			providerId,
+			resolvedBaseUrl,
+			upstreamModel,
+			{ query, documents, top_n },
+		);
 
-		if (isDeepInfra) {
-			// DeepInfra rerank uses the inference endpoint
-			// (https://api.deepinfra.com/v1/inference/{externalId}), which is a
-			// sibling of the OpenAI-compatible surface the base URL points at
-			// (https://api.deepinfra.com/v1/openai). Drop that suffix so the path
-			// doesn't double up to /v1/openai/v1/inference and 404.
-			const inferenceBaseUrl = resolvedBaseUrl.replace(/\/v1\/openai\/?$/, "");
-			upstreamUrl = `${inferenceBaseUrl}/v1/inference/${upstreamModel}`;
-			requestBody = {
-				queries: [query],
-				documents,
-			};
-		} else {
-			// Generic provider: assume a Cohere-compatible rerank endpoint
-			upstreamUrl = `${resolvedBaseUrl}/v1/rerank`;
-			requestBody = {
-				model: upstreamModel,
-				query,
-				documents,
-				...(top_n !== undefined ? { top_n } : {}),
-			};
-		}
-
-		if (return_documents !== undefined) {
-			requestBody.return_documents = return_documents;
-		}
-		if (max_chunks_per_doc !== undefined) {
-			requestBody.max_chunks_per_doc = max_chunks_per_doc;
+		if (!isBedrock) {
+			if (return_documents !== undefined) {
+				requestBody.return_documents = return_documents;
+			}
+			if (max_chunks_per_doc !== undefined) {
+				requestBody.max_chunks_per_doc = max_chunks_per_doc;
+			}
 		}
 
 		return {
@@ -669,7 +746,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 	async function resolveNextAttempt(
 		failedAttempt: RerankAttempt,
 	): Promise<RerankAttempt | null> {
-		failedKeys.remember(providerId, undefined, {
+		failedKeys.remember(providerId, rerankMapping.region, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
 			providerKeyId:
@@ -919,6 +996,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 									? "Upstream provider timeout"
 									: "Failed to connect to provider",
 								fetchError.message,
+								credentialSource,
 							),
 							type: isTimeout ? "upstream_timeout" : "upstream_error",
 							param: null,
@@ -1044,6 +1122,23 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					continue;
 				}
 
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
+					finishReason,
+					credentialSource,
+				});
+				if (accountError) {
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
+				}
+
 				// Stealth providers: never pass the raw upstream error body through
 				// to the client — only the upstream status code may be surfaced.
 				if (shouldRedactProviderError(providerId)) {
@@ -1114,7 +1209,10 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 
 				let results = scores.map((score, index) => ({
 					index,
-					relevance_score: score,
+					relevance_score:
+						rerankMapping.rerankScoreType === "logit"
+							? 1 / (1 + Math.exp(-score))
+							: score,
 					...(return_documents ? { document: documents[index] } : {}),
 				}));
 
@@ -1143,13 +1241,58 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 				if (!normalizedResponse.id) {
 					normalizedResponse.id = requestId;
 				}
+				// Cohere returns `document` as { text }; our schema returns the text.
+				if (Array.isArray(normalizedResponse.results)) {
+					normalizedResponse.results = normalizedResponse.results.map(
+						(item: Record<string, unknown>) => {
+							const doc = item?.document as { text?: unknown } | undefined;
+							return doc &&
+								typeof doc === "object" &&
+								typeof doc.text === "string"
+								? { ...item, document: doc.text }
+								: item;
+						},
+					);
+				}
+				if (
+					isBedrock &&
+					return_documents &&
+					Array.isArray(normalizedResponse.results)
+				) {
+					normalizedResponse.results = normalizedResponse.results.map(
+						(item: Record<string, unknown>) =>
+							typeof item?.index === "number"
+								? { ...item, document: documents[item.index] }
+								: item,
+					);
+				}
+				// Token-billed rerankers report the billed tokens in
+				// meta.billed_units.input_tokens (Cohere Rerank 5) or
+				// usage.total_tokens (Prime Intellect).
+				const meta = normalizedResponse.meta as
+					{ billed_units?: { input_tokens?: unknown } } | undefined;
+				const usage = normalizedResponse.usage as
+					{ total_tokens?: unknown } | undefined;
+				const billedTokens =
+					meta?.billed_units?.input_tokens ?? usage?.total_tokens;
+				if (typeof billedTokens === "number" && Number.isFinite(billedTokens)) {
+					promptTokens = billedTokens;
+					totalTokens = billedTokens;
+				}
 			}
 			normalizedResponse.model = responseModel;
 
 			// Calculate cost from input tokens
 			const inputPrice = Number(rerankMapping.inputPrice ?? "0");
 			const inputCost = promptTokens !== null ? inputPrice * promptTokens : 0;
-			const requestCostNum = Number(rerankMapping.requestPrice ?? "0");
+			// Per-query pricing (Bedrock) charges requestPrice per search unit.
+			const searchUnits =
+				rerankMapping.requestPriceUnit === "search_unit"
+					? countRerankSearchUnits(query, documents)
+					: undefined;
+			const requestCostNum = new Decimal(rerankMapping.requestPrice ?? "0")
+				.mul(searchUnits ?? 1)
+				.toNumber();
 			const cost = inputCost + requestCostNum;
 
 			routingAttempts.push(
@@ -1204,7 +1347,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					imageInputCost: null,
 					imageOutputCost: null,
 					cost,
-					estimatedCost: promptTokens === null,
+					estimatedCost: promptTokens === null && searchUnits === undefined,
 					discount: null,
 					pricingTier: null,
 					dataStorageCost: calculateDataStorageCost(
@@ -1225,9 +1368,12 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					normalizedResponse,
 					cost,
 					{ input_cost: inputCost, request_cost: requestCostNum },
-					promptTokens !== null
-						? { input_tokens: promptTokens, total_tokens: totalTokens }
-						: {},
+					{
+						...(promptTokens !== null
+							? { input_tokens: promptTokens, total_tokens: totalTokens }
+							: {}),
+						...(searchUnits !== undefined ? { search_units: searchUnits } : {}),
+					},
 				),
 			);
 		}

@@ -187,8 +187,13 @@ describe("e2e rerank", getConcurrentTestOptions(), () => {
 		expect(log!.usedModel).toBe(model);
 		expect(log!.hasError).toBe(false);
 		// Cross-encoder rerankers have no output tokens, so only the prompt side
-		// is billed and the cost must still be a real (non-estimated) number.
-		expect(Number(log!.promptTokens)).toBeGreaterThan(0);
+		// (or, under per-query pricing, the search units) is billed and the cost
+		// must still be a real (non-estimated) number.
+		if (rerankModels[0]?.provider.requestPriceUnit === "search_unit") {
+			expect(Number(log!.requestCost)).toBeGreaterThan(0);
+		} else {
+			expect(Number(log!.promptTokens)).toBeGreaterThan(0);
+		}
 		expect(log!.completionTokens).toBeNull();
 		expect(log!.estimatedCost).toBe(false);
 		expect(Number(log!.cost)).toBeGreaterThan(0);

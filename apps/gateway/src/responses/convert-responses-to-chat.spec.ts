@@ -116,6 +116,39 @@ describe("compaction round trip", () => {
 		});
 	});
 
+	it("carries the prompt's cache writes and audio in the compaction usage", () => {
+		const compacted = convertChatResponseToCompaction(
+			{
+				choices: [{ message: { content: "Summary." } }],
+				usage: {
+					prompt_tokens: 60000,
+					completion_tokens: 500,
+					total_tokens: 60500,
+					prompt_tokens_details: {
+						cached_tokens: 0,
+						cache_write_tokens: 50000,
+						cache_creation: {
+							ephemeral_5m_input_tokens: 50000,
+							ephemeral_1h_input_tokens: 0,
+						},
+					},
+				},
+			},
+			history,
+			"resp_compact_usage",
+			1_700_000_000,
+		);
+
+		expect(compacted.usage.input_tokens_details).toEqual({
+			cached_tokens: 0,
+			cache_write_tokens: 50000,
+			cache_creation: {
+				ephemeral_5m_input_tokens: 50000,
+				ephemeral_1h_input_tokens: 0,
+			},
+		});
+	});
+
 	it("skips compaction items the gateway did not create", () => {
 		const messages = convertResponsesInputToMessages([
 			{
@@ -143,5 +176,56 @@ describe("compaction round trip", () => {
 			(entry) => (entry as { type?: string }).type === "compaction",
 		) as { id: string };
 		expect(item.id).toMatch(/^cmp_gw_/);
+	});
+});
+
+describe("convertResponsesInputToMessages tool output images", () => {
+	const url = "data:image/png;base64,iVBORw0KGgo=";
+	const toolContent = (output: Array<Record<string, unknown>>) =>
+		convertResponsesInputToMessages([
+			{
+				type: "function_call",
+				call_id: "call_1",
+				name: "screenshot",
+				arguments: "{}",
+			},
+			{ type: "function_call_output", call_id: "call_1", output },
+		] as Input)[1]!.content;
+
+	it("keeps an input_image part as an image", () => {
+		expect(
+			toolContent([
+				{ type: "input_text", text: "captured" },
+				{ type: "input_image", image_url: url, detail: "low" },
+			]),
+		).toEqual([
+			{ type: "text", text: "captured" },
+			{ type: "image_url", image_url: { url, detail: "low" } },
+		]);
+	});
+
+	it("keeps parts a tool message cannot carry as stringified text", () => {
+		const fileImage = { type: "input_image", file_id: "file_1" };
+		const file = {
+			type: "input_file",
+			filename: "a.pdf",
+			file_data: "data:application/pdf;base64,JVBERi0=",
+		};
+		expect(
+			toolContent([{ type: "input_image", image_url: url }, fileImage, file]),
+		).toEqual([
+			{ type: "image_url", image_url: { url } },
+			{ type: "text", text: JSON.stringify(fileImage) },
+			{ type: "text", text: JSON.stringify(file) },
+		]);
+	});
+
+	it("keeps the stringified form for outputs without an image URL", () => {
+		for (const output of [
+			[{ type: "input_text", text: "done" }],
+			[{ type: "input_image", file_id: "file_1" }],
+		]) {
+			expect(toolContent(output)).toBe(JSON.stringify(output));
+		}
 	});
 });

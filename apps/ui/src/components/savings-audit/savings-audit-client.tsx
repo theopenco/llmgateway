@@ -2,7 +2,6 @@
 
 import { FileUp, Lock } from "lucide-react";
 import Link from "next/link";
-import Papa from "papaparse";
 import { useId, useRef, useState } from "react";
 
 import { TrackedLink } from "@/components/home/tracked-link";
@@ -38,18 +37,16 @@ import { formatCompactNumber } from "@llmgateway/shared/number-format";
 import { AgentPrompt } from "./agent-prompt";
 import {
 	COLUMN_ROLES,
-	PLATFORM_FEE_RATE,
 	REQUIRED_ROLES,
 	ROLE_LABELS,
-	UsageAggregator,
 	detectColumns,
 	formatAuditUsd,
 	missingRoles,
-	sampleCsv,
-	type AuditResult,
 	type ColumnMapping,
 	type ColumnRole,
-} from "./audit";
+} from "./audit-columns";
+
+import type { AuditResult } from "./audit";
 
 type Source = File | string;
 
@@ -63,8 +60,15 @@ interface Loaded {
 	mapping: ColumnMapping;
 }
 
-function readHeaders(source: Source): Promise<string[]> {
-	return new Promise((resolve, reject) => {
+// papaparse and the catalogue-backed pricing engine are only needed once a
+// file is loaded, so they stay out of the page's initial bundle.
+function loadEngine() {
+	return Promise.all([import("papaparse"), import("./audit")]);
+}
+
+async function readHeaders(source: Source): Promise<string[]> {
+	const [{ default: Papa }] = await loadEngine();
+	return await new Promise((resolve, reject) => {
 		Papa.parse<Record<string, unknown>>(source, {
 			header: true,
 			preview: 1,
@@ -75,11 +79,12 @@ function readHeaders(source: Source): Promise<string[]> {
 	});
 }
 
-function runAudit(
+async function runAudit(
 	source: Source,
 	mapping: ColumnMapping,
 ): Promise<AuditResult> {
-	return new Promise((resolve, reject) => {
+	const [{ default: Papa }, { UsageAggregator }] = await loadEngine();
+	return await new Promise((resolve, reject) => {
 		const aggregator = new UsageAggregator(mapping);
 		Papa.parse<Record<string, unknown>>(source, {
 			header: true,
@@ -96,6 +101,7 @@ export function SavingsAuditClient() {
 	const inputRef = useRef<HTMLInputElement>(null);
 	const [loaded, setLoaded] = useState<Loaded | null>(null);
 	const [result, setResult] = useState<AuditResult | null>(null);
+	const [feePercent, setFeePercent] = useState(0);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const [dragging, setDragging] = useState(false);
@@ -120,8 +126,12 @@ export function SavingsAuditClient() {
 		if (missingRoles(next.mapping).length > 0) {
 			return;
 		}
-		const audited = await runAudit(next.source, next.mapping);
+		const [audited, { PLATFORM_FEE_RATE }] = await Promise.all([
+			runAudit(next.source, next.mapping),
+			import("./audit"),
+		]);
 		if (run === latestRun.current) {
+			setFeePercent(PLATFORM_FEE_RATE.mul(100).toNumber());
 			setResult(audited);
 		}
 	};
@@ -143,9 +153,13 @@ export function SavingsAuditClient() {
 		setBusy(false);
 	};
 
-	const load = async (source: Source, name: string) => {
+	const load = async (
+		getSource: () => Source | Promise<Source>,
+		name: string,
+	) => {
 		const run = start();
 		try {
+			const source = await getSource();
 			const headers = await readHeaders(source);
 			if (run !== latestRun.current) {
 				return;
@@ -185,7 +199,6 @@ export function SavingsAuditClient() {
 	};
 
 	const missing = loaded ? missingRoles(loaded.mapping) : [];
-	const feePercent = PLATFORM_FEE_RATE.mul(100).toNumber();
 
 	return (
 		<section className="pt-28 pb-16 md:pt-36">
@@ -219,7 +232,7 @@ export function SavingsAuditClient() {
 									setDragging(false);
 									const file = event.dataTransfer.files[0];
 									if (file) {
-										void load(file, file.name);
+										void load(() => file, file.name);
 									}
 								}}
 								className={cn(
@@ -249,7 +262,7 @@ export function SavingsAuditClient() {
 									onChange={(event) => {
 										const file = event.target.files?.[0];
 										if (file) {
-											void load(file, file.name);
+											void load(() => file, file.name);
 										}
 										event.target.value = "";
 									}}
@@ -264,7 +277,12 @@ export function SavingsAuditClient() {
 									type="button"
 									variant="outline"
 									disabled={busy}
-									onClick={() => load(sampleCsv(), "sample-usage.csv")}
+									onClick={() =>
+										load(
+											async () => (await import("./audit")).sampleCsv(),
+											"sample-usage.csv",
+										)
+									}
 								>
 									Try sample data
 								</Button>

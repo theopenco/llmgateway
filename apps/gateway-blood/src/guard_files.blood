@@ -1,0 +1,147 @@
+/// Which files a request may bring along (`rules/system/files.ts`): those attached to a message, and those written into its
+/// text as data URLs.
+namespace gateway.guard
+
+/// Extensions the settings may name instead of a type.
+priv const EXTENSIONS: [(str, str); 30] = [
+    ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("png", "image/png"), ("gif", "image/gif"), ("webp", "image/webp"), ("heic", "image/heic"),
+    ("pdf", "application/pdf"), ("txt", "text/plain"), ("md", "text/markdown"), ("md", "text/x-markdown"), ("csv", "text/csv"), ("json", "application/json"),
+    ("xml", "application/xml"), ("xml", "text/xml"), ("html", "text/html"), ("doc", "application/msword"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), ("mp3", "audio/mpeg"), ("mp3", "audio/mp3"), ("wav", "audio/wav"),
+    ("wav", "audio/x-wav"), ("m4a", "audio/mp4"), ("m4a", "audio/m4a"), ("ogg", "audio/ogg"), ("flac", "audio/flac"), ("webm", "audio/webm"), ("webm", "video/webm"),
+    ("mp4", "video/mp4"),
+]
+/// The second type of the last one, which is only allowed and never guessed.
+priv const MP4_SOUND: str = "audio/mp4"
+
+priv const SOUNDS: [(str, str); 12] = [
+    ("mp3", "audio/mpeg"), ("mpeg", "audio/mpeg"), ("mpga", "audio/mpeg"), ("wav", "audio/wav"), ("aac", "audio/aac"), ("aiff", "audio/aiff"),
+    ("flac", "audio/flac"), ("m4a", "audio/mp4"), ("mp4", "audio/mp4"), ("ogg", "audio/ogg"), ("pcm", "audio/pcm"), ("webm", "audio/webm"),
+]
+
+struct File {
+    mime: Option<str>,
+    /// Without its encoding. None for one that is elsewhere.
+    bytes: Option<u64>,
+}
+
+/// `checkMessageFiles`: what is wrong with the files, each complaint once.
+fn check_files(rules: Rules, messages: gateway.value.Value, allowed: Vec<str>, most_mb: f64, mut m: gateway.regexp.Machine) -> Vec<str> fails { gateway.regexp.Exhausted } {
+    let files: Vec<File> = []
+    if messages is .List(list) { for message in list { rules.collect_files(message, mut files, mut m)? } }
+    let found: Vec<str> = []
+    for file in files {
+        if file.mime is .Some(mime) && !mime.is_empty() && !is_allowed(mime, allowed) { add_once(mut found, "Blocked file type: ${gateway.safety_env.lower(mime)}") }
+        if most_mb > 0.0 && file.bytes is .Some(bytes) && bytes.to_f64() > most_mb * 1_048_576.0 {
+            let text = std.bytes.Bytes.new()
+            gateway.js.push_number(mut text, most_mb)
+            add_once(mut found, "File larger than ${text.into_str_lossy()} MB")
+        }
+    }
+    found
+}
+
+fn add_once(mut list: Vec<str>, move text: str) { if !list.contains(text) { list.push(text) } }
+
+/// `isFileTypeAllowed`. Without any types all are.
+priv fn is_allowed(given: str, allowed: Vec<str>) -> bool {
+    if allowed.is_empty() { return true }
+    let mime = gateway.safety_env.lower(given)
+    for entry in allowed {
+        let name = gateway.safety_env.lower(gateway.safety_text.trim(entry))
+        if name.starts_with(".") { name = name[1..].clone() }
+        let fits = if name.ends_with("/*") {
+            mime.starts_with(name[..(name.len() - 1)])
+        } else if name.contains("/") {
+            mime == name
+        } else {
+            EXTENSIONS.any({ known => known.0 == name && known.1 == mime }) || name == "mp4" && mime == MP4_SOUND
+        }
+        if fits { return true }
+    }
+    false
+}
+
+priv fn Rules.collect_files(rules: Rules, message: gateway.value.Value, mut files: Vec<File>, mut m: gateway.regexp.Machine) fails { gateway.regexp.Exhausted } {
+    let .Some(content) = gateway.value.get(message, "content") else { return }
+    if content is .Text(text) {
+        rules.collect_written(text, mut files, mut m)?
+        return
+    }
+    let .List(parts) = content else { return }
+    for part in parts {
+        let kind: str = if gateway.value.text_at(part, "type") is .Some(name) { name.to_owned() } else { "" }
+        if kind == "text" {
+            if gateway.value.text_at(part, "text") is .Some(text) { rules.collect_written(text, mut files, mut m)? }
+            continue
+        }
+        let .Some(source) = gateway.value.get(part, kind) else { continue }
+        if kind == "image_url" {
+            if gateway.value.text_at(source, "url") is .Some(url) && !url.is_empty() {
+                files.push(if url.starts_with("data:") { of_data_url(url) } else { File { mime: if gateway.url.parse(url) is .Some(parsed) { mime_of_name(parsed.path) } else { .None }, bytes: .None } })
+            }
+        } else if kind == "input_audio" {
+            if gateway.value.text_at(source, "data") is .Some(data) && !data.is_empty() {
+                let format: str = if gateway.value.text_at(source, "format") is .Some(name) { name.to_owned() } else { "" }
+                let mime: Option<str> = .None
+                for (name, known) in SOUNDS { if name == format { mime = .Some(known.clone()) } }
+                files.push(File { mime, bytes: .Some(decoded_len(data)) })
+            }
+        } else if kind == "file" {
+            if gateway.value.text_at(source, "file_data") is .Some(data) && !data.is_empty() {
+                let file = if data.starts_with("data:") { of_data_url(data) } else { File { mime: .None, bytes: .Some(decoded_len(data)) } }
+                if file.mime is .None && gateway.value.text_at(source, "filename") is .Some(name) { file.mime = mime_of_name(name) }
+                files.push(file)
+            }
+        }
+    }
+}
+
+/// Files in a text.
+priv fn Rules.collect_written(rules: Rules, text: str, mut files: Vec<File>, mut m: gateway.regexp.Machine) fails { gateway.regexp.Exhausted } {
+    if !text.contains(";base64,") { return }
+    let units = gateway.regexp.units(text)
+    let at: u64 = 0
+    while rules.written_file.find(units, at, mut m)? {
+        let (type_from, type_to) = m.span(1) ?? (0, 0)
+        let (from, to) = m.span(2) ?? (0, 0)
+        files.push(File { mime: .Some(gateway.regexp.text_of(units[type_from..type_to])), bytes: .Some(decoded_len(gateway.regexp.text_of(units[from..to]))) })
+        at = to
+    }
+}
+
+/// The type a data URL names, and how much is behind its first comma.
+priv fn of_data_url(url: str) -> File {
+    let bytes: [u8] = url
+    let end: u64 = 5
+    while end < bytes.len() && bytes[end] != ';' && bytes[end] != ',' { end += 1 }
+    let comma = std.bytes.find_byte(bytes, 0, bytes.len(), ',')
+    let mime: Option<str> = if end > 5 && comma < bytes.len() { .Some(url[5..end].clone()) } else { .None }
+    File { mime, bytes: .Some(decoded_len(if comma < bytes.len() { url[(comma + 1)..] } else { url })) }
+}
+
+/// `base64Bytes`: how much a text stands for, whatever is in it.
+priv fn decoded_len(data: str) -> u64 {
+    let spaces: u64 = 0
+    let is_ascii = std.text.is_ascii(data)
+    if is_ascii {
+        for b in std.bytes.of_str(data) { if b == ' ' || b >= 9 && b <= 13 { spaces += 1 } }
+    } else {
+        for unit in gateway.regexp.units(data) { if gateway.regexp.is_space(unit) { spaces += 1 } }
+    }
+    let len = (if is_ascii { data.len() } else { gateway.halves.len(data) }) - spaces
+    let padding: u64 = if data.ends_with("==") { 2 } else if data.ends_with("=") { 1 } else { 0 }
+    let whole = len * 3 / 4
+    if whole > padding { whole - padding } else { 0 }
+}
+
+/// What the extension of a file's name says.
+priv fn mime_of_name(name: str) -> Option<str> {
+    let path = name.split("?")[0].split("#")[0].clone()
+    let parts = path.split(".")
+    let lower = gateway.safety_env.lower(parts[parts.len() - 1])
+    if lower.is_empty() || lower == name { return .None }
+    for (known, mime) in EXTENSIONS { if known == lower { return .Some(mime.clone()) } }
+    .None
+}

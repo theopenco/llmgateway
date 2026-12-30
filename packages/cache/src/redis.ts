@@ -2,7 +2,10 @@ import { Redis } from "ioredis";
 
 import { logger } from "@llmgateway/logger";
 
-import { closeCacheInvalidationClients } from "./invalidation-fanout.js";
+import {
+	closeCacheInvalidationClients,
+	fanOutCacheInvalidation,
+} from "./invalidation-fanout.js";
 import { baseRedisOptions } from "./redis-options.js";
 
 export const redisClient = new Redis({
@@ -16,12 +19,55 @@ redisClient.on("error", (err) => logger.error("Redis Client Error", err));
 
 export const LOG_QUEUE = "log_queue_" + process.env.NODE_ENV;
 
+export const CREDIT_CHANGES_CHANNEL = `credit-changes:${redisClient.options.db}`;
+
+export async function publishCreditChanges(organizationIds: string[]) {
+	if (!organizationIds.length) {
+		return;
+	}
+	const payload = JSON.stringify(organizationIds);
+	try {
+		await fanOutCacheInvalidation(
+			"credit-changes",
+			redisClient,
+			async (client) => {
+				await client.publish(CREDIT_CHANGES_CHANNEL, payload);
+			},
+		);
+	} catch (error) {
+		logger.warn("Failed to notify credit watchers", { error });
+	}
+}
+
+/** Largest message to publish. Redis takes 512 MB per argument. */
+export const QUEUE_ITEM_MAX_BYTES = 256 * 1024 * 1024;
+
+/** Undefined above the item limit, or above what a JavaScript string holds. */
+function toQueueItem(message: unknown): string | undefined {
+	try {
+		const item = JSON.stringify(message);
+		return Buffer.byteLength(item) > QUEUE_ITEM_MAX_BYTES ? undefined : item;
+	} catch (error) {
+		if (error instanceof RangeError) {
+			return undefined;
+		}
+		throw error;
+	}
+}
+
+/** Publishes `getSmaller()` instead of a message above the item limit. */
 export async function publishToQueue(
 	queue: string,
 	message: unknown,
+	getSmaller?: () => unknown,
 ): Promise<void> {
 	try {
-		await redisClient.lpush(queue, JSON.stringify(message));
+		const item =
+			toQueueItem(message) ?? (getSmaller && toQueueItem(getSmaller()));
+		if (item === undefined) {
+			throw new Error("Message exceeds the queue item limit");
+		}
+		await redisClient.lpush(queue, item);
 	} catch (error) {
 		const msg = message as Record<string, unknown> | undefined;
 		const item = msg

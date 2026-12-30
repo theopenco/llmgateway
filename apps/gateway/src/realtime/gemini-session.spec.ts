@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 
 import { Decimal } from "decimal.js";
+import { HTTPException } from "hono/http-exception";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { findApiKeyByToken } from "@/lib/cached-queries.js";
@@ -1189,7 +1190,7 @@ describe("Gemini realtime pre-dispatch authorization", () => {
 			const { upstream, session, clientSends, gatewayErrors } =
 				await openSession();
 			vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-				new Error("provider policy revoked"),
+				new HTTPException(403, { message: "provider policy revoked" }),
 			);
 			clientSends(message);
 			await flush();
@@ -1282,7 +1283,7 @@ describe("Gemini realtime pre-dispatch ordering", () => {
 		expect(recordRealtimeResponse).toHaveBeenCalledTimes(1);
 		upstream.sent.length = 0;
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("compliance revoked while idle"),
+			new HTTPException(403, { message: "compliance revoked while idle" }),
 		);
 		clientSends({ realtimeInput: { text: "next turn" } });
 		await flush();
@@ -1302,7 +1303,7 @@ describe("Gemini realtime pre-dispatch ordering", () => {
 		await flush();
 		upstream.sent.length = 0;
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("compliance revoked"),
+			new HTTPException(403, { message: "compliance revoked" }),
 		);
 		clientSends({ realtimeInput: { activityStart: {} } });
 		await flush();
@@ -1342,7 +1343,7 @@ describe("Gemini setup content authorization", () => {
 	it("rejects setup instructions if compliance was revoked after preflight", async () => {
 		const { upstream, session, clientSends, gatewayErrors } = createSession();
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("policy revoked before setup"),
+			new HTTPException(403, { message: "policy revoked before setup" }),
 		);
 		clientSends({
 			setup: {
@@ -1373,7 +1374,9 @@ describe("Gemini explicit input stream boundaries", () => {
 			await flush();
 			upstream.sent.length = 0;
 			vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-				new Error("policy revoked after explicit input end"),
+				new HTTPException(403, {
+					message: "policy revoked after explicit input end",
+				}),
 			);
 			clientSends({
 				realtimeInput: {

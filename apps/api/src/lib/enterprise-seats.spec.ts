@@ -11,6 +11,7 @@ import {
 	withEnterpriseSeatForOrganization,
 	withEnterpriseSeatsForPromotion,
 } from "./enterprise-seats.js";
+import { UserOrganizationLimitError } from "./user-organization-limit.js";
 
 import type { EnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
@@ -162,5 +163,25 @@ describe("Enterprise seat transactions", () => {
 		await expect(
 			addMembership("enterprise-b", "user-3", standardLicense),
 		).rejects.toBeInstanceOf(EnterpriseSeatLimitError);
+	});
+
+	it("caps a user's organizations only where admins can raise the limit", async () => {
+		const ids = ["cap-1", "cap-2", "cap-3", "cap-4"];
+		await db
+			.insert(tables.organization)
+			.values(
+				ids.map((id) => ({ id, name: id, billingEmail: `${id}@example.com` })),
+			);
+		for (const id of ids.slice(0, 3)) {
+			await addMembership(id, "user-3", license(10));
+		}
+		await expect(
+			addMembership("cap-4", "user-3", license(10)),
+		).rejects.toBeInstanceOf(UserOrganizationLimitError);
+		await addMembership(
+			"cap-4",
+			"user-3",
+			license(10, "enterprise", "org-other"),
+		);
 	});
 });

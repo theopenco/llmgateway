@@ -60,6 +60,7 @@ const report: ProviderKeyCsvReport = {
 		{
 			usedModel: "openai/gpt-4o",
 			usedProvider: "openai",
+			internal: false,
 			...split,
 			cacheCount: 4,
 			lengthLimitCount: 1,
@@ -81,6 +82,7 @@ const report: ProviderKeyCsvReport = {
 		window: "24h",
 		includeRetried: true,
 		groupSimilar: true,
+		errorScope: "all",
 		sampledErrors: 5,
 		errors: [
 			{
@@ -127,13 +129,19 @@ describe("buildProviderKeyReportCsv", () => {
 			"2026-10-03T11:00:00.000Z,0,,0,0,0,0,0,0,0,0,0",
 		]);
 		expect(section(csv, "By model (UTC days since 2026-09-27)")[1]).toBe(
-			"openai/gpt-4o,openai,100,5.555555555555555,15,2,3,10,1,0,2,4,1200,0.25",
+			"openai/gpt-4o,openai,false,100,5.555555555555555,15,2,3,10,1,0,2,4,1200,0.25",
 		);
 		expect(section(csv, "By organization")[1]).toBe(
 			"org-1,Test Organization,100,5.555555555555555,15,2,3,10,0.25",
 		);
 		expect(section(csv, "Error details (last 24h")[1]).toBe(
 			'429,Too Many Requests,upstream_error,5,2,openai/gpt-4o: 3 | openai/gpt-4o-mini: 2,,"{""error"":""rate limited""}"',
+		);
+	});
+
+	test("states which error classes the error details cover", () => {
+		expect(buildProviderKeyReportCsv(report)).toContain(
+			"Error details (last 24h, upstream, gateway and client errors, including retried,",
 		);
 	});
 

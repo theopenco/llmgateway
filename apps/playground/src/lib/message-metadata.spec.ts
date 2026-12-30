@@ -3,6 +3,12 @@ import { describe, expect, test } from "vitest";
 import { parsePlaygroundMessageMetadata } from "./message-metadata";
 
 describe("parsePlaygroundMessageMetadata", () => {
+	test("preserves a first-text timing without usage or total duration", () => {
+		expect(parsePlaygroundMessageMetadata({ firstTextMs: 0 })).toMatchObject({
+			firstTextMs: 0,
+		});
+		expect(parsePlaygroundMessageMetadata({})).toBeUndefined();
+	});
 	test("parses gateway snake_case log metadata", () => {
 		expect(
 			parsePlaygroundMessageMetadata({

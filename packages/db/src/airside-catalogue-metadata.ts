@@ -8,6 +8,7 @@ export function catalogueMetadataFromMapping(
 	return {
 		supportsDeveloperRole: mapping.supportsDeveloperRole,
 		supportsAssistantPrefill: mapping.supportsAssistantPrefill,
+		maxChatInputImages: mapping.maxChatInputImages,
 		maxTemperature: mapping.maxTemperature,
 		minCacheableTokens: mapping.minCacheableTokens,
 		supportedParameters: mapping.supportedParameters,
@@ -28,6 +29,7 @@ export function catalogueMetadataColumns(
 	return {
 		supportsDeveloperRole: metadata?.supportsDeveloperRole ?? null,
 		supportsAssistantPrefill: metadata?.supportsAssistantPrefill ?? null,
+		maxChatInputImages: metadata?.maxChatInputImages ?? null,
 		maxTemperature: metadata?.maxTemperature ?? null,
 		minCacheableTokens: metadata?.minCacheableTokens ?? null,
 		supportedParameters: metadata?.supportedParameters ?? null,

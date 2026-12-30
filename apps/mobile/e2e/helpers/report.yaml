@@ -1,0 +1,26 @@
+appId: io.llmgateway.lounge
+---
+# Sends the open report with its defaults, which also hide what was reported.
+- extendedWaitUntil:
+    visible: "What is wrong."
+    timeout: 10000
+- tapOn: "Something else"
+- tapOn: "Send report"
+- extendedWaitUntil:
+    visible: "Report sent. Thank you."
+    timeout: 15000
+- evalScript: |
+    ${output.session = JSON.parse(http.post(API_URL + "/auth/sign-in/email", {
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({email: "admin@example.com", password: "admin@example.com"})
+    }).body).token}
+- evalScript: |
+    ${output.queued = JSON.parse(http.get(API_URL + "/admin/abuse-reports?status=all&limit=1", {
+      headers: {Authorization: "Bearer " + output.session}
+    }).body).items[0].id}
+- evalScript: |
+    ${output.report = JSON.parse(http.get(API_URL + "/admin/abuse-reports/" + output.queued, {
+      headers: {Authorization: "Bearer " + output.session}
+    }).body)}
+- evalScript: ${output.report = output.report.item}
+- assertTrue: ${output.report.reporterEmail === "admin@example.com"}

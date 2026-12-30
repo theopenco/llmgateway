@@ -25,12 +25,12 @@ test("recolors Markdown and syntax when the system changes appearance", async ()
 		.markdownStyle!;
 	expect(style.paragraph?.color).toBe(palettes.light.text);
 	expect(style.table?.headerTextColor).toBe(palettes.light.text);
-	expect(style.codeBlock?.syntaxColors?.number).toBe("#075985");
+	expect(style.codeBlock?.syntaxColors?.number).toBe("#0B5C8F");
 	jest.mocked(useColorScheme).mockReturnValue("dark");
 	await screen.rerender(<Content />);
 	style = jest.mocked(EnrichedMarkdownText).mock.calls.at(-1)![0]
 		.markdownStyle!;
 	expect(style.paragraph?.color).toBe(palettes.dark.text);
 	expect(style.table?.rowEvenBackgroundColor).toBe(palettes.dark.panel);
-	expect(style.codeBlock?.syntaxColors?.number).toBe("#79C0FF");
+	expect(style.codeBlock?.syntaxColors?.number).toBe("#8CC8FF");
 });

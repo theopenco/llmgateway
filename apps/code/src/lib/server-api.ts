@@ -43,25 +43,13 @@ export async function createServerApiClient() {
 	});
 }
 
-type GetPaths = {
-	[P in keyof paths]: paths[P] extends { get: any } ? P : never;
-}[keyof paths];
-
-type PostPaths = {
-	[P in keyof paths]: paths[P] extends { post: any } ? P : never;
-}[keyof paths];
-
-type PutPaths = {
-	[P in keyof paths]: paths[P] extends { put: any } ? P : never;
-}[keyof paths];
-
-type DeletePaths = {
-	[P in keyof paths]: paths[P] extends { delete: any } ? P : never;
-}[keyof paths];
-
-type PatchPaths = {
-	[P in keyof paths]: paths[P] extends { patch: any } ? P : never;
-}[keyof paths];
+// openapi-fetch's per-path overloads grow with every API route until tsc
+// gives up ("type instantiation is excessively deep"). This helper takes any
+// path and returns untyped data anyway, so call it through a plain signature.
+type LooseFetch = (
+	path: string,
+	init: unknown,
+) => Promise<{ data?: unknown; error?: unknown }>;
 
 // The dashboard layout and several pages request these endpoints
 // independently in the same render pass; cache() collapses the duplicate
@@ -87,19 +75,34 @@ export async function fetchServerData<T>(
 
 		switch (method) {
 			case "GET":
-				response = await client.GET(path as GetPaths, requestOptions);
+				response = (await (client.GET as unknown as LooseFetch)(
+					path,
+					requestOptions,
+				)) as typeof response;
 				break;
 			case "POST":
-				response = await client.POST(path as PostPaths, requestOptions);
+				response = (await (client.POST as unknown as LooseFetch)(
+					path,
+					requestOptions,
+				)) as typeof response;
 				break;
 			case "PUT":
-				response = await client.PUT(path as PutPaths, requestOptions);
+				response = (await (client.PUT as unknown as LooseFetch)(
+					path,
+					requestOptions,
+				)) as typeof response;
 				break;
 			case "DELETE":
-				response = await client.DELETE(path as DeletePaths, requestOptions);
+				response = (await (client.DELETE as unknown as LooseFetch)(
+					path,
+					requestOptions,
+				)) as typeof response;
 				break;
 			case "PATCH":
-				response = await client.PATCH(path as PatchPaths, requestOptions);
+				response = (await (client.PATCH as unknown as LooseFetch)(
+					path,
+					requestOptions,
+				)) as typeof response;
 				break;
 			default:
 				throw new Error(`Unsupported HTTP method: ${method}`);

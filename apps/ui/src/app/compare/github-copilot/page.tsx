@@ -6,6 +6,8 @@ import { ComparisonGitHubCopilot } from "@/components/landing/comparison-github-
 import Footer from "@/components/landing/footer";
 import { pageTitle } from "@/lib/page-title";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { CompareFaqItem } from "@/components/compare/compare-faq";
 
 const copilotFaqs: CompareFaqItem[] = [
@@ -53,7 +55,7 @@ export default function CompareGitHubCopilotPage() {
 						badges: [
 							"No Token Markup",
 							"Hard Budget Caps",
-							"200+ Models",
+							`${MARKETING_STATS.codingModels} Coding Models`,
 							"Compatible Coding Tools",
 						],
 						cta: {
@@ -108,21 +110,18 @@ export default function CompareGitHubCopilotPage() {
 export async function generateMetadata() {
 	return {
 		title: pageTitle("LLM Gateway vs GitHub Copilot — Costs Compared (2026)"),
-		description:
-			"Copilot now bills chat and agents by usage-based AI Credits. Compare it with LLM Gateway: zero token markup, hard budget caps, prompt caching, and 200+ models for compatible coding tools.",
+		description: `Copilot now bills chat and agents by usage-based AI Credits. Compare it with LLM Gateway: zero token markup, hard budget caps, prompt caching, and ${MARKETING_STATS.codingModels} models for compatible coding tools.`,
 		alternates: { canonical: "/compare/github-copilot" },
 		openGraph: {
 			title: "LLM Gateway vs GitHub Copilot — Costs Compared (2026)",
-			description:
-				"Copilot bills chat and agents by usage-based AI Credits. LLM Gateway: zero token markup, hard budget caps, and 200+ models for compatible coding tools.",
+			description: `Copilot bills chat and agents by usage-based AI Credits. LLM Gateway: zero token markup, hard budget caps, and ${MARKETING_STATS.codingModels} models for compatible coding tools.`,
 			type: "website",
 			url: "https://llmgateway.io/compare/github-copilot",
 		},
 		twitter: {
 			card: "summary_large_image",
 			title: "LLM Gateway vs GitHub Copilot — Costs Compared (2026)",
-			description:
-				"Copilot bills chat and agents by usage-based AI Credits. LLM Gateway: zero token markup, hard budget caps, and 200+ models for compatible coding tools.",
+			description: `Copilot bills chat and agents by usage-based AI Credits. LLM Gateway: zero token markup, hard budget caps, and ${MARKETING_STATS.codingModels} models for compatible coding tools.`,
 		},
 	};
 }

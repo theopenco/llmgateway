@@ -3,8 +3,11 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
+import { assertPlatformKeyMayServe } from "@/lib/unverified-account-gate.js";
+import { updateWalletHolds } from "@/lib/wallet-holds.js";
 import { createRoute } from "@/utils/create-route.js";
 
+import { publishCreditChanges } from "@llmgateway/cache";
 import { and, db, eq, shortid, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -45,8 +48,9 @@ const MAX_TTL_SECONDS = 60 * 60;
 // `/v1/*` and leak onto sibling routers (e.g. the public `/v1/config` and the
 // `es_`-authenticated `/v1/wallet`, `/v1/sessions/refresh`), wrongly demanding a
 // secret key there.
-platformSessions.use("/sessions", platformSecretAuth);
-platformSessions.use("/wallets/*", platformSecretAuth);
+const servingKeyAuth = platformSecretAuth(assertPlatformKeyMayServe);
+platformSessions.use("/sessions", servingKeyAuth);
+platformSessions.use("/wallets/*", servingKeyAuth);
 
 const customerInput = z.union([
 	z.string().min(1),
@@ -484,6 +488,10 @@ platformSessions.openapi(creditWallet, async (c) => {
 
 		return row;
 	});
+	void updateWalletHolds(id);
+	if (wallet.mode === "live") {
+		void publishCreditChanges([wallet.organizationId]);
+	}
 
 	return c.json(
 		{

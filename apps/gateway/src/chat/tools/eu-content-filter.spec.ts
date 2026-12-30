@@ -161,6 +161,7 @@ describe("EU content filter", () => {
 				trustTierOverride: null,
 				contentFilterTierOverride: 0,
 				contentFilterLogOnly: false,
+				contentFilterExempt: false,
 			},
 			"mistral",
 			leakySettings,

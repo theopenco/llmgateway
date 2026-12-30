@@ -3,7 +3,7 @@ import { describe, expect, test } from "vitest";
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 
-import { db, tables } from "@llmgateway/db";
+import { addApiKeyPeriodDuration, db, tables } from "@llmgateway/db";
 import {
 	DEV_PLAN_DAY_LENGTH_MS,
 	DEV_PLAN_PREMIUM_WEEK_LENGTH_MS,
@@ -100,6 +100,11 @@ describe("/v1/key", () => {
 			label: "Test API Key",
 			usage: "12.5",
 			limit: "50",
+			periodLimit: null,
+			periodDurationValue: null,
+			periodDurationUnit: null,
+			periodUsage: "0",
+			periodResetsAt: null,
 			devPlan: "none",
 			devPlanCreditsUsed: "0",
 			devPlanCreditsLimit: "0",
@@ -111,6 +116,46 @@ describe("/v1/key", () => {
 			devPlanDailyCreditsUsed: "0",
 			devPlanDayResetsAt: null,
 		});
+	});
+
+	test("reports the recurring limit while the key is at its cap", async () => {
+		const twoHoursMs = 2 * 60 * 60 * 1000;
+		const startedAt = new Date(Date.now() - twoHoursMs);
+		await insertApiKey({
+			periodUsageLimit: "20",
+			periodUsageDurationValue: 1,
+			periodUsageDurationUnit: "day",
+			currentPeriodUsage: "20",
+			currentPeriodStartedAt: startedAt,
+		});
+
+		const res = await getKey("real-token");
+		expect(res.status).toBe(200);
+		const { data } = await res.json();
+		expect(data.periodLimit).toBe("20");
+		expect(data.periodDurationValue).toBe(1);
+		expect(data.periodDurationUnit).toBe("day");
+		expect(data.periodUsage).toBe("20");
+		expect(data.periodResetsAt).toBe(
+			addApiKeyPeriodDuration(startedAt, 1, "day").toISOString(),
+		);
+	});
+
+	test("reports no active period once the last one has ended", async () => {
+		await insertApiKey({
+			periodUsageLimit: "20",
+			periodUsageDurationValue: 1,
+			periodUsageDurationUnit: "hour",
+			currentPeriodUsage: "15",
+			currentPeriodStartedAt: daysAgo(1),
+		});
+
+		const res = await getKey("real-token");
+		expect(res.status).toBe(200);
+		const { data } = await res.json();
+		expect(data.periodLimit).toBe("20");
+		expect(data.periodUsage).toBe("0");
+		expect(data.periodResetsAt).toBeNull();
 	});
 
 	test("reports the daily pacing window alongside the premium week", async () => {

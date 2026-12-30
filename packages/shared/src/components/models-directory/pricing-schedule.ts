@@ -1,4 +1,9 @@
 import { discountFraction } from "@/lib/discount";
+import {
+	getMediaPriceDigits,
+	getMediaPriceRange,
+	getMediaPricing,
+} from "@/media-pricing";
 
 import type { ApiModelProviderMapping } from "./api-types";
 
@@ -121,26 +126,6 @@ function maxOf(values: number[]): number | null {
 	return values.length > 0 ? Math.max(...values) : null;
 }
 
-/** True when any tier of the record is priced above zero before discounts. */
-export function hasPaidTier(record: PriceRecord | null | undefined): boolean {
-	return (
-		!!record &&
-		Object.values(record).some((v) => (parseStrictPrice(v) ?? 0) > 0)
-	);
-}
-
-export function getMinPerImagePrice(mapping: PerUnitPricing): number | null {
-	return mapping.perImagePrice
-		? minOf(discountedPriceValues(mapping.perImagePrice, mapping.discount))
-		: null;
-}
-
-export function getMaxPerImagePrice(mapping: PerUnitPricing): number | null {
-	return mapping.perImagePrice
-		? maxOf(discountedPriceValues(mapping.perImagePrice, mapping.discount))
-		: null;
-}
-
 export function getMinPerSecondPrice(mapping: PerUnitPricing): number | null {
 	return mapping.perSecondPrice
 		? minOf(discountedPriceValues(mapping.perSecondPrice, mapping.discount))
@@ -167,57 +152,52 @@ export function getInputAudioHourPrice(mapping: PerUnitPricing): number | null {
 	return eff === null ? null : roundPerUnit(eff);
 }
 
-/** Cheapest price of a mapping in the given unit; null when it has none. */
-export function minUnitPrice(
-	mapping: PerUnitPricing,
+/**
+ * Cheapest and priciest price a mapping shows in `unit`, null when it has none.
+ * Image and video prices depend on the model's `output`.
+ */
+export function unitPriceRange(
+	mapping: ApiModelProviderMapping,
 	unit: PriceUnitField,
-): number | null {
-	switch (unit) {
-		case "perImagePrice":
-			return getMinPerImagePrice(mapping);
-		case "perSecondPrice":
-			return getMinPerSecondPrice(mapping);
-		case "inputCharacterPrice":
-			return getInputCharacterPricePer1K(mapping);
-		case "inputAudioHourPrice":
-			return getInputAudioHourPrice(mapping);
+	output: readonly string[] | null,
+): { min: number; max: number } | null {
+	if (unit === "perImagePrice" || unit === "perSecondPrice") {
+		const pricing = getMediaPricing(mapping, output);
+		const kind = unit === "perImagePrice" ? "image" : "video";
+		const range = pricing?.kind === kind ? getMediaPriceRange(pricing) : null;
+		if (!pricing || !range) {
+			return null;
+		}
+		const digits = getMediaPriceDigits(pricing);
+		const shown = (price: number) => Number(price.toFixed(digits));
+		return { min: shown(range.min), max: shown(range.max) };
 	}
+	const price =
+		unit === "inputCharacterPrice"
+			? getInputCharacterPricePer1K(mapping)
+			: getInputAudioHourPrice(mapping);
+	return price === null ? null : { min: price, max: price };
 }
 
-/** Most expensive price of a mapping in the given unit; null when it has none. */
-export function maxUnitPrice(
-	mapping: PerUnitPricing,
-	unit: PriceUnitField,
-): number | null {
-	switch (unit) {
-		case "perImagePrice":
-			return getMaxPerImagePrice(mapping);
-		case "perSecondPrice":
-			return getMaxPerSecondPrice(mapping);
-		case "inputCharacterPrice":
-			return getInputCharacterPricePer1K(mapping);
-		case "inputAudioHourPrice":
-			return getInputAudioHourPrice(mapping);
-	}
-}
-
-/** Input price used for the Input column: cheapest tier in `unit`, else $/M tokens. */
+/** Input column price: the cheapest option in `unit`, else $/M tokens. */
 export function inputPriceInUnit(
 	mapping: ApiModelProviderMapping,
 	unit: PriceUnitField | null,
+	output: readonly string[] | null,
 ): number | null {
 	return unit
-		? minUnitPrice(mapping, unit)
+		? (unitPriceRange(mapping, unit, output)?.min ?? null)
 		: effectiveTokenPrice(mapping.inputPrice, mapping.discount);
 }
 
-/** Output price used for the Output column: priciest tier in `unit`, else $/M tokens. */
+/** Output column price: the priciest option in `unit`, else $/M tokens. */
 export function outputPriceInUnit(
 	mapping: ApiModelProviderMapping,
 	unit: PriceUnitField | null,
+	output: readonly string[] | null,
 ): number | null {
 	return unit
-		? maxUnitPrice(mapping, unit)
+		? (unitPriceRange(mapping, unit, output)?.max ?? null)
 		: effectiveTokenPrice(mapping.outputPrice, mapping.discount);
 }
 

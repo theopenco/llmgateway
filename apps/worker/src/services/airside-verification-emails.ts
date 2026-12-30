@@ -4,6 +4,7 @@ import {
 	buildVerificationTarget,
 	createQueuedModelVerificationChecks,
 	isDailyModelVerification,
+	isFullVerification,
 } from "@llmgateway/actions";
 import { and, db, desc, eq, isNull, like, or, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -116,9 +117,11 @@ function observation(
 		postQuantumTls: true,
 	}).filter(
 		(check) =>
-			!daily ||
-			!DAILY_SKIPPED_CHECK_IDS.has(check.id) ||
-			job!.checks.some((actual) => actual.id === check.id),
+			// Preflights leave out the image limit, daily runs the heavy probes.
+			(daily
+				? !DAILY_SKIPPED_CHECK_IDS.has(check.id)
+				: check.id !== "image_limit") ||
+			job?.checks.some((actual) => actual.id === check.id),
 	);
 	const compatible =
 		job &&
@@ -182,6 +185,7 @@ async function observations(companyId: string, now: Date, tx: Transaction) {
 				.where(
 					and(
 						eq(jobs.providerCompanyId, companyId),
+						isFullVerification(jobs.target),
 						or(
 							eq(jobs.modelProviderMappingId, mapping.id),
 							live.draftModelId

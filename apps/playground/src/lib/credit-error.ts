@@ -1,3 +1,5 @@
+import { toLoungeErrorMessage } from "@/lib/gateway-error";
+
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 const CREDIT_ERROR_PATTERN =
@@ -36,5 +38,5 @@ export function organizationCreditErrorMessage(
 	return !isOrganizationAdmin(role) &&
 		isInsufficientCreditsError(status, message)
 		? "Your organization has insufficient credits. Contact an organization administrator."
-		: message;
+		: toLoungeErrorMessage(message);
 }

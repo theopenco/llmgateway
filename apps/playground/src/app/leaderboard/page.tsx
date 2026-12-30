@@ -50,8 +50,12 @@ export default async function LoungeLeaderboardPage() {
 				</p>
 			</header>
 
-			<MyLoungeRank />
+			<MyLoungeRank entries={entries} />
 
+			<p className="mb-3 text-center text-xs text-muted-foreground">
+				Public rankings refresh every 5 minutes. Your global rank on your
+				profile includes private members too.
+			</p>
 			<LoungeLeaderboardList entries={entries} />
 		</main>
 	);

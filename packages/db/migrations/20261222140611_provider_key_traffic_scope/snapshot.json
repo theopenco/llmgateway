@@ -1,0 +1,48 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "8ee9d783-7afa-4687-98d5-81e5a7c75ef6",
+  "prevIds": [
+    "4dc01a1c-ed5d-4d4f-bbc8-e387a484da39",
+    "5a91dd82-9372-4d69-9690-1e69d8711fe7"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_key",
+        "traffic_scope"
+      ],
+      "writes": [
+        "s|col|public.provider_key.traffic_scope",
+        "n|col|public.provider_key.traffic_scope",
+        "e|col|public.provider_key.traffic_scope"
+      ],
+      "reads": [
+        "n|tbl|public.provider_key",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_key",
+        "name": "traffic_scope",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'all'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

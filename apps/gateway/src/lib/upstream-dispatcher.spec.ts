@@ -17,6 +17,8 @@ import {
 	vi,
 } from "vitest";
 
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
+
 import {
 	closeUpstreamDispatcher,
 	getTenantUpstreamDispatcher,
@@ -41,6 +43,24 @@ vi.mock("@llmgateway/shared/routing-config", async (importOriginal) => ({
 	...(await importOriginal<typeof RoutingConfig>()),
 	DEFAULT_ROUTING_TIMEOUTS: routingDefaults.current,
 }));
+
+// undici reads `dns.lookup` once, when it loads, so patch it before that. The
+// host has a working IPv4 address and an IPv6 address no machine can reach.
+vi.hoisted(() => {
+	const dns = process.getBuiltinModule("node:dns");
+	const { lookup } = dns;
+	dns.lookup = ((hostname: string, ...args: unknown[]) => {
+		if (hostname !== "dual-stack.test") {
+			Reflect.apply(lookup, dns, [hostname, ...args]);
+			return;
+		}
+		const callback = args.at(-1) as (error: null, addresses: unknown) => void;
+		callback(null, [
+			{ address: "127.0.0.1", family: 4 },
+			{ address: "fe80::dead", family: 6 },
+		]);
+	}) as typeof lookup;
+});
 
 describe("upstream dispatcher", () => {
 	let originalDispatcher: Dispatcher;
@@ -114,6 +134,15 @@ describe("upstream dispatcher", () => {
 		expect(new Set(clientPorts).size).toBe(1);
 	});
 
+	it("stays on IPv4 when a dual-stack host has no IPv6 route", async () => {
+		installUpstreamDispatcher();
+		const url = baseUrl.replace("127.0.0.1", "dual-stack.test");
+		for (let i = 0; i < 4; i++) {
+			const res = await fetch(`${url}/json`);
+			expect(await res.text()).toBe("{}");
+		}
+	});
+
 	it("streams response bodies incrementally through the dispatcher", async () => {
 		installUpstreamDispatcher();
 		const res = await fetch(`${baseUrl}/sse`);
@@ -142,7 +171,7 @@ describe("upstream dispatcher", () => {
 				dispatcher: getTenantUpstreamDispatcher(),
 			} as RequestInit),
 		).rejects.toMatchObject({
-			cause: { code: "EACCES" },
+			cause: { name: "RefusedUrlError", message: REFUSED_URL_MESSAGE },
 		});
 	});
 

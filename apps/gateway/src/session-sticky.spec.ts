@@ -14,9 +14,13 @@ import { db, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { getApiKeyFingerprint } from "./lib/api-key-fingerprint.js";
+import { deriveConversationAffinityKey } from "./lib/preferred-provider.js";
+import * as rateLimitWindows from "./lib/rate-limit-windows.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { resetFailOnceCounter } from "./test-utils/mock-openai-server.js";
 import { overrideProviderPriorities } from "./test-utils/routing-priority.js";
+import { waitForLogs } from "./test-utils/test-helpers.js";
 
 // Regression tests for https://github.com/theopenco/llmgateway/issues/3347:
 // switching service tiers mid-session must not break session stickiness.
@@ -136,6 +140,239 @@ describe("session stickiness across candidate changes", () => {
 		// endpoint, so the request then falls back to openai — which is fine,
 		// the control only cares about the first pick.
 		expect(routing[0].provider).toBe("azure");
+	});
+
+	// Long enough to clear the cache-relevance threshold (5000 prompt tokens),
+	// below which a conversation pin is not worth a Redis write.
+	const LONG_SYSTEM_PROMPT = Array.from(
+		{ length: 2500 },
+		(_, i) => `Reference line ${i}: cacheable shared context.`,
+	).join("\n");
+
+	function conversationPinKey(messages: Array<Record<string, unknown>>) {
+		const key = deriveConversationAffinityKey(messages);
+		expect(key).toBeDefined();
+		return `session_provider:org-id:${MODEL}:conversation:${key}`;
+	}
+
+	test("a conversation without a session id stays on the provider of its previous turn", async () => {
+		const token = await seedApiAndProviderKeys("conversation-pin");
+		const opening = [
+			{ role: "system", content: LONG_SYSTEM_PROMPT },
+			{ role: "user", content: "first question of this chat" },
+		];
+		const pinKey = conversationPinKey(opening);
+
+		// The previous turn of this chat ran on openai, so its prompt cache is
+		// warm there; azure is the natural winner (see the control test).
+		await redisClient.set(
+			pinKey,
+			JSON.stringify({ providerId: "openai" }),
+			"EX",
+			3600,
+		);
+
+		const res = await chatCompletion(token, {
+			model: MODEL,
+			messages: [
+				...opening,
+				{ role: "assistant", content: "first answer" },
+				{ role: "user", content: "second question" },
+			],
+		});
+
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.metadata?.used_provider).toBe("openai");
+		for (const attempt of json.metadata?.routing ?? []) {
+			expect(attempt.provider).toBe("openai");
+		}
+		const [log] = await waitForLogs(1);
+		expect(log.routingMetadata?.selectionReason).toBe("conversation-sticky");
+		// The pin's TTL was refreshed by this turn.
+		expect(await redisClient.ttl(pinKey)).toBeGreaterThan(3500);
+	});
+
+	test("a new conversation without a session id is pinned to the provider it was routed to", async () => {
+		const token = await seedApiAndProviderKeys("conversation-new");
+		const messages = [
+			{ role: "system", content: LONG_SYSTEM_PROMPT },
+			{ role: "user", content: "a brand new chat" },
+		];
+
+		const res = await chatCompletion(token, { model: MODEL, messages });
+
+		// Azure wins the election, so the conversation's next turn goes back
+		// there for its warm prompt cache.
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.metadata?.routing?.[0]?.provider).toBe("azure");
+
+		const pin = await redisClient.get(conversationPinKey(messages));
+		expect(pin ? JSON.parse(pin) : null).toMatchObject({
+			providerId: "azure",
+		});
+	});
+
+	test("a successful fallback moves the conversation pin to the provider that served it", async () => {
+		resetFailOnceCounter();
+		const token = await seedApiAndProviderKeys("conversation-fallback");
+		const messages = [
+			{ role: "system", content: LONG_SYSTEM_PROMPT },
+			{ role: "user", content: "TRIGGER_FAIL_ONCE conversation fallback" },
+		];
+
+		const res = await chatCompletion(token, { model: MODEL, messages });
+
+		// Azure wins the election and fails once; the conversation pin does not
+		// block falling back to openai, and the pin follows the provider that
+		// now holds the warm cache.
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.metadata?.routing?.[0]?.provider).toBe("azure");
+		expect(json.metadata?.used_provider).toBe("openai");
+
+		const pin = await redisClient.get(conversationPinKey(messages));
+		expect(pin ? JSON.parse(pin) : null).toMatchObject({
+			providerId: "openai",
+		});
+	});
+
+	describe("a session pinned to azure when its key runs out of quota", () => {
+		async function pinToAzure(sessionId: string) {
+			await redisClient.set(
+				sessionPinKey(sessionId),
+				JSON.stringify({ providerId: "azure" }),
+				"EX",
+				3600,
+			);
+		}
+
+		async function turn(
+			token: string,
+			sessionId: string,
+			content: string,
+			stream = false,
+		) {
+			const res = await chatCompletion(
+				token,
+				{ model: MODEL, stream, messages: [{ role: "user", content }] },
+				{ "x-session-id": sessionId },
+			);
+			return { status: res.status, body: await res.text() };
+		}
+
+		// Both tests check the later turns first. The failing key recovers after
+		// one request, so a gateway that keeps the session on it fails there, not
+		// on the first answer.
+		test.each([false, true])(
+			"moves to another provider and stays there (stream: %s)",
+			async (stream) => {
+				resetFailOnceCounter();
+				const token = await seedApiAndProviderKeys("quota-move");
+				const sessionId = "session-quota-move";
+				await pinToAzure(sessionId);
+
+				const first = await turn(
+					token,
+					sessionId,
+					"TRIGGER_FAIL_ONCE_NO_QUOTA first turn",
+					stream,
+				);
+				// Azure is still the natural winner, so only the moved pin keeps the
+				// later turns off it.
+				const second = await turn(token, sessionId, "second turn", stream);
+				const third = await turn(token, sessionId, "third turn", stream);
+
+				for (const later of [second, third]) {
+					expect(later.status).toBe(200);
+					expect(later.body).toContain('"used_provider":"openai"');
+				}
+				expect(await readSessionPin(sessionId)).toMatchObject({
+					providerId: "openai",
+				});
+
+				expect(first.status).toBe(200);
+				expect(first.body).not.toContain("Insufficient quota");
+				const logs = await waitForLogs(4);
+				expect(logs.filter((log) => log.hasError)).toMatchObject([
+					{
+						usedProvider: "azure",
+						finishReason: "gateway_error",
+						retried: true,
+					},
+				]);
+				expect(
+					logs.filter((log) => !log.hasError).map((log) => log.usedProvider),
+				).toEqual(["openai", "openai", "openai"]);
+			},
+		);
+
+		test("uses azure's other key and avoids the failing one on later turns", async () => {
+			resetFailOnceCounter();
+			const token = await seedApiAndProviderKeys("quota-key");
+			const otherKey = "sk-azure-other-test-key";
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-session-sticky-azure-second",
+				...encryptProviderKeyForStorage(
+					otherKey,
+					"provider-key-session-sticky-azure-second",
+					"org-id",
+				),
+				provider: "azure",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				options: { azure_deployment_type: "ai-foundry" },
+			});
+			const sessionId = "session-quota-key";
+			await pinToAzure(sessionId);
+
+			const first = await turn(
+				token,
+				sessionId,
+				"TRIGGER_FAIL_ONCE_NO_QUOTA first turn",
+			);
+			const second = await turn(token, sessionId, "second turn");
+			const third = await turn(token, sessionId, "third turn");
+
+			const served = {
+				provider: "azure",
+				apiKeyHash: getApiKeyFingerprint(otherKey),
+				succeeded: true,
+			};
+			for (const later of [second, third]) {
+				expect(later.status).toBe(200);
+				expect(JSON.parse(later.body).metadata.routing).toMatchObject([served]);
+			}
+			expect(await readSessionPin(sessionId)).toMatchObject({
+				providerId: "azure",
+			});
+
+			expect(first.status).toBe(200);
+			expect(JSON.parse(first.body).metadata.routing).toMatchObject([
+				{ provider: "azure", status_code: 400, succeeded: false },
+				served,
+			]);
+		});
+	});
+
+	test("short prompts write no conversation pin", async () => {
+		const token = await seedApiAndProviderKeys("conversation-short");
+
+		const res = await chatCompletion(token, {
+			model: MODEL,
+			messages: [{ role: "user", content: "tiny prompt" }],
+		});
+
+		expect(res.status).toBe(200);
+		const [, keys] = await redisClient.scan(
+			"0",
+			"MATCH",
+			"session_provider:*",
+			"COUNT",
+			1000,
+		);
+		expect(keys).toEqual([]);
 	});
 
 	test("session started on flex tier stays on the tier provider after the tier is disabled", async () => {
@@ -413,7 +650,8 @@ describe("session stickiness across candidate changes", () => {
 							);
 							const allowed =
 								sessionId === "zero-existing" || (mode === "lax" && explicit);
-							expect(res.status).toBe(allowed ? 200 : 429);
+							const blocked = explicit ? 503 : 429;
+							expect(res.status).toBe(allowed ? 200 : blocked);
 							await res.text();
 						}
 					}
@@ -656,20 +894,21 @@ describe("session stickiness across candidate changes", () => {
 				mode: "lax",
 			});
 			const key = `rate_limit:provider_cap:rpm:org-id:azure:${MODEL}`;
-			const original = redisClient.zcard.bind(redisClient);
+			const readWindow = rateLimitWindows.readRequestWindow;
 			let filled = false;
 			const spy = vi
-				.spyOn(redisClient, "zcard")
+				.spyOn(rateLimitWindows, "readRequestWindow")
 				.mockImplementation(async (...args) => {
-					const count = await original(...args);
+					const snapshot = await readWindow(...args);
 					if (args[0] === key && !filled) {
 						filled = true;
 						await redisClient.zadd(key, Date.now(), "concurrent-request");
 					}
-					return count;
+					return snapshot;
 				});
 			try {
 				const result = await send(token, "lax-race-new");
+				expect(filled).toBe(true);
 				expect(result.status).toBe(429);
 				expect(await redisClient.zcard(key)).toBe(1);
 			} finally {

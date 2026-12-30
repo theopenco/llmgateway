@@ -303,11 +303,17 @@ export async function checkInternalContentFilter(
 			succeeded.length > 0 ? "warn" : "error",
 		);
 	}
+	const results = succeeded.map(toInternalModerationResult);
+	const textCheck = {
+		expected: prompts.length,
+		scored: succeeded.filter((verdict) => typeof verdict.block === "boolean")
+			.length,
+		results,
+	};
 	if (succeeded.length === 0) {
-		return emptyResult(outcomes.length, errors);
+		return { ...emptyResult(outcomes.length, errors), textCheck };
 	}
 
-	const results = succeeded.map(toInternalModerationResult);
 	const flagged = results.some((result) => result.flagged === true);
 	// The raw verdicts (tags, score, reasons, fingerprint) ride along on the
 	// stored response so reviewers see what fired, not just the block
@@ -351,6 +357,7 @@ export async function checkInternalContentFilter(
 		responses,
 		errors,
 		requestCount: outcomes.length,
+		textCheck,
 		...(succeeded.length < prompts.length
 			? { partialModerationFailed: true }
 			: {}),

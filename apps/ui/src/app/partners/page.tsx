@@ -11,6 +11,7 @@ import Link from "next/link";
 import Footer from "@/components/landing/footer";
 import { Navbar } from "@/components/landing/navbar";
 import { BecomePartner } from "@/components/partners/become-partner";
+import { CorvexLogo, CorvexMark } from "@/components/partners/corvex-logo";
 import { JsonLd } from "@/components/seo/json-ld";
 import { Badge } from "@/lib/components/badge";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
@@ -36,7 +37,7 @@ const BASE_URL = "https://llmgateway.io";
 
 const title = "Partners — Infrastructure Behind LLM Gateway";
 const description =
-	"Meet the inference partners powering LLM Gateway: launch partner SCX.ai, serving open models from Sydney, and Morph, inference built for coding agents.";
+	"Meet the inference partners powering LLM Gateway: launch partner SCX.ai in Sydney, Morph for coding agents, and Corvex for open models on US GPUs.";
 
 export const metadata: Metadata = {
 	title,
@@ -145,6 +146,9 @@ export default async function PartnersPage() {
 		turboChipLabels.has(chip.label),
 	);
 	const morph = apiProviders.find((p) => p.id === "morph");
+	const corvexChips = getPolicyChips(
+		apiProviders.find((p) => p.id === "corvex-ai"),
+	);
 	const scxWebsite = scxGp?.airsideProfile?.website ?? scxGp?.website ?? null;
 	const scxLogo = scxGp?.airsideLogoUrl ?? scxTurbo?.airsideLogoUrl ?? null;
 	const tokensByModelId = new Map<string, number>(
@@ -162,7 +166,7 @@ export default async function PartnersPage() {
 		url: `${BASE_URL}/partners`,
 		mainEntity: {
 			"@type": "ItemList",
-			numberOfItems: 2,
+			numberOfItems: 3,
 			itemListElement: [
 				{
 					"@type": "ListItem",
@@ -175,6 +179,12 @@ export default async function PartnersPage() {
 					position: 2,
 					name: "Morph",
 					url: `${BASE_URL}/partners/morph`,
+				},
+				{
+					"@type": "ListItem",
+					position: 3,
+					name: "Corvex",
+					url: `${BASE_URL}/partners/corvex`,
 				},
 			],
 		},
@@ -528,6 +538,39 @@ export default async function PartnersPage() {
 							</div>
 							<span className="relative inline-flex shrink-0 items-center gap-1.5 text-sm font-medium text-[#00eb81] transition-transform group-hover:translate-x-0.5">
 								Meet Morph
+								<ArrowRight className="h-3.5 w-3.5" />
+							</span>
+						</Link>
+
+						<Link
+							href="/partners/corvex"
+							className="group relative mx-auto mt-4 flex max-w-5xl flex-col gap-6 overflow-hidden rounded-3xl border border-white/10 bg-[#020f17] p-8 text-white transition-colors hover:border-[#5ecae4]/40 md:flex-row md:items-center md:justify-between md:p-10"
+						>
+							<div
+								aria-hidden
+								className="pointer-events-none absolute inset-0 bg-[radial-gradient(50%_90%_at_100%_50%,rgba(0,161,232,0.26)_0%,transparent_70%)]"
+							/>
+							<CorvexMark className="pointer-events-none absolute top-1/2 right-44 hidden w-72 -translate-y-1/2 opacity-[0.08] md:block" />
+							<div className="relative space-y-4">
+								<CorvexLogo className="h-5 w-auto max-w-full" />
+								<p className="max-w-xl text-sm leading-relaxed text-white/70 md:text-base">
+									Open-weight models for teams with a security review to pass,
+									on GPUs that Corvex owns and runs in the United States.
+								</p>
+								<ul className="flex flex-wrap gap-2">
+									{corvexChips.map((chip) => (
+										<li
+											key={chip.label}
+											className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3 py-1 text-xs text-white/80"
+										>
+											<chip.icon className="h-3 w-3 text-[#5ecae4]" />
+											{chip.label}
+										</li>
+									))}
+								</ul>
+							</div>
+							<span className="relative inline-flex shrink-0 items-center gap-1.5 text-sm font-medium text-[#5ecae4] transition-transform group-hover:translate-x-0.5">
+								Meet Corvex
 								<ArrowRight className="h-3.5 w-3.5" />
 							</span>
 						</Link>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	generatedImageMediaType,
 	getModelImageConfig,
 	historyImage,
 	selectionSupportsSvgOutput,
@@ -110,6 +111,17 @@ describe("getModelImageConfig", () => {
 		expect(config.availableQualities).toEqual([]);
 	});
 
+	it("offers Muse Image 2 presets up to 4 MP and 10 reference images", () => {
+		const config = getModelImageConfig("meta/muse-image-2.0");
+
+		expect(config.usesPixelDimensions).toBe(true);
+		expect(config.availableSizes).toContain("2560x1440");
+		expect(config.availableSizes).toContain("720x1280");
+		expect(config.defaultSize).toBe("1024x1024");
+		expect(config.supportsQuality).toBe(false);
+		expect(config.maxInputImages).toBe(10);
+	});
+
 	it("offers Seedream 5.0 Pro's 1K, 1.5K, and 2K presets with reference images", () => {
 		const config = getModelImageConfig("bytedance/seedream-5-0-pro");
 
@@ -164,6 +176,20 @@ it.each([
 		expect(selectionSupportsSvgOutput(models, compare)).toBe(expected);
 	},
 );
+
+it("labels a generated SVG the AI SDK took for a PNG", () => {
+	const typeOf = (text: string) =>
+		generatedImageMediaType({
+			base64: Buffer.from(text).toString("base64"),
+			mediaType: "image/png",
+		});
+
+	expect(typeOf("<svg></svg>")).toBe("image/svg+xml");
+	expect(typeOf('\uFEFF<?xml version="1.0"?>\n<!-- logo --><svg></svg>')).toBe(
+		"image/svg+xml",
+	);
+	expect(typeOf("\x89PNG")).toBe("image/png");
+});
 
 it("keeps saved SVGs vector with their media type", () => {
 	const image = historyImage(

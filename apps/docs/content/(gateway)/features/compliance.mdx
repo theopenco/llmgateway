@@ -20,7 +20,12 @@ compliance review is required. Missing facts fail the corresponding policy
 requirement; provider allowlists and blocklists keep using the same provider ID.
 Catalogue providers claimed in Airside can also declare their own SOC 2, ISO
 27001 and GDPR status: a declared value replaces the reviewed catalogue value,
-and an unstated one keeps it.
+and an unstated one keeps it. A carrier that states SOC 2 or ISO 27001 has to
+attach the [auditor's report or
+certificate](/features/airside#public-profile-and-certifications) for LLM Gateway
+to check; it applies to routing as soon as the carrier saves it. Statuses stated
+before December 29, 2026 stay in force while we ask those carriers for the
+document.
 
 ## Requirements
 
@@ -40,6 +45,8 @@ In DevPass, enable **No AI training** directly under **Settings**. It uses the s
 | **SOC 2 Type 2 or ISO 27001** | it holds either a SOC 2 Type 2 report or ISO 27001               |
 
 Every requirement is **fail-closed**: a provider passes only if its published data policy explicitly satisfies the requirement. If an attribute is unknown for a provider, that provider is treated as non-compliant.
+
+Some providers let each account decide whether its traffic is used for training. Where LLM Gateway has turned that off, **No training on prompts** allows the provider on LLM Gateway's key. On [your own provider key](/learn/provider-keys) your account's setting applies, which LLM Gateway cannot see, so the request is not routed there and fails with a `403` that says so when no other provider is left. In a hybrid project this holds as soon as you have a key for that provider that may serve the model. The provider's page states which case applies. **Provider Impact** and the models directory show the result for LLM Gateway's key.
 
 Some models retain data on a provider that is otherwise zero-retention, for example models that require AWS human review on Bedrock. The data policy is checked per model, so **Zero data retention (ZDR)** routes those models only to providers that meet it for that model, even when the provider passes in the **Provider Impact** preview.
 
@@ -228,6 +235,8 @@ LLM Gateway generates an opaque, random identifier once per organization. It is 
 - **Credits:** upstream APIs that support abuse attribution receive the fixed organization identifier when forwarding is enabled on the gateway-managed credential, mapped to the field or header their API expects. Your client identifier is not forwarded as their safety identifier.
 - **Bring your own key (BYOK):** neither the gateway identifier nor your client identifier is sent as a provider safety identifier.
 - **Hybrid:** the credential used on each attempt determines the behavior, including retries and fallback. An attempt using your provider key follows BYOK behavior; one using LLM Gateway’s credentials follows credits behavior.
+
+If a provider blocks this identifier after a usage policy violation, requests fail and are never retried on another key or provider; see [Error Handling](/resources/error-handling#upstream-provider-errors) for the error each endpoint returns.
 
 ### Upstream request IDs
 

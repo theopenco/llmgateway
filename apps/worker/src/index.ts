@@ -12,6 +12,8 @@ import { installPostQuantumOnlyDispatcher } from "@llmgateway/shared/post-quantu
 import { startWorker, stopWorker } from "./worker.js";
 
 export { batchProcessLogs, processLogQueue } from "./worker.js";
+export { calculateContentFilterErrorStatsForHour } from "./services/content-filter-error-stats-aggregator.js";
+export { calculateContentFilterStatsForHour } from "./services/content-filter-stats-aggregator.js";
 export {
 	createBatchLoopState,
 	runBatchHousekeeping,

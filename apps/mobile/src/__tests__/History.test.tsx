@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+	fireEvent,
 	render,
 	screen,
 	userEvent,
@@ -10,7 +11,10 @@ import { client } from "@/api/client";
 import { History } from "@/screens/History";
 
 jest.mock("@/api/client", () => ({
-	api: { useMutation: () => ({ mutate: jest.fn() }) },
+	api: {
+		useMutation: () => ({ mutate: jest.fn() }),
+		useQuery: () => ({ data: undefined }),
+	},
 	client: { GET: jest.fn() },
 	queryClient: { invalidateQueries: jest.fn() },
 }));
@@ -22,6 +26,8 @@ const chat = {
 	model: "auto",
 	status: "active",
 	messageCount: 2,
+	pinned: false,
+	updatedAt: new Date().toISOString(),
 };
 beforeEach(() => jest.clearAllMocks());
 
@@ -61,9 +67,7 @@ test("searches message text on the server and scopes archived results", async ()
 		),
 	);
 	expect(await screen.findByText("A saved conversation")).toBeOnTheScreen();
-	await user.press(
-		screen.getByRole("button", { name: "Show archived conversations" }),
-	);
+	await user.press(screen.getByRole("radio", { name: "Archived" }));
 	await waitFor(() =>
 		expect(client.GET).toHaveBeenLastCalledWith(
 			"/chats/search",
@@ -90,15 +94,10 @@ test("loads the next page without replacing earlier conversations", async () => 
 		.mockResolvedValueOnce({
 			data: { chats: [{ ...chat, id: "next", title: "Next page" }], total: 2 },
 		});
-	const user = await show();
-	await user.press(
-		await screen.findByRole("button", { name: "Load more conversations" }),
-	);
+	await show();
+	await fireEvent(await screen.findByText("First page"), "endReached");
 	await waitFor(() => expect(screen.getByText("Next page")).toBeOnTheScreen());
 	expect(screen.getByText("First page")).toBeOnTheScreen();
-	expect(
-		screen.queryByRole("button", { name: "Load more conversations" }),
-	).not.toBeOnTheScreen();
 	expect(client.GET).toHaveBeenLastCalledWith(
 		"/chats/search",
 		expect.objectContaining({

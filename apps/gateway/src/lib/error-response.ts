@@ -5,6 +5,8 @@
 
 import { HTTPException } from "hono/http-exception";
 
+import { DbCircuitOpenError } from "@llmgateway/cache";
+
 import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -22,6 +24,30 @@ export class CodedHTTPException extends HTTPException {
 	}
 }
 
+/** Stored responses exist but could not be read; the caller can retry. */
+export class StoredResponsesUnavailableError extends CodedHTTPException {
+	public constructor() {
+		super(503, {
+			message: "Stored responses are temporarily unavailable. Please retry.",
+			code: "storage_unavailable",
+		});
+	}
+}
+
+/** When to try again if `cause` is an unavailable database. */
+export function getRetryAfter(cause: unknown): string | undefined {
+	return cause instanceof DbCircuitOpenError
+		? cause.retryAfterSeconds.toString()
+		: undefined;
+}
+
+export function setRetryAfter(c: Context, cause: unknown): void {
+	const retryAfter = getRetryAfter(cause);
+	if (retryAfter) {
+		c.header("Retry-After", retryAfter);
+	}
+}
+
 export interface OpenAIErrorBody {
 	error: {
 		message: string;
@@ -36,7 +62,49 @@ export interface AnthropicErrorBody {
 	error: {
 		type: string;
 		message: string;
+		// Machine-readable detail Anthropic attaches to some errors, such as
+		// `error_code: "auto_mode_gateway_check_retired"`.
+		details?: Record<string, unknown>;
 	};
+}
+
+/**
+ * Field on a streamed `error` event of the internal /v1/chat/completions hop
+ * that carries the upstream 4xx status. /v1/messages reads it to answer with
+ * that status before its own stream starts, as Anthropic does. Only set when
+ * the hop comes from /v1/messages; the Anthropic error event drops it.
+ */
+export const INTERNAL_STREAM_ERROR_STATUS_FIELD = "llmgateway_http_status";
+
+/**
+ * `error.details` from an Anthropic-style error body (`{ error: { details } }`),
+ * when it is a plain object. Anthropic puts machine-readable codes there.
+ */
+export function extractAnthropicErrorDetails(
+	body: unknown,
+): Record<string, unknown> | undefined {
+	if (!body || typeof body !== "object") {
+		return undefined;
+	}
+	const error = (body as { error?: unknown }).error;
+	if (!error || typeof error !== "object") {
+		return undefined;
+	}
+	const details = (error as { details?: unknown }).details;
+	return details && typeof details === "object" && !Array.isArray(details)
+		? (details as Record<string, unknown>)
+		: undefined;
+}
+
+/** `error.details` from a JSON error body string; undefined when unparseable. */
+export function extractAnthropicErrorDetailsFromJson(
+	text: string,
+): Record<string, unknown> | undefined {
+	try {
+		return extractAnthropicErrorDetails(JSON.parse(text));
+	} catch {
+		return undefined;
+	}
 }
 
 // Maps an HTTP status code to the canonical OpenAI `error.type`/`error.code`
@@ -130,12 +198,14 @@ export function buildAnthropicErrorBody(opts: {
 	message: string;
 	status: number;
 	type?: string;
+	details?: Record<string, unknown>;
 }): AnthropicErrorBody {
 	return {
 		type: "error",
 		error: {
 			type: opts.type ?? getAnthropicErrorType(opts.status),
 			message: opts.message,
+			...(opts.details && { details: opts.details }),
 		},
 	};
 }
@@ -152,7 +222,14 @@ export function renderGatewayError(
 ) {
 	const jsonStatus = status as ContentfulStatusCode;
 	if (c.req.path.startsWith("/v1/messages")) {
-		return c.json(buildAnthropicErrorBody({ message, status }), jsonStatus);
+		return c.json(
+			buildAnthropicErrorBody({
+				message,
+				status,
+				...(code && { details: { error_code: code } }),
+			}),
+			jsonStatus,
+		);
 	}
 	return c.json(buildOpenAIErrorBody({ message, status, code }), jsonStatus);
 }

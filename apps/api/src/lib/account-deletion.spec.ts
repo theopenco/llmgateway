@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, tables } from "@llmgateway/db";
+import { db, eq, tables } from "@llmgateway/db";
 
 import {
 	cancelOrganizationSubscriptions,
@@ -12,6 +12,11 @@ import {
 	getOrganizationSubscriptionIds,
 	tearDownSoleMemberOrganizations,
 } from "./account-deletion.js";
+import {
+	DeletedOrganizationError,
+	withEnterpriseSeatForOrganization,
+} from "./enterprise-seats.js";
+import { acceptPendingInvitesForUser } from "./team-invites.js";
 
 import type * as PaymentsModule from "@/routes/payments.js";
 
@@ -138,6 +143,7 @@ describe("account deletion cancels subscriptions", () => {
 				invoice_now: false,
 				prorate: false,
 			},
+			{ timeout: 20_000, maxNetworkRetries: 0 },
 		);
 	});
 
@@ -584,6 +590,110 @@ describe("tearDownSoleMemberOrganizations", () => {
 		});
 	});
 
+	test("an invite accepted during teardown waits and does not join the deleted org", async () => {
+		await seedOrg({
+			kind: "default",
+			plan: "pro",
+			stripeSubscriptionId: "sub_pro",
+		});
+		const teammate = { id: "second-user-id", email: "second@example.com" };
+		await db.insert(tables.user).values(teammate);
+		await db.insert(tables.organizationInvite).values({
+			id: "race-invite",
+			organizationId: ORG_ID,
+			email: teammate.email,
+			role: "admin",
+			expiresAt: new Date(Date.now() + 60_000),
+			invitedBy: USER_ID,
+		});
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		stripeMock.subscriptions.cancel.mockImplementation(async () => {
+			await gate;
+			return { status: "canceled" };
+		});
+
+		const deleting = tearDownSoleMemberOrganizations(USER_ID);
+		let accepting: Promise<void> | undefined;
+		try {
+			await vi.waitFor(() =>
+				expect(stripeMock.subscriptions.cancel).toHaveBeenCalledOnce(),
+			);
+			accepting = acceptPendingInvitesForUser(teammate);
+			// The org row stays writable while Stripe runs.
+			await db
+				.update(tables.organization)
+				.set({ credits: "5" })
+				.where(eq(tables.organization.id, ORG_ID));
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		} finally {
+			release();
+			await Promise.all([deleting, accepting]);
+		}
+
+		expect(await getOrg()).toMatchObject({ status: "deleted", credits: "5" });
+		expect(
+			await db.query.userOrganization.findFirst({
+				where: { userId: { eq: teammate.id } },
+			}),
+		).toBeUndefined();
+		expect(
+			(
+				await db.query.organizationInvite.findFirst({
+					where: { id: { eq: "race-invite" } },
+				})
+			)?.status,
+		).toBe("pending");
+	});
+
+	test("rejects a join that waited on the teardown of its organization", async () => {
+		await seedOrg({ stripeSubscriptionId: "sub_pro" });
+		await db
+			.insert(tables.user)
+			.values({ id: "second-user-id", email: "second@example.com" });
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		stripeMock.subscriptions.cancel.mockImplementation(async () => {
+			await gate;
+			return { status: "canceled" };
+		});
+
+		const deleting = tearDownSoleMemberOrganizations(USER_ID);
+		let joining: Promise<unknown> | undefined;
+		try {
+			await vi.waitFor(() =>
+				expect(stripeMock.subscriptions.cancel).toHaveBeenCalledOnce(),
+			);
+			// SSO auto-join and SCIM provisioning share this join path.
+			joining = withEnterpriseSeatForOrganization(
+				ORG_ID,
+				"second-user-id",
+				async (tx) =>
+					await tx.insert(tables.userOrganization).values({
+						userId: "second-user-id",
+						organizationId: ORG_ID,
+						role: "developer",
+					}),
+			);
+			joining.catch(() => undefined);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		} finally {
+			release();
+			await deleting;
+		}
+
+		await expect(joining).rejects.toThrow(DeletedOrganizationError);
+		expect(
+			await db.query.userOrganization.findFirst({
+				where: { userId: { eq: "second-user-id" } },
+			}),
+		).toBeUndefined();
+	});
+
 	test("leaves local state untouched when Stripe cancellation fails", async () => {
 		await seedOrg({
 			devPlan: "pro",
@@ -641,5 +751,47 @@ describe("tearDownSoleMemberOrganizations", () => {
 			(call) => call[0],
 		);
 		expect(cancelledIds).not.toContain("sub_second");
+	});
+});
+
+describe("legal hold", () => {
+	let token: string;
+	const DAY_MS = 86_400_000;
+
+	beforeEach(async () => {
+		token = await createTestUser();
+		stripeMock.subscriptions.cancel.mockReset();
+		stripeMock.subscriptions.cancel.mockResolvedValue({ status: "canceled" });
+	});
+
+	afterEach(async () => {
+		await deleteAll();
+	});
+
+	test("refuses account deletion while an organization is on legal hold", async () => {
+		await seedOrg({
+			kind: "default",
+			legalHoldUntil: new Date(Date.now() + DAY_MS),
+		});
+		await addSecondMember();
+
+		const res = await deleteAccount(token);
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("cannot be deleted");
+
+		const user = await db.query.user.findFirst({
+			where: { id: { eq: USER_ID } },
+		});
+		expect(user).toBeDefined();
+		expect(stripeMock.subscriptions.cancel).not.toHaveBeenCalled();
+	});
+
+	test("allows account deletion once the hold lapsed", async () => {
+		await seedOrg({
+			kind: "default",
+			legalHoldUntil: new Date(Date.now() - DAY_MS),
+		});
+
+		expect((await deleteAccount(token)).status).toBe(200);
 	});
 });

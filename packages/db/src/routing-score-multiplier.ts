@@ -1,8 +1,8 @@
 import { and, eq, getTableName, isNull, or } from "drizzle-orm";
 
 import { swrWrap } from "@llmgateway/cache";
+import { computeAirsideAdjustment } from "@llmgateway/shared/airside-fares";
 
-import { computeAirsideAdjustment } from "./airside-routing.js";
 import { cdb } from "./cdb.js";
 import {
 	providerRoutingSettings as providerRoutingSettingsTable,
@@ -164,5 +164,9 @@ export async function getRoutingScoreAdjustment(
 		getEffectiveRoutingScoreMultiplier(provider, model),
 		getAirsideRoutingAdjustment(provider, model),
 	]);
-	return String(Number(multiplier.scoreMultiplier) + airsideAdjustment);
+	const base = Number(multiplier.scoreMultiplier);
+	const adjustment = base + airsideAdjustment;
+	// Provider election ignores an adjustment below -1. A large margin can push
+	// a valid multiplier past it, which must not cost the carrier both boosts.
+	return String(base >= -1 ? Math.max(-1, adjustment) : adjustment);
 }

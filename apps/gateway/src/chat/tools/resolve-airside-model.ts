@@ -18,6 +18,7 @@ import {
 	type ParseModelInputResult,
 } from "./parse-model-input.js";
 import {
+	deactivatedModelError,
 	deactivatedProviderPinError,
 	resolveModelInfo,
 	type ResolveModelInfoResult,
@@ -70,6 +71,10 @@ export async function resolveAirsideModel(
 			const { modelInfo, allModelProviders, pricingMappings } =
 				mergeAirsideListingsIntoModel(staticModel, listings, owned.unlisted);
 			if (modelInfo.providers.length === 0) {
+				// Mappings are left but past their deactivation date.
+				if (allModelProviders.length > 0) {
+					throw deactivatedModelError(modelInput, staticModel.id);
+				}
 				throw new HTTPException(400, {
 					message: `Requested model ${modelInput} not supported`,
 				});
@@ -154,6 +159,31 @@ export async function resolveAirsideModel(
 			return null;
 		}
 		if (owned.unlisted.some((pair) => pair.providerId === providerCandidate)) {
+			// Still name the replacement of a mapping the catalogue has retired.
+			const staticModel = (models as readonly ModelDefinition[]).find(
+				(model) => model.id === modelName,
+			);
+			const now = new Date();
+			if (
+				staticModel?.providers.some(
+					(mapping) =>
+						mapping.providerId === providerCandidate &&
+						mapping.replacedBy &&
+						mapping.deactivatedAt &&
+						mapping.deactivatedAt <= now,
+				)
+			) {
+				const { modelInfo } = mergeAirsideListingsIntoModel(
+					staticModel,
+					owned.listings,
+					owned.unlisted,
+				);
+				throw deactivatedProviderPinError(
+					providerCandidate,
+					modelName,
+					modelInfo.providers.length > 0,
+				);
+			}
 			throw new HTTPException(400, {
 				message: `Provider ${providerCandidate} does not support model ${modelName}`,
 			});
@@ -410,6 +440,8 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 		supportsAssistantPrefill:
 			listed.mapping.supportsAssistantPrefill ??
 			staticMapping?.supportsAssistantPrefill,
+		maxChatInputImages:
+			listed.mapping.maxChatInputImages ?? staticMapping?.maxChatInputImages,
 		maxTemperature:
 			listed.mapping.maxTemperature ?? staticMapping?.maxTemperature,
 		minCacheableTokens:
@@ -435,6 +467,8 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 			staticMapping?.cacheWriteInputPrice1h,
 		cacheReadInputPrice:
 			listed.mapping.cacheReadInputPrice ?? staticMapping?.cacheReadInputPrice,
+		// The listing's own lifecycle, never the static entry's dates.
+		deprecatedAt: listed.mapping.deprecatedAt ?? undefined,
 		deactivatedAt: listed.mapping.deactivatedAt ?? undefined,
 	};
 	const modelInfo: ModelDefinition = {

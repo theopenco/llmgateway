@@ -1,0 +1,280 @@
+/// TLS for links to providers. Links live in a growable table, so each session sits in a typed `std.hot` box and its link
+/// keeps the handle. A session owns its socket. What is said on it is [[gateway.tls_client]]'s.
+namespace gateway.secure
+
+priv enum Session {
+    Shaking { fd: i32, conn: gateway.tls_client.Conn, roots: std.sync.Shared<tls.TrustStore> },
+    /// `cut`: the peer closed its connection without saying goodbye first.
+    Open { fd: i32, conn: gateway.tls_client.Conn, cut: bool },
+}
+
+priv const KEY: std.hot.BoxKey<Session> = std.hot.box_key<Session>();
+
+/// The handle of a link without TLS.
+pub const PLAIN: u64 = 0
+
+/// Where a handshake stands.
+@derive(Eq)
+pub enum Progress {
+    Waiting,
+    /// Waiting for the socket to take what is left of our side.
+    Sending,
+    Open,
+    /// The session is gone and its socket is closed. `words` is what Node.js would say of it, if that is more than the cause.
+    Failed { cause: gateway.failure.Cause, words: str },
+}
+
+priv const TRUST: std.hot.BoxKey<std.sync.Shared<tls.TrustStore>> = std.hot.box_key<std.sync.Shared<tls.TrustStore>>();
+
+/// The system's certificate authorities and those in `extra` (PEM). Like Node.js it goes on without a
+/// certificate it cannot use; `skipped` counts them.
+pub fn trusted(extra: [u8], mut skipped: u64) -> tls.TrustStore needs { std.sys.TlsRoots } fails { gateway.config.Startup } {
+    let store: tls.TrustStore = tls.TrustStore.system() catch {
+        _ => fail gateway.config.Startup { message: "cannot read the system's certificate authorities" },
+    }
+    let at = std.bytes.find(extra, 0, extra.len(), BEGIN)
+    while at < extra.len() {
+        let end = std.num.min(std.bytes.find(extra, at, extra.len(), END) + END.len(), extra.len())
+        let added: Option<()> = try { for der in tls.cfg_chain_pem(extra[at..end])? { store.insert_der(der)? } }
+        if added is .None { skipped += 1 }
+        at = std.bytes.find(extra, end, extra.len(), BEGIN)
+    }
+    store
+}
+
+priv const BEGIN: str = "-----BEGIN CERTIFICATE-----"
+priv const END: str = "-----END CERTIFICATE-----"
+
+/// Keeps [[trusted]] for [[start]] and answers its handle. Every reactor has its own: a handle belongs to
+/// the thread that made it. `None` when there is no room for one.
+pub fn keep(move store: std.sync.Shared<tls.TrustStore>) -> Option<u64> {
+    match move std.hot.try_box_new<std.sync.Shared<tls.TrustStore>>(move store) {
+        .Ok(handle) => .Some(handle),
+        .Err(unused) => {
+            unused.release()
+            .None
+        },
+    }
+}
+
+/// What a new session starts with.
+@derive(Copy)
+pub struct Start {
+    /// Random, and used once.
+    pub seed: [u8; 32],
+    pub now: std.time.Timestamp,
+    /// `UPSTREAM_TLS_POST_QUANTUM_ONLY`
+    pub only_hybrids: bool = false,
+}
+
+/// Prepares a handshake with `host` over the connected socket `fd` and takes the socket over: `None`
+/// means it is closed.
+pub fn start(trust: u64, host: str, fd: i32, with: Start) -> Option<u64> needs { std.sys.Net } {
+    match std.hot.try_box_lease<std.sync.Shared<tls.TrustStore>>(trust, TRUST) {
+        .Claimed((lease, held)) => {
+            let roots = std.sync.Shared.share<tls.TrustStore>(held)
+            std.hot.box_restore<std.sync.Shared<tls.TrustStore>>(move lease, move held)
+            begin(move roots, host, fd, with, false)
+        },
+        .Busy | .Invalid => {
+            gateway.net.close(fd)
+            .None
+        },
+    }
+}
+
+/// The same with the authorities at hand, for a session that may go from thread to thread. `None` closes the socket.
+pub fn start_shared(move roots: Option<std.sync.Shared<tls.TrustStore>>, host: str, fd: i32, with: Start) -> Option<u64> needs { std.sys.Net } {
+    match move roots {
+        .Some(store) => begin(move store, host, fd, with, true),
+        .None => {
+            gateway.net.close(fd)
+            .None
+        },
+    }
+}
+
+priv fn begin(move roots: std.sync.Shared<tls.TrustStore>, host: str, fd: i32, with: Start, is_shared: bool) -> Option<u64> needs { std.sys.Net } {
+    let parsed: Option<tls.ServerName> = (try tls.ServerName.parse(host)).ok()
+    let .Some(name) = parsed else {
+        roots.release()
+        gateway.net.close(fd)
+        return .None
+    }
+    let conn = gateway.tls_client.Conn.new(name, with.seed, with.now, with.only_hybrids)
+    let session = Session.Shaking { fd, conn, roots }
+    let kept = if is_shared { std.hot.try_box_new_shared_with_key<Session>(move session, KEY) } else { std.hot.try_box_new<Session>(move session) }
+    match move kept {
+        .Ok(handle) => .Some(handle),
+        .Err(refused) => {
+            finish(move refused)
+            .None
+        },
+    }
+}
+
+priv fn finish(move session: Session) needs { std.sys.Net } {
+    match move session {
+        .Shaking { fd, conn, roots } => {
+            let c = conn
+            c.wipe()
+            roots.release()
+            gateway.net.close(fd)
+        },
+        .Open { fd, conn, .. } => {
+            let c = conn
+            c.goodbye()
+            let _ = gateway.net.drain(fd, mut c.tx, mut c.sent)
+            gateway.net.close(fd)
+        },
+    }
+}
+
+/// Why a handshake failed, as Node.js would see it.
+priv fn cause_of(fault: gateway.tls_client.Fault) -> gateway.failure.Cause { if fault is .Distrusted(_) { .Untrusted } else { .Unsecured } }
+
+/// Moves the handshake on as far as the socket allows.
+pub fn advance(handle: u64) -> Progress needs { std.sys.Net } {
+    match std.hot.try_box_lease<Session>(handle, KEY) {
+        .Claimed((lease, session)) => match move session {
+            .Shaking { fd, conn, roots } => {
+                let c = conn
+                let state = shake(fd, mut c, roots)
+                if state is .Failed { .. } {
+                    std.hot.box_retire_wipe<Session>(move lease)
+                    finish(move Session.Shaking { fd, conn: c, roots })
+                } else if state is .Open {
+                    roots.release()
+                    std.hot.box_restore<Session>(move lease, move Session.Open { fd, conn: c, cut: false })
+                } else {
+                    std.hot.box_restore<Session>(move lease, move Session.Shaking { fd, conn: c, roots })
+                }
+                state
+            },
+            .Open { fd, conn, cut } => {
+                std.hot.box_restore<Session>(move lease, move Session.Open { fd, conn, cut })
+                .Open
+            },
+        },
+        .Busy | .Invalid => .Failed { cause: .Unsecured, words: "" },
+    }
+}
+
+priv fn shake(fd: i32, mut c: gateway.tls_client.Conn, roots: std.sync.Shared<tls.TrustStore>) -> Progress needs { std.sys.Net } {
+    loop {
+        if c.tx.len() > 0 {
+            match gateway.net.drain(fd, mut c.tx, mut c.sent) {
+                .Moved(_) => {},
+                .Blocked => return .Sending,
+                // What the server has said before it closed explains more than the broken pipe.
+                _ => {},
+            }
+        }
+        let got = gateway.net.read(fd, mut c.rx, gateway.net.READ_BYTES)
+        let step = if got is .Moved(_) { roots.with { store => c.step(store) } } else { gateway.tls_client.Step.More }
+        match step {
+            .Open => {
+                let _ = gateway.net.drain(fd, mut c.tx, mut c.sent)
+                return .Open
+            },
+            .Stopped(fault) => {
+                let _ = gateway.net.drain(fd, mut c.tx, mut c.sent)
+                return .Failed { cause: cause_of(fault), words: c.says(fault) }
+            },
+            .More => {},
+        }
+        match got {
+            .Moved(_) => {},
+            .Blocked => return .Waiting,
+            .Ended => return .Failed { cause: .Unsecured, words: "" },
+            .Failed => return .Failed { cause: .Reset, words: "" },
+        }
+    }
+}
+
+/// Decrypts what has arrived onto the end of `into`. No complete record is left behind, because the
+/// socket would not announce it again. After `Moved`, call again: a close may follow the data.
+///
+/// Many servers skip the TLS goodbye, so a bare close counts as an end here as it does in Node.js. A
+/// body with a length or chunks is still known to be incomplete.
+pub fn read(handle: u64, mut into: std.bytes.Bytes) -> gateway.net.Io needs { std.sys.Net } {
+    match std.hot.try_box_lease<Session>(handle, KEY) {
+        .Claimed((lease, session)) => match move session {
+            .Open { fd, conn, cut } => {
+                let c = conn
+                let is_cut = cut
+                let got = take(fd, mut c, mut is_cut, mut into)
+                std.hot.box_restore<Session>(move lease, move Session.Open { fd, conn: c, cut: is_cut })
+                got
+            },
+            .Shaking { fd, conn, roots } => {
+                std.hot.box_restore<Session>(move lease, move Session.Shaking { fd, conn, roots })
+                .Blocked
+            },
+        },
+        .Busy | .Invalid => .Failed,
+    }
+}
+
+priv fn take(fd: i32, mut c: gateway.tls_client.Conn, mut cut: bool, mut into: std.bytes.Bytes) -> gateway.net.Io needs { std.sys.Net } {
+    if cut { return .Ended }
+    if c.is_over() { return .Failed }
+    let mark = into.len()
+    // The handshake may have left data of the server's behind.
+    let got: gateway.net.Io = if c.rx.len() > 0 { .Moved(0) } else { gateway.net.read(fd, mut c.rx, gateway.net.READ_BYTES) }
+    loop {
+        if !(got is .Moved(_)) {
+            if got is .Ended { cut = true }
+            return got
+        }
+        let arrival = c.open(mut into)
+        if c.tx.len() > 0 { let _ = gateway.net.drain(fd, mut c.tx, mut c.sent) }
+        if arrival is .Ended { cut = true }
+        let n = into.len() - mark
+        if n > 0 { return .Moved(n) }
+        if arrival is .Ended { return .Ended }
+        if arrival is .Stopped(_) { return .Failed }
+        got = gateway.net.read(fd, mut c.rx, gateway.net.READ_BYTES)
+    }
+}
+
+/// Encrypts and sends `tx`, which is cleared once it is encrypted. `Blocked` means the socket still
+/// has to take some of it: call again when it is writable.
+pub fn drain(handle: u64, mut tx: std.bytes.Bytes) -> gateway.net.Io needs { std.sys.Net } {
+    match std.hot.try_box_lease<Session>(handle, KEY) {
+        .Claimed((lease, session)) => match move session {
+            .Open { fd, conn, cut } => {
+                let c = conn
+                let n = tx.len()
+                let done: gateway.net.Io = if c.seal(tx) {
+                    gateway.net.reuse(mut tx)
+                    match gateway.net.drain(fd, mut c.tx, mut c.sent) {
+                        .Moved(_) => .Moved(n),
+                        .Blocked => .Blocked,
+                        _ => .Failed,
+                    }
+                } else {
+                    .Failed
+                }
+                std.hot.box_restore<Session>(move lease, move Session.Open { fd, conn: c, cut })
+                done
+            },
+            .Shaking { fd, conn, roots } => {
+                std.hot.box_restore<Session>(move lease, move Session.Shaking { fd, conn, roots })
+                .Blocked
+            },
+        },
+        .Busy | .Invalid => .Failed,
+    }
+}
+
+/// Says goodbye, wipes the keys and closes the socket.
+pub fn close(handle: u64) needs { std.sys.Net } {
+    match std.hot.try_box_lease<Session>(handle, KEY) {
+        .Claimed((lease, session)) => {
+            std.hot.box_retire_wipe<Session>(move lease)
+            finish(move session)
+        },
+        .Busy | .Invalid => {},
+    }
+}

@@ -13,6 +13,25 @@ This path does not exist on llmgateway.io. Where to look next:
 - [Model catalog](https://llmgateway.io/models)
 `;
 
+const MARKDOWN_CACHE_TTL_MS = 60_000;
+const markdownCache = new Map<string, { text: string; fetchedAt: number }>();
+
+async function loadMarkdown(file: string): Promise<string | null> {
+	const cached = markdownCache.get(file);
+	if (cached && Date.now() - cached.fetchedAt < MARKDOWN_CACHE_TTL_MS) {
+		return cached.text;
+	}
+	const res = await fetch(new URL(`/${file}`, getConfig().appUrl), {
+		cache: "no-store",
+	});
+	if (!res.ok) {
+		return null;
+	}
+	const text = await res.text();
+	markdownCache.set(file, { text, fetchedAt: Date.now() });
+	return text;
+}
+
 /**
  * Serves the markdown representation of pages listed in MARKDOWN_PAGES.
  * Requests land here via the proxy's 307 redirect when the Accept header
@@ -39,17 +58,14 @@ export async function GET(
 			headers: { ...headers, "Cache-Control": "no-store" },
 		});
 	}
-	// Self-fetch the static file from the trusted configured origin (never
-	// the request's own Host header) so this works in any deployment layout
-	// without trusting attacker-controllable input.
-	const res = await fetch(new URL(`/${file}`, getConfig().appUrl));
-	if (!res.ok) {
+	const markdown = await loadMarkdown(file);
+	if (markdown === null) {
 		return new Response(NOT_FOUND_MARKDOWN, {
 			status: 404,
 			headers: { ...headers, "Cache-Control": "no-store" },
 		});
 	}
-	return new Response(await res.text(), { status: 200, headers });
+	return new Response(markdown, { status: 200, headers });
 }
 
 export async function POST(

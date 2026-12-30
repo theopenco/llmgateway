@@ -59,6 +59,7 @@ export default async function DecisionsPage({
 				<LastUsedProjectTracker
 					orgId={selectedOrganization.id}
 					projectId={selectedProject.id}
+					rememberOrg={selectedOrganization.kind === "default"}
 				/>
 			) : null}
 			<DecisionsPageClient

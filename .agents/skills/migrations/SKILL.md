@@ -7,6 +7,27 @@ description: Generate, review, edit, apply, or resolve conflicts for Drizzle dat
 
 Use this workflow for database schema changes and migration conflicts.
 
+## What belongs in a migration
+
+Every install, self-hosted included, runs every migration, so only generic
+changes belong in one: schema, and data changes that apply to every install the
+same way, picking rows by a condition. A backfill still goes through
+application code or a script (see Locking). Never write one for:
+
+- A specific model or provider, picked by its id, model id or name: listings, claims, delisting, retirement dates, prices, provider ids in saved settings.
+- A one-off fix for one production database.
+
+Do those instead:
+
+- Catalogue models and mappings: edit `packages/models` (`add-model` skill); the worker syncs them to the database.
+- Airside listings and claims: a maintainer uses admin (delist under **Providers → the provider → Airside listings**).
+- Anything admin cannot do: hand the maintainer the exact statement to run by hand, outside this repository.
+
+If a merged migration breaks this rule, clear only the offending statement:
+replace it with `SELECT 1;` under a one-line `-- No-op:` comment saying what was
+removed and why. Keep the folder, file, snapshot and every generic statement
+unchanged.
+
 ## Default: use generated SQL
 
 Assume Drizzle applies migrations cleanly and tracks which have run.
@@ -57,6 +78,7 @@ migrations created since the lint was added:
 
 - Every `CREATE INDEX` uses `IF NOT EXISTS` and every `DROP INDEX` uses `IF EXISTS`, on new tables too; never `CONCURRENTLY` in `migration.sql` (it runs in a transaction). An index prebuilt `CONCURRENTLY` then makes the statement a no-op, and an install that skipped that step (self-hosted, dev, CI) still builds it inline.
 - With `MIGRATIONS_REQUIRE_PREBUILT_INDEXES=true` (production) the deploy refuses until each index change on an existing table was built or dropped `CONCURRENTLY`, and prints the commands. List them under "Manual steps" in the PR and run them before merging (see Editing generated migrations). `-- migrate:allow-blocking-index` above a statement opts out for a small table.
+- Schema only: no backfills or one-time data fixes in `migration.sql`. A data `UPDATE` runs under the `ALTER`'s ACCESS EXCLUSIVE until commit, its scan cost depends on each deployment's data, and every install (self-hosted included) runs it. Backfill from application code or a batched script.
 - Flagged unless acknowledged: altering more than one existing table in one migration, `ALTER COLUMN ... TYPE`, `SET NOT NULL`, a `FOREIGN KEY` without `NOT VALID`, and `ADD COLUMN` with a volatile default. Prefer expand/contract (add, backfill in batches, then constrain in a later PR). Otherwise acknowledge with `-- migrate:reviewed <why this is safe or the manual step>` above the statement (anywhere in the file for the multi-table rule).
 
 ## Backward compatibility

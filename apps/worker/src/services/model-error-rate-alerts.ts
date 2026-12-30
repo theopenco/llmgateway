@@ -1,15 +1,19 @@
 import { redisClient } from "@llmgateway/cache";
 import {
+	aliasedTable,
 	and,
+	countMappingHistoryOnce,
 	db,
 	eq,
 	gt,
 	gte,
 	isNull,
+	not,
 	modelProviderMapping,
 	modelProviderMappingHistory,
 	or,
 	sql,
+	type SQL,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -133,79 +137,169 @@ export function buildAlertPayload(
 	};
 }
 
+type CountField = Exclude<
+	keyof MappingErrorCounts,
+	"mappingId" | "modelId" | "providerId" | "region"
+>;
+
+type CountRow = Pick<
+	MappingErrorCounts,
+	"mappingId" | "modelId" | "providerId" | "region"
+> &
+	Record<CountField, string> & {
+		/** Legacy regional traffic its root row also holds. */
+		legacy?: Record<CountField, number>;
+	};
+
+const COUNT_FIELDS: readonly CountField[] = [
+	"logsCount",
+	"cachedCount",
+	"clientErrorsCount",
+	"gatewayErrorsCount",
+	"upstreamErrorsCount",
+	"retriedGatewayErrorsCount",
+	"retriedUpstreamErrorsCount",
+];
+
 /**
- * Credit-traffic error counts per active mapping over the last
- * `windowMinutes`. `baseOnly` drops regional mappings.
+ * Credit-traffic error counts over the last `windowMinutes`, per active
+ * mapping, or per provider and model when `rollUpRegions` is set. Each
+ * request is counted once, in either history layout.
  */
 export async function queryMappingErrorCounts(
 	windowMinutes: number,
 	{
 		now = new Date(),
-		baseOnly = true,
-	}: { now?: Date; baseOnly?: boolean } = {},
+		rollUpRegions = true,
+	}: { now?: Date; rollUpRegions?: boolean } = {},
 ): Promise<MappingErrorCounts[]> {
 	const mph = modelProviderMappingHistory;
+	const rootMapping = aliasedTable(modelProviderMapping, "root_mapping");
+	// None already taken out of service: the window can still hold the
+	// failures that led to the deactivation.
+	const inService = (mapping: typeof modelProviderMapping) =>
+		and(
+			eq(mapping.status, "active"),
+			or(isNull(mapping.deactivatedAt), gt(mapping.deactivatedAt, now)),
+		);
 	// Start on a minute boundary so the bucket holding the window's first
 	// requests is included rather than dropped.
 	const windowMs = windowMinutes * MINUTE_MS;
 	const start = now.getTime() - windowMs;
 	const windowStart = new Date(start - (start % MINUTE_MS));
-	const rows = await db
-		.select({
-			mappingId: mph.modelProviderMappingId,
-			modelId: mph.modelId,
-			providerId: mph.providerId,
-			region: modelProviderMapping.region,
-			logsCount: sql<string>`coalesce(sum(${mph.logsCount}), 0)::bigint`,
-			cachedCount: sql<string>`coalesce(sum(${mph.cachedCount}), 0)::bigint`,
-			clientErrorsCount: sql<string>`coalesce(sum(${mph.clientErrorsCount}), 0)::bigint`,
-			gatewayErrorsCount: sql<string>`coalesce(sum(${mph.gatewayErrorsCount}), 0)::bigint`,
-			upstreamErrorsCount: sql<string>`coalesce(sum(${mph.upstreamErrorsCount}), 0)::bigint`,
-			retriedGatewayErrorsCount: sql<string>`coalesce(sum(${mph.retriedGatewayErrorsCount}), 0)::bigint`,
-			retriedUpstreamErrorsCount: sql<string>`coalesce(sum(${mph.retriedUpstreamErrorsCount}), 0)::bigint`,
-		})
-		.from(mph)
-		// None already taken out of service: the window can still hold the
-		// failures that led to the deactivation.
-		.innerJoin(
-			modelProviderMapping,
-			and(
+	const countSums = (only?: SQL) => {
+		const sums = {} as Record<CountField, SQL<string>>;
+		for (const field of COUNT_FIELDS) {
+			const value = only
+				? sql`case when ${only} then ${mph[field]} else 0 end`
+				: sql`${mph[field]}`;
+			sums[field] = sql<string>`coalesce(sum(${value}), 0)::bigint`;
+		}
+		return sums;
+	};
+	const counts = countSums();
+	const inWindow = and(
+		gte(mph.minuteTimestamp, windowStart),
+		// BYOK failures are usually the customer's key, not an incident.
+		eq(mph.usedMode, "credits"),
+	);
+	const countedOnce = countMappingHistoryOnce(mph, mph.minuteTimestamp);
+	// One statement, so a root and its regions come from one snapshot. Legacy
+	// root rows also hold their regions' traffic, which is subtracted again,
+	// including regions taken out of service since.
+	const queryPerMapping = async () => {
+		const legacySums = countSums(not(countedOnce));
+		const legacyFields = Object.fromEntries(
+			COUNT_FIELDS.map((field) => [`legacy_${field}`, legacySums[field]]),
+		) as Record<`legacy_${CountField}`, SQL<string>>;
+		const grouped = await db
+			.select({
+				mappingId: mph.modelProviderMappingId,
+				modelId: mph.modelId,
+				providerId: mph.providerId,
+				region: modelProviderMapping.region,
+				inService: sql<boolean>`coalesce(bool_or(${inService(modelProviderMapping)}), false)`,
+				...counts,
+				...legacyFields,
+			})
+			.from(mph)
+			.leftJoin(
+				modelProviderMapping,
 				eq(modelProviderMapping.id, mph.modelProviderMappingId),
-				eq(modelProviderMapping.status, "active"),
-				baseOnly ? isNull(modelProviderMapping.region) : undefined,
-				or(
-					isNull(modelProviderMapping.deactivatedAt),
-					gt(modelProviderMapping.deactivatedAt, now),
-				),
-			),
-		)
-		.where(
-			and(
-				gte(mph.minuteTimestamp, windowStart),
-				// BYOK failures are usually the customer's key, not an incident.
-				eq(mph.usedMode, "credits"),
-			),
-		)
-		.groupBy(
-			mph.modelProviderMappingId,
-			mph.modelId,
-			mph.providerId,
-			modelProviderMapping.region,
-		);
+			)
+			.where(inWindow)
+			.groupBy(
+				mph.modelProviderMappingId,
+				mph.modelId,
+				mph.providerId,
+				modelProviderMapping.region,
+			);
+		const legacyByProvider = new Map<string, Record<CountField, number>>();
+		for (const row of grouped) {
+			const key = `${row.modelId}|${row.providerId}`;
+			const legacy =
+				legacyByProvider.get(key) ??
+				(Object.fromEntries(COUNT_FIELDS.map((field) => [field, 0])) as Record<
+					CountField,
+					number
+				>);
+			for (const field of COUNT_FIELDS) {
+				legacy[field] += Number(row[`legacy_${field}`]);
+			}
+			legacyByProvider.set(key, legacy);
+		}
+		return grouped
+			.filter((row) => row.inService)
+			.map((row) => ({
+				...row,
+				legacy: legacyByProvider.get(`${row.modelId}|${row.providerId}`),
+			}));
+	};
+	const rows = rollUpRegions
+		? // A provider's rows are summed onto its region-less root, counting
+			// each request once.
+			await db
+				.select({
+					mappingId: rootMapping.id,
+					modelId: mph.modelId,
+					providerId: mph.providerId,
+					region: sql<string | null>`null`,
+					...counts,
+				})
+				.from(mph)
+				// Matched on the row's own model and provider, so a region removed
+				// or deactivated inside the window still counts toward its root.
+				.innerJoin(
+					rootMapping,
+					and(
+						eq(rootMapping.modelId, mph.modelId),
+						eq(rootMapping.providerId, mph.providerId),
+						isNull(rootMapping.region),
+						inService(rootMapping),
+					),
+				)
+				.where(and(inWindow, countedOnce))
+				.groupBy(rootMapping.id, mph.modelId, mph.providerId)
+		: await queryPerMapping();
 
-	return rows.map((row) => ({
-		mappingId: row.mappingId,
-		modelId: row.modelId,
-		providerId: row.providerId,
-		region: row.region,
-		logsCount: Number(row.logsCount),
-		cachedCount: Number(row.cachedCount),
-		clientErrorsCount: Number(row.clientErrorsCount),
-		gatewayErrorsCount: Number(row.gatewayErrorsCount),
-		upstreamErrorsCount: Number(row.upstreamErrorsCount),
-		retriedGatewayErrorsCount: Number(row.retriedGatewayErrorsCount),
-		retriedUpstreamErrorsCount: Number(row.retriedUpstreamErrorsCount),
-	}));
+	return rows.map((row: CountRow) => {
+		const legacy = row.region ? undefined : row.legacy;
+		const count = (field: CountField) =>
+			Math.max(Number(row[field]) - (legacy?.[field] ?? 0), 0);
+		return {
+			mappingId: row.mappingId,
+			modelId: row.modelId,
+			providerId: row.providerId,
+			region: row.region,
+			logsCount: count("logsCount"),
+			cachedCount: count("cachedCount"),
+			clientErrorsCount: count("clientErrorsCount"),
+			gatewayErrorsCount: count("gatewayErrorsCount"),
+			upstreamErrorsCount: count("upstreamErrorsCount"),
+			retriedGatewayErrorsCount: count("retriedGatewayErrorsCount"),
+			retriedUpstreamErrorsCount: count("retriedUpstreamErrorsCount"),
+		};
+	});
 }
 
 export function cooldownKey(ruleId: string, mappingId: string): string {

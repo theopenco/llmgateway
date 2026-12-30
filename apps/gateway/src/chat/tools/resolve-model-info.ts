@@ -1,6 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 
 import {
+	getVirtualModelTarget,
 	type Model,
 	type ModelDefinition,
 	models,
@@ -15,15 +16,62 @@ export interface ResolveModelInfoResult {
 	requestedProvider: Provider | undefined;
 }
 
+/** Names the `<id>-latest` alias of a retired model, when it has one. */
+function latestAliasAdvice(modelId: string): string {
+	const latest = `${modelId}-latest`;
+	return getVirtualModelTarget(latest)
+		? ` Use "${latest}" instead, which always points to the newest version.`
+		: "";
+}
+
+/**
+ * Names the catalogue's `replacedBy` of a retired mapping, in the form the
+ * caller used: pinned to the same provider, or the bare model id.
+ */
+function replacementAdvice(modelId: string, provider?: string): string {
+	const definition: ModelDefinition | undefined = models.find(
+		(model) => model.id === modelId,
+	);
+	const replacement = definition?.providers.find(
+		(mapping) =>
+			mapping.replacedBy && (!provider || mapping.providerId === provider),
+	)?.replacedBy;
+	if (!replacement) {
+		return "";
+	}
+	return ` Use "${provider ? `${provider}/` : ""}${replacement}" instead.`;
+}
+
+/** 410 for a model without any active mapping left. */
+export function deactivatedModelError(
+	requestedModel: string,
+	modelId: string,
+	provider?: string,
+): HTTPException {
+	const advice =
+		replacementAdvice(modelId, provider) || latestAliasAdvice(modelId);
+	return new HTTPException(410, {
+		message: `Model ${requestedModel} has been deactivated and is no longer available${advice && `.${advice}`}`,
+	});
+}
+
 /** 410 for a provider pin whose mapping for the model is deactivated. */
 export function deactivatedProviderPinError(
 	provider: string,
 	modelId: string,
 	hasActiveProvider: boolean,
 ): HTTPException {
-	const advice = hasActiveProvider
-		? ` Request "${modelId}" without a provider prefix to route to an active provider.`
-		: "";
+	const replacement = replacementAdvice(modelId, provider);
+	let advice: string;
+	if (replacement) {
+		advice = hasActiveProvider
+			? `${replacement} The older model "${modelId}" is still available from another provider when requested without a provider prefix.`
+			: replacement;
+	} else {
+		advice = hasActiveProvider
+			? ` Request "${modelId}" without a provider prefix to route to an active provider.`
+			: latestAliasAdvice(modelId);
+	}
 	return new HTTPException(410, {
 		message: `Provider ${provider} no longer serves model ${modelId}: the mapping has been deactivated.${advice}`,
 	});
@@ -114,9 +162,11 @@ export function resolveModelInfo(
 
 	// Check if all providers are deactivated
 	if (activeProviders.length === 0) {
-		throw new HTTPException(410, {
-			message: `Model ${requestedModel} has been deactivated and is no longer available`,
-		});
+		throw deactivatedModelError(
+			requestedModel,
+			modelInfo.id,
+			requestedProvider,
+		);
 	}
 
 	// Update modelInfo to only include active providers

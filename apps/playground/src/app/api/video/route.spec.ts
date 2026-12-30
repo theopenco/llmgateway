@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { resolvePlaygroundKey } from "@/lib/playground-key";
+
 import { POST } from "./route";
 
-vi.mock("next/headers", () => ({ cookies: vi.fn().mockResolvedValue({}) }));
 vi.mock("@/lib/getUser", () => ({
 	getUser: vi.fn().mockResolvedValue({ id: "user" }),
 }));
-vi.mock("@/lib/constants", () => ({
-	getPlaygroundKeyForRequest: vi.fn().mockReturnValue("test-token"),
+vi.mock("@/lib/playground-key", () => ({
+	resolvePlaygroundKey: vi.fn().mockResolvedValue("test-token"),
 }));
 vi.mock("@llmgateway/shared/gateway-url", () => ({
 	getGatewayApiBaseUrl: () => "https://gateway.example/v1",
@@ -62,6 +63,21 @@ describe("video proxy", () => {
 		);
 		expect(response.status).toBe(400);
 		expect(await response.json()).toEqual({ error: "Invalid JSON payload" });
+		expect(upstream).not.toHaveBeenCalled();
+	});
+
+	test("rejects a non-string model before resolving a key", async () => {
+		vi.mocked(resolvePlaygroundKey).mockClear();
+		const upstream = vi.spyOn(globalThis, "fetch");
+		const response = await POST(
+			new Request("http://localhost/api/video", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ model: 17, prompt: "A bird" }),
+			}),
+		);
+		expect(response.status).toBe(400);
+		expect(resolvePlaygroundKey).not.toHaveBeenCalled();
 		expect(upstream).not.toHaveBeenCalled();
 	});
 });

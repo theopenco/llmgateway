@@ -25,6 +25,7 @@ export interface ValidateModelCapabilitiesOptions {
 	tool_choice?: unknown;
 	webSearchTool?: WebSearchTool;
 	hasImages?: boolean;
+	inputImageCount?: number;
 	hasDocuments?: boolean;
 	hasAssistantPrefill?: boolean;
 }
@@ -53,6 +54,7 @@ export function validateModelCapabilities(
 		tool_choice,
 		webSearchTool,
 		hasImages,
+		inputImageCount,
 		hasDocuments,
 		hasAssistantPrefill,
 	} = options;
@@ -95,6 +97,29 @@ export function validateModelCapabilities(
 				message: requestedProvider
 					? `Provider ${requestedProvider} does not support image input for model ${requestedModel}. Remove the image content or use a vision-capable model.`
 					: `Model ${requestedModel} does not support image input. Remove the image content or use a vision-capable model.`,
+			});
+		}
+	}
+
+	// Routing skips mappings whose `maxChatInputImages` the request exceeds;
+	// reject here when that leaves none (a pinned provider or a single
+	// mapping) instead of sending a request the upstream refuses with a 400.
+	if (inputImageCount !== undefined && inputImageCount > 0 && !isDynamicModel) {
+		const acceptsImageCount = providersToCheck.some(
+			(provider) =>
+				provider.vision === true &&
+				(provider.maxChatInputImages === undefined ||
+					inputImageCount <= provider.maxChatInputImages),
+		);
+
+		if (!acceptsImageCount) {
+			const limit = Math.max(
+				...providersToCheck.map((provider) => provider.maxChatInputImages ?? 0),
+			);
+			throw new HTTPException(400, {
+				message: requestedProvider
+					? `Provider ${requestedProvider} accepts at most ${limit} images per request for model ${requestedModel}, counted across every message; this request carries ${inputImageCount}. Send fewer images, or use another provider.`
+					: `Model ${requestedModel} accepts at most ${limit} images per request, counted across every message; this request carries ${inputImageCount}. Send fewer images.`,
 			});
 		}
 	}

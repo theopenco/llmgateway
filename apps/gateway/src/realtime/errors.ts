@@ -7,8 +7,13 @@ export class RealtimeConnectError extends Error {
 	public readonly status: number;
 	public readonly code: string;
 
-	public constructor(status: number, code: string, message: string) {
-		super(message);
+	public constructor(
+		status: number,
+		code: string,
+		message: string,
+		options?: ErrorOptions,
+	) {
+		super(message, options);
 		this.name = "RealtimeConnectError";
 		this.status = status;
 		this.code = code;

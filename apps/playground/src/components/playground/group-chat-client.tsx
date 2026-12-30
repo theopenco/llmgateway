@@ -12,15 +12,22 @@ import { GroupChatUI } from "@/components/playground/group-chat-ui";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
-import { useFetchClient } from "@/lib/fetch-client";
+import { playgroundProjectHeaders } from "@/lib/constants";
+import { readCouncil } from "@/lib/council-session";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { mapModels } from "@/lib/mapmodels";
 import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
+import { getErrorMessage } from "@/lib/utils";
 
 import { getProviderIcon } from "@llmgateway/shared/components";
+import { councilInstruction } from "@llmgateway/shared/council";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
 
+import type { GroupMessage } from "@/lib/council-session";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
 
@@ -33,26 +40,45 @@ interface GroupChatClientProps {
 	selectedProject: Project | null;
 }
 
-interface GroupMessage {
-	id: string;
-	role: "user" | "assistant";
-	content: string;
-	model?: string;
-	timestamp: number;
+export default function GroupChatClient(props: GroupChatClientProps) {
+	const { user, isLoading } = useUser();
+	const storageKey =
+		user && props.selectedProject
+			? JSON.stringify([
+					"lounge-council",
+					user.id,
+					props.selectedOrganization?.id,
+					props.selectedProject.id,
+				])
+			: undefined;
+	return (
+		<Council
+			key={storageKey ?? "guest"}
+			{...props}
+			storageKey={storageKey}
+			isAuthenticated={!isLoading && !!user}
+			showAuthDialog={!isLoading && !user}
+		/>
+	);
 }
 
-export default function GroupChatClient({
+function Council({
 	models,
 	providers,
 	organizations,
 	selectedOrganization,
 	projects,
 	selectedProject,
-}: GroupChatClientProps) {
-	const { user, isLoading: isUserLoading } = useUser();
+	storageKey,
+	isAuthenticated,
+	showAuthDialog,
+}: GroupChatClientProps & {
+	storageKey?: string;
+	isAuthenticated: boolean;
+	showAuthDialog: boolean;
+}) {
 	const refreshCredits = useRefreshCredits();
 	const posthog = usePostHog();
-	const fetchClient = useFetchClient();
 	const router = useRouter();
 	const pathname = usePathname();
 	const searchParams = useSearchParams();
@@ -75,19 +101,52 @@ export default function GroupChatClient({
 		[providers],
 	);
 
-	const [selectedModels, setSelectedModels] = useState<string[]>([]);
-	const [messages, setMessages] = useState<GroupMessage[]>([]);
+	const [restored] = useState(() => readCouncil(storageKey));
+	const [selectedModels, setSelectedModels] = useState<string[]>(
+		() =>
+			restored?.models.filter((id) => modelById.has(id.split(":")[0])) ?? [],
+	);
+	const [messages, setMessages] = useState<GroupMessage[]>(
+		restored?.messages ?? [],
+	);
+	const [storageFailed, setStorageFailed] = useState(false);
 	const [isStreaming, setIsStreaming] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [initialPrompt, setInitialPrompt] = useState("");
+	const refusalText = useRefusalText();
+	const [initialPrompt, setInitialPrompt] = useState(restored?.topic ?? "");
 	const turnsPerRound = 5;
-	const turnCounterRef = useRef(0);
+	const turnCounterRef = useRef(Math.max(0, messages.length - 1));
 	const tempMessageIdRef = useRef<string | null>(null);
-	const lastAssistantTextRef = useRef<string>("");
+	const lastAssistantTextRef = useRef(restored?.previous ?? "");
 	const stoppedRef = useRef<boolean>(false);
 
-	const isAuthenticated = !isUserLoading && !!user;
-	const showAuthDialog = !isAuthenticated && !isUserLoading && !user;
+	const written = useRef(0);
+	useEffect(() => {
+		if (!storageKey) {
+			return;
+		}
+		const count = isStreaming ? messages.length - 1 : messages.length;
+		if (isStreaming && count <= written.current) {
+			return;
+		}
+		written.current = count;
+		try {
+			if (count > 0) {
+				sessionStorage.setItem(
+					storageKey,
+					JSON.stringify({
+						models: selectedModels,
+						messages: messages.slice(0, count),
+					}),
+				);
+			} else {
+				sessionStorage.removeItem(storageKey);
+			}
+			setStorageFailed(false);
+		} catch {
+			setStorageFailed(true);
+		}
+	}, [storageKey, messages, selectedModels, isStreaming]);
 
 	const returnUrl = useMemo(() => {
 		const search = searchParams.toString();
@@ -111,11 +170,17 @@ export default function GroupChatClient({
 		sendMessage,
 		stop,
 	} = useChat({
+		messages: restored?.history,
+		// Batch stream chunks: unthrottled, every chunk re-renders the page.
+		throttle: 50,
 		onError: (e) => {
-			setError(e.message);
+			// A refusal before the reply arrives as the route's JSON answer.
+			const message = getErrorMessage(e);
+			setError(refusalText(message));
+			reportRefusalMessage(message);
 			stoppedRef.current = true;
 		},
-		onFinish: ({ message }) => {
+		onFinish: ({ message, isAbort }) => {
 			// Capture final assistant text for chaining to next turn
 			const textContent = message.parts
 				.filter((p) => p.type === "text")
@@ -126,7 +191,12 @@ export default function GroupChatClient({
 			setMessages((prev) =>
 				prev.map((entry) =>
 					entry.id === finishedMessageId
-						? { ...entry, content: textContent }
+						? {
+								...entry,
+								content: isAbort
+									? `${textContent || entry.content}\n\n[Stopped]`
+									: textContent,
+							}
 						: entry,
 				),
 			);
@@ -183,13 +253,10 @@ export default function GroupChatClient({
 		});
 
 		try {
-			const { data, error: keyError } = await fetchClient.POST(
-				"/playground/ensure-key",
-				{
-					body: { projectId: selectedProject.id },
-				},
-			);
-			if (keyError || !data) {
+			// Refreshes this project's key when another browser rotated it; the
+			// server keeps the key and every seat below names the project.
+			const ensured = await requestEnsuredKey(selectedProject.id);
+			if (!ensured.ok) {
 				throw new Error(
 					"Could not prepare this organization for chat. Please try again.",
 				);
@@ -227,9 +294,11 @@ export default function GroupChatClient({
 						timestamp: Date.now(),
 					},
 				]);
-				const instruction = lastAssistantTextRef.current
-					? `You are ${currentModel}, a member of an AI council discussing: "${initialPrompt}". Read the discussion so far and challenge the previous argument. Add a concrete counterargument or an overlooked tradeoff. Keep your contribution concise. Previous argument: "${lastAssistantTextRef.current}"`
-					: `You are ${currentModel}, opening an AI council discussion on: "${initialPrompt}". Take a clear stance and present a concise argument with a concrete reason. Other models will challenge your position.`;
+				const instruction = councilInstruction(
+					currentModel,
+					initialPrompt,
+					lastAssistantTextRef.current,
+				);
 				await sendMessage(
 					{
 						id: messageId,
@@ -237,14 +306,13 @@ export default function GroupChatClient({
 						parts: [{ type: "text", text: instruction }],
 					},
 					{
-						headers: shouldDisableFallback(currentModel)
-							? { "x-no-fallback": "true" }
-							: {},
-						body: {
-							model: currentModel,
-							apiKey: data.token,
-							project_id: selectedProject.id,
+						headers: {
+							...playgroundProjectHeaders(selectedProject.id),
+							...(shouldDisableFallback(currentModel)
+								? { "x-no-fallback": "true" }
+								: {}),
 						},
+						body: { model: currentModel },
 					},
 				);
 				turnCounterRef.current += 1;
@@ -361,7 +429,7 @@ export default function GroupChatClient({
 										Your council ({selectedModels.length}/5)
 									</h2>
 									{selectedModels.length < 5 && (
-										<fieldset disabled={isStreaming}>
+										<fieldset disabled={!isAuthenticated || isStreaming}>
 											<ModelSelector
 												models={chatModels}
 												providers={providers}
@@ -436,6 +504,7 @@ export default function GroupChatClient({
 						</div>
 
 						<GroupChatUI
+							storageFailed={storageFailed}
 							messages={messages}
 							isStreaming={isStreaming}
 							error={error}

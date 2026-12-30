@@ -25,6 +25,7 @@ interface ReferralBonusDialogProps {
 	orgName: string;
 	enabled: boolean;
 	percent: number;
+	unlocked: boolean;
 }
 
 export function ReferralBonusDialog({
@@ -32,6 +33,7 @@ export function ReferralBonusDialog({
 	orgName,
 	enabled,
 	percent,
+	unlocked,
 }: ReferralBonusDialogProps) {
 	const router = useRouter();
 	const $api = useApi();
@@ -39,6 +41,7 @@ export function ReferralBonusDialog({
 	const [validationError, setValidationError] = useState<string | null>(null);
 	const [isEnabled, setIsEnabled] = useState(enabled);
 	const [percentValue, setPercentValue] = useState(String(percent));
+	const [isUnlocked, setIsUnlocked] = useState(unlocked);
 
 	const saveMutation = $api.useMutation(
 		"patch",
@@ -55,7 +58,7 @@ export function ReferralBonusDialog({
 	const error =
 		validationError ??
 		(saveMutation.isError
-			? apiErrorMessage(saveMutation.error, "Failed to update referral bonus")
+			? apiErrorMessage(saveMutation.error, "Failed to update referrals")
 			: null);
 
 	const handleOpenChange = (next: boolean) => {
@@ -64,6 +67,7 @@ export function ReferralBonusDialog({
 			setValidationError(null);
 			setIsEnabled(enabled);
 			setPercentValue(String(percent));
+			setIsUnlocked(unlocked);
 		}
 		setOpen(next);
 	};
@@ -85,6 +89,7 @@ export function ReferralBonusDialog({
 			body: {
 				enabled: isEnabled,
 				percent: isValidPercent ? parsed : percent,
+				unlocked: isUnlocked,
 			},
 		});
 	};
@@ -94,19 +99,34 @@ export function ReferralBonusDialog({
 			<DialogTrigger asChild>
 				<Button variant="outline" size="sm">
 					<Percent className="mr-1.5 h-4 w-4" />
-					Referral Bonus
+					Referrals
 				</Button>
 			</DialogTrigger>
 			<DialogContent>
 				<DialogHeader>
-					<DialogTitle>Referral Signup Bonus</DialogTitle>
+					<DialogTitle>Referrals</DialogTitle>
 					<DialogDescription>
-						When enabled, organizations referred by {orgName} receive a bonus on
-						their first credit top-up.
+						Referral access for {orgName}, and an optional bonus on the first
+						credit top-up of organizations it refers.
 					</DialogDescription>
 				</DialogHeader>
 
 				<div className="space-y-4 py-4">
+					<div className="flex items-center justify-between gap-4">
+						<div className="space-y-1">
+							<Label htmlFor="referralUnlocked">Unlock referral link</Label>
+							<p className="text-xs text-muted-foreground">
+								Lets {orgName} refer others without the usual minimum of paid
+								top-ups.
+							</p>
+						</div>
+						<Checkbox
+							id="referralUnlocked"
+							checked={isUnlocked}
+							onCheckedChange={(checked) => setIsUnlocked(checked === true)}
+						/>
+					</div>
+
 					<div className="flex items-center justify-between gap-4">
 						<div className="space-y-1">
 							<Label htmlFor="referralBonusEnabled">Enable bonus</Label>

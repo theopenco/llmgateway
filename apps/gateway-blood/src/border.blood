@@ -1,0 +1,26 @@
+/// Work of a reactor that a trap ends alone. A trap is a bug of ours, and one in a reactor takes every request with it. So what
+/// anybody can send without a key is read behind the border at which a trap stops: the call goes out through C and comes back in
+/// through an exported function, see `build.sh` and [[gateway.desk.Shelter]]. In a program, as tests are, nothing stops it.
+namespace gateway.border
+
+shareable extern service Border {
+    fn read_chat(body: [u8]) -> u64 = "gateway_read_chat"
+    // Asking where it is keeps it in a program.
+    @c_symbol("gateway_read_chat") fn place() -> std.ffi.CFn<u64>
+    fn told(mut into: [u8]) -> std.ffi.CSize = "gateway_trap_text"
+}
+
+/// The body of a chat.
+pub fn read_chat(body: [u8]) -> gateway.chat_request.Parsed needs { Border } {
+    if Border.place().is_null() { return gateway.chat_request.parse(body) }
+    let handle = Border.read_chat(body)
+    if std.hot.try_box_into_inner<gateway.chat_request.Parsed>(handle) is .Some(parsed) { return move parsed }
+    let room: [u8; 1024] = [0; 1024]
+    let length = std.num.min(Border.told(mut room).to_u64(), 1024)
+    let refusal = gateway.refuse.unexpected()
+    refusal.trap = .Some(std.text.from_utf8_lossy(room[..length]))
+    .Refused { refusal, issues: "" }
+}
+
+@c_fn("gateway_read_chat")
+pub fn read_chat_behind(body: [u8]) -> u64 { std.hot.box_new<gateway.chat_request.Parsed>(gateway.chat_request.parse(body)) }

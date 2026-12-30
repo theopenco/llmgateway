@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { REFUSED_URL_MESSAGE, RefusedUrlError } from "@llmgateway/shared";
 import {
 	assertSafeUserContentUrl,
-	HostResolutionError,
 	fetchSafeUserUrl,
 } from "@llmgateway/shared/url-safety-node";
 
@@ -40,30 +40,31 @@ describe("image URL guard errors", () => {
 
 		expect(error).toBeInstanceOf(RequestError);
 		expect(error).toMatchObject({ statusCode: 400 });
-		expect((error as Error).message).not.toContain(url);
+		expect((error as Error).message).toBe(REFUSED_URL_MESSAGE);
 		expect(fetch).not.toHaveBeenCalled();
 	});
 
-	test("keeps transient DNS failures retryable rather than blaming the caller", async () => {
-		const error = new HostResolutionError("DNS unavailable", true, undefined);
-		vi.mocked(assertSafeUserContentUrl).mockRejectedValueOnce(error);
+	test.each([
+		["https://user@example.com/image.png", "false"],
+		["https://user:pass@example.com/image.png", "false"],
+		["https://:pass@example.com/image.png", "false"],
+		["https://user:pass@example.com/image.png", "true"],
+	])(
+		"rejects credentials in %s as a client error (insecure URLs allowed: %s)",
+		async (url, allowInsecure) => {
+			vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", allowInsecure);
 
-		await expect(processImageUrl("https://example.com/image.png")).rejects.toBe(
-			error,
-		);
-	});
+			const error: unknown = await processImageUrl(url).catch(
+				(error: unknown) => error,
+			);
 
-	test("reports missing DNS records as invalid input", async () => {
-		vi.mocked(assertSafeUserContentUrl).mockRejectedValueOnce(
-			new HostResolutionError("DNS record missing", false, undefined),
-		);
-
-		await expect(
-			processImageUrl("https://example.com/image.png"),
-		).rejects.toMatchObject({
-			statusCode: 400,
-		});
-	});
+			expect(error).toBeInstanceOf(RequestError);
+			expect(error).toMatchObject({
+				statusCode: 400,
+				message: REFUSED_URL_MESSAGE,
+			});
+		},
+	);
 });
 
 test("uses the connect-time guard when content URL safety is enabled", async () => {
@@ -88,9 +89,7 @@ test("uses the connect-time guard when content URL safety is enabled", async () 
 
 test.each([
 	new RequestError("fixture policy rejection"),
-	Object.assign(new Error("fetch failed"), {
-		cause: Object.assign(new Error("unsafe socket"), { code: "EACCES" }),
-	}),
+	new RefusedUrlError({ reason: "disallowed address" }),
 ])(
 	"preserves policy-error precedence over simultaneous caller cancellation: %j",
 	async (error) => {
@@ -114,7 +113,7 @@ test.each([
 			await expect(result).rejects.toMatchObject({
 				name: "RequestError",
 				statusCode: 400,
-				message: "Image URL is invalid or points to a disallowed host",
+				message: REFUSED_URL_MESSAGE,
 			});
 		}
 	},

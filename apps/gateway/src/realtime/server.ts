@@ -8,17 +8,22 @@ import {
 	reportTrackedKeyError,
 	reportTrackedKeySuccess,
 } from "@/lib/api-key-health.js";
+import { bloodGateway } from "@/lib/blood-gateway.js";
 import { logRealtimeClientError } from "@/lib/client-error-log.js";
+import { getRetryAfter } from "@/lib/error-response.js";
+import { parseApiTokenFromHeaders } from "@/lib/extract-api-token.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromNodeHeaders } from "@llmgateway/shared/client-ip";
 
 import {
 	closeRealtimeSessionRecord,
 	createRealtimeSessionRecord,
 } from "./billing.js";
+import { tunnelUpgrade } from "./blood-tunnel.js";
 import {
 	findRealtimeMapping,
 	findRealtimeTranscriptionMapping,
@@ -28,12 +33,17 @@ import {
 	CLIENT_SECRET_PREFIX,
 	getClientSecretRecord,
 } from "./client-secrets.js";
-import { connectUpstream, discardUpstream } from "./connect-upstream.js";
+import {
+	connectUpstream,
+	discardUpstream,
+	maxMessageBytes,
+} from "./connect-upstream.js";
 import { ElevenLabsRealtimeProxySession } from "./elevenlabs-session.js";
 import { buildElevenLabsRealtimeQuery } from "./elevenlabs.js";
 import { RealtimeConnectError } from "./errors.js";
 import { GeminiRealtimeProxySession } from "./gemini-session.js";
 import { acquireRealtimeLease, releaseRealtimeLease } from "./leases.js";
+import { LiveProxySession } from "./live-session.js";
 import { runRealtimePreflight } from "./preflight.js";
 import { RealtimeProxySession } from "./session.js";
 
@@ -42,12 +52,10 @@ import type {
 	RealtimePreflightResult,
 	RealtimeSessionType,
 } from "./preflight.js";
+import type { BloodGateway } from "@/lib/blood-gateway.js";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
-
-const maxMessageBytes = () =>
-	Number(process.env.REALTIME_MAX_MESSAGE_BYTES) || 8 * 1024 * 1024;
 
 /**
  * Any live proxy session, regardless of upstream protocol. The server only
@@ -91,6 +99,7 @@ function writeHttpError(
 	code: string,
 	message: string,
 	requestId?: string,
+	retryAfter?: string,
 ): void {
 	const statusText: Record<number, string> = {
 		400: "Bad Request",
@@ -107,7 +116,7 @@ function writeHttpError(
 	const body = JSON.stringify({
 		error: {
 			message,
-			type: "invalid_request_error",
+			type: status >= 500 ? "api_error" : "invalid_request_error",
 			param: null,
 			code,
 		},
@@ -121,6 +130,7 @@ function writeHttpError(
 			`HTTP/1.1 ${status} ${statusText[status] ?? "Error"}\r\n` +
 				"Content-Type: application/json\r\n" +
 				(requestId ? `x-request-id: ${requestId}\r\n` : "") +
+				(retryAfter ? `Retry-After: ${retryAfter}\r\n` : "") +
 				`Content-Length: ${Buffer.byteLength(body)}\r\n` +
 				"Connection: close\r\n" +
 				"\r\n" +
@@ -145,18 +155,12 @@ function extractRequestId(req: IncomingMessage): string {
 }
 
 function extractToken(req: IncomingMessage): string | undefined {
-	const auth = req.headers.authorization;
-	if (auth) {
-		const split = auth.split("Bearer ");
-		if (split.length === 2 && split[1]) {
-			return split[1];
-		}
-	}
-	const xApiKey = req.headers["x-api-key"];
-	if (typeof xApiKey === "string" && xApiKey) {
-		return xApiKey;
-	}
-	return undefined;
+	return (
+		parseApiTokenFromHeaders((name) => {
+			const value = req.headers[name.toLowerCase()];
+			return typeof value === "string" ? value : undefined;
+		}) ?? undefined
+	);
 }
 
 /**
@@ -220,6 +224,30 @@ function extractClientIp(req: IncomingMessage): string | undefined {
 	return getClientIpFromNodeHeaders(req.headers);
 }
 
+/**
+ * A connection to the Blood gateway when the caller's organization is opted in
+ * to it. Null for everybody else, and for credentials refused below.
+ */
+async function connectToBlood(
+	gateway: BloodGateway,
+	req: IncomingMessage,
+	live: boolean,
+): Promise<Duplex | null> {
+	let token = extractToken(req);
+	const secret = extractSubprotocolSecret(parseOfferedSubprotocols(req));
+	if (secret) {
+		if (token || live) {
+			return null;
+		}
+		try {
+			token = (await getClientSecretRecord(secret))?.token;
+		} catch {
+			return null;
+		}
+	}
+	return token && (await gateway.wants(token)) ? await gateway.connect() : null;
+}
+
 export interface RealtimeServer {
 	/**
 	 * Number of currently active proxy sessions.
@@ -267,7 +295,8 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 		let upgraded = false;
 		void (async () => {
 			const url = new URL(req.url ?? "/", "http://localhost");
-			if (url.pathname !== "/v1/realtime") {
+			const live = url.pathname === "/v1/live/sessions";
+			if (url.pathname !== "/v1/realtime" && !live) {
 				writeHttpError(socket, 404, "not_found", "Unknown WebSocket path");
 				return;
 			}
@@ -286,7 +315,12 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 			}).safety_identifier;
 			// Client errors are logged against the caller's key once it is known,
 			// like HTTP rejections; 5xx responses are gateway faults.
-			const reject = async (status: number, code: string, message: string) => {
+			const reject = async (
+				status: number,
+				code: string,
+				message: string,
+				cause?: unknown,
+			) => {
 				if (status >= 400 && status < 500) {
 					await logRealtimeClientError({
 						apiOrigin: "realtime",
@@ -306,7 +340,14 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 								: undefined,
 					});
 				}
-				writeHttpError(socket, status, code, message, requestId);
+				writeHttpError(
+					socket,
+					status,
+					code,
+					message,
+					requestId,
+					getRetryAfter(cause),
+				);
 			};
 			// Kill switch: stop new sessions while existing sessions drain.
 			if (
@@ -319,6 +360,41 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 					"realtime_disabled",
 					"Realtime sessions are temporarily unavailable.",
 				);
+				return;
+			}
+
+			// Before anything is refused, counted or logged: the Blood gateway does
+			// all of it for the organizations it serves.
+			if (bloodGateway?.active) {
+				const upstream = await connectToBlood(bloodGateway, req, live);
+				if (upstream && accepting) {
+					upgraded = true;
+					const tunnel = tunnelUpgrade(
+						req,
+						socket,
+						head,
+						upstream,
+						(answered) => {
+							sessions.delete(tunnel);
+							if (!answered) {
+								writeHttpError(
+									socket,
+									502,
+									"upstream_connect_failed",
+									"Upstream connection terminated",
+									requestId,
+								);
+							}
+						},
+					);
+					sessions.add(tunnel);
+					return;
+				}
+				upstream?.destroy();
+			}
+
+			if (url.href.includes("%00")) {
+				await reject(400, "invalid_request", NUL_CHARACTER_MESSAGE);
 				return;
 			}
 
@@ -345,6 +421,17 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 					400,
 					"conflicting_credentials",
 					"Provide either an Authorization/x-api-key header or an openai-insecure-api-key subprotocol, not both.",
+				);
+				return;
+			}
+
+			// Live sessions authenticate with an API key header only; client
+			// secrets are minted for /v1/realtime sessions.
+			if (live && subprotocolSecret) {
+				await reject(
+					400,
+					"client_secret_unsupported",
+					"Live sessions do not accept realtime client secrets. Use the Authorization header.",
 				);
 				return;
 			}
@@ -421,17 +508,19 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 			// mint-time preflight is only an early error path, this one is the
 			// authority for revocation, IAM, credits, and races.
 			let preflight: RealtimePreflightResult;
+			const authorizedAt = Date.now();
 			try {
 				preflight = await runRealtimePreflight({
 					token,
 					requestedModel,
 					intent,
+					live,
 					clientIp: extractClientIp(req),
 					clientSafetyIdentifier,
 				});
 			} catch (error) {
 				if (error instanceof RealtimeConnectError) {
-					await reject(error.status, error.code, error.message);
+					await reject(error.status, error.code, error.message, error.cause);
 					return;
 				}
 				logger.error("Realtime preflight failed", error as Error);
@@ -656,6 +745,23 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 				}
 				if (!upstream) {
 					throw new Error("Realtime upstream is not connected");
+				}
+				if (preflight.sessionType === "live") {
+					const liveSession = new LiveProxySession({
+						clientSocket,
+						upstreamSocket: upstream,
+						preflight,
+						authorizedAt,
+						gatewayToken: token!,
+						requestedModel: requestedModel!,
+						sessionRecordId: sessionRecord.id,
+						lease,
+						source,
+						userAgent: req.headers["user-agent"],
+						onClosed,
+					});
+					upstream.resume();
+					return liveSession;
 				}
 				// Gemini Live speaks its own wire protocol end to end.
 				const session =

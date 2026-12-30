@@ -4,6 +4,8 @@ import { z } from "zod";
 
 import { queryClient } from "@/api/client";
 
+import type { TurnAbilities } from "@/lib/models";
+
 export const reasoningEfforts = [
 	"auto",
 	"none",
@@ -14,6 +16,16 @@ export const reasoningEfforts = [
 	"xhigh",
 	"max",
 ] as const;
+export const effortLabels: Record<(typeof reasoningEfforts)[number], string> = {
+	auto: "Auto",
+	none: "None",
+	minimal: "Minimal",
+	low: "Low",
+	medium: "Medium",
+	high: "High",
+	xhigh: "Extra high",
+	max: "Maximum",
+};
 const chatSettingsSchema = z.object({
 	systemPrompt: z.string().default(""),
 	temperature: z.number().min(0).max(2).optional(),
@@ -22,10 +34,24 @@ const chatSettingsSchema = z.object({
 	webSearch: z.boolean().default(false),
 });
 export type ChatSettings = z.infer<typeof chatSettingsSchema>;
+/** What the composer can change for the conversation it belongs to. */
+export type TurnSettings = Pick<ChatSettings, "webSearch" | "reasoningEffort">;
 const preferencesSchema = z.object({ chat: chatSettingsSchema.prefault({}) });
 const service = "io.llmgateway.lounge.preferences";
 const queryKey = ["preferences"];
 export const defaultChatSettings = chatSettingsSchema.parse({});
+
+/** Leaves out what a model cannot do. */
+export function fitChatSettings(
+	settings: ChatSettings,
+	abilities: Pick<TurnAbilities, "webSearch" | "reasoning">,
+): ChatSettings {
+	return {
+		...settings,
+		webSearch: settings.webSearch && abilities.webSearch,
+		reasoningEffort: abilities.reasoning ? settings.reasoningEffort : "auto",
+	};
+}
 
 export async function loadPreferences() {
 	const saved = await Keychain.getGenericPassword({ service });

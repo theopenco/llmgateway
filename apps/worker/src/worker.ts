@@ -6,14 +6,24 @@ import { z } from "zod";
 
 import {
 	checkAndReserveTopUp,
+	completeMarginPayout,
+	flushInternalCredentialCalls,
 	flushLimitHits,
+	isPayableOrganization,
 	listActiveDataStreams,
 	loadActiveDataStream,
+	logRefusedUrl,
+	type MarginPayout,
 	releaseTopUpReservation,
+	reserveMarginPayout,
+	returnMarginPayout,
 	runDataStream,
+	sendMarginPayout,
+	settleWalletSpend,
 } from "@llmgateway/actions";
 import {
 	ackClaimed,
+	chunkByBytes,
 	claimFromQueue,
 	closeRedisClient,
 	closeStorageRedisClient,
@@ -22,8 +32,12 @@ import {
 	queueConsumerId,
 	recoverAbandonedClaims,
 	refreshConsumerHeartbeat,
+	redisClient,
+	QUEUE_ITEM_MAX_BYTES,
 	replaceClaimed,
 	requeueClaimed,
+	requeueClaimedLast,
+	publishCreditChanges,
 } from "@llmgateway/cache";
 import {
 	addApiKeyPeriodDuration,
@@ -39,14 +53,20 @@ import {
 	isNotNull,
 	isApiKeyPeriodLimitConfigured,
 	isPremiumModelAfterDiscounts,
+	fitLogColumns,
 	log,
+	stripRetentionSensitiveLogFields,
+	withoutLogPayload,
 	type LogInsertData,
 	type QueuedLogData,
 	lt,
+	lte,
 	ne,
 	or,
 	organization,
+	organizationNotOnLegalHold,
 	resolveVerifiedOrgRecipient,
+	shortLogColumns,
 	sql,
 	tables,
 	shortid,
@@ -55,16 +75,18 @@ import { recordLogPersistLag } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
 import { hasErrorCode, isGatewayWebSearch } from "@llmgateway/models";
 import {
-	assertSafeWebhookUrl,
 	calculateFees,
 	getRemainingDailyAllowance,
 	getRemainingPremiumWeeklyAllowance,
+	isCappedOrg,
 	isCreditTopUpAmountInRange,
 	isDailyWindowExpired,
 	isLoungeSource,
 	isPremiumWeekExpired,
 	usedModelBaseId,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
+import { botQueue } from "@llmgateway/shared/channel-bots";
 import {
 	getLogRetentionCutoff,
 	LOG_RETENTION_DAYS,
@@ -84,8 +106,16 @@ import {
 	runBatchLoopIteration,
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
+import { deliverBotAlerts } from "./services/channel-bot-alerts.js";
+import { consumeBotCommand, deliverBotVideo } from "./services/channel-bots.js";
+import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
+import {
+	paysOutsideStripe,
+	processCreditThresholdAlerts,
+} from "./services/credit-balance-alerts.js";
 import {
 	scheduleDailyModelVerifications,
+	scheduleImageLimitReverifications,
 	modelVerificationConcurrency,
 } from "./services/daily-model-verifications.js";
 import { checkFailingCredentialAlerts } from "./services/failing-credential-alerts.js";
@@ -105,10 +135,25 @@ import {
 	runSourceModelStatsBackfillStep,
 	runTenantStatsByokSplitBackfillStep,
 } from "./services/hourly-stats-backfill.js";
+import { cleanupExpiredImageHashRecords } from "./services/image-hash-record-retention.js";
+import { scheduleInferencePilot } from "./services/inference-pilot.js";
+import {
+	excludeLegalHoldOrganizations,
+	getLegalHoldOrganizationIds,
+} from "./services/legal-hold.js";
 import {
 	isNonBillableLog,
 	logProcessEvent,
 } from "./services/log-process-event.js";
+import {
+	getRowDataErrorCode,
+	isRowSizeErrorCode,
+	getRowsToRetry,
+	isSerializationError,
+	parseQueuedLog,
+	SERIALIZATION_ERROR_CODE,
+	type RefusedLogRow,
+} from "./services/log-rows.js";
 import { checkModelErrorRateAlerts } from "./services/model-error-rate-alerts.js";
 import { deliverModelVerificationRegressions } from "./services/model-verification-regressions.js";
 import { processNextModelVerification } from "./services/model-verifications.js";
@@ -118,9 +163,15 @@ import {
 	PROJECT_STATS_REFRESH_INTERVAL_SECONDS,
 	refreshProjectHourlyStats,
 } from "./services/project-stats-aggregator.js";
+import { checkProviderCostAlerts } from "./services/provider-cost-alerts.js";
 import { syncProviderKeyModels } from "./services/provider-key-model-sync.js";
 import { tearDownPendingProviderKeys } from "./services/provider-key-teardown.js";
+import { purgeDeletedProjectResponses } from "./services/responses-archive-purge.js";
 import { runRoutingBaselineBackfillStep } from "./services/routing-baseline-backfill.js";
+import {
+	cleanupExpiredSignInRecords,
+	copyNewSessionsToSignInRecords,
+} from "./services/sign-in-record-retention.js";
 import {
 	backfillHistoryIfNeeded,
 	backfillHourlyHistoryIfNeeded,
@@ -173,13 +224,19 @@ const AUTO_TOPUP_LOCK_KEY = "auto_topup_check";
 // A pending auto top-up younger than this blocks another one for the org.
 const PENDING_TOP_UP_WINDOW_MS = 60 * 60 * 1000;
 const CREDIT_PROCESSING_LOCK_KEY = "credit_processing";
+const alertTable = tables.creditBalanceAlert;
 // Provider-key statuses that can still spend, so the spend fuse covers them.
 const SPEND_FUSE_STATUSES = ["active", "pending_deletion"] as const;
 const DATA_RETENTION_LOCK_KEY = "data_retention_cleanup";
+const RESPONSES_PURGE_LOCK_KEY = "responses_archive_purge";
+const RESPONSES_PURGE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MODEL_HISTORY_RETENTION_LOCK_KEY = "model_history_retention_cleanup";
 const END_USER_SESSION_CLEANUP_LOCK_KEY = "end_user_session_cleanup";
 const API_KEY_EXPIRATION_LOCK_KEY = "api_key_expiration";
 const LIMIT_HIT_FLUSH_LOCK_KEY = "limit_hit_flush";
+const INTERNAL_CREDENTIAL_CALLS_FLUSH_LOCK_KEY =
+	"internal_credential_calls_flush";
+const INTERNAL_CREDENTIAL_CALLS_FLUSH_INTERVAL_MS = 60_000;
 const STALE_TOPUP_PI_LOCK_KEY = "stale_topup_pi_cancel";
 const WEBHOOK_DELIVERY_LOCK_KEY = "platform_webhook_delivery";
 const MARGIN_PAYOUT_LOCK_KEY = "margin_payout";
@@ -211,7 +268,8 @@ const AUTO_TOPUP_DISABLE_AFTER_MS =
 	AUTO_TOPUP_DISABLE_AFTER_DAYS * 24 * 60 * 60 * 1000;
 
 // Configuration for batch processing
-const LOG_QUEUE_BATCH_SIZE = Number(process.env.LOG_QUEUE_BATCH_SIZE) || 100;
+export const LOG_QUEUE_BATCH_SIZE =
+	Number(process.env.LOG_QUEUE_BATCH_SIZE) || 100;
 // Number of log-drain loops to run concurrently in-process. Each loop pulls an
 // independent batch into its own processing list (claims are atomic) and
 // inserts on its own pool connection, multiplying drain throughput without
@@ -525,6 +583,9 @@ export async function processAutoTopUp(): Promise<void> {
 			.where(
 				and(
 					eq(organization.autoTopUpEnabled, true),
+					// Deleted and inactive orgs keep their settings but must never be
+					// charged.
+					eq(organization.status, "active"),
 					// An organization flagged as high risk cannot buy credits manually, so
 					// it must not keep charging a card automatically either.
 					eq(organization.riskFlagged, false),
@@ -776,6 +837,7 @@ export async function processAutoTopUp(): Promise<void> {
 					!freshOrg ||
 					!freshOrg.autoTopUpEnabled ||
 					freshOrg.riskFlagged ||
+					freshOrg.status !== "active" ||
 					(freshOrg.kind === "devpass" && !freshOrg.devPlanPaygEnabled) ||
 					Number(freshOrg.credits || 0) >=
 						Number(freshOrg.autoTopUpThreshold ?? 10)
@@ -977,6 +1039,22 @@ export async function processAutoTopUp(): Promise<void> {
 	}
 }
 
+// Held organizations' expired rows stay pending at the old end of
+// log_data_retention_pending_idx. Every pending row older than this cursor
+// belongs to one of `held`, so batches start from it instead of rescanning
+// them. Reset whenever the held set changes and hourly, so a row SKIP LOCKED
+// passed over is retried within the hour.
+let logRetentionCursor: {
+	held: string;
+	createdAt: string;
+	since: number;
+} | null = null;
+const LOG_RETENTION_CURSOR_MAX_AGE_MS = 60 * 60 * 1000;
+
+export function resetLogRetentionCursor(): void {
+	logRetentionCursor = null;
+}
+
 export async function cleanupExpiredLogData(): Promise<void> {
 	// Check if data retention cleanup is enabled
 	if (process.env.ENABLE_DATA_RETENTION_CLEANUP !== "true") {
@@ -996,13 +1074,25 @@ export async function cleanupExpiredLogData(): Promise<void> {
 
 		const CLEANUP_BATCH_SIZE = 10000;
 		const cutoffDate = getLogRetentionCutoff();
+		const heldOrganizationIds = await getLegalHoldOrganizationIds();
+		const held = [...heldOrganizationIds].sort().join(",");
+		const cursorAgeMs = logRetentionCursor
+			? Date.now() - logRetentionCursor.since
+			: 0;
+		if (
+			!held ||
+			logRetentionCursor?.held !== held ||
+			cursorAgeMs > LOG_RETENTION_CURSOR_MAX_AGE_MS
+		) {
+			logRetentionCursor = null;
+		}
 
 		let totalCleaned = 0;
 
 		// Process all organizations in batches (no plan distinction)
 		let hasMoreRecords = true;
 		while (hasMoreRecords && !isStopRequested()) {
-			const batchResult = await db.transaction(async (tx) => {
+			const batch = await db.transaction(async (tx) => {
 				// Hint the planner to prefer index scans for this transaction.
 				// Without this, PostgreSQL's default random_page_cost=4 causes it to
 				// choose a sequential scan over the partial index, even though the index
@@ -1015,15 +1105,31 @@ export async function cleanupExpiredLogData(): Promise<void> {
 				// (parameterized values like $20 prevent PostgreSQL from using partial indexes)
 				// ORDER BY created_at forces the partial index. Without it the planner
 				// assumes the two predicates are independent, expects many matches, and
-				// picks a seq scan that "stops early" — but pending rows are all recent,
-				// so it reads the whole heap and finds almost nothing.
+				// picks a seq scan that "stops early" — but pending rows are all recent
+				// (apart from held ones, which the cursor skips), so it reads the whole
+				// heap and finds almost nothing.
+				const cursor = logRetentionCursor?.createdAt;
 				const recordsToClean = await tx
-					.select({ id: log.id })
+					.select({
+						id: log.id,
+						// Text keeps microseconds; a JS Date would truncate them.
+						createdAt: sql<string>`${log.createdAt}::text`,
+					})
 					.from(log)
 					.where(
 						and(
 							lt(log.createdAt, cutoffDate),
+							cursor
+								? sql`${log.createdAt} >= ${cursor}::timestamp`
+								: undefined,
 							sql`${log.dataRetentionCleanedUp} = false`,
+							excludeLegalHoldOrganizations(
+								log.organizationId,
+								heldOrganizationIds,
+							),
+							// Skips holds placed after the snapshot, so their rows cannot
+							// fill every batch and keep the loop from progressing.
+							organizationNotOnLegalHold(log.organizationId),
 						),
 					)
 					.orderBy(log.createdAt)
@@ -1031,7 +1137,7 @@ export async function cleanupExpiredLogData(): Promise<void> {
 					.for("update", { skipLocked: true });
 
 				if (recordsToClean.length === 0) {
-					return 0;
+					return { count: 0, last: undefined };
 				}
 
 				const idsToClean = recordsToClean.map((r) => r.id);
@@ -1064,10 +1170,27 @@ export async function cleanupExpiredLogData(): Promise<void> {
 					// as a distinct query, so one logical operation shows up as
 					// thousands of individual queries. The array form keeps the
 					// query text constant.
-					.where(sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`);
+					.where(
+						and(
+							sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`,
+							// A hold placed after the snapshot above still applies.
+							organizationNotOnLegalHold(log.organizationId),
+						),
+					);
 
-				return recordsToClean.length;
+				return {
+					count: recordsToClean.length,
+					last: recordsToClean[recordsToClean.length - 1].createdAt,
+				};
 			});
+			const batchResult = batch.count;
+			if (held && batch.last) {
+				logRetentionCursor = {
+					held,
+					createdAt: batch.last,
+					since: logRetentionCursor?.since ?? Date.now(),
+				};
+			}
 
 			totalCleaned += batchResult;
 
@@ -1239,10 +1362,7 @@ export async function batchProcessLogs(): Promise<number> {
 
 	let processedCount = 0;
 	const deductedOrgIds: string[] = [];
-	// Every org whose row was debited this batch (plan pools or regular
-	// credits). Their tagged cache entries are evicted after commit so the
-	// gateway's credit gates see the new balance immediately.
-	const settledOrgIds: string[] = [];
+	const changedOrgIds = new Set<string>();
 	// Provider keys (BYOK or managed) whose accumulated usage crossed their
 	// spend limit this batch — deactivated after the transaction commits.
 	let overLimitProviderKeyIds: string[] = [];
@@ -1254,6 +1374,8 @@ export async function batchProcessLogs(): Promise<number> {
 		endCustomerId: string;
 		balance: string;
 	}> = [];
+	// Settled in Redis after the transaction commits.
+	const walletSettlements: Array<Parameters<typeof settleWalletSpend>> = [];
 
 	try {
 		// Only batches that actually commit count toward processedCount, so a
@@ -1278,10 +1400,10 @@ export async function batchProcessLogs(): Promise<number> {
 					project_mode: tables.project.mode,
 					used_mode: log.usedMode,
 					duration: log.duration,
-					requested_model: log.requestedModel,
+					requested_model: shortLogColumns.requestedModel,
 					requested_provider: log.requestedProvider,
 					used_model: log.usedModel,
-					used_model_mapping: log.usedModelMapping,
+					used_model_mapping: shortLogColumns.usedModelMapping,
 					used_provider: log.usedProvider,
 					response_size: log.responseSize,
 					hasError: log.hasError,
@@ -1299,7 +1421,7 @@ export async function batchProcessLogs(): Promise<number> {
 					cached_input_cost: log.cachedInputCost,
 					cache_write_input_cost: log.cacheWriteInputCost,
 					estimated_cost: log.estimatedCost,
-					error_details: log.errorDetails,
+					error_details: shortLogColumns.errorDetails,
 					trace_id: log.traceId,
 					unified_finish_reason: log.unifiedFinishReason,
 					source: log.source,
@@ -1338,10 +1460,31 @@ export async function batchProcessLogs(): Promise<number> {
 			const logIds: string[] = [];
 			// LLM SDK: end-user wallet costs are accumulated separately and
 			// debited from wallet.balance (not organization.credits). Keyed by
-			// walletId; we keep a representative logId per wallet to link the
-			// usage_debit ledger row back to a gateway log.
+			// walletId; the first logId per wallet links the usage_debit
+			// ledger row back to a gateway log.
 			const walletCosts = new Map<string, Decimal>();
-			const walletLogIds = new Map<string, string>();
+			const walletPremiumCosts = new Map<string, Decimal>();
+			const walletLogIds = new Map<string, string[]>();
+			const addOrgCost = (
+				orgId: string,
+				bucket: "chat" | "other",
+				amount: Decimal,
+				premium: boolean,
+			) => {
+				const existing = orgCosts.get(orgId) ?? {
+					chat: new Decimal(0),
+					other: new Decimal(0),
+					chatPremium: new Decimal(0),
+					otherPremium: new Decimal(0),
+				};
+				existing[bucket] = existing[bucket].plus(amount);
+				if (premium) {
+					const premiumBucket =
+						bucket === "chat" ? "chatPremium" : "otherPremium";
+					existing[premiumBucket] = existing[premiumBucket].plus(amount);
+				}
+				orgCosts.set(orgId, existing);
+			};
 			// Upstream provider spend attributed per provider_key row (BYOK and
 			// managed alike). Uses the raw `cost` column — what the credential
 			// spends at the provider — not billingCost, which carries plan/margin
@@ -1436,21 +1579,8 @@ export async function batchProcessLogs(): Promise<number> {
 
 				const sourceBucket = isChatSource(row.source) ? "chat" : "other";
 
-				const addToBucket = (amount: Decimal, premium: boolean) => {
-					const existing = orgCosts.get(row.organization_id) ?? {
-						chat: new Decimal(0),
-						other: new Decimal(0),
-						chatPremium: new Decimal(0),
-						otherPremium: new Decimal(0),
-					};
-					existing[sourceBucket] = existing[sourceBucket].plus(amount);
-					if (premium) {
-						const premiumBucket =
-							sourceBucket === "chat" ? "chatPremium" : "otherPremium";
-						existing[premiumBucket] = existing[premiumBucket].plus(amount);
-					}
-					orgCosts.set(row.organization_id, existing);
-				};
+				const addToBucket = (amount: Decimal, premium: boolean) =>
+					addOrgCost(row.organization_id, sourceBucket, amount, premium);
 
 				// Data retention storage is billed separately from inference (log.cost
 				// never includes it), so it is deducted from org credits for every
@@ -1490,6 +1620,10 @@ export async function batchProcessLogs(): Promise<number> {
 
 				if (effectiveCost && effectiveCost.greaterThan(0) && !row.cached) {
 					const apiKeyCost = effectiveCost;
+					const premium = Boolean(
+						row.used_model &&
+						premiumModelIds.has(usedModelBaseId(row.used_model)),
+					);
 					const usageEvent = {
 						cost: apiKeyCost,
 						createdAt: row.created_at,
@@ -1514,9 +1648,19 @@ export async function batchProcessLogs(): Promise<number> {
 							row.end_customer_wallet_id,
 							currentWalletCost.plus(apiKeyCost),
 						);
-						if (!walletLogIds.has(row.end_customer_wallet_id)) {
-							walletLogIds.set(row.end_customer_wallet_id, row.id);
+						if (premium) {
+							walletPremiumCosts.set(
+								row.end_customer_wallet_id,
+								(
+									walletPremiumCosts.get(row.end_customer_wallet_id) ??
+									new Decimal(0)
+								).plus(apiKeyCost),
+							);
 						}
+						walletLogIds.set(row.end_customer_wallet_id, [
+							...(walletLogIds.get(row.end_customer_wallet_id) ?? []),
+							row.id,
+						]);
 						logIds.push(row.id);
 						continue;
 					}
@@ -1525,17 +1669,154 @@ export async function batchProcessLogs(): Promise<number> {
 					// credits; api-keys mode pays the provider directly (BYOK), so
 					// only the storage cost above is billed.
 					if (row.used_mode === "credits") {
-						addToBucket(
-							apiKeyCost,
-							Boolean(
-								row.used_model &&
-								premiumModelIds.has(usedModelBaseId(row.used_model)),
-							),
-						);
+						addToBucket(apiKeyCost, premium);
 					}
 				}
 
 				logIds.push(row.id);
+			}
+
+			// LLM SDK: debit end-user wallets and append usage_debit ledger rows.
+			// A wallet never goes below zero: what it cannot cover joins its
+			// organization's costs, so this runs before those are deducted.
+			// Every path locks the organization before the wallet. NO KEY UPDATE
+			// lets other transactions insert rows that reference the organization.
+			const debitedWalletIds = Array.from(walletCosts.keys());
+			const cappedOrgIds = new Set<string>();
+			const walletVideoIds = new Map<string | null, string[]>();
+			if (debitedWalletIds.length > 0) {
+				const owners = await tx
+					.select({
+						id: organization.id,
+						kind: organization.kind,
+						plan: organization.plan,
+					})
+					.from(organization)
+					.where(
+						inArray(
+							organization.id,
+							tx
+								.select({ id: tables.wallet.organizationId })
+								.from(tables.wallet)
+								.where(inArray(tables.wallet.id, debitedWalletIds)),
+						),
+					)
+					.orderBy(organization.id)
+					.for("no key update");
+				for (const owner of owners.filter(isCappedOrg)) {
+					cappedOrgIds.add(owner.id);
+				}
+				// The debit below replaces what finished videos still held.
+				const videos = await tx
+					.update(tables.videoJob)
+					.set({
+						upstreamCreateResponse: sql`${tables.videoJob.upstreamCreateResponse} - ${VIDEO_WALLET_DEBIT_PENDING_KEY}::text`,
+					})
+					.where(
+						inArray(tables.videoJob.logId, [...walletLogIds.values()].flat()),
+					)
+					.returning({
+						id: tables.videoJob.id,
+						walletId: tables.videoJob.endCustomerWalletId,
+					});
+				for (const { id, walletId } of videos) {
+					walletVideoIds.set(walletId, [
+						...(walletVideoIds.get(walletId) ?? []),
+						id,
+					]);
+				}
+			}
+			for (const [walletId, totalCost] of walletCosts.entries()) {
+				if (!totalCost.greaterThan(0)) {
+					continue;
+				}
+				const [lockedWallet] = await tx
+					.select()
+					.from(tables.wallet)
+					.where(eq(tables.wallet.id, walletId))
+					.for("no key update");
+
+				if (!lockedWallet) {
+					logger.warn(
+						`Wallet ${walletId} not found while debiting end-user usage`,
+					);
+					continue;
+				}
+
+				const prevBalance = new Decimal(lockedWallet.balance);
+				const walletCost = Decimal.min(totalCost, Decimal.max(0, prevBalance));
+				const shortfall = totalCost.minus(walletCost);
+				if (shortfall.greaterThan(0)) {
+					// Like a plan pool, the wallet pays for premium usage first.
+					const premiumShortfall = Decimal.max(
+						0,
+						(walletPremiumCosts.get(walletId) ?? new Decimal(0)).minus(
+							walletCost,
+						),
+					);
+					const regularShortfall = shortfall.minus(premiumShortfall);
+					const orgId = lockedWallet.organizationId;
+					addOrgCost(orgId, "other", premiumShortfall, true);
+					addOrgCost(orgId, "other", regularShortfall, false);
+					logger.info("Charged a wallet shortfall to the organization", {
+						walletId,
+						organizationId: lockedWallet.organizationId,
+						shortfall: shortfall.toString(),
+					});
+				}
+				const settlement: Parameters<typeof settleWalletSpend> = [
+					{ walletId, organizationId: lockedWallet.organizationId },
+					{
+						logIds: walletLogIds.get(walletId) ?? [],
+						videoIds: walletVideoIds.get(walletId),
+					},
+					shortfall,
+					lockedWallet,
+				];
+				if (cappedOrgIds.has(lockedWallet.organizationId)) {
+					walletSettlements.push(settlement);
+				}
+				if (!walletCost.greaterThan(0)) {
+					continue;
+				}
+
+				const newBalance = prevBalance.minus(walletCost);
+				[settlement[3]] = await tx
+					.update(tables.wallet)
+					.set({ balance: newBalance.toString() })
+					.where(eq(tables.wallet.id, walletId))
+					.returning({
+						balance: tables.wallet.balance,
+						updatedAt: tables.wallet.updatedAt,
+					});
+
+				// Emit a single low-balance event on the downward crossing.
+				if (
+					prevBalance.greaterThanOrEqualTo(WALLET_LOW_BALANCE_THRESHOLD) &&
+					newBalance.lessThan(WALLET_LOW_BALANCE_THRESHOLD)
+				) {
+					walletLowBalanceEvents.push({
+						projectId: lockedWallet.projectId,
+						walletId,
+						endCustomerId: lockedWallet.endCustomerId,
+						balance: newBalance.toString(),
+					});
+				}
+
+				await tx.insert(tables.walletLedger).values({
+					walletId,
+					endCustomerId: lockedWallet.endCustomerId,
+					organizationId: lockedWallet.organizationId,
+					type: "usage_debit",
+					amount: walletCost.negated().toString(),
+					balanceAfter: newBalance.toString(),
+					gatewayLogId: walletLogIds.get(walletId)?.[0] ?? null,
+					description: "AI usage",
+				});
+
+				logger.debug(
+					`Debited ${walletCost.toString()} from end-user wallet ${walletId}`,
+				);
 			}
 
 			// Batch update organization credits within the same transaction.
@@ -1681,7 +1962,7 @@ export async function batchProcessLogs(): Promise<number> {
 					continue;
 				}
 
-				settledOrgIds.push(orgId);
+				changedOrgIds.add(orgId);
 
 				const org = await tx.query.organization.findFirst({
 					where: { id: { eq: orgId } },
@@ -1796,7 +2077,11 @@ export async function batchProcessLogs(): Promise<number> {
 								: new Decimal(0);
 						await deductFromPlanPool(orgId, pool, take, premiumTake);
 						remaining = remaining.minus(take);
-						remainingPremium = remainingPremium.minus(premiumTake);
+						// The chat pool pays for other usage first, then for premium.
+						remainingPremium = Decimal.min(
+							remainingPremium.minus(premiumTake),
+							remaining,
+						);
 					}
 					return {
 						remaining: remaining.plus(premiumOverflow).plus(dailyOverflow),
@@ -1860,7 +2145,42 @@ export async function batchProcessLogs(): Promise<number> {
 							credits: sql`${organization.credits} - ${costStr}`,
 						})
 						.where(eq(organization.id, orgId))
-						.returning({ credits: organization.credits });
+						.returning({
+							credits: organization.credits,
+							// A credit alert to re-arm: fired or pending (claimed), at or below
+							// the balance this debit started from. Same statement, so
+							// orgs without thresholds pay no extra round trip.
+							rearmCreditAlerts: sql<boolean>`exists (select 1 from ${alertTable} where ${alertTable.organizationId} = ${organization.id} and ${alertTable.threshold} <= ${organization.credits} + ${costStr}::numeric and (${alertTable.firedAt} is not null or ${alertTable.pendingBalance} is not null))`,
+						});
+
+					// Re-armed inside the debit's transaction, so it is ordered with
+					// every other debit of this organization by the row lock.
+					if (debited?.rearmCreditAlerts) {
+						await tx
+							.update(alertTable)
+							.set({
+								firedAt: null,
+								pendingBalance: null,
+								epoch: sql`${alertTable.epoch} + 1`,
+							})
+							.where(
+								and(
+									eq(alertTable.organizationId, orgId),
+									lte(
+										alertTable.threshold,
+										new Decimal(debited.credits || "0")
+											.plus(remainingCost)
+											.toString(),
+									),
+									or(
+										isNotNull(alertTable.firedAt),
+										// A claim always sets pendingBalance; a dead worker's
+										// leftover claimedAt must not re-arm on every debit.
+										isNotNull(alertTable.pendingBalance),
+									),
+								),
+							);
+					}
 
 					// The part of this debit a positive balance actually covered,
 					// derived from the row the debit left rather than the earlier
@@ -1918,62 +2238,6 @@ export async function batchProcessLogs(): Promise<number> {
 			// deductedOrgIds is populated inside the loop above — only orgs
 			// with actual regular-credit deductions are included.
 
-			// LLM SDK: debit end-user wallets and append usage_debit ledger
-			// rows. Kept fully separate from the org-credit path above so normal
-			// developer traffic is untouched.
-			for (const [walletId, totalCost] of walletCosts.entries()) {
-				if (!totalCost.greaterThan(0)) {
-					continue;
-				}
-				const costStr = totalCost.toString();
-				// Debit atomically and derive the resulting balance from the row we
-				// actually updated, so a concurrent top-up/reversal can't make
-				// balanceAfter or the low-balance crossing check stale.
-				const [updatedWallet] = await tx
-					.update(tables.wallet)
-					.set({
-						balance: sql`${tables.wallet.balance} - ${costStr}`,
-					})
-					.where(eq(tables.wallet.id, walletId))
-					.returning();
-
-				if (!updatedWallet) {
-					logger.warn(
-						`Wallet ${walletId} not found while debiting end-user usage`,
-					);
-					continue;
-				}
-
-				const newBalance = new Decimal(updatedWallet.balance);
-				const prevBalance = newBalance.plus(totalCost);
-
-				// Emit a single low-balance event on the downward crossing.
-				if (
-					prevBalance.greaterThanOrEqualTo(WALLET_LOW_BALANCE_THRESHOLD) &&
-					newBalance.lessThan(WALLET_LOW_BALANCE_THRESHOLD)
-				) {
-					walletLowBalanceEvents.push({
-						projectId: updatedWallet.projectId,
-						walletId,
-						endCustomerId: updatedWallet.endCustomerId,
-						balance: newBalance.toString(),
-					});
-				}
-
-				await tx.insert(tables.walletLedger).values({
-					walletId,
-					endCustomerId: updatedWallet.endCustomerId,
-					organizationId: updatedWallet.organizationId,
-					type: "usage_debit",
-					amount: totalCost.negated().toString(),
-					balanceAfter: newBalance.toString(),
-					gatewayLogId: walletLogIds.get(walletId) ?? null,
-					description: "AI usage",
-				});
-
-				logger.debug(`Debited ${costStr} from end-user wallet ${walletId}`);
-			}
-
 			// Apply referral earnings to referrer organizations
 			for (const [referrerOrgId, earnings] of referralEarnings.entries()) {
 				if (earnings.greaterThan(0)) {
@@ -2001,6 +2265,7 @@ export async function batchProcessLogs(): Promise<number> {
 							referralEarnings: sql`${organization.referralEarnings} + ${earningsStr}`,
 						})
 						.where(eq(organization.id, referrerOrgId));
+					changedOrgIds.add(referrerOrgId);
 
 					logger.info(
 						`Added ${earningsStr} referral credits to organization ${referrerOrgId}`,
@@ -2158,10 +2423,11 @@ export async function batchProcessLogs(): Promise<number> {
 			return unprocessedLogs.rows.length;
 		});
 
-		// Evict the debited orgs' tagged cache entries so the gateway's next
-		// org read (and thus its credit gate) sees the new balance now rather
-		// than after the cache TTL — the debits above went through the plain
-		// client, which never fires cache invalidation. Best-effort.
+		const settledOrgIds = Array.from(changedOrgIds);
+		void publishCreditChanges(settledOrgIds);
+		await Promise.all(
+			walletSettlements.map(async (args) => await settleWalletSpend(...args)),
+		);
 		await invalidateOrganizationsCache(settledOrgIds);
 
 		// Auto-deactivate provider keys that hit their spend limit. Goes through
@@ -2209,7 +2475,7 @@ export async function batchProcessLogs(): Promise<number> {
 
 		// Async low-balance alert check (outside transaction, non-blocking)
 		if (deductedOrgIds.length > 0) {
-			void checkLowBalanceAlerts(deductedOrgIds);
+			trackBalanceAlertCheck(checkLowBalanceAlerts(deductedOrgIds));
 		}
 
 		// LLM SDK: enqueue end-user wallet low-balance webhooks (best-effort).
@@ -2244,15 +2510,38 @@ export async function batchProcessLogs(): Promise<number> {
 	return processedCount;
 }
 
+const pendingBalanceAlertChecks = new Set<Promise<void>>();
+
+function trackBalanceAlertCheck(check: Promise<void>): void {
+	pendingBalanceAlertChecks.add(check);
+	void check.finally(() => pendingBalanceAlertChecks.delete(check));
+}
+
+/** Resolves once every balance alert check started so far has settled. */
+export async function flushBalanceAlertChecks(): Promise<void> {
+	await Promise.all(pendingBalanceAlertChecks);
+}
+
+/**
+ * Runs after credits are deducted. Dollar thresholds load with the
+ * organization row (one query); a due one is sent from its stored state, so a
+ * check that fails or never runs is caught up by the next debit's. An
+ * organization with thresholds gets those instead of the percentage alerts.
+ */
 export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 	try {
-		const orgs = await db
-			.select()
-			.from(organization)
-			.where(inArray(organization.id, orgIds));
+		const orgs = await db.query.organization.findMany({
+			where: { id: { in: orgIds } },
+			with: { creditBalanceAlerts: true },
+		});
 
 		for (const org of orgs) {
 			try {
+				if (org.creditBalanceAlerts.length > 0) {
+					await processCreditThresholdAlerts(org, org.creditBalanceAlerts);
+					continue;
+				}
+
 				// The whole point of these emails is "top up / enable auto-reload";
 				// an org whose auto top-up will refill it does not need either.
 				if (isAutoTopUpEffective(org)) {
@@ -2268,15 +2557,11 @@ export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 				const ratio = currentBalance / lastTopUp;
 
 				if (ratio < 0.2) {
-					await enqueueLowBalanceEmail(
-						org.id,
-						"low_balance_20",
-						currentBalance,
-					);
+					await enqueueLowBalanceEmail(org, "low_balance_20", currentBalance);
 				}
 
 				if (ratio < 0.05) {
-					await enqueueLowBalanceEmail(org.id, "low_balance_5", currentBalance);
+					await enqueueLowBalanceEmail(org, "low_balance_5", currentBalance);
 				}
 			} catch (error) {
 				logger.error(
@@ -2294,10 +2579,11 @@ export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 }
 
 async function enqueueLowBalanceEmail(
-	organizationId: string,
+	org: { id: string; plan: string },
 	emailType: "low_balance_20" | "low_balance_5",
 	currentBalance: number,
 ): Promise<void> {
+	const organizationId = org.id;
 	const email = await resolveVerifiedOrgRecipient(organizationId);
 	if (!email) {
 		return;
@@ -2318,7 +2604,7 @@ async function enqueueLowBalanceEmail(
 	// Checked before the dry-run log and the dedup insert so a suppressed
 	// recipient never burns this cycle's slot or emits a "sent" event.
 	if (!(await canSendFollowUp(email, "credit_alerts"))) {
-		logger.info("Low balance alert suppressed by email preferences", {
+		logger.info("Low balance alert skipped for ineligible recipient", {
 			emailType,
 			organizationId,
 		});
@@ -2345,6 +2631,7 @@ async function enqueueLowBalanceEmail(
 		currentBalance,
 		threshold,
 		organizationId,
+		invoiced: await paysOutsideStripe(org),
 	});
 
 	posthog.capture({
@@ -2377,6 +2664,15 @@ export const logInsertCircuit = {
 	consecutiveFailures: 0,
 	nextAttemptAt: 0,
 };
+
+// The latest log rows set aside on a day, without their payloads.
+export const LOG_REFUSED_MAX_ROWS = 2_000;
+// Set again on every push of that day, so no row outlives the log retention.
+const LOG_REFUSED_TTL_SECONDS = (LOG_RETENTION_DAYS - 1) * 24 * 60 * 60;
+
+export function logRefusedQueue(now = new Date()): string {
+	return `${LOG_QUEUE}:refused:${now.toISOString().slice(0, 10)}`;
+}
 
 const LOG_INSERT_BACKOFF_BASE_MS = 1000;
 const LOG_INSERT_BACKOFF_MAX_MS = 5 * 60 * 1000;
@@ -2434,6 +2730,35 @@ async function ackLogBatch(consumerId: string): Promise<void> {
 	}
 }
 
+async function setRefusedLogsAside(refused: RefusedLogRow[]): Promise<void> {
+	if (refused.length === 0) {
+		return;
+	}
+	for (const { row, code } of refused) {
+		logger.error("Postgres refused a log row; setting it aside", {
+			code,
+			logId: row.id,
+			organizationId: row.organizationId,
+			cost: row.cost,
+		});
+	}
+	const queue = logRefusedQueue();
+	await redisClient
+		.multi()
+		.lpush(
+			queue,
+			...refused.map(({ row }) =>
+				// JSON columns are not needed to bill the row, and may be its fault.
+				JSON.stringify(stripRetentionSensitiveLogFields(row), (key, value) =>
+					key !== "" && typeof value === "object" ? undefined : value,
+				),
+			),
+		)
+		.ltrim(queue, 0, LOG_REFUSED_MAX_ROWS - 1)
+		.expire(queue, LOG_REFUSED_TTL_SECONDS)
+		.exec();
+}
+
 const LOG_QUEUE_RECOVERY_INTERVAL_MS = 30_000;
 let nextLogQueueRecoveryAt = 0;
 
@@ -2489,10 +2814,6 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 	heartbeat.unref();
 
 	const MAX_RETRIES = 5;
-	// What goes back on the queue if the batch cannot be inserted: the raw
-	// messages until every row carries its final id.
-	let requeueItems = message;
-
 	try {
 		// Every row needs a stable id before the first insert attempt: an insert
 		// that commits but reports an error is retried or redelivered, and
@@ -2501,10 +2822,13 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// An unparseable message would otherwise be redelivered forever and stall
 		// this loop, so it is dropped.
 		const queued: QueuedLogData[] = [];
+		// Size of each message, which is no less than the row's size in SQL.
+		const messageBytes: number[] = [];
 		let rewriteClaim = false;
 		for (const item of message) {
 			try {
-				queued.push(JSON.parse(item) as QueuedLogData);
+				queued.push(parseQueuedLog(item));
+				messageBytes.push(Buffer.byteLength(item));
 			} catch (parseError) {
 				rewriteClaim = true;
 				logger.error(
@@ -2522,14 +2846,14 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			}
 		}
 		if (rewriteClaim) {
-			requeueItems = queued.map((row) => JSON.stringify(row));
-			if (queued.length === 0) {
+			const [first, ...rest] = queued.map((row) => JSON.stringify(row));
+			if (first === undefined) {
 				await ackLogBatch(consumerId);
 				return 0;
 			}
 			// The sweeper already requeued the raw batch, which another consumer
 			// will insert under its own ids; inserting ours too would duplicate it.
-			if (!(await replaceClaimed(LOG_QUEUE, consumerId, requeueItems))) {
+			if (!(await replaceClaimed(LOG_QUEUE, consumerId, [first, ...rest]))) {
 				logger.warn(
 					"Log batch was recovered by another consumer before ids were assigned; skipping it",
 				);
@@ -2542,18 +2866,17 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// inserts the queued rows with no per-batch org retention lookup.
 		const enqueuedAts: number[] = [];
 		const preProcessedIds = new Set<string>();
-		const logData = queued.map((row): LogInsertData => {
-			const { enqueuedAt, ...data } = row;
+		const bytesByRow = new Map<LogInsertData, number>();
+		const logData = queued.map((row, index): LogInsertData => {
+			const { enqueuedAt, ...queuedData } = row;
 			if (typeof enqueuedAt === "number") {
 				enqueuedAts.push(enqueuedAt);
 			}
-			// Failed requests can still carry fractional limits into integer columns.
-			if (typeof data.maxTokens === "number") {
-				data.maxTokens = Math.ceil(data.maxTokens);
-			}
-			if (typeof data.reasoningMaxTokens === "number") {
-				data.reasoningMaxTokens = Math.ceil(data.reasoningMaxTokens);
-			}
+			const isTooLarge = messageBytes[index] > QUEUE_ITEM_MAX_BYTES;
+			const data = fitLogColumns(
+				isTooLarge ? withoutLogPayload(queuedData) : queuedData,
+			);
+			bytesByRow.set(data, messageBytes[index]);
 			// Nothing to bill: skip the billing pass, whose processed_at update
 			// is the most expensive write on `log`.
 			if (data.id && isNonBillableLog(data)) {
@@ -2563,71 +2886,137 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			return data;
 		});
 
+		const chunks = chunkByBytes(logData, (row) => bytesByRow.get(row) ?? 0);
+		const dataById = new Map(
+			logData.flatMap((data) => (data.id ? [[data.id, data] as const] : [])),
+		);
+		const indexesOf = (rows: Set<LogInsertData>) =>
+			logData.flatMap((row, index) => (rows.has(row) ? [index] : []));
+		const withoutPayload = new Set<LogInsertData>();
+		// Rows that fail on their own.
+		let refused: RefusedLogRow[] = [];
+		// Returns the number of new rows. One refused row fails the whole
+		// statement, so the batch is halved until that row stands alone. An id
+		// that is already stored is skipped, so no row is billed twice.
+		const insertRows = async (
+			rows: LogInsertData[],
+			isLastAttempt: boolean,
+		): Promise<number> => {
+			let inserted: Array<{ id: string; createdAt: Date }>;
+			try {
+				inserted = await db
+					.insert(log)
+					.values(rows)
+					.onConflictDoNothing({ target: log.id })
+					.returning({ id: log.id, createdAt: log.createdAt });
+			} catch (insertError) {
+				let code = getRowDataErrorCode(insertError);
+				// Building the statement can succeed on a later attempt.
+				if (!code && isLastAttempt && isSerializationError(insertError)) {
+					code = SERIALIZATION_ERROR_CODE;
+				}
+				if (!code) {
+					throw insertError;
+				}
+				if (rows.length > 1) {
+					const half = Math.ceil(rows.length / 2);
+					const first = await insertRows(rows.slice(0, half), isLastAttempt);
+					return first + (await insertRows(rows.slice(half), isLastAttempt));
+				}
+				const [row] = rows;
+				if (isRowSizeErrorCode(code) && !withoutPayload.has(row)) {
+					logger.warn("Storing a log row that is too large without payload", {
+						id: row.id,
+						code,
+					});
+					withoutPayload.add(row);
+					Object.assign(row, withoutLogPayload(row));
+					return await insertRows(rows, isLastAttempt);
+				}
+				refused.push({ row, code });
+				return 0;
+			}
+			// The billing pass never sees pre-processed rows, so they emit
+			// their log-process line here.
+			// Duplicate ids in one batch persist once, so emit per inserted row.
+			for (const row of inserted) {
+				const data = dataById.get(row.id);
+				if (data && preProcessedIds.has(row.id)) {
+					logProcessEvent({
+						logId: row.id,
+						createdAt: row.createdAt,
+						requestId: data.requestId,
+						organizationId: data.organizationId,
+						projectId: data.projectId,
+						cost: data.cost,
+						inputCost: data.inputCost,
+						outputCost: data.outputCost,
+						cachedInputCost: data.cachedInputCost,
+						cacheWriteInputCost: data.cacheWriteInputCost,
+						estimatedCost: data.estimatedCost,
+						hasError: data.hasError,
+						cached: data.cached,
+						apiKeyId: data.apiKeyId,
+						endUserSessionId: data.endUserSessionId,
+						usedMode: data.usedMode,
+						duration: data.duration,
+						requestedModel: data.requestedModel,
+						requestedProvider: data.requestedProvider,
+						usedModel: data.usedModel,
+						usedModelMapping: data.usedModelMapping,
+						usedProvider: data.usedProvider,
+						responseSize: data.responseSize,
+						promptTokens: data.promptTokens,
+						completionTokens: data.completionTokens,
+						totalTokens: data.totalTokens,
+						reasoningTokens: data.reasoningTokens,
+						cachedTokens: data.cachedTokens,
+						cacheWriteTokens: data.cacheWriteTokens,
+						errorDetails: data.errorDetails,
+						traceId: data.traceId,
+						unifiedFinishReason: data.unifiedFinishReason,
+					});
+				}
+			}
+			return inserted.length;
+		};
+
 		// Insert logs with retry logic
 		let lastError: Error | undefined;
 		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+			refused = [];
 			try {
 				const insertStart = Date.now();
-				const inserted = await db
-					.insert(log)
-					.values(logData)
-					.onConflictDoNothing({ target: log.id })
-					.returning({ id: log.id, createdAt: log.createdAt });
+				// A retry or redelivery after a failed chunk skips the rows of the
+				// chunks before it, whose ids are stored.
+				let insertedCount = 0;
+				for (const chunk of chunks) {
+					insertedCount += await insertRows(chunk, attempt === MAX_RETRIES);
+				}
+				const retryRows = getRowsToRetry(refused, logData.length);
+				if (retryRows.size === logData.length) {
+					throw new Error(
+						`Postgres refused every row of a log batch (${refused[0].code})`,
+					);
+				}
+				const setAside = refused.filter(({ row }) => !retryRows.has(row));
 				const persistedAt = Date.now();
 				const insertMs = persistedAt - insertStart;
 				recordLogInsertSuccess();
-				const skipped = logData.length - inserted.length;
+				const skipped = logData.length - refused.length - insertedCount;
 				logger.info(
-					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
+					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${setAside.length > 0 ? `, ${setAside.length} set aside` : ""}${retryRows.size > 0 ? `, ${retryRows.size} to retry` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
 				);
-				// The billing pass never sees pre-processed rows, so they emit
-				// their log-process line here.
-				// Duplicate ids in one batch persist once, so emit per inserted row.
-				const dataById = new Map(
-					logData.flatMap((data) =>
-						data.id ? [[data.id, data] as const] : [],
-					),
-				);
-				for (const row of inserted) {
-					const data = dataById.get(row.id);
-					if (data && preProcessedIds.has(row.id)) {
-						logProcessEvent({
-							logId: row.id,
-							createdAt: row.createdAt,
-							requestId: data.requestId,
-							organizationId: data.organizationId,
-							projectId: data.projectId,
-							cost: data.cost,
-							inputCost: data.inputCost,
-							outputCost: data.outputCost,
-							cachedInputCost: data.cachedInputCost,
-							cacheWriteInputCost: data.cacheWriteInputCost,
-							estimatedCost: data.estimatedCost,
-							hasError: data.hasError,
-							cached: data.cached,
-							apiKeyId: data.apiKeyId,
-							endUserSessionId: data.endUserSessionId,
-							usedMode: data.usedMode,
-							duration: data.duration,
-							requestedModel: data.requestedModel,
-							requestedProvider: data.requestedProvider,
-							usedModel: data.usedModel,
-							usedModelMapping: data.usedModelMapping,
-							usedProvider: data.usedProvider,
-							responseSize: data.responseSize,
-							promptTokens: data.promptTokens,
-							completionTokens: data.completionTokens,
-							totalTokens: data.totalTokens,
-							reasoningTokens: data.reasoningTokens,
-							cachedTokens: data.cachedTokens,
-							cacheWriteTokens: data.cacheWriteTokens,
-							errorDetails: data.errorDetails,
-							traceId: data.traceId,
-							unifiedFinishReason: data.unifiedFinishReason,
-						});
-					}
+				await setRefusedLogsAside(setAside);
+				if (retryRows.size > 0) {
+					logger.error("Postgres refused unrelated log rows; retrying them", {
+						codes: [...new Set(refused.map(({ code }) => code))],
+						count: retryRows.size,
+					});
+					await requeueClaimedLast(LOG_QUEUE, consumerId, indexesOf(retryRows));
+				} else {
+					await ackLogBatch(consumerId);
 				}
-				await ackLogBatch(consumerId);
 				return logData.length; // Success, exit function
 			} catch (insertError) {
 				lastError =
@@ -2658,7 +3047,17 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			lastError,
 		);
 
-		await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
+		// A batch refused as a whole goes behind the others, so that it cannot be
+		// claimed over and over in their place.
+		if (refused.length === logData.length) {
+			await requeueClaimedLast(
+				LOG_QUEUE,
+				consumerId,
+				indexesOf(new Set(logData)),
+			);
+		} else {
+			await requeueClaimed(LOG_QUEUE, consumerId);
+		}
 
 		return 0;
 	} catch (error) {
@@ -2673,7 +3072,7 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// Re-add messages to queue on unexpected errors. If this fails too, the
 		// batch stays in the processing list and is redelivered on the next claim.
 		try {
-			await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
+			await requeueClaimed(LOG_QUEUE, consumerId);
 		} catch (requeueError) {
 			logger.error(
 				"Failed to re-queue log messages",
@@ -3293,6 +3692,7 @@ async function runGlobalStatsLoop() {
 async function runDataRetentionLoop() {
 	activeLoops++;
 	const interval = (process.env.NODE_ENV === "production" ? 300 : 60) * 1000; // 5 minutes in prod, 1 minute in dev
+	let nextResponsesPurgeAt = 0;
 	logger.info(
 		`Starting data retention loop (interval: ${interval / 1000} seconds)...`,
 	);
@@ -3305,6 +3705,45 @@ async function runDataRetentionLoop() {
 				} catch (error) {
 					logger.error(
 						"Error deleting expired flagged content filter payloads",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await cleanupExpiredImageHashRecords(new Date(), isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error deleting expired image hash records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await copyNewSessionsToSignInRecords(isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error copying sessions to sign-in records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await cleanupExpiredSignInRecords(new Date(), isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error deleting expired sign-in records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					// Lists the bucket once per deleted project, so once a day is enough.
+					if (
+						Date.now() >= nextResponsesPurgeAt &&
+						(await acquireLock(RESPONSES_PURGE_LOCK_KEY))
+					) {
+						await purgeDeletedProjectResponses(new Date(), isStopRequested);
+						nextResponsesPurgeAt = Date.now() + RESPONSES_PURGE_INTERVAL_MS;
+					}
+				} catch (error) {
+					logger.error(
+						"Error purging stored responses of deleted projects",
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}
@@ -3451,6 +3890,24 @@ async function disableExpiredApiKeys(): Promise<void> {
 			)
 			.returning({ id: tables.apiKey.id });
 
+		await db.delete(tables.channelBotLink).where(
+			inArray(
+				tables.channelBotLink.apiKeyId,
+				db
+					.select({ id: tables.apiKey.id })
+					.from(tables.apiKey)
+					.innerJoin(
+						tables.channelBotLink,
+						eq(tables.apiKey.id, tables.channelBotLink.apiKeyId),
+					)
+					.where(
+						or(
+							ne(tables.apiKey.status, "active"),
+							lte(tables.apiKey.expiresAt, new Date()),
+						),
+					),
+			),
+		);
 		if (expired.length > 0) {
 			logger.info(`Disabled ${expired.length} expired API key(s)`);
 		}
@@ -3540,6 +3997,34 @@ async function runLimitHitFlushLoop() {
 	} finally {
 		activeLoops--;
 		logger.info("Limit-hit flush loop stopped");
+	}
+}
+
+async function runInternalCredentialCallsFlushLoop() {
+	activeLoops++;
+	logger.info("Starting internal credential calls flush loop...");
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (await acquireLock(INTERNAL_CREDENTIAL_CALLS_FLUSH_LOCK_KEY)) {
+					try {
+						await flushInternalCredentialCalls();
+					} finally {
+						await releaseLock(INTERNAL_CREDENTIAL_CALLS_FLUSH_LOCK_KEY);
+					}
+				}
+				await interruptibleSleep(INTERNAL_CREDENTIAL_CALLS_FLUSH_INTERVAL_MS);
+			} catch (error) {
+				logger.error(
+					"Error in internal credential calls flush loop",
+					error instanceof Error ? error : new Error(String(error)),
+				);
+				await interruptibleSleep(5000);
+			}
+		}
+	} finally {
+		activeLoops--;
+		logger.info("Internal credential calls flush loop stopped");
 	}
 }
 
@@ -3683,11 +4168,7 @@ export async function processWebhookDeliveries(): Promise<void> {
 
 			const attempts = delivery.attempts + 1;
 			try {
-				// SSRF guard at delivery time: https + literal checks here, then
-				// fetchSafeUserUrl rejects private/reserved addresses when the socket
-				// connects (no DNS rebinding window) and refuses redirects.
-				assertSafeWebhookUrl(delivery.endpoint.url);
-
+				// Checks the URL now and its address when the socket connects.
 				const res = await fetchSafeUserUrl(delivery.endpoint.url, {
 					method: "POST",
 					headers: {
@@ -3719,6 +4200,10 @@ export async function processWebhookDeliveries(): Promise<void> {
 					);
 				}
 			} catch (err) {
+				logRefusedUrl(err, {
+					organizationId: delivery.endpoint.organizationId,
+					route: "webhook delivery",
+				});
 				await scheduleWebhookRetry(
 					delivery.id,
 					attempts,
@@ -3783,123 +4268,104 @@ async function runWebhookDeliveryLoop() {
 /** Minimum accrued margin (USD) before the auto-payout loop transfers it. */
 const AUTO_PAYOUT_MIN_AMOUNT = 25;
 
-/**
- * A pending payout is retried with the same idempotency key so Stripe replays
- * a transfer it already created. Stripe forgets keys after 24 hours, so older
- * pending payouts are left for manual reconciliation instead of re-sent.
- */
+/** Stripe forgets idempotency keys after 24 hours, so retries stop before that. */
 const MARGIN_PAYOUT_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
 
 /**
- * Rate limit, authentication and permission errors are raised before Stripe
- * consults the idempotency key, so they say nothing about an earlier attempt.
+ * Age at which a pending payout is looked up at Stripe. An hour after the last
+ * possible retry, so none is still in progress.
  */
-const PRE_EXECUTION_STRIPE_STATUSES = new Set([401, 403, 409, 429]);
+const MARGIN_PAYOUT_LOOKUP_AFTER_MS = 24 * 60 * 60 * 1000;
 
-/**
- * Stripe answered with a 4xx that replays or reflects the keyed request itself,
- * so the transfer definitely was not created. Pre-execution and idempotency
- * errors, timeouts, connection errors and 5xx responses leave it unknown.
- */
-function isDefinitiveStripeFailure(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) {
-		return false;
-	}
-	const statusCode = "statusCode" in error ? error.statusCode : undefined;
-	const type = "type" in error ? error.type : undefined;
-	return (
-		typeof statusCode === "number" &&
-		statusCode >= 400 &&
-		statusCode < 500 &&
-		!PRE_EXECUTION_STRIPE_STATUSES.has(statusCode) &&
-		type !== "StripeIdempotencyError"
-	);
+/** Transfers looked at: from an hour before the payout to 25 hours after it. */
+const MARGIN_PAYOUT_LOOKUP_MARGIN_S = 60 * 60;
+const MARGIN_PAYOUT_LOOKUP_RANGE_S = 25 * 60 * 60;
+
+interface PendingMarginPayout extends MarginPayout {
+	createdAt: Date;
 }
 
-async function transferMarginPayout(
-	organizationId: string,
+/** Retries a pending payout if it is still pending and payable right now. */
+async function retryMarginPayout(payout: PendingMarginPayout): Promise<void> {
+	const [current] = await db
+		.select({ destination: organization.stripeConnectAccountId })
+		.from(tables.transaction)
+		.innerJoin(
+			organization,
+			eq(organization.id, tables.transaction.organizationId),
+		)
+		.where(
+			and(
+				eq(tables.transaction.id, payout.id),
+				eq(tables.transaction.status, "pending"),
+				isPayableOrganization(),
+			),
+		);
+	const age = Date.now() - payout.createdAt.getTime();
+	if (!current?.destination || age >= MARGIN_PAYOUT_RETRY_WINDOW_MS) {
+		return;
+	}
+	await sendAndLogMarginPayout(payout, current.destination);
+}
+
+async function sendAndLogMarginPayout(
+	payout: MarginPayout,
 	destination: string,
-	payoutId: string,
-	amount: Decimal,
 ): Promise<void> {
-	let transfer: Stripe.Transfer;
+	const result = await sendMarginPayout(getStripe(), payout, destination);
+	if (result.status === "failed") {
+		logger.error(
+			`Failed to pay out margin for organization ${payout.organizationId}`,
+			result.error instanceof Error
+				? result.error
+				: new Error(String(result.error)),
+		);
+	} else if (result.status === "completed") {
+		logger.info(
+			`Paid out ${payout.amount.toFixed(2)} end-user margin for organization ${payout.organizationId}`,
+		);
+	}
+}
+
+/**
+ * Settles a payout that is too old to retry: completed when Stripe has its
+ * transfer, returned to the balance when it does not. Anything else changes
+ * nothing. The lookup is by payout, not by the organization's account, which
+ * can be another one by now.
+ */
+async function settleMarginPayout(payout: PendingMarginPayout): Promise<void> {
 	try {
-		transfer = await getStripe().transfers.create(
-			{
-				amount: amount.mul(100).toNumber(),
-				currency: "usd",
-				destination,
-				metadata: {
-					organizationId,
-					kind: "end_user_margin_payout",
-					payoutRef: payoutId,
-				},
+		let transfer: Stripe.Transfer | undefined;
+		const createdAt = Math.floor(payout.createdAt.getTime() / 1000);
+		for await (const candidate of getStripe().transfers.list({
+			created: {
+				gte: createdAt - MARGIN_PAYOUT_LOOKUP_MARGIN_S,
+				lte: createdAt + MARGIN_PAYOUT_LOOKUP_RANGE_S,
 			},
-			{ idempotencyKey: `margin_payout_${organizationId}_${payoutId}` },
-		);
-	} catch (err) {
-		if (!isDefinitiveStripeFailure(err)) {
-			logger.error(
-				`Margin payout ${payoutId} for organization ${organizationId} has an unknown outcome; retrying with the same idempotency key next tick`,
-				err instanceof Error ? err : new Error(String(err)),
-			);
-			return;
-		}
-		await db.transaction(async (tx) => {
-			const failed = await tx
-				.update(tables.transaction)
-				.set({
-					status: "failed",
-					description: `Automatic end-user margin payout failed: ${err instanceof Error ? err.message : String(err)}`,
-				})
-				.where(
-					and(
-						eq(tables.transaction.id, payoutId),
-						eq(tables.transaction.status, "pending"),
-					),
-				)
-				.returning({ id: tables.transaction.id });
-			if (failed.length === 0) {
-				return;
+			limit: 100,
+		})) {
+			if (candidate.metadata.payoutRef === payout.id) {
+				transfer = candidate;
+				break;
 			}
-			await tx
-				.update(organization)
-				.set({
-					endUserMarginBalance: sql`${organization.endUserMarginBalance} + ${amount.toFixed(2)}`,
-				})
-				.where(eq(organization.id, organizationId));
-		});
-		logger.error(
-			`Failed to auto-pay-out margin for organization ${organizationId}`,
-			err instanceof Error ? err : new Error(String(err)),
+		}
+		if (transfer && transfer.amount_reversed > 0) {
+			throw new Error(`Transfer ${transfer.id} was reversed`);
+		}
+		if (transfer) {
+			await completeMarginPayout(payout.id, transfer.id);
+		} else {
+			await returnMarginPayout(payout, "no transfer was made");
+		}
+		logger.warn(
+			`Settled margin payout ${payout.id} for organization ${payout.organizationId}: ${transfer ? `transfer ${transfer.id}` : "no transfer, returned to the balance"}`,
 		);
-		return;
-	}
-
-	try {
-		await db
-			.update(tables.transaction)
-			.set({
-				status: "completed",
-				description: `Automatic end-user margin payout (transfer ${transfer.id})`,
-			})
-			.where(
-				and(
-					eq(tables.transaction.id, payoutId),
-					eq(tables.transaction.status, "pending"),
-				),
-			);
-	} catch (err) {
+	} catch (error) {
 		logger.error(
-			`Failed to record margin payout ${payoutId} for organization ${organizationId} (amount ${amount.toFixed(2)}, transfer ${transfer.id}); retrying next tick`,
-			err instanceof Error ? err : new Error(String(err)),
+			`Could not settle margin payout ${payout.id} for organization ${payout.organizationId}; it stays pending and is checked again next run`,
+			error instanceof Error ? error : new Error(String(error)),
 		);
-		return;
 	}
-
-	logger.info(
-		`Auto-paid out ${amount.toFixed(2)} end-user margin for organization ${organizationId}`,
-	);
 }
 
 /**
@@ -3916,6 +4382,8 @@ export async function processMarginPayouts(): Promise<void> {
 		const orgs = await db.query.organization.findMany({
 			where: {
 				stripeConnectOnboarded: { eq: true },
+				OR: [{ status: { isNull: true } }, { status: { eq: "active" } }],
+				riskFlagged: { eq: false },
 			},
 		});
 
@@ -3925,9 +4393,19 @@ export async function processMarginPayouts(): Promise<void> {
 				status: { eq: "pending" },
 			},
 		});
-		const pendingByOrg = new Map(
-			pendingPayouts.map((payout) => [payout.organizationId, payout]),
-		);
+		const pendingByOrg = new Map<string, PendingMarginPayout[]>();
+		for (const row of pendingPayouts) {
+			const payout = { ...row, amount: new Decimal(row.amount ?? "0") };
+			const age = Date.now() - payout.createdAt.getTime();
+			// Settled for every organization, also those not paid out right now. One
+			// that stays unclear does not hold back later payouts.
+			if (age >= MARGIN_PAYOUT_LOOKUP_AFTER_MS) {
+				await settleMarginPayout(payout);
+				continue;
+			}
+			const pending = pendingByOrg.get(payout.organizationId) ?? [];
+			pendingByOrg.set(payout.organizationId, [...pending, payout]);
+		}
 
 		for (const org of orgs) {
 			if (!org.stripeConnectAccountId) {
@@ -3936,21 +4414,9 @@ export async function processMarginPayouts(): Promise<void> {
 
 			const pending = pendingByOrg.get(org.id);
 			if (pending) {
-				if (
-					Date.now() - pending.createdAt.getTime() >=
-					MARGIN_PAYOUT_RETRY_WINDOW_MS
-				) {
-					logger.error(
-						`Pending margin payout ${pending.id} for organization ${org.id} is past the Stripe idempotency window; reconcile it manually`,
-					);
-					continue;
+				for (const payout of pending) {
+					await retryMarginPayout(payout);
 				}
-				await transferMarginPayout(
-					org.id,
-					org.stripeConnectAccountId,
-					pending.id,
-					new Decimal(pending.amount ?? "0"),
-				);
 				continue;
 			}
 
@@ -3959,48 +4425,14 @@ export async function processMarginPayouts(): Promise<void> {
 				continue;
 			}
 
-			const amount = balance.mul(100).floor().div(100);
-
-			const payoutId = await db.transaction(async (tx) => {
-				const reserved = await tx
-					.update(organization)
-					.set({
-						endUserMarginBalance: sql`${organization.endUserMarginBalance} - ${amount.toFixed(2)}`,
-					})
-					.where(
-						and(
-							eq(organization.id, org.id),
-							sql`${organization.endUserMarginBalance} >= ${amount.toFixed(2)}`,
-						),
-					)
-					.returning({ id: organization.id });
-				if (reserved.length === 0) {
-					return undefined;
-				}
-				const [payout] = await tx
-					.insert(tables.transaction)
-					.values({
-						organizationId: org.id,
-						type: "end_user_margin_payout",
-						amount: amount.toFixed(2),
-						creditAmount: amount.toFixed(2),
-						status: "pending",
-						description: "Automatic end-user margin payout (pending transfer)",
-					})
-					.returning({ id: tables.transaction.id });
-				return payout.id;
-			});
-
-			if (!payoutId) {
-				continue;
-			}
-
-			await transferMarginPayout(
+			const payout = await reserveMarginPayout(
 				org.id,
-				org.stripeConnectAccountId,
-				payoutId,
-				amount,
+				balance.mul(100).floor().div(100),
+				"Automatic end-user margin payout",
 			);
+			if (payout) {
+				await sendAndLogMarginPayout(payout, org.stripeConnectAccountId);
+			}
 		}
 	} finally {
 		await releaseLock(MARGIN_PAYOUT_LOCK_KEY);
@@ -4045,6 +4477,13 @@ async function runNotificationsLoop() {
 			try {
 				if (await acquireLock("notifications")) {
 					try {
+						// Priority alerts must not wait on a failing notifications pass.
+						await processChildSafetyReviewEmails().catch((error: unknown) => {
+							logger.error(
+								"Error sending child-safety review emails",
+								error instanceof Error ? error : new Error(String(error)),
+							);
+						});
 						await processNotifications();
 					} finally {
 						await releaseLock("notifications");
@@ -4065,6 +4504,48 @@ async function runNotificationsLoop() {
 	}
 }
 
+async function runChannelBotLoop(index: number) {
+	activeLoops++;
+	const consumer = queueConsumerId(index);
+	let nextRecovery = 0;
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (index === 0 && Date.now() >= nextRecovery) {
+					await recoverAbandonedClaims(botQueue);
+					nextRecovery = Date.now() + 30_000;
+				}
+				if (!(await consumeBotCommand(consumer))) {
+					await interruptibleSleep(1000);
+				}
+			} catch {
+				logger.warn("Channel bot processing failed");
+				await interruptibleSleep(5000);
+			}
+		}
+	} finally {
+		activeLoops--;
+	}
+}
+
+async function runChannelBotVideoLoop() {
+	activeLoops++;
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (!(await deliverBotVideo())) {
+					await interruptibleSleep(1000);
+				}
+			} catch {
+				logger.warn("Channel bot video delivery failed");
+				await interruptibleSleep(1000);
+			}
+		}
+	} finally {
+		activeLoops--;
+	}
+}
+
 async function runModelErrorRateAlertsLoop() {
 	activeLoops++;
 	const interval = 60 * 1000;
@@ -4077,6 +4558,17 @@ async function runModelErrorRateAlertsLoop() {
 			try {
 				if (await acquireLock(MODEL_ERROR_RATE_ALERTS_LOCK_KEY)) {
 					try {
+						// First, with its own error handling: a failing error-rate
+						// check must not silence a cost spike.
+						await checkProviderCostAlerts().catch((error: unknown) => {
+							logger.error(
+								"Provider cost alerts failed",
+								error instanceof Error ? error : new Error(String(error)),
+							);
+						});
+						await deliverBotAlerts().catch(() =>
+							logger.warn("Airside channel alert check failed"),
+						);
 						await checkModelErrorRateAlerts();
 						await checkFailingCredentialAlerts();
 					} finally {
@@ -4338,6 +4830,9 @@ export async function startWorker() {
 	const role = getWorkerRole();
 	isWorkerRunning = true;
 	resetShutdown();
+	// Node keeps the full URL of a process's first 250 requests for the
+	// performance timeline, which nothing here reads.
+	performance.setResourceTimingBufferSize(0);
 	logger.info(`Starting worker application (role: ${role})...`);
 
 	// A log-queue worker only drains LOG_QUEUE: no model sync, singleton
@@ -4455,6 +4950,9 @@ export async function startWorker() {
 		void runModelVerificationLoop();
 	}
 	void runDailyModelVerificationLoop();
+	if (process.env.AIRSIDE_FLASHPROVE_DIR) {
+		void runInferenceProofLoop(process.env.AIRSIDE_FLASHPROVE_DIR);
+	}
 	void runBenchmarkRunLoop();
 	void runAggregatedStatsLoop();
 	void runProjectStatsLoop();
@@ -4486,11 +4984,17 @@ export async function startWorker() {
 	void runEndUserSessionCleanupLoop();
 	void runApiKeyExpirationLoop();
 	void runLimitHitFlushLoop();
+	void runInternalCredentialCallsFlushLoop();
 	void runStaleTopUpPiCancelLoop();
 	void runWebhookDeliveryLoop();
 	void runMarginPayoutLoop();
 	void runNotificationsLoop();
 	void runModelErrorRateAlertsLoop();
+	for (let worker = 0; worker < 4; worker++) {
+		void runChannelBotLoop(worker);
+	}
+	void runChannelBotVideoLoop();
+	void runChannelBotVideoLoop();
 	void runAirsidePayoutsLoop();
 	void runAirsidePriceSyncLoop();
 	void runDataStreamsLoop();
@@ -4558,6 +5062,20 @@ export async function stopWorker(): Promise<boolean> {
 	}
 
 	logger.info("All worker loops have exited successfully");
+
+	// Balance alert checks run after a batch commits, outside the loops.
+	const drained = await Promise.race([
+		flushBalanceAlertChecks().then(() => true),
+		new Promise<boolean>((resolve) => {
+			setTimeout(
+				() => resolve(false),
+				Math.max(0, maxWaitTime - (Date.now() - startTime)),
+			).unref();
+		}),
+	]);
+	if (!drained) {
+		logger.warn("Balance alert checks still running at shutdown");
+	}
 
 	// Only set isWorkerRunning = false if all loops exited successfully
 	isWorkerRunning = false;
@@ -4632,11 +5150,29 @@ export async function enforceRetentionPlanGating(
 		await releaseLock(RETENTION_PLAN_GATING_LOCK_KEY);
 	}
 }
+async function runInferenceProofLoop(directory: string) {
+	activeLoops++;
+	try {
+		while (!isStopRequested()) {
+			try {
+				await scheduleInferencePilot(directory);
+			} catch {
+				logger.error(
+					"Check the Airside inference proof configuration and database",
+				);
+			}
+			await interruptibleSleep(60_000);
+		}
+	} finally {
+		activeLoops--;
+	}
+}
 async function runDailyModelVerificationLoop() {
 	activeLoops++;
 	try {
 		while (!isStopRequested()) {
 			for (const service of [
+				scheduleImageLimitReverifications,
 				scheduleDailyModelVerifications,
 				deliverModelVerificationRegressions,
 				deliverAirsideVerificationEmails,

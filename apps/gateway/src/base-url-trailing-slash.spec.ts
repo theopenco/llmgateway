@@ -10,7 +10,7 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 function transcriptionForm(): FormData {
 	const form = new FormData();
-	form.append("model", "grok-stt-1-0");
+	form.append("model", "grok-stt-2-0");
 	form.append(
 		"file",
 		new File([Buffer.from("MOCK_AUDIO_BYTES")], "audio.mp3", {

@@ -1,0 +1,32 @@
+display_information:
+  name: LLM Gateway
+  description: Ask a model, check usage and generate media with your own LLM Gateway credits.
+  background_color: "#09090b"
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: true
+  bot_user:
+    display_name: LLM Gateway
+    always_online: false
+  slash_commands:
+    - command: /llmgateway
+      url: https://api.example.com/public/bots/slack
+      description: Ask a question, check usage or generate media
+      usage_hint: "help | credits | usage | ask | image | audio | video | status | link | unlink"
+      should_escape: false
+oauth_config:
+  redirect_urls:
+    - https://api.example.com/bots/callback/slack
+  scopes:
+    bot:
+      - commands
+      - incoming-webhook
+      - chat:write
+      - files:write
+      - im:write
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

@@ -124,6 +124,11 @@ test("council takes sequential turns, continues, and stops on an error", async (
 		"gpt-4o-mini",
 	]);
 	expect(JSON.stringify(requests[1].messages)).toContain("Council argument 1.");
+	await page.reload();
+	await expect(
+		page.getByRole("button", { name: "Continue discussion" }),
+	).toBeEnabled();
+	expect(requests).toHaveLength(5);
 	await expect(page.getByRole("log")).toContainText("Council argument 5.");
 	await page.getByRole("button", { name: "Continue discussion" }).click();
 	await expect(page.getByRole("log")).toContainText("Council argument 10.");
@@ -131,6 +136,9 @@ test("council takes sequential turns, continues, and stops on an error", async (
 		page.getByRole("button", { name: "Continue discussion" }),
 	).toBeVisible();
 	expect(requests).toHaveLength(10);
+	expect(requests[5].model).toBe("gpt-4o");
+	expect(JSON.stringify(requests[5].messages)).toContain("Council argument 1.");
+	expect(JSON.stringify(requests[5].messages)).toContain("Council argument 5.");
 	fail = true;
 	await page.getByRole("button", { name: "Continue discussion" }).click();
 	await expect(
@@ -141,6 +149,7 @@ test("council takes sequential turns, continues, and stops on an error", async (
 	).toBeVisible();
 	expect(requests).toHaveLength(11);
 	await page.getByRole("button", { name: "New discussion" }).click();
+	await page.reload();
 	await expect(
 		page.getByRole("textbox", { name: "Bring a question to the table" }),
 	).toBeEmpty();

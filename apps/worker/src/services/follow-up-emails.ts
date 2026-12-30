@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { interruptibleSleep, isStopRequested } from "@/shutdown.js";
 
 import {
@@ -80,25 +82,27 @@ async function sendFollowUpEmail(opts: {
 	subject: string;
 	text: string;
 	category: EmailCategory;
+	idempotencyKey?: string;
 }): Promise<void> {
 	const client = getResendClient();
+	// Throw so callers release their claim or skip their dedup record instead
+	// of treating an unsent email as sent.
 	if (!client) {
-		logger.error(
-			"RESEND_API_KEY is not configured. Follow-up email will not be sent.",
-			new Error(
-				`Resend not configured for email to ${opts.to} with subject: ${opts.subject}`,
-			),
+		throw new Error(
+			`RESEND_API_KEY is not configured; email with subject "${opts.subject}" was not sent`,
 		);
-		return;
 	}
 
-	const { data, error } = await client.emails.send({
-		from: fromEmail,
-		to: [opts.to],
-		replyTo: replyToEmail,
-		subject: opts.subject,
-		...composeFollowUpBody(opts.to, opts.text, opts.category),
-	});
+	const { data, error } = await client.emails.send(
+		{
+			from: fromEmail,
+			to: [opts.to],
+			replyTo: replyToEmail,
+			subject: opts.subject,
+			...composeFollowUpBody(opts.to, opts.text, opts.category),
+		},
+		opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined,
+	);
 
 	if (error) {
 		throw new Error(`Resend API error: ${error.message}`);
@@ -188,7 +192,33 @@ export async function canSendFollowUp(
 	recipientEmail: string,
 	category: EmailCategory,
 ): Promise<boolean> {
+	const domain = recipientEmail.trim().toLowerCase().split("@").at(-1) ?? "";
+	if (
+		/(^|\.)(example\.(com|net|org)|example|invalid|test|localhost)\.?$/.test(
+			domain,
+		)
+	) {
+		return false;
+	}
 	return !(await isEmailSuppressed(recipientEmail, category));
+}
+
+/**
+ * A retry after an ambiguous failure (Resend accepted, then timed out) must not
+ * deliver the once-ever nudge twice. The key covers the recipient, so a changed
+ * recipient sends a fresh request instead of conflicting with the old payload.
+ * no_purchase is deduplicated per recipient, so its retry may come from
+ * another org sharing that address and omits the org.
+ */
+function followUpIdempotencyKey(
+	emailType: FollowUpEmailType,
+	organizationId: string,
+	recipientEmail: string,
+): string {
+	const recipient = createHash("sha256").update(recipientEmail).digest("hex");
+	return emailType === "no_purchase"
+		? `follow-up/${emailType}/${recipient}`
+		: `follow-up/${emailType}/${organizationId}/${recipient}`;
 }
 
 async function sendAndRecord(
@@ -203,13 +233,16 @@ async function sendAndRecord(
 	// burn the org's once-ever slot for this type, so a later resubscribe could
 	// never be honoured.
 	if (!(await canSendFollowUp(recipientEmail, category))) {
-		logger.info("Follow-up email suppressed by email preferences", {
+		logger.info("Follow-up email skipped for ineligible recipient", {
 			emailType,
 			organizationId,
 		});
 		return;
 	}
 
+	// The unique (org, type) insert is the claim that keeps replicas from
+	// double-sending; it is released below if the send fails so the next run
+	// retries.
 	const result = await db
 		.insert(followUpEmail)
 		.values({
@@ -228,7 +261,29 @@ async function sendAndRecord(
 	}
 
 	if (process.env.EMAIL_FOLLOW_UPS === "true") {
-		await sendFollowUpEmail({ to: recipientEmail, subject, text, category });
+		try {
+			await sendFollowUpEmail({
+				to: recipientEmail,
+				subject,
+				text,
+				category,
+				idempotencyKey: followUpIdempotencyKey(
+					emailType,
+					organizationId,
+					recipientEmail,
+				),
+			});
+		} catch (error) {
+			await db
+				.delete(followUpEmail)
+				.where(
+					and(
+						eq(followUpEmail.organizationId, organizationId),
+						eq(followUpEmail.emailType, emailType),
+					),
+				);
+			throw error;
+		}
 		await interruptibleSleep(1000);
 	} else {
 		logger.info("Follow-up email (dry run)", {
@@ -523,11 +578,77 @@ export async function processNoRepurchaseEmails(): Promise<void> {
 
 // ─── Low Balance Alert Emails ─────────────────────────────────────────────────
 
+const DASHBOARD_URL = "https://llmgateway.io/dashboard";
+
+function billingUrl(organizationId: string): string {
+	return `${DASHBOARD_URL}/${organizationId}/org/billing`;
+}
+
+function formatUsd(amount: string): string {
+	const value = Number(amount);
+	const digits = Math.abs(value).toLocaleString("en-US", {
+		minimumFractionDigits: 2,
+		maximumFractionDigits: 2,
+	});
+	return value < 0 ? `-$${digits}` : `$${digits}`;
+}
+
+/** Subject and body of a dollar threshold alert, before the footer. */
+export function renderCreditThresholdEmail(opts: {
+	organizationId: string;
+	organizationName: string;
+	threshold: string;
+	currentBalance: string;
+	invoiced: boolean;
+}): { subject: string; text: string } {
+	const name = opts.organizationName.replace(/\s+/g, " ").trim();
+	const threshold = formatUsd(opts.threshold);
+	const billing = billingUrl(opts.organizationId);
+	const action = opts.invoiced
+		? `To add credits, contact your LLM Gateway account contact or reply to this email. Balance and transactions: ${billing}`
+		: `Add credits on the billing page: ${billing}`;
+	return {
+		subject: `${name}: LLM Gateway credit balance below ${threshold}`,
+		text: `Hi there,
+
+The credit balance of your LLM Gateway organization "${name}" has dropped below ${threshold}.
+
+Alert threshold: ${threshold}
+Current balance: ${formatUsd(opts.currentBalance)}
+
+${action}
+
+An owner or admin of the organization set up this alert. Change its thresholds and recipients on the billing page.
+
+Best,
+The LLM Gateway Team`,
+	};
+}
+
+export async function sendCreditThresholdEmail(opts: {
+	to: string;
+	organizationId: string;
+	organizationName: string;
+	threshold: string;
+	currentBalance: string;
+	invoiced: boolean;
+	idempotencyKey: string;
+}): Promise<void> {
+	await sendFollowUpEmail({
+		to: opts.to,
+		...renderCreditThresholdEmail(opts),
+		category: "credit_alerts",
+		idempotencyKey: opts.idempotencyKey,
+	});
+}
+
 export async function sendLowBalanceEmail(opts: {
 	to: string;
 	currentBalance: number;
 	threshold: string;
 	organizationId: string;
+	/** Tops up outside Stripe: no card or auto top-up advice. */
+	invoiced?: boolean;
 }): Promise<void> {
 	const thresholdLabel = opts.threshold === "20" ? "20%" : "5%";
 	const subject =
@@ -541,12 +662,16 @@ Your LLM Gateway credit balance has dropped below ${thresholdLabel} of your last
 
 Current balance: $${opts.currentBalance.toFixed(2)}
 
-To keep your API access uninterrupted:
+${
+	opts.invoiced
+		? `To keep your API access uninterrupted, contact your LLM Gateway account contact or reply to this email to add credits. Balance and transactions: ${billingUrl(opts.organizationId)}`
+		: `To keep your API access uninterrupted:
 
-1. Top up now: https://llmgateway.io/dashboard
-2. Enable auto-reload: https://llmgateway.io/dashboard/${opts.organizationId}/org/billing (scroll to Auto Top-Up)
+1. Top up now: ${DASHBOARD_URL}
+2. Enable auto-reload: ${billingUrl(opts.organizationId)} (scroll to Auto Top-Up)
 
-Auto-reload ensures you never run out — your card is charged automatically when credits get low.
+Auto-reload ensures you never run out — your card is charged automatically when credits get low.`
+}
 
 Best,
 The LLM Gateway Team`;

@@ -16,11 +16,13 @@ description: Build and change LLM Gateway Next.js frontends — apps/ui, apps/pl
 - Capability flags from the API are `false` when unset (non-null columns), while `@llmgateway/models` definitions leave them `undefined`. Use `||` for fallbacks between flags on API data.
 - Store user settings that are not in the database in cookies so SSR sees them.
 - In `apps/playground`, call the function from `useRefreshCredits()` after a request that bills usage, whether or not what follows it succeeds, so the sidebar balance follows it. The history save hooks in `usePlaygroundHistory.ts` already do, from `onSettled`.
+- In `apps/playground`, send `playgroundProjectHeaders(selectedProject?.id)` on every request to a billable `/api` route, and read the key in the route with `resolvePlaygroundKey(req)` (`lib/playground-key.ts`). Browser cookies are shared by every tab, so without the header a request bills whichever project another tab used last.
+- Analytics gets a page's path and campaign parameters only (`@llmgateway/shared/page-address`, an allowlist). Start PostHog with `initPostHog`, or wrap a direct `posthog.init` config in `withCleanAddresses`.
 - Frontend gates are UX only; the API endpoint enforces auth, verification, and permissions itself.
 
 ## Navigation and layout
 
-- Use `next/link` for internal links and `next/navigation`'s router for programmatic navigation.
+- Use `next/link` for internal links and `next/navigation`'s router for programmatic navigation. Exception: `apps/playground`'s public shares (`/share/:id`) have a content policy that belongs to the document, so enter and leave them with a full page load.
 - Keep inline links in prose attached to nearby words with a non-breaking space or a short `whitespace-nowrap` wrapper.
 - New org-level dashboard pages live under `apps/ui/src/app/dashboard/[orgId]/org/`; every other segment there is parsed as a `projectId`.
 - Portaled popovers inside a `Dialog` use the shared `DialogSafePopover` (`packages/shared/src/components/ui/popover.tsx`), which stays inside the dialog's scroll lock.
@@ -33,6 +35,7 @@ description: Build and change LLM Gateway Next.js frontends — apps/ui, apps/pl
 ## Display
 
 - Format counts and chart values with `formatNumber`, `formatCompactNumber`, and `formatChartValue` from `@llmgateway/shared/number-format`. Keep date, currency, and CSV formatting separate.
+- Show image and video prices through `getMediaPricing` from `@llmgateway/shared/media-pricing`, which follows the billing rules; never format the raw `perImagePrice` or `perSecondPrice` maps.
 - Format chart tooltip values with `ChartTooltipContent`'s `valueFormatter`; `formatter` replaces the whole row and drops series labels.
 - Chart tooltips list rows by value, largest first. `ChartTooltipContent` already does this; a custom tooltip must order its rows with `sortTooltipPayload` or `sortByValueDesc` from `@llmgateway/shared/chart-tooltip`.
 

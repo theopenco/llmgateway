@@ -134,6 +134,18 @@ describe("resolveUpstreamTarget", () => {
 		expect(target.headers).toEqual({ "xi-api-key": "upstream-secret" });
 	});
 
+	it("connects Live sessions to /v1/live/sessions without query parameters", () => {
+		const target = resolveUpstreamTarget({
+			...buildPreflight("openai", "gpt-live-1.2"),
+			sessionType: "live",
+		} as unknown as RealtimePreflightResult);
+		expect(target.url).toBe("wss://api.openai.com/v1/live/sessions");
+		expect(target.headers).toEqual({
+			Authorization: "Bearer upstream-secret",
+			"OpenAI-Safety-Identifier": "safety-hash",
+		});
+	});
+
 	it("connects transcription sessions with intent=transcription and no model", () => {
 		const target = resolveUpstreamTarget({
 			...buildPreflight("openai", "gpt-live-transcribe"),

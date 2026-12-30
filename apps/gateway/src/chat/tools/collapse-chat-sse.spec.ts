@@ -57,3 +57,22 @@ it("preserves a flat failure carrying usage in a buffered stream", () => {
 		usage: { completion_tokens: 12, total_tokens: 19 },
 	});
 });
+
+it("collects streamed refusals into message.refusal", () => {
+	const events = [
+		{
+			choices: [
+				{ index: 0, delta: { role: "assistant", refusal: "I can't " } },
+			],
+		},
+		{ choices: [{ index: 0, delta: { refusal: "help." } }] },
+		{ choices: [{ index: 0, delta: {} }] },
+	];
+	const response = collapseChatSse(
+		events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+	);
+	expect(response.choices[0]).toMatchObject({
+		message: { content: null, refusal: "I can't help." },
+		finish_reason: "stop",
+	});
+});

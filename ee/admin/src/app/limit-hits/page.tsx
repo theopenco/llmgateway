@@ -28,6 +28,7 @@ const LIMIT_TYPES = [
 	"spend_cap_daily",
 	"spend_cap_monthly",
 	"topup_velocity",
+	"inflight_spend",
 ] as const;
 type LimitType = (typeof LIMIT_TYPES)[number];
 
@@ -37,6 +38,7 @@ const LIMIT_TYPE_LABELS: Record<LimitType, string> = {
 	spend_cap_daily: "Daily spend cap",
 	spend_cap_monthly: "Monthly spend cap",
 	topup_velocity: "Top-up velocity",
+	inflight_spend: "In-flight spend",
 };
 
 const usd = (n: number) =>

@@ -1,11 +1,18 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 // Trusted internal forwards share their caller's state to avoid duplicate logs.
-export const requestLogContext = new AsyncLocalStorage<{ logged: boolean }>();
+export const requestLogContext = new AsyncLocalStorage<{
+	logged: boolean;
+	modelChain?: { finalLogId: string; model: string };
+}>();
 
-export function markRequestLogged(): void {
+export function markRequestLogged(logId?: string): void {
 	const context = requestLogContext.getStore();
-	if (context) {
+	// Retried attempts must not suppress a later admission rejection.
+	if (
+		context &&
+		(!context.modelChain || context.modelChain.finalLogId === logId)
+	) {
 		context.logged = true;
 	}
 }

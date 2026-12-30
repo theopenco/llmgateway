@@ -1,12 +1,12 @@
 ---
 name: blog
-description: Write and validate an LLM Gateway marketing blog post in the repository's current house style, including structured frontmatter and a gpt-image-2 OpenGraph image. Use when the user says "blog", "blog post", "write a blog post", "draft a blog", "add a blog post", "publish a blog", or "write an article" for the marketing site. For shipped-feature release notes use the `changelog` skill instead.
+description: Write and validate an LLM Gateway marketing blog post in the repository's current house style, including structured frontmatter and a Nano Banana 3 OpenGraph image via LLM Gateway. Use when the user says "blog", "blog post", "write a blog post", "draft a blog", "add a blog post", "publish a blog", or "write an article" for the marketing site. For shipped-feature release notes use the `changelog` skill instead.
 ---
 
 # Blog
 
 Write a public blog post for LLM Gateway in the current repository style and
-generate its OpenGraph image with **gpt-image-2**. Use the `changelog` skill for
+generate its OpenGraph image with **Nano Banana 3** through LLM Gateway. Use the `changelog` skill for
 short release notes.
 
 ## What you need first
@@ -82,19 +82,16 @@ image:
   alt: "<Descriptive alt text including the concept the image shows>"
   width: 1536
   height: 1024
+  useAsSocialCard: true
 ---
 
 <body>
 ```
 
-## Step 3 — Generate the OpenGraph image with gpt-image-2
+## Step 3 — Generate the OpenGraph image with Nano Banana 3
 
-The image is an **abstract, on-brand illustration with no text** — AI-rendered text and logos are unreliable, and the title already lives on the page. (If the user instead wants a branded card _with_ the headline/logo baked in, render it with the repo's `next/og` template system — see `apps/ui/src/lib/og.tsx` for the brand spec — rather than gpt-image-2.)
-
-**Resolution.** Generate **1536×1024** (3:2 landscape), matching current blog
-entries and the `GPT_IMAGE_SIZES` presets in
-`apps/playground/src/lib/image-gen.ts`. Match `image.width` and `image.height`
-to the generated file.
+Use an abstract illustration without text. For a headline card instead, use the
+shared template in `apps/ui/src/lib/og.tsx` and omit `useAsSocialCard`.
 
 ### Write the prompt
 
@@ -103,22 +100,30 @@ A 2–4 sentence prompt in the **house image style** — a glossy 3D-rendered ci
 - Set the scene: a dark navy computer circuit board in glossy 3D isometric perspective, with bright neon-teal light traces flowing across it toward a central raised chip.
 - Put the post's concept at the center: a glowing element mounted on the central chip (concept over literalism — e.g. a glowing doorway for the gateway, a glowing rotating key for key rotation), surrounded by supporting glossy rounded 3D icons that fit the topic (chat bubbles, keys, charts, coins…) in vivid purple, lime green, and mint, each on small pedestals on the board.
 - Add the render feel: subtle depth of field at the edges, soft reflections, premium 3D render, vibrant against the dark board.
-- **Reserves the top-left corner**: include "the top-left corner is intentionally empty clean negative space, with no logo, no icon, no wordmark and no brand text there." The real logo is composited in afterward (see "Always composite the official logo" below), never drawn by the model.
-- **Ends with**: "no logos, no UI chrome. Wide 3:2 landscape composition, 1536×1024." (If you want a branded card, you may keep a short headline/subtitle in the prompt — gpt-image-2 renders short text well — but **never** the logo.)
+- Keep the top-left corner dark and empty for the official lockup. Never ask the model to draw a logo.
+- End with “No text, no words, no letters, no logos, no UI chrome. Wide 3:2 landscape composition.”
 
-### Generate it (LLM Gateway Images API, gpt-image-2)
+### Generate through LLM Gateway
 
-Read `LLM_GATEWAY_API_KEY` from the environment (the gitignored `.envrc`). Never ask the user to paste a key into chat; if it is unset, say how to set it. Generate to a temp file first — the logo is composited in the next step:
+Set `slug` to the entry slug and `prompt` to the finished prompt. Read
+`LLM_GATEWAY_API_KEY` from the environment. Never ask for a key in chat.
+Nano Banana 3 takes a size tier and aspect ratio, not pixel dimensions.
+Resize the 2K background to **1536×1024** before adding the logo.
 
 ```bash
-curl -s https://api.llmgateway.io/v1/images/generations \
-  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"gpt-image-2","size":"1536x1024","prompt":"<the prompt above, on one line>"}' \
-| jq -r '.data[0].b64_json' | base64 -d > /tmp/<slug>-bg.png
+set -eo pipefail
+mkdir -p .context
+jq -n --arg prompt "$prompt" '{model:"gemini-nano-banana-3",size:"2K",aspect_ratio:"3:2",prompt:$prompt}' |
+  curl -fsS https://api.llmgateway.io/v1/images/generations \
+    -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+    -H "Content-Type: application/json" --data-binary @- |
+  jq -er '.data[0].b64_json' | base64 -d |
+  ffmpeg -v error -y -i pipe:0 -vf 'scale=1536:1024:force_original_aspect_ratio=increase:flags=lanczos,crop=1536:1024' -frames:v 1 ".context/$slug-bg.png"
 ```
 
-View `/tmp/<slug>-bg.png` to confirm it's on-brand and the top-left is clear; regenerate with a tweaked prompt if not.
+Alternatively, use Nano Banana 3 in the [Lounge Image Studio](https://lounge.llmgateway.io/image)
+in the authorized workspace at 3:2, 2K. Resize its download the same way.
+Inspect the background before compositing. Regenerate if the corner is busy.
 
 ### Composite the official logo
 
@@ -127,8 +132,8 @@ Do not ask the image model to reproduce the logo. Overlay
 
 ```bash
 .agents/skills/blog/scripts/composite-logo.sh \
-  /tmp/<slug>-bg.png apps/ui/public/blog/<slug>.png
-file apps/ui/public/blog/<slug>.png   # → PNG image data, 1536 x 1024
+  ".context/$slug-bg.png" "apps/ui/public/blog/$slug.png"
+file "apps/ui/public/blog/$slug.png"   # → PNG image data, 1536 x 1024
 ```
 
 The helper checks for `rsvg-convert`, `ffmpeg`, and `ffprobe` before doing any
@@ -138,7 +143,7 @@ centered on one line. Use the supplied outlined SVG unchanged; never retype
 “LLM Gateway”, enlarge the symbol independently, or substitute the symbol-only
 asset. Composite onto a clean background, never over an existing logo.
 
-If the API key or required image tools are unavailable, do not claim the image
+If generation or compositing is unavailable, do not claim the image
 was generated. Hand back the exact prompt, missing precondition, and expected
 output path.
 

@@ -17,18 +17,26 @@ import { ImageSidebar } from "@/components/playground/image-sidebar";
 import { ChatPlanUpsell } from "@/components/pricing/chat-plan-upsell";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
+import { useLiveOrganization } from "@/hooks/useOrganization";
 import {
 	useImageHistory,
 	useSaveImageHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefusalText } from "@/hooks/useRefusalText";
+import {
+	useStudioSelection,
+	replaceStudioItem,
+} from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
 import { useAppConfig } from "@/lib/config";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
-import { useApi } from "@/lib/fetch-client";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { toGeneratedImage } from "@/lib/image-download";
 import {
 	getModelImageConfig,
@@ -48,18 +56,19 @@ import {
 	IMAGE_MODEL_COOKIE,
 	IMAGE_SERVICE_TIER_COOKIE,
 	setModelPreferenceCookie,
+	resolveStudioModels,
+	activeStudioModels,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
+import { studioRate } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { AspectRatio, GalleryImage, GalleryItem } from "@/lib/image-gen";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
-
-const HISTORY_SAVE_RETRY_DELAYS_MS = [1000, 3000];
-
 // Opened on demand only; lazy loading keeps the Stripe top-up dialog and
 // @stripe/react-stripe-js out of the page's initial bundle. It renders
 // nothing until opened, so there is no SSR output to lose.
@@ -93,7 +102,8 @@ export default function ImagePageClient({
 	initialServiceTierPreference,
 }: ImagePageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
-	const api = useApi();
+	const refusalText = useRefusalText();
+
 	const posthog = usePostHog();
 	const config = useAppConfig();
 	const pathname = usePathname();
@@ -106,22 +116,21 @@ export default function ImagePageClient({
 	// when each row was inserted into the gateway DB.
 	const imageGenModels = useMemo(
 		() =>
-			models
-				.filter((m) => m.output?.includes("image"))
-				.slice()
-				.sort((a, b) => {
-					const dateA = a.releasedAt
-						? new Date(a.releasedAt).getTime()
-						: a.createdAt
-							? new Date(a.createdAt).getTime()
-							: 0;
-					const dateB = b.releasedAt
-						? new Date(b.releasedAt).getTime()
-						: b.createdAt
-							? new Date(b.createdAt).getTime()
-							: 0;
-					return dateB - dateA;
-				}),
+			activeStudioModels(
+				models.filter((m) => m.output?.includes("image")),
+			).sort((a, b) => {
+				const dateA = a.releasedAt
+					? new Date(a.releasedAt).getTime()
+					: a.createdAt
+						? new Date(a.createdAt).getTime()
+						: 0;
+				const dateB = b.releasedAt
+					? new Date(b.releasedAt).getTime()
+					: b.createdAt
+						? new Date(b.createdAt).getTime()
+						: 0;
+				return dateB - dateA;
+			}),
 		[models],
 	);
 
@@ -132,27 +141,26 @@ export default function ImagePageClient({
 	const [availableModels] = useState<ComboboxModel[]>(mapped);
 
 	// State — initialize from URL params, then cookie, then default
-	const [selectedModels, setSelectedModels] = useState<string[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam) {
-			const models = modelParam.split(",").filter(Boolean);
-			if (models.length > 0) {
-				return models;
-			}
-		}
-		const stored =
-			getModelPreferenceCookie(IMAGE_MODEL_COOKIE) ?? initialModelPreference;
-		if (stored) {
-			const models = stored.split(",").filter(Boolean);
-			if (models.length > 0) {
-				return models;
-			}
-		}
-		const first = imageGenModels[0];
-		return first ? [first.id] : [];
-	});
-	const [comparisonMode, setComparisonMode] = useState(
-		() => searchParams.get("compare") === "1",
+	const {
+		selectedModels,
+		comparisonMode,
+		handleModelChange,
+		handleAddModel,
+		handleRemoveModel,
+		handleComparisonModeChange,
+		restoreModels,
+		resetComparison,
+	} = useStudioSelection(
+		() =>
+			resolveStudioModels(
+				[
+					searchParams.get("model"),
+					getModelPreferenceCookie(IMAGE_MODEL_COOKIE) ??
+						initialModelPreference,
+				],
+				imageGenModels,
+			),
+		imageGenModels,
 	);
 	const [prompt, setPrompt] = useState("");
 	const [activeItems, setActiveItems] = useState<GalleryItem[]>([]);
@@ -163,8 +171,17 @@ export default function ImagePageClient({
 	// Bumped on every selection the user drives, so a history save that
 	// finishes later only selects its item when the user has not moved on.
 	const selectionTokenRef = useRef(0);
+	useEffect(
+		() => () => {
+			selectionTokenRef.current++;
+		},
+		[user?.id, selectedOrganization?.id],
+	);
 	const [isGenerating, setIsGenerating] = useState(false);
 	const [showTopUp, setShowTopUp] = useState(false);
+	// Mounted on first open and kept mounted, so the Stripe chunk is only
+	// fetched when the dialog is actually used (see credits-display.tsx).
+	const [topUpMounted, setTopUpMounted] = useState(false);
 
 	// Image config state
 	const [imageAspectRatio, setImageAspectRatio] = useState<AspectRatio>("auto");
@@ -251,6 +268,18 @@ export default function ImagePageClient({
 		);
 	}, [selectedModelDefs]);
 
+	const maxInputImages = useMemo(
+		() =>
+			!isEditModel
+				? 0
+				: Math.min(
+						...selectedModels.map(
+							(model) =>
+								getModelImageConfig(model.split(":")[0]).maxInputImages,
+						),
+					),
+		[isEditModel, selectedModels],
+	);
 	// Detect if any selected model requires image input
 	const requiresImageInput = useMemo(() => {
 		return selectedModelDefs.some((m) => m.imageInputRequired === true);
@@ -265,14 +294,7 @@ export default function ImagePageClient({
 		isAuthenticated,
 		selectedOrganization?.id,
 	);
-	const { mutate: saveImageHistory } = useSaveImageHistory();
-	const savedItemIdsRef = useRef<Set<string>>(new Set());
-	const saveAttemptsRef = useRef<Map<string, number>>(new Map());
-	const [saveRetry, setSaveRetry] = useState(0);
-	const saveRetryTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(
-		new Set(),
-	);
-	const pendingSaveRef = useRef<{ localId: string; dbId: string } | null>(null);
+	const { mutateAsync: saveImageHistory } = useSaveImageHistory();
 	// Items generated this session, keyed by their saved history id. Their
 	// previews are already decoded, so the gallery keeps showing them instead of
 	// re-downloading the saved copies when the item moves into history.
@@ -300,6 +322,7 @@ export default function ImagePageClient({
 				models: item.models.map((m, modelIndex) => ({
 					modelId: m.modelId,
 					modelName: m.modelName,
+					imageSize: m.imageSize,
 					images:
 						inline?.models[modelIndex]?.images ??
 						Array.from({ length: m.imageCount }, (_, index) =>
@@ -329,101 +352,18 @@ export default function ImagePageClient({
 		return activeItems;
 	}, [activeItems, selectedItemId, galleryItems]);
 
-	// Auto-save completed active items to DB then remove from local state
 	useEffect(() => {
-		const done = activeItems.filter(
-			(item) =>
-				item.models.length > 0 &&
-				item.models.every((m) => !m.isLoading) &&
-				!savedItemIdsRef.current.has(item.id),
+		const saved = new Set(
+			historyData?.items.map((item) => savedInlineItems[item.id]?.id),
 		);
-		if (done.length === 0) {
-			return;
+		if (saved.size) {
+			setActiveItems((current) =>
+				current.some((item) => saved.has(item.id))
+					? current.filter((item) => !saved.has(item.id))
+					: current,
+			);
 		}
-		for (const item of done) {
-			savedItemIdsRef.current.add(item.id);
-			if (item.models.some((m) => m.images.length > 0)) {
-				const selectionToken = selectionTokenRef.current;
-				saveImageHistory(
-					{
-						body: {
-							prompt: item.prompt,
-							organizationId: item.organizationId,
-							inputImages: item.inputImages?.flatMap((image) =>
-								image.kind === "inline"
-									? [{ dataUrl: toDataUrl(image), mediaType: image.mediaType }]
-									: [],
-							),
-							models: item.models.map((m) => ({
-								modelId: m.modelId,
-								modelName: m.modelName,
-								images: m.images.flatMap((image) =>
-									image.kind === "inline"
-										? [{ base64: image.base64, mediaType: image.mediaType }]
-										: [],
-								),
-								error: m.error,
-							})),
-						},
-					},
-					{
-						onSuccess: (data) => {
-							const newId = data.item.id;
-							setSavedInlineItems((prev) => ({ ...prev, [newId]: item }));
-							if (selectionTokenRef.current === selectionToken) {
-								setSelectedItemId(newId);
-								const params = new URLSearchParams(window.location.search);
-								params.set("id", newId);
-								router.replace(`${pathname}?${params.toString()}`, {
-									scroll: false,
-								});
-							}
-							pendingSaveRef.current = { localId: item.id, dbId: newId };
-						},
-						onError: () => {
-							const attempts = (saveAttemptsRef.current.get(item.id) ?? 0) + 1;
-							saveAttemptsRef.current.set(item.id, attempts);
-							const retryDelay = HISTORY_SAVE_RETRY_DELAYS_MS[attempts - 1];
-							if (retryDelay !== undefined) {
-								const timer = setTimeout(() => {
-									saveRetryTimersRef.current.delete(timer);
-									savedItemIdsRef.current.delete(item.id);
-									setSaveRetry((n) => n + 1);
-								}, retryDelay);
-								saveRetryTimersRef.current.add(timer);
-								return;
-							}
-							toast.error(
-								"Images were generated but could not be saved to your history.",
-							);
-						},
-					},
-				);
-			} else {
-				setActiveItems((prev) => prev.filter((i) => i.id !== item.id));
-			}
-		}
-	}, [activeItems, saveImageHistory, router, pathname, saveRetry]);
-
-	useEffect(() => {
-		const timers = saveRetryTimersRef.current;
-		return () => {
-			timers.forEach((timer) => clearTimeout(timer));
-			timers.clear();
-		};
-	}, []);
-
-	useEffect(() => {
-		const pending = pendingSaveRef.current;
-		if (!pending) {
-			return;
-		}
-		const found = historyData?.items.some((i) => i.id === pending.dbId);
-		if (found) {
-			setActiveItems((prev) => prev.filter((i) => i.id !== pending.localId));
-			pendingSaveRef.current = null;
-		}
-	}, [historyData]);
+	}, [historyData, savedInlineItems]);
 
 	const returnUrl = useMemo(() => {
 		const search = searchParams.toString();
@@ -431,8 +371,21 @@ export default function ImagePageClient({
 	}, [pathname, searchParams]);
 
 	// Ensure playground key
-	const pendingRef = useRef(0);
+
 	const generationIdRef = useRef(0);
+	const formSelection = [
+		selectedProject?.id,
+		imageFormat,
+		...selectedModels,
+	].join();
+	/** The media as shown, which a late refusal must not mix with older ones. */
+	const mediaRef = useRef({ selection: formSelection, empty: true });
+	useEffect(() => {
+		mediaRef.current = {
+			selection: formSelection,
+			empty: inputImages.length === 0,
+		};
+	}, [formSelection, inputImages]);
 	const ensuredProjectRef = useRef<string | null>(null);
 	useEffect(() => {
 		if (!isAuthenticated || !selectedProject) {
@@ -448,10 +401,8 @@ export default function ImagePageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
 				});
 				if (response.ok && selectedProject.id === projectId) {
 					ensuredProjectRef.current = projectId;
@@ -462,33 +413,6 @@ export default function ImagePageClient({
 		};
 		void ensureKey();
 	}, [isAuthenticated, selectedOrganization, selectedProject]);
-
-	// Keep URL in sync with selected model(s)
-	useEffect(() => {
-		// Read current URL params directly to avoid stale searchParams closure
-		// and to prevent an infinite loop where router.replace produces a new
-		// searchParams reference that re-triggers this effect (each such cycle
-		// causes Next.js to refetch the RSC, re-hitting /orgs forever).
-		const currentParams = new URLSearchParams(window.location.search);
-		if (comparisonMode) {
-			currentParams.set("model", selectedModels.join(","));
-			currentParams.set("compare", "1");
-		} else {
-			const primary = selectedModels[0];
-			if (primary) {
-				currentParams.set("model", primary);
-			} else {
-				currentParams.delete("model");
-			}
-			currentParams.delete("compare");
-		}
-		const qs = currentParams.toString();
-		const nextUrl = `${pathname}${qs ? `?${qs}` : ""}`;
-		const currentUrl = `${window.location.pathname}${window.location.search}`;
-		if (nextUrl !== currentUrl) {
-			router.replace(nextUrl, { scroll: false });
-		}
-	}, [comparisonMode, pathname, router, selectedModels]);
 
 	useEffect(() => {
 		if (selectedModels.length > 0) {
@@ -512,6 +436,30 @@ export default function ImagePageClient({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [imageIdFromUrl]);
 
+	const restoreSelection = useCallback(
+		(item: GalleryItem, open = false) => {
+			const restored = resolveStudioModels(
+				[item.models.map((m) => m.modelId).join(",")],
+				imageGenModels,
+			);
+			const selection = restoreModels(restored, open ? item.id : undefined);
+			const primary = item.models.find((m) => m.modelId === selection[0]);
+			if (!primary?.imageSize) {
+				return;
+			}
+			const config = getModelImageConfig(primary.modelId);
+			if (
+				(config.availableSizes as readonly string[]).includes(primary.imageSize)
+			) {
+				if (config.usesPixelDimensions) {
+					setAlibabaImageSize(primary.imageSize);
+				} else {
+					setImageSize(primary.imageSize);
+				}
+			}
+		},
+		[imageGenModels, restoreModels],
+	);
 	const restoredItemsRef = useRef<Set<string>>(new Set());
 
 	// Restore compare mode and selected models when loading a history item on page load.
@@ -529,10 +477,8 @@ export default function ImagePageClient({
 			return;
 		}
 		restoredItemsRef.current.add(selectedItemId);
-		const isCompare = item.models.length > 1;
-		setComparisonMode(isCompare);
-		setSelectedModels(item.models.map((m) => m.modelId));
-	}, [selectedItemId, galleryItems, activeItems.length]);
+		restoreSelection(item);
+	}, [selectedItemId, galleryItems, activeItems.length, restoreSelection]);
 
 	// Reset image size/quality when the selected model changes and the current
 	// value isn't valid for the new model. Including the value itself in deps
@@ -598,21 +544,25 @@ export default function ImagePageClient({
 	// In the Chat plan context the plan status endpoint is the source of truth
 	// for remaining credits; the org row passed from the server can be stale.
 	const isChatPlanContext = Boolean(selectedOrganization?.kind === "chat");
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: isChatPlanContext && !!user, staleTime: 30_000 },
+	const { data: chatPlanStatus } = useChatPlanStatus(
+		isChatPlanContext && !!user,
 	);
 	const chatPlanSubscribed = Boolean(
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
 	);
 
+	const generationConfig = getModelImageConfig(selectedModels[0] ?? "");
+	const requestedSize = generationConfig.usesPixelDimensions
+		? alibabaImageSize
+		: imageSize;
+	const requestedQuality =
+		generationConfig.supportsQuality && imageQuality ? imageQuality : undefined;
 	const generateImages = useCallback(
 		async (overridePrompt?: string | unknown) => {
 			const effectivePrompt =
 				typeof overridePrompt === "string" ? overridePrompt : prompt;
 			if (
+				!user?.id ||
 				!effectivePrompt.trim() ||
 				selectedModels.length === 0 ||
 				isGenerating
@@ -620,6 +570,10 @@ export default function ImagePageClient({
 				return;
 			}
 
+			if (inputImages.length > maxInputImages) {
+				toast.error("Remove extra reference images before generating.");
+				return;
+			}
 			if (requiresImageInput && inputImages.length === 0) {
 				toast.error(
 					"This model requires an image input. Please add an image before generating.",
@@ -658,14 +612,15 @@ export default function ImagePageClient({
 				models: modelsToGenerate.map((modelId) => ({
 					modelId,
 					modelName: getModelName(modelId),
+					imageSize: requestedSize,
 					images: [],
-					imageCount,
+					imageCount: getModelImageConfig(modelId).svgOnly ? 1 : imageCount,
 					isLoading: true,
 				})),
 			};
 
 			setActiveItems((prev) => [placeholderItem, ...prev]);
-			selectionTokenRef.current++;
+			const selectionToken = ++selectionTokenRef.current;
 			setSelectedItemId(null);
 			setPrompt("");
 			setInputImages([]);
@@ -673,58 +628,48 @@ export default function ImagePageClient({
 			// Build image config
 			const primaryModel = selectedModels[0] ?? "";
 			const config = getModelImageConfig(primaryModel);
-			// Always forward the user's quality choice (including "auto") so it
-			// shows up in the activity log; the gateway / model treat "auto" the
-			// same as omitting the field upstream.
-			const includeQuality = config.supportsQuality && !!imageQuality;
+
 			// "auto" is the upstream default, so only forward an explicit
 			// relaxation to keep the request body minimal.
 			const includeModeration =
 				config.supportsModeration &&
 				!!imageModeration &&
 				imageModeration !== "auto";
-			const imageConfigBody = config.usesPixelDimensions
-				? {
-						...(config.isGptImage
-							? alibabaImageSize !== "auto" && {
-									image_size: alibabaImageSize,
-								}
-							: alibabaImageSize !== "1024x1024" && {
-									image_size: alibabaImageSize,
-								}),
-						...(includeQuality && { image_quality: imageQuality }),
-						...(includeModeration && { moderation: imageModeration }),
-						n: imageCount,
-					}
-				: {
-						...(imageAspectRatio !== "auto" && {
-							aspect_ratio: imageAspectRatio,
-						}),
-						...(imageSize !== "1K" && { image_size: imageSize }),
-						...(includeQuality && { image_quality: imageQuality }),
-						...(includeModeration && { moderation: imageModeration }),
-						n: imageCount,
-					};
+			const imageConfigBody = {
+				...(!config.usesPixelDimensions &&
+					imageAspectRatio !== "auto" && { aspect_ratio: imageAspectRatio }),
+				...(requestedSize !== "auto" && { image_size: requestedSize }),
+				...(requestedQuality && { image_quality: requestedQuality }),
+				...(includeModeration && { moderation: imageModeration }),
+				n: imageCount,
+			};
 
-			// Fire requests independently — each updates gallery as images stream in
-			pendingRef.current = modelsToGenerate.length;
 			const generationId = ++generationIdRef.current;
-
-			for (const modelId of modelsToGenerate) {
-				const noFallback = shouldDisableFallback(modelId);
-				const useFlex =
-					imageServiceTier === "flex" && modelSupportsFlex(modelId);
-				// An edit request (reference images attached) always returns a raster.
-				const useSvg =
-					imageFormat === "svg" &&
-					inputImages.length === 0 &&
-					getModelImageConfig(modelId).supportsSvgOutput;
-				void (async () => {
+			let refused = false;
+			const models = await Promise.all(
+				modelsToGenerate.map(async (modelId, slot) => {
+					const result = { ...placeholderItem.models[slot], isLoading: false };
+					const noFallback = shouldDisableFallback(modelId);
+					const useFlex =
+						imageServiceTier === "flex" && modelSupportsFlex(modelId);
+					const slotConfig = getModelImageConfig(modelId);
+					// An edit request (reference images attached) always returns a raster.
+					const useSvg =
+						imageFormat === "svg" &&
+						inputImages.length === 0 &&
+						slotConfig.supportsSvgOutput;
+					// Compared models share the primary's size, and Arrow rejects tiers.
+					const rejectsSharedSize =
+						slotConfig.svgOnly &&
+						!(slotConfig.availableSizes as readonly string[]).includes(
+							requestedSize,
+						);
 					try {
 						const response = await fetch("/api/image", {
 							method: "POST",
 							headers: {
 								"Content-Type": "application/json",
+								...playgroundProjectHeaders(selectedProject?.id),
 								...(noFallback ? { "x-no-fallback": "true" } : {}),
 							},
 							body: JSON.stringify({
@@ -732,7 +677,11 @@ export default function ImagePageClient({
 								model: modelId,
 								image_config: useSvg
 									? { ...imageConfigBody, output_format: "svg", n: 1 }
-									: imageConfigBody,
+									: {
+											...imageConfigBody,
+											...(rejectsSharedSize && { image_size: undefined }),
+											n: result.imageCount,
+										},
 								...(useFlex ? { service_tier: "flex" } : {}),
 								...(inputImages.length > 0
 									? {
@@ -750,6 +699,7 @@ export default function ImagePageClient({
 							generatedImages = await readImageGenerationResponse(response);
 						} catch (error) {
 							if (error instanceof ImageGenerationError) {
+								refused = reportRefusalMessage(error.message) || refused;
 								throw new Error(
 									isChatPlanContext &&
 										isInsufficientCreditsError(error.status, error.message)
@@ -769,62 +719,85 @@ export default function ImagePageClient({
 								"The model did not generate any images. Try a different model.",
 							);
 						}
-
-						setActiveItems((prev) =>
-							prev.map((item) => {
-								if (item.id !== itemId) {
-									return item;
-								}
-								return {
-									...item,
-									models: item.models.map((m) => {
-										if (m.modelId !== modelId) {
-											return m;
-										}
-										return {
-											...m,
-											images: generatedImages.map(inlineImage),
-											isLoading: false,
-										};
-									}),
-								};
-							}),
-						);
+						result.images = generatedImages.map(inlineImage);
 					} catch (error) {
-						const errorMessage =
+						result.error =
 							error instanceof Error
 								? error.message
 								: "Image generation failed";
-						toast.error(errorMessage);
-						setActiveItems((prev) =>
-							prev.map((item) => {
-								if (item.id !== itemId) {
-									return item;
-								}
-								return {
-									...item,
-									models: item.models.map((m) => {
-										if (m.modelId !== modelId) {
-											return m;
-										}
-										return {
-											...m,
-											isLoading: false,
-											error: errorMessage,
-										};
-									}),
-								};
-							}),
-						);
-					} finally {
 						if (generationIdRef.current === generationId) {
-							pendingRef.current--;
-							if (pendingRef.current === 0) {
-								setIsGenerating(false);
-							}
+							toast.error(refusalText(result.error));
 						}
 					}
-				})();
+					setActiveItems((current) =>
+						current.map((item) =>
+							item.id === itemId
+								? {
+										...item,
+										models: item.models.map((model, index) =>
+											index === slot ? result : model,
+										),
+									}
+								: item,
+						),
+					);
+					return result;
+				}),
+			);
+			const delivered = models.some((model) => model.images.length > 0);
+			if (generationIdRef.current === generationId) {
+				setIsGenerating(false);
+				if (!delivered) {
+					setPrompt((current) => current || currentPrompt);
+					const media = mediaRef.current;
+					if (refused && media.empty && media.selection === formSelection) {
+						setInputImages(inputImages);
+					}
+				}
+			}
+			if (!delivered) {
+				setActiveItems((current) =>
+					current.filter((item) => item.id !== itemId),
+				);
+				return;
+			}
+			const item = { ...placeholderItem, models };
+			try {
+				const { item: saved } = await saveImageHistory({
+					body: {
+						id: crypto.randomUUID(),
+						ownerId: user.id,
+						prompt: item.prompt,
+						organizationId: item.organizationId,
+						inputImages: item.inputImages?.flatMap((image) =>
+							image.kind === "inline"
+								? [{ dataUrl: toDataUrl(image), mediaType: image.mediaType }]
+								: [],
+						),
+						models: item.models.map((m) => ({
+							modelId: m.modelId,
+							modelName: m.modelName,
+							imageSize: m.imageSize,
+							images: m.images.flatMap((image) =>
+								image.kind === "inline"
+									? [{ base64: image.base64, mediaType: image.mediaType }]
+									: [],
+							),
+							error: m.error,
+						})),
+					},
+				});
+				setSavedInlineItems((prev) => ({ ...prev, [saved.id]: item }));
+				if (selectionTokenRef.current === selectionToken) {
+					setSelectedItemId(saved.id);
+					replaceStudioItem(pathname, saved.id);
+				} else {
+					toast.success("Images saved to history");
+				}
+			} catch {
+				toast.error(
+					"Images were generated but could not be saved to your history.",
+				);
 			}
 		},
 		[
@@ -833,58 +806,29 @@ export default function ImagePageClient({
 			selectedModels,
 			isGenerating,
 			getModelName,
-			alibabaImageSize,
+			saveImageHistory,
+			pathname,
+			user?.id,
 			imageAspectRatio,
-			imageSize,
-			imageQuality,
+			requestedQuality,
+			requestedSize,
 			imageModeration,
 			imageCount,
 			imageFormat,
 			imageServiceTier,
 			modelSupportsFlex,
 			inputImages,
+			maxInputImages,
 			posthog,
 			requiresImageInput,
 			selectedOrganization?.id,
 			selectedOrganization?.role,
+			selectedProject?.id,
+			formSelection,
+			refusalText,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],
-	);
-
-	const handleModelChange = useCallback((index: number, model: string) => {
-		setSelectedModels((prev) => {
-			const updated = [...prev];
-			updated[index] = model;
-			return updated;
-		});
-	}, []);
-
-	const handleAddModel = useCallback(() => {
-		if (selectedModels.length >= 3) {
-			return;
-		}
-		const first = imageGenModels[0];
-		setSelectedModels((prev) => [...prev, first?.id ?? ""]);
-	}, [selectedModels.length, imageGenModels]);
-
-	const handleRemoveModel = useCallback((index: number) => {
-		setSelectedModels((prev) => prev.filter((_, i) => i !== index));
-	}, []);
-
-	const handleComparisonModeChange = useCallback(
-		(enabled: boolean) => {
-			setComparisonMode(enabled);
-			if (enabled && selectedModels.length < 2) {
-				const second = imageGenModels[1] ?? imageGenModels[0];
-				if (second) {
-					setSelectedModels((prev) => [...prev, second.id]);
-				}
-			} else if (!enabled) {
-				setSelectedModels((prev) => prev.slice(0, 1));
-			}
-		},
-		[selectedModels.length, imageGenModels],
 	);
 
 	const handleSuggestionClick = useCallback(
@@ -902,14 +846,10 @@ export default function ImagePageClient({
 		setPrompt("");
 		setInputImages([]);
 		setIsGenerating(false);
-		setComparisonMode(false);
-		pendingRef.current = 0;
+		resetComparison();
+
 		generationIdRef.current++;
-		const params = new URLSearchParams(window.location.search);
-		params.delete("id");
-		const qs = params.toString();
-		router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-	}, [pathname, router]);
+	}, [resetComparison]);
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
@@ -921,20 +861,10 @@ export default function ImagePageClient({
 			const item = galleryItems.find((i) => i.id === itemId);
 			if (item) {
 				restoredItemsRef.current.add(itemId);
-				const isCompare = item.models.length > 1;
-				setComparisonMode(isCompare);
-				setSelectedModels(item.models.map((m) => m.modelId));
+				restoreSelection(item, true);
 			}
-			const params = new URLSearchParams(window.location.search);
-			params.set("id", itemId);
-			if (item && item.models.length > 1) {
-				params.set("compare", "1");
-			} else {
-				params.delete("compare");
-			}
-			router.push(`${pathname}?${params.toString()}`, { scroll: false });
 		},
-		[activeItems, galleryItems, pathname, router],
+		[activeItems, galleryItems, restoreSelection],
 	);
 
 	const handleUseAsReference = useCallback(
@@ -975,15 +905,17 @@ export default function ImagePageClient({
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none"
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
-	const isLowCredits = selectedOrganization
-		? isChatPlanContext
-			? chatPlanStatus !== undefined &&
-				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(selectedOrganization.credits) < 1
-		: false;
-	// In the Chat plan context an out-of-credits state upsells the plans inline
-	// instead of a top-up banner.
-	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	const billingOrganization = useLiveOrganization(selectedOrganization);
+	const isLowCredits =
+		!!billingOrganization && Number(billingOrganization.credits) < 1;
+	const planExhausted =
+		isChatPlanContext &&
+		!!chatPlanStatus &&
+		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const showPlanUpsell = planExhausted && displayItems.length === 0;
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "images"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
@@ -1022,7 +954,7 @@ export default function ImagePageClient({
 						onRemoveModel={handleRemoveModel}
 						comparisonMode={comparisonMode}
 						onComparisonModeChange={handleComparisonModeChange}
-						hideCompare={displayItems.length > 0}
+						comparisonDisabled={isGenerating}
 					/>
 					{isLowCredits &&
 						!isChatPlanContext &&
@@ -1034,41 +966,69 @@ export default function ImagePageClient({
 								<Button
 									variant="outline"
 									size="sm"
-									onClick={() => setShowTopUp(true)}
+									onClick={() => {
+										setTopUpMounted(true);
+										setShowTopUp(true);
+									}}
+									onMouseEnter={() => setTopUpMounted(true)}
+									onFocus={() => setTopUpMounted(true)}
 								>
 									Top Up
 								</Button>
 							</div>
 						)}
-					<ImageControls
-						prompt={prompt}
-						setPrompt={setPrompt}
-						selectedModels={selectedModels}
-						imageAspectRatio={imageAspectRatio}
-						setImageAspectRatio={setImageAspectRatio}
-						imageSize={imageSize}
-						setImageSize={setImageSize}
-						alibabaImageSize={alibabaImageSize}
-						setAlibabaImageSize={setAlibabaImageSize}
-						imageQuality={imageQuality}
-						setImageQuality={setImageQuality}
-						imageModeration={imageModeration}
-						setImageModeration={setImageModeration}
-						imageCount={imageCount}
-						setImageCount={setImageCount}
-						imageFormat={imageFormat}
-						supportsSvgOutput={supportsSvgOutput}
-						setImageFormat={setImageFormat}
-						serviceTier={imageServiceTier}
-						setServiceTier={handleServiceTierChange}
-						supportsFlex={supportsFlex}
-						isGenerating={isGenerating}
-						onGenerate={generateImages}
-						isEditModel={isEditModel}
-						requiresImageInput={requiresImageInput}
-						inputImages={inputImages}
-						setInputImages={setInputImages}
-					/>
+					<fieldset
+						disabled={!isAuthenticated}
+						className="min-w-0"
+						aria-label="Image generation"
+					>
+						<ImageControls
+							balance={
+								isChatPlanContext ? "Chat plan" : selectedOrganization?.name
+							}
+							rate={
+								imageFormat === "svg"
+									? null
+									: studioRate(
+											imageGenModels,
+											comparisonMode
+												? selectedModels
+												: selectedModels.slice(0, 1),
+											requestedSize,
+											imageCount,
+											requestedQuality,
+										)
+							}
+							prompt={prompt}
+							setPrompt={setPrompt}
+							selectedModels={selectedModels}
+							imageAspectRatio={imageAspectRatio}
+							setImageAspectRatio={setImageAspectRatio}
+							imageSize={imageSize}
+							setImageSize={setImageSize}
+							alibabaImageSize={alibabaImageSize}
+							setAlibabaImageSize={setAlibabaImageSize}
+							imageQuality={imageQuality}
+							setImageQuality={setImageQuality}
+							imageModeration={imageModeration}
+							setImageModeration={setImageModeration}
+							imageCount={imageCount}
+							setImageCount={setImageCount}
+							imageFormat={imageFormat}
+							supportsSvgOutput={supportsSvgOutput}
+							setImageFormat={setImageFormat}
+							serviceTier={imageServiceTier}
+							setServiceTier={handleServiceTierChange}
+							supportsFlex={supportsFlex}
+							isGenerating={isGenerating}
+							onGenerate={planExhausted ? explainPlanRequired : generateImages}
+							isEditModel={isEditModel}
+							maxInputImages={maxInputImages}
+							requiresImageInput={requiresImageInput}
+							inputImages={inputImages}
+							setInputImages={setInputImages}
+						/>
+					</fieldset>
 					<div className="flex-1 overflow-y-auto p-4">
 						{showPlanUpsell ? (
 							<ChatPlanUpsell
@@ -1077,10 +1037,9 @@ export default function ImagePageClient({
 								subscribed={chatPlanSubscribed}
 							/>
 						) : (
-							<div className="max-w-6xl mx-auto">
+							<div className="max-w-6xl mx-auto" inert={!isAuthenticated}>
 								<ImageGallery
 									items={displayItems}
-									comparisonMode={comparisonMode}
 									onSuggestionClick={handleSuggestionClick}
 									onUseAsReference={
 										isEditModel ? handleUseAsReference : undefined
@@ -1093,11 +1052,13 @@ export default function ImagePageClient({
 				</div>
 			</div>
 			<AuthDialog open={showAuthDialog} returnUrl={returnUrl} />
-			<TopUpCreditsDialog
-				open={showTopUp}
-				onOpenChange={setShowTopUp}
-				organizationId={selectedOrganization?.id}
-			/>
+			{topUpMounted && (
+				<TopUpCreditsDialog
+					open={showTopUp}
+					onOpenChange={setShowTopUp}
+					organizationId={selectedOrganization?.id}
+				/>
+			)}
 		</SidebarProvider>
 	);
 }

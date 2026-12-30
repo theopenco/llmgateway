@@ -11,6 +11,7 @@ import {
 	getProviderFilterReasons,
 	mergeFilteredProvider,
 	preferDeclaredReasoningEffortProviders,
+	preferInPlaceToolProviders,
 	preferToolChoiceCapableProviders,
 	recordFilteredProvider,
 	type FilteredProvider,
@@ -232,6 +233,28 @@ describe("getProviderFilterReasons", () => {
 		expect(getProviderFilterReasons(mapping(), { hasDocuments: true })).toEqual(
 			[exclusionReason("documents")],
 		);
+	});
+
+	it("flags mappings whose chat image limit the request exceeds", () => {
+		const limited = mapping({ vision: true, maxChatInputImages: 30 });
+		expect(
+			getProviderFilterReasons(limited, {
+				hasImages: true,
+				inputImageCount: 31,
+			}),
+		).toEqual([exclusionReason("image_count")]);
+		expect(
+			getProviderFilterReasons(limited, {
+				hasImages: true,
+				inputImageCount: 30,
+			}),
+		).toEqual([]);
+		expect(
+			getProviderFilterReasons(mapping({ vision: true }), {
+				hasImages: true,
+				inputImageCount: 500,
+			}),
+		).toEqual([]);
 	});
 
 	it("flags mappings that reject a trailing assistant message", () => {
@@ -486,6 +509,78 @@ describe("mergeFilteredProvider", () => {
 				reasons: ["max_tokens exceeds provider limit"],
 				codes: ["max_tokens"],
 			},
+		]);
+	});
+});
+
+describe("preferInPlaceToolProviders", () => {
+	const anthropic = mapping({
+		providerId: "anthropic",
+		midConversationTools: true,
+	});
+	const vertex = mapping({ providerId: "vertex-anthropic" });
+	const openai = mapping({ supportsResponsesApi: true });
+	const azure = mapping({ providerId: "azure", supportsResponsesApi: true });
+
+	it("keeps only the mappings that add tools in place", () => {
+		const filteredOut: FilteredProvider[] = [];
+		expect(
+			preferInPlaceToolProviders(
+				[vertex, anthropic, azure, openai],
+				{ loadsTools: true },
+				filteredOut,
+			),
+		).toEqual([anthropic, openai]);
+		expect(
+			filteredOut.map(({ providerId, codes }) => [providerId, codes]),
+		).toEqual([
+			["vertex-anthropic", ["mid_conversation_tools"]],
+			["azure", ["mid_conversation_tools"]],
+		]);
+	});
+
+	it("keeps an opted-in Gemini request on Google AI Studio", () => {
+		const studio = mapping({
+			providerId: "google-ai-studio",
+			midConversationTools: true,
+		});
+		const googleVertex = mapping({ providerId: "google-vertex" });
+		const both = [googleVertex, studio];
+
+		expect(preferInPlaceToolProviders(both, { loadsTools: true })).toEqual(
+			both,
+		);
+		for (const loadsTools of [true, false]) {
+			expect(
+				preferInPlaceToolProviders(both, {
+					loadsTools,
+					googleInteractions: true,
+				}),
+			).toEqual([studio]);
+		}
+		// Signatures from Vertex cannot be replayed elsewhere.
+		expect(
+			preferInPlaceToolProviders(both, {
+				loadsTools: true,
+				googleInteractions: true,
+				reasoningPinnedProvider: "google-vertex",
+			}),
+		).toEqual(both);
+		// The opt-in does not change the routing of other models.
+		expect(
+			preferInPlaceToolProviders([vertex, anthropic], {
+				googleInteractions: true,
+			}),
+		).toEqual([vertex, anthropic]);
+	});
+
+	it("keeps every mapping when none can, or no tool is added", () => {
+		expect(preferInPlaceToolProviders([vertex], { loadsTools: true })).toEqual([
+			vertex,
+		]);
+		expect(preferInPlaceToolProviders([vertex, anthropic], {})).toEqual([
+			vertex,
+			anthropic,
 		]);
 	});
 });

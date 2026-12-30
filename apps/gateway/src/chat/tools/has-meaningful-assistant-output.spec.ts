@@ -45,4 +45,20 @@ describe("hasMeaningfulAssistantOutput", () => {
 			}),
 		).toBe(true);
 	});
+
+	it("counts a refusal as output, but not a blank one", () => {
+		const base = {
+			completionTokens: 0,
+			reasoningTokens: 0,
+			content: null,
+			toolResults: null,
+			images: null,
+		};
+		expect(
+			hasMeaningfulAssistantOutput({ ...base, refusal: "I can't help." }),
+		).toBe(true);
+		expect(hasMeaningfulAssistantOutput({ ...base, refusal: "  " })).toBe(
+			false,
+		);
+	});
 });

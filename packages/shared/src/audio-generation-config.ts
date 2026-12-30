@@ -16,6 +16,8 @@ export interface AudioGalleryItem {
 		modelId: string;
 		modelName: string;
 		audio: GeneratedAudio | null;
+		cost?: number;
+		voice?: string;
 		error?: string;
 		isLoading: boolean;
 	}[];
@@ -99,6 +101,32 @@ const QWEN_AUDIO_TTS_FLASH_VOICES = [
 	"loongjohn",
 ];
 
+const QWEN_AUDIO_3_1_TTS_PLUS_VOICES = [
+	"longanlingxin_v3.1",
+	"xunanchuan_v3.1",
+	"longanhuan_v3.1",
+	"longanfengyue_v3.1",
+];
+
+const QWEN_AUDIO_3_1_TTS_FLASH_VOICES = [
+	...QWEN_AUDIO_3_1_TTS_PLUS_VOICES,
+	"Emily_v3.1",
+	"Luna_v3.1",
+	"Eric_v3.1",
+	"Luca_v3.1",
+	"Abby_v3.1",
+	"Annie_v3.1",
+	"Ava_v3.1",
+	"Beth_v3.1",
+	"Betty_v3.1",
+	"Cally_v3.1",
+	"Cindy_v3.1",
+	"Donna_v3.1",
+	"Andy_v3.1",
+	"Brian_v3.1",
+	"David_v3.1",
+];
+
 const ELEVENLABS_VOICES = [
 	"Sarah",
 	"Aria",
@@ -122,7 +150,16 @@ const ELEVENLABS_VOICES = [
 	"Bill",
 ];
 
+// The neutral presets; the web studio lists every voice from the catalogue.
+const VOXTRAL_VOICES = [
+	"en_paul_neutral",
+	"gb_jane_neutral",
+	"gb_oliver_neutral",
+	"fr_marie_neutral",
+];
+
 export interface AudioModelConfig {
+	music?: boolean;
 	voices: string[];
 	defaultVoice: string;
 	availableFormats: AudioFormat[];
@@ -135,6 +172,45 @@ export interface AudioModelConfig {
 export function getModelAudioConfig(model: string): AudioModelConfig {
 	const lower = model.toLowerCase();
 
+	if (lower.includes("orpheus-") || lower.includes("qwen3-tts-")) {
+		const together = lower.includes("qwen3-tts-");
+		const voices = together
+			? [
+					"vivian",
+					"serena",
+					"ryan",
+					"aiden",
+					"dylan",
+					"eric",
+					"ono_anna",
+					"sohee",
+					"uncle_fu",
+				]
+			: lower.includes("arabic-saudi")
+				? ["fahad", "abdullah", "sultan", "lulwa", "noura", "aisha"]
+				: ["troy", "autumn", "diana", "hannah", "austin", "daniel"];
+		return {
+			voices,
+			defaultVoice: voices[0],
+			availableFormats: together ? ["wav", "mp3"] : ["wav"],
+			defaultFormat: "wav",
+			supportsSpeed: false,
+			availableSpeeds: [],
+			supportsInstructions: false,
+		};
+	}
+	if (lower.includes("chatterbox") || lower.includes("voxtral")) {
+		const voices = lower.includes("chatterbox") ? ["default"] : VOXTRAL_VOICES;
+		return {
+			voices,
+			defaultVoice: voices[0],
+			availableFormats: ["mp3", "wav", "opus", "flac"],
+			defaultFormat: "mp3",
+			supportsSpeed: false,
+			availableSpeeds: [],
+			supportsInstructions: false,
+		};
+	}
 	if (lower.includes("eleven")) {
 		return {
 			voices: ELEVENLABS_VOICES,
@@ -153,8 +229,12 @@ export function getModelAudioConfig(model: string): AudioModelConfig {
 	if (lower.includes("lyria")) {
 		// Music models take the prompt only and return a single native format:
 		// WAV for Lyria 2, MP3 for Lyria 3.
-		const format: AudioFormat = lower.includes("lyria-002") ? "wav" : "mp3";
+		const format: AudioFormat =
+			lower.includes("lyria-002") || lower.split("/").at(-1) === "lyria-2"
+				? "wav"
+				: "mp3";
 		return {
+			music: true,
 			voices: [],
 			defaultVoice: "",
 			availableFormats: [format],
@@ -179,11 +259,32 @@ export function getModelAudioConfig(model: string): AudioModelConfig {
 		};
 	}
 
+	if (lower.includes("qwen") && lower.includes("tts-next")) {
+		// Prompt-driven: no preset voices; `instructions` describes the voice.
+		return {
+			voices: [],
+			defaultVoice: "",
+			availableFormats: ["wav"],
+			defaultFormat: "wav",
+			supportsSpeed: false,
+			availableSpeeds: [],
+			supportsInstructions: true,
+		};
+	}
+
 	if (lower.includes("qwen")) {
 		const isPlus = lower.includes("tts-plus");
+		const is31 = lower.includes("3.1");
+		const voices = is31
+			? isPlus
+				? QWEN_AUDIO_3_1_TTS_PLUS_VOICES
+				: QWEN_AUDIO_3_1_TTS_FLASH_VOICES
+			: isPlus
+				? QWEN_AUDIO_TTS_PLUS_VOICES
+				: QWEN_AUDIO_TTS_FLASH_VOICES;
 		return {
-			voices: isPlus ? QWEN_AUDIO_TTS_PLUS_VOICES : QWEN_AUDIO_TTS_FLASH_VOICES,
-			defaultVoice: isPlus ? "longanlingxin" : "longanhuan_v3.6",
+			voices,
+			defaultVoice: voices[0] ?? "",
 			// DashScope's non-streaming TTS endpoint only returns WAV, and
 			// `speed`/`instructions` have no upstream equivalent on Qwen-Audio-TTS.
 			availableFormats: ["wav"],

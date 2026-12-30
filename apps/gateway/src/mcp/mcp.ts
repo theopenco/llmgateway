@@ -25,6 +25,7 @@ import {
 	findProjectById,
 } from "@/lib/cached-queries.js";
 import { isZeroDataRetentionEnabled } from "@/lib/compliance.js";
+import { setRetryAfter } from "@/lib/error-response.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
@@ -48,6 +49,8 @@ import {
 	type ProviderModelMapping,
 } from "@llmgateway/models";
 import { formatNumber } from "@llmgateway/shared/number-format";
+
+import { registerMediaTools } from "./media-tools.js";
 
 import type { ApiKey } from "@llmgateway/db";
 import type { Context } from "hono";
@@ -212,7 +215,11 @@ function createMcpServer(
 			let errorMessage: string;
 			try {
 				const errorJson = JSON.parse(errorText);
-				errorMessage = errorJson.message ?? errorJson.error ?? errorText;
+				errorMessage =
+					errorJson.message ??
+					errorJson.error?.message ??
+					errorJson.error ??
+					errorText;
 			} catch {
 				errorMessage = errorText;
 			}
@@ -253,8 +260,11 @@ function createMcpServer(
 				const { data } = result;
 
 				// Extract the assistant's response
+				const answer = data.choices?.[0]?.message?.content;
 				const assistantMessage =
-					data.choices?.[0]?.message?.content ?? "No response";
+					typeof answer === "string" && answer.trim()
+						? answer
+						: "The model returned no visible answer. Try another model or a higher output limit.";
 				const usage = data.usage;
 
 				let responseText = assistantMessage;
@@ -871,6 +881,12 @@ function createMcpServer(
 		},
 	);
 
+	registerMediaTools(
+		server,
+		generationHeaders,
+		assertGenerationAllowed,
+		apiKeyRecord,
+	);
 	return server;
 }
 
@@ -1031,10 +1047,11 @@ async function processMcpRequest(
 						},
 					};
 				}
-				const result = await client.callTool({
-					name: params.name,
-					arguments: params.arguments ?? {},
-				});
+				const result = await client.callTool(
+					{ name: params.name, arguments: params.arguments ?? {} },
+					undefined,
+					{ timeout: 125_000 },
+				);
 				return {
 					jsonrpc: "2.0",
 					id: request.id ?? null,
@@ -1263,17 +1280,19 @@ export async function mcpHandler(c: Context): Promise<Response> {
 			await assertMemberProjectAccess(apiKeyRecord, mcpProject.organizationId);
 		}
 	} catch (error) {
-		// Preserve project-access denials as 403 rather than invalid-key errors.
-		const status = error instanceof HTTPException ? error.status : 401;
+		// A refusal keeps its status. Anything else is a failed read of ours, which
+		// says nothing about the key.
+		const status = error instanceof HTTPException ? error.status : 503;
+		setRetryAfter(c, error instanceof HTTPException ? error.cause : error);
 		return c.json(
 			{
 				jsonrpc: "2.0",
 				error: {
-					code: -32001,
+					code: status < 500 ? -32001 : -32603,
 					message:
 						error instanceof HTTPException
 							? error.message
-							: "LLMGateway API key cannot be used.",
+							: "Unable to verify this API key. Please retry shortly.",
 				},
 				id: null,
 			},

@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import { AuditReports } from "@/components/airside-audit-reports";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -385,7 +386,7 @@ function TransferOwnershipDialog({
 					<p className="text-sm text-muted-foreground">
 						The account becomes the sole owner of {carrier.company.name}.
 						Current owners stay on as crew members. The email must belong to an
-						existing LLM Gateway account.
+						existing LLM Gateway account and be verified.
 					</p>
 					<div className="space-y-1">
 						<Label htmlFor="airside-owner-email">New owner email</Label>
@@ -969,6 +970,13 @@ export function AirsideSettingsSection({
 										</span>
 									</span>
 								))}
+					</SettingRow>
+					<SettingRow label="Audit reports" className="sm:col-span-2">
+						{settings.auditReports?.length ? (
+							<AuditReports reports={settings.auditReports} className="mt-1" />
+						) : (
+							"—"
+						)}
 					</SettingRow>
 					<SettingRow label="Branding" className="sm:col-span-2">
 						<div className="flex flex-wrap items-center gap-2">

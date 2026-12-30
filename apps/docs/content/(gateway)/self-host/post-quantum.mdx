@@ -22,9 +22,11 @@ its stored secrets and signed tokens use algorithms that stay safe.
 | API key hashes and HMAC-signed tokens                 | HMAC-SHA256                                                                  | None                                                                             |
 | [Enterprise licenses](/self-host/enterprise-license)  | Ed25519 and ML-DSA-65, both required, for licenses issued from December 2026 | Replace an older license before 1 January 2028                                   |
 
-The official images run Node.js 24 with OpenSSL 3.5, which offers
-`X25519MLKEM768` first on every outgoing TLS connection. A custom image built on
-an older Node.js loses it.
+The official images run Node.js 26 with OpenSSL 3.5, which offers
+`X25519MLKEM768` first on every outgoing TLS connection. For custom images,
+use a patched Node.js LTS release with OpenSSL 3.5 or later. Verifying hybrid
+enterprise licenses requires [Node.js 24.6.0 or later](https://nodejs.org/en/blog/release/v24.6.0)
+for ML-DSA support.
 
 <Callout type="info">
 	Two parts cannot be post-quantum yet. Google signs service-account tokens and
@@ -84,9 +86,12 @@ It does not cover clients that open their own connections instead of using
   videos, and the Google Cloud Trace exporter
 - the [Redis and Postgres](#redis-and-postgres) connections
 
-Check the hosts you depend on before turning it on. The API service does not
-send prompts to providers and keeps the default behavior for its own requests,
-except for the URLs it fetches on a user's behalf.
+Check the hosts you depend on before turning it on. The API service keeps the
+default behavior for its own requests. Where the setting is on for it, as with
+the Helm chart, it applies to the URLs the API fetches on a user's behalf and to
+tests of provider keys with their own base URL. With
+`ALLOW_INSECURE_PROVIDER_URLS=true` those key tests are exempt from it, but URLs
+fetched for a user's connectors are not.
 
 ## Check your hosts
 

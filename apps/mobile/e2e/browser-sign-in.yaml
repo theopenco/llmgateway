@@ -1,17 +1,14 @@
 appId: io.llmgateway.lounge
 ---
+# Needs the main website.
 - launchApp:
     clearState: true
     clearKeychain: true
 - runFlow: helpers/browser-sign-in.yaml
 - runFlow:
     when:
-      visible: "Sign in"
+      visible: "Don't have an account.*"
     commands:
-      - tapOn: "Sign in"
-      - extendedWaitUntil:
-          visible: "Email"
-          timeout: 30000
       - tapOn: "Email"
       - eraseText
       - inputText: "admin@example.com"
@@ -19,7 +16,9 @@ appId: io.llmgateway.lounge
       - eraseText
       - inputText: "admin@example.com"
       # iOS 26 exposes the keyboard toolbar's Done checkmark as "selected".
-      - tapOn: "selected"
+      - tapOn:
+          text: "selected"
+          optional: true
       - tapOn:
           text: "Sign in"
           below: "Password"
@@ -30,27 +29,36 @@ appId: io.llmgateway.lounge
             - tapOn: "Not Now"
 - extendedWaitUntil:
     visible: "The code above matches the code on my device."
-    timeout: 30000
+    timeout: 60000
 - assertVisible: ${output.userCode}
 - tapOn: "The code above matches the code on my device."
-- tapOn: "Authorize device"
-- extendedWaitUntil:
-    visible: "New conversation"
-    timeout: 30000
+# Looking at the screen while iOS closes the browser hangs the test driver. A tap
+# with "repeat" does not look, and ending the browser keeps later looks short.
+- tapOn:
+    text: "Authorize device"
+    repeat: 1
+- runFlow: helpers/wait-unseen.yaml
+- stopApp: com.apple.SafariViewService
+- runFlow: helpers/consent.yaml
 - stopApp
 - launchApp
-- assertVisible: "New conversation"
+- extendedWaitUntil:
+    visible: "New conversation"
+    timeout: 20000
 - runFlow:
     file: helpers/navigate.yaml
     env:
-      DESTINATION: "Your profile"
-- scrollUntilVisible:
-    element: "Sign out"
-    direction: DOWN
-- tapOn: "Sign out"
+      DESTINATION: "Sign out"
 - runFlow: helpers/browser-sign-in.yaml
-- assertVisible: "The code above matches the code on my device."
-- tapOn: "Deny"
+- extendedWaitUntil:
+    visible: "The code above matches the code on my device."
+    timeout: 30000
+- assertVisible: ${output.userCode}
+- tapOn:
+    text: "Deny"
+    repeat: 1
+- runFlow: helpers/wait-unseen.yaml
+- stopApp: com.apple.SafariViewService
 - extendedWaitUntil:
     visible: "You declined this sign-in request."
     timeout: 30000
@@ -59,14 +67,18 @@ appId: io.llmgateway.lounge
     visible: "Continue in browser"
     timeout: 20000
 - tapOn: "Cancel sign-in"
-- assertVisible: "Enter the Lounge"
 - runFlow: helpers/browser-sign-in.yaml
-- tapOn: "Cancel"
+- tapOn:
+    text: "Cancel"
+    repeat: 1
+- stopApp: com.apple.SafariViewService
 - extendedWaitUntil:
     visible: "Sign-in cancelled."
     timeout: 20000
 - tapOn: "Cancel sign-in"
 - stopApp
 - launchApp
-- assertVisible: "Enter the Lounge"
-- takeScreenshot: browser-sign-in-cancelled
+- extendedWaitUntil:
+    visible: "Enter the Lounge"
+    timeout: 20000
+- takeScreenshot: artifacts/browser-sign-in-cancelled

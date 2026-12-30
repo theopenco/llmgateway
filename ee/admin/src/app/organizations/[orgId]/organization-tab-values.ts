@@ -7,6 +7,7 @@ export const ORGANIZATION_TAB_VALUES = [
 	"provider-keys",
 	"members",
 	"linked-accounts",
+	"notes",
 	"logs",
 	"audit-logs",
 	"settings",

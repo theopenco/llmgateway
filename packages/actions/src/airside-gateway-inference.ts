@@ -22,6 +22,20 @@ export const AIRSIDE_INFERENCE_LOG_SOURCE = "airside";
 const PURPOSE = "airside-gateway-inference:v1";
 const ENVELOPE_TTL_MS = 300_000;
 
+const PROOF_SLOT_MS = 90 * 60 * 1000;
+
+export function airsideProofWindow(at: number) {
+	const absoluteSlot = Math.floor(at / PROOF_SLOT_MS);
+	const slot = absoluteSlot % 16;
+	const startsAt = absoluteSlot * PROOF_SLOT_MS;
+	return {
+		slot,
+		size: slot % 4 === 0 ? 32 : 31,
+		startsAt,
+		endsAt: startsAt + PROOF_SLOT_MS,
+	};
+}
+
 export interface AirsideInferencePricing extends Pick<
 	ProviderModelMapping,
 	| "cachedInputPrice"
@@ -45,10 +59,11 @@ export interface AirsideInferencePricing extends Pick<
 export interface AirsideGatewayFetchOptions {
 	runId: string;
 	providerKeyId?: string;
+	proofMappingId?: string;
 	target: ProviderModelVerificationTarget;
 	pricing: AirsideInferencePricing;
 	incomingHeaders?: HeadersInit;
-	responseFormat?: "openai-chat-completions";
+	responseFormat?: "openai-chat-completions" | "airside-proof-token-ids";
 	onInfrastructureError?: (error: AirsideGatewayInfrastructureError) => void;
 }
 
@@ -201,6 +216,7 @@ export function createAirsideGatewayFetch(
 					target: options.target,
 					pricing: options.pricing,
 					responseFormat: options.responseFormat,
+					proofMappingId: options.proofMappingId,
 					endpoint: String(input),
 					headers: Object.fromEntries(new Headers(init.headers)),
 					body: init.body,

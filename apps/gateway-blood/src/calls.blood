@@ -1,0 +1,328 @@
+/// How the endpoints that build their own URL call a provider: the headers and settings of its credential, its base
+/// URL, and what each says of its attempts. Chats have [[gateway.endpoint]] for this. Nothing here knows a provider:
+/// `scripts/export/calls.mjs` asks the TypeScript and exports the answers.
+namespace gateway.calls
+
+/// What the catalogue says about calling a provider. The defaults are for one it does not have.
+pub struct Call {
+    /// `{access}` stands for the credential.
+    pub headers: Vec<(str, str)> = bearer(),
+    /// Set when they are others with an access token instead of an API key.
+    pub oauth_headers: Option<Vec<(str, str)>> = .None,
+    /// Set when they are others for typed decisions over Google's own API.
+    pub gemini_headers: Option<Vec<(str, str)>> = .None,
+    pub client_request_id_header: Option<str> = .None,
+    /// `getProviderDefaultBaseUrl`.
+    pub base_url: Option<str> = .None,
+    /// `getOpenAiV1Prefix`.
+    pub open_ai_path: str = "/v1",
+    pub region_base_urls: Vec<(str, str)> = [],
+    /// Whether its answers would tell who it is (`shouldRedactProviderError`).
+    pub stealth: bool = false,
+}
+
+priv fn bearer() -> Vec<(str, str)> { [("Authorization", "Bearer {access}")] }
+
+pub fn parse(node: std.json.DocNode) -> Call fails { gateway.catalogue.Invalid } {
+    Call {
+        headers: lines(node, "headers")?,
+        oauth_headers: if node.get("oauthHeaders").is_some() { .Some(lines(node, "oauthHeaders")?) } else { .None },
+        gemini_headers: if node.get("geminiHeaders").is_some() { .Some(lines(node, "geminiHeaders")?) } else { .None },
+        client_request_id_header: gateway.catalogue.optional_text(node, "clientRequestIdHeader")?,
+        base_url: gateway.catalogue.optional_text(node, "baseUrl")?,
+        open_ai_path: gateway.catalogue.text(node, "openAiPath")?,
+        region_base_urls: if node.get("regionBaseUrls") is .Some(urls) { gateway.credentials.entries(urls) } else { [] },
+        stealth: node.get("stealth").is_some(),
+    }
+}
+
+priv fn lines(node: std.json.DocNode, field: str) -> Vec<(str, str)> fails { gateway.catalogue.Invalid } {
+    let found: Vec<(str, str)> = []
+    for line in gateway.catalogue.texts(node, field)? {
+        let at = std.text.find_byte_in(line, 0, line.len(), ':')
+        if at + 2 > line.len() { fail gateway.catalogue.Invalid { field: "headers" } }
+        found.push((line[..at].clone(), line[at + 2..].clone()))
+    }
+    found
+}
+
+/// How Google's Vertex AI takes a credential.
+@derive(Copy, Eq, Show)
+pub enum TokenType { ApiKey, OAuth }
+
+/// What the headers of one attempt depend on besides the credential.
+pub struct About {
+    /// The gateway's id of the request.
+    pub request_id: str = "",
+    /// From [[client_request_id]].
+    pub client_request_id: Option<str> = .None,
+    pub token_type: TokenType = .ApiKey,
+    /// Whether it asks for typed decisions over Google's own API.
+    pub is_gemini_decision: bool = false,
+}
+
+/// `getProviderHeaders`, in the order TypeScript sends them.
+pub fn Call.headers_for(c: Call, token: str, about: About) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    if !about.request_id.is_empty() { found.push(("x-request-id", about.request_id.clone())) }
+    if c.client_request_id_header is .Some(name) && about.client_request_id is .Some(id) && !id.is_empty() { found.push((name.clone(), id.clone())) }
+    let own = c.headers.clone()
+    if about.token_type is .OAuth && c.oauth_headers is .Some(others) { own = others.clone() }
+    if about.is_gemini_decision && c.gemini_headers is .Some(others) { own = others.clone() }
+    for (name, value) in own { found.push((name.clone(), value.replace("{access}", token))) }
+    found
+}
+
+/// `{...into, ...more}`: a name that is there keeps its place and gets the new value.
+pub fn spread_headers(mut into: Vec<(str, str)>, more: Vec<(str, str)>) {
+    for (name, value) in more {
+        let at: Option<u64> = .None
+        for i in 0..into.len() { if into[i].0 == name { at = .Some(i) } }
+        if at is .Some(i) { into[i].1 = value.clone() } else { into.push((name.clone(), value.clone())) }
+    }
+}
+
+/// `createUpstreamClientRequestId`: the id of one attempt, for a provider that takes one.
+pub fn Call.client_request_id(c: Call, mut entropy: gateway.ids.Entropy) -> Option<str> needs { std.sys.Random } {
+    if c.client_request_id_header is .None { return .None }
+    .Some("lgr_${gateway.ids.short_id(mut entropy, 20)}")
+}
+
+/// `getUpstreamRequestId`: the provider's own id. `value` is its `x-request-id`, joined with commas when it sent several.
+pub fn Call.upstream_request_id(c: Call, value: Option<str>) -> Option<str> {
+    if c.client_request_id_header is .None { return .None }
+    let .Some(raw) = value else { return .None }
+    let id = raw.trim()
+    if id.is_empty() || id.len() > 128 || !all(id, { b => b > ' ' && b < 127 }) { return .None }
+    .Some(id)
+}
+
+priv fn all(text: [u8], keep: u8 -> bool) -> bool {
+    for b in text { if !keep(b) { return false } }
+    text.len() > 0
+}
+
+// Settings of a credential
+
+/// `ProviderConfigError`: a setting is missing or no part of a host name.
+pub struct Misconfigured { pub message: str }
+
+/// `getCredentialSetting`. A stored key never reads the environment; an organization's own only has its options, which
+/// the caller reads first.
+pub fn setting(
+    provider: Option<view gateway.types.Provider>, name: str, credential: gateway.credentials.Credential, e: gateway.credentials.Environment,
+) -> Option<str> {
+    match credential.kind {
+        .Own => .None,
+        .Managed => gateway.credentials.entry(credential.config, name),
+        .Environment => {
+            let .Some(known) = provider else { return .None }
+            let .Some(access) = known.credentials else { return .None }
+            let .Some(variable) = gateway.credentials.entry(access.variables, name) else { return .None }
+            e.entry(variable, credential.variant, credential.index)
+        },
+    }
+}
+
+/// `trimTrailingSlashes`. An address of nothing else is none.
+pub fn trimmed(url: Option<str>) -> Option<str> {
+    let .Some(text) = url else { return .None }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { .None } else { .Some(text[..end].clone()) }
+}
+
+/// Where the credential sends its requests: the address stored with it, else that of the environment, else `usual`
+/// (the region's or the endpoint's own), else the provider's.
+pub fn base_url(
+    provider: Option<view gateway.types.Provider>, credential: gateway.credentials.Credential, e: gateway.credentials.Environment, usual: Option<str> = .None,
+) -> Option<str> {
+    if credential.kind is .Own && credential.base_url is .Some(url) { return trimmed(.Some(url.clone())) }
+    if setting(provider, "baseUrl", credential, e) is .Some(url) { return trimmed(.Some(url)) }
+    if usual is .Some(url) { return trimmed(.Some(url.clone())) }
+    if provider is .Some(known) { trimmed(known.call.base_url.clone()) } else { .None }
+}
+
+/// The refusal when there is no base URL.
+pub fn no_base_url(provider: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 500, message: "No base URL set for provider: $provider" }
+}
+
+/// `isProviderHostnameLabel`.
+pub fn is_host_label(value: str) -> bool {
+    value.len() <= 64 && all(value, { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' })
+}
+
+/// `getAzureCredentialBaseUrl`: its explicit base URL, else its resource's host.
+pub fn azure_base_url(
+    provider: Option<view gateway.types.Provider>, credential: gateway.credentials.Credential, e: gateway.credentials.Environment,
+) -> Option<str> fails { Misconfigured } {
+    let explicit = if credential.kind is .Own { credential.base_url.clone() } else { setting(provider, "baseUrl", credential, e) }
+    if explicit is .Some(url) && !url.is_empty() { return trimmed(.Some(url.clone())) }
+    let resource: Option<str> = setting(provider, "resource", credential, e)
+    if resource is .None { resource = gateway.credentials.entry(credential.options, "azure_resource") }
+    let .Some(name) = resource else { return .None }
+    if name.is_empty() { return .None }
+    if !is_host_label(name) {
+        fail Misconfigured { message: "Azure resource is invalid - must be 1-64 chars of letters, digits, or hyphens (set via provider options or the LLM_AZURE_RESOURCE env var)" }
+    }
+    .Some("https://$name.openai.azure.com")
+}
+
+/// `getAzureFoundryBaseUrl`, which only typed decisions use.
+pub fn azure_foundry_base_url(resource: str) -> str fails { Misconfigured } {
+    if !is_host_label(resource) { fail Misconfigured { message: "Azure resource is invalid - must be 1-64 chars of letters, digits, or hyphens" } }
+    "https://$resource.services.ai.azure.com"
+}
+
+/// `getAzureUpstreamModel`: the credential's own name for the deployment, else the catalogue's.
+pub fn azure_model(credential: gateway.credentials.Credential, external_id: str) -> str {
+    let named = gateway.credentials.entry(credential.options, "azure_deployment_name") ?? ""
+    if named.is_empty() { external_id.clone() } else { named }
+}
+
+/// `getCloudflareWorkersAiBaseUrl`.
+pub fn cloudflare_base_url(account: Option<str>) -> str fails { Misconfigured } {
+    let id = account ?? ""
+    if id.is_empty() {
+        fail Misconfigured { message: "Cloudflare requires an account ID - set via provider options or the LLM_CLOUDFLARE_ACCOUNT_ID env var" }
+    }
+    if id.len() != 32 || !all(id, { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) {
+        fail Misconfigured { message: "Cloudflare account ID is invalid - must be 32 lowercase hex characters" }
+    }
+    "https://api.cloudflare.com/client/v4/accounts/$id/ai"
+}
+
+/// `resolveVertexTokenType`.
+pub fn vertex_token_type(provider: Option<view gateway.types.Provider>, credential: gateway.credentials.Credential, e: gateway.credentials.Environment) -> TokenType {
+    for named in [gateway.credentials.entry(credential.options, "google_vertex_token_type"), setting(provider, "tokenType", credential, e)] {
+        match named ?? "" {
+            "oauth" => return .OAuth,
+            "api-key" => return .ApiKey,
+            _ => {},
+        }
+    }
+    .ApiKey
+}
+
+/// The Google Cloud project of the credential.
+pub fn vertex_project(provider: Option<view gateway.types.Provider>, credential: gateway.credentials.Credential, e: gateway.credentials.Environment) -> Option<str> {
+    if credential.kind is .Own { return gateway.credentials.entry(credential.options, "google_vertex_project_id") }
+    setting(provider, "project", credential, e)
+}
+
+/// `getGoogleVertexPublisherModelPath`.
+pub fn vertex_model_path(model: str, project: Option<str>, location: str) -> str {
+    let path = "publishers/google/models/$model"
+    if project is .Some(id) && !id.is_empty() { "/v1/projects/$id/locations/$location/$path" } else { "/v1/$path" }
+}
+
+// Models
+
+/// Where the mappings of a model begin that are no region of another one: `model.providers` of the TypeScript.
+pub fn roots(model: gateway.types.Model) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at: u64 = 0
+    while at < model.providers.len() {
+        found.push(at)
+        at += 1 + model.providers[at].regions
+    }
+    found
+}
+
+/// `resolveModelDeployment`: which mapping serves `named`, a model or `<model>:<region>`, at the mapping `root`.
+pub fn deployment(model: gateway.types.Model, root: u64, named: str) -> Option<u64> {
+    let .Some(mapping) = model.providers.get_view(root) else { return .None }
+    if named == model.id { return .Some(if mapping.is_aggregate && root + 1 < model.providers.len() { root + 1 } else { root }) }
+    if !named.starts_with("${model.id}:") { return .None }
+    let place: view str = named[model.id.len() + 1..]
+    for at in root + 1..std.num.min(root + 1 + mapping.regions, model.providers.len()) {
+        if model.providers[at].location is .Some(known) && known == place { return .Some(at) }
+    }
+    .None
+}
+
+/// Name and endpoint of a kind of output.
+priv fn output_endpoint(output: str) -> (view str, view str) {
+    match output {
+        "image" => ("an image generation", "/v1/images/generations"),
+        "video" => ("a video generation", "/v1/videos"),
+        "embedding" => ("an embeddings", "/v1/embeddings"),
+        "audio" => ("a speech", "/v1/audio/speech"),
+        "ocr" => ("an OCR", "/v1/ocr"),
+        "transcription" => ("a transcription", "/v1/audio/transcriptions"),
+        "rerank" => ("a rerank", "/v1/rerank"),
+        "decision" => ("a typed-decision", "/v1/decisions"),
+        "search" => ("a web search", "/v1/search"),
+        _ => ("a chat", "/v1/chat/completions"),
+    }
+}
+
+/// `validateModelOutput`: a refusal when the model gives none of what the endpoint answers with.
+pub fn wrong_output(model: gateway.types.Model, requested: str, accepted: [str]) -> Option<gateway.auth.Refusal> {
+    if requested == "auto" || requested == "custom" { return .None }
+    for output in model.outputs { if accepted.any({ kind => kind == output }) { return .None } }
+    let (label, own) = output_endpoint(model.outputs.get_cloned(0) ?? "text")
+    let (_, asked) = output_endpoint(if accepted.len() > 0 { accepted[0] } else { "text" })
+    .Some(gateway.auth.Refusal {
+        status: 400,
+        message: "Model $requested is $label model and cannot be used with $asked. Use the $own endpoint instead.",
+    })
+}
+
+// Attempts
+
+/// `createFailedKeyTracker`: which credentials have failed during a request, by provider and region.
+pub struct FailedKeys {
+    priv indexes: Vec<(str, u64)> = [],
+    priv ids: Vec<(str, str)> = [],
+}
+
+pub fn FailedKeys.new() -> FailedKeys { FailedKeys {} }
+
+pub fn FailedKeys.remember(mut f: FailedKeys, provider: str, zone: Option<str>, credential: gateway.credentials.Credential) {
+    let place = gateway.retry.route_key(provider, zone)
+    if credential.row_id is .Some(id) { f.ids.push((place, id.clone())) } else { f.indexes.push((place, credential.index)) }
+}
+
+pub fn FailedKeys.indexes_for(f: FailedKeys, provider: str, zone: Option<str>) -> Vec<u64> {
+    let place = gateway.retry.route_key(provider, zone)
+    let found: Vec<u64> = []
+    for (known, index) in f.indexes { if known == place { found.push(index) } }
+    found
+}
+
+pub fn FailedKeys.ids_for(f: FailedKeys, provider: str, zone: Option<str>) -> Vec<str> {
+    let place = gateway.retry.route_key(provider, zone)
+    let found: Vec<str> = []
+    for (known, id) in f.ids { if known == place { found.push(id.clone()) } }
+    found
+}
+
+/// Whether what was found after a failure is the credential that failed, as the endpoints compare them: a stored key of
+/// the platform counts as another one only by its secret.
+pub fn is_same_key(a: gateway.credentials.Credential, b: gateway.credentials.Credential) -> bool {
+    let own_a: Option<str> = if a.kind is .Own { a.row_id.clone() } else { .None }
+    let own_b: Option<str> = if b.kind is .Own { b.row_id.clone() } else { .None }
+    a.key == b.key && a.variable == b.variable && a.index == b.index && own_a == own_b
+}
+
+/// `buildRoutingAttempt` for the credential that was used. Only an organization's own key is named.
+/// `error_type` is [[gateway.retry.error_type]], or what broke when there was no answer. Written by [[gateway.choose.push_attempts]].
+pub fn routing_attempt(
+    provider: str, model: str, status: u16, error_type: str, succeeded: bool, credential: gateway.credentials.Credential, log_id: str, zone: Option<str> = .None,
+) -> gateway.choose.Attempt {
+    let own_key: Option<gateway.choose.OwnKey> = .None
+    if credential.kind is .Own && credential.row_id is .Some(id) { own_key = .Some(gateway.choose.OwnKey { id: id.clone(), label: credential.label.clone() }) }
+    gateway.choose.Attempt {
+        provider: provider.clone(),
+        model: model.clone(),
+        location: zone.clone(),
+        status,
+        error_type: error_type.clone(),
+        succeeded,
+        key_hash: credential.hash.clone(),
+        own_key,
+        log_id: log_id.clone(),
+    }
+}

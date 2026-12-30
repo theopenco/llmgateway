@@ -6,12 +6,30 @@ import {
 	getGatewayPublicBaseUrl,
 } from "@llmgateway/shared/gateway-url";
 
+function isValidHeaderValue(value: string): boolean {
+	try {
+		new Headers().set("cookie", value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function proxy(request: Request) {
-	const target = URL.parse(new URL(request.url).searchParams.get("url") ?? "");
+	const searchParams = new URL(request.url).searchParams;
+	const target = URL.parse(searchParams.get("url") ?? "");
 	// Fetch rejects URLs with userinfo; answer 400 instead of throwing a 500.
 	if (target && (target.username || target.password)) {
 		return Response.json(
 			"[Proxy] The `url` parameter must not include credentials.",
+			{ status: 400 },
+		);
+	}
+	// Fumadocs copies `cookie` into a header; Headers.set throws on CR/LF/NUL.
+	const cookie = searchParams.get("cookie");
+	if (cookie !== null && !isValidHeaderValue(cookie)) {
+		return Response.json(
+			"[Proxy] The `cookie` parameter is not a valid header value.",
 			{ status: 400 },
 		);
 	}
@@ -20,19 +38,22 @@ async function proxy(request: Request) {
 	// Skip Fumadocs' buffering path; the override forwards the original stream.
 	const proxyHeaders = new Headers(request.headers);
 	proxyHeaders.delete("content-length");
+	// The docs site shares the auth cookie domain; never forward a visitor's
+	// own cookies upstream. An explicit `cookie` parameter still applies.
+	proxyHeaders.delete("cookie");
 	const proxyRequest = new Request(request.url, {
 		method: request.method,
 		headers: proxyHeaders,
 		signal: request.signal,
 	});
-	return await openapi
+	const response = await openapi
 		.createProxy({
 			allowedOrigins: [
 				"https://docs.llmgateway.io",
 				gatewayOrigin,
-				"http://localhost:3005",
-				"http://localhost:3006",
-				...(process.env.API_URL ? [new URL(process.env.API_URL).origin] : []),
+				...(process.env.NODE_ENV === "production"
+					? []
+					: ["http://localhost:3005", "http://localhost:3006"]),
 			],
 			overrides: {
 				request(proxied) {
@@ -43,8 +64,9 @@ async function proxy(request: Request) {
 					headers.delete("transfer-encoding");
 					const forwarded = new Request(withBody, { headers });
 					const target = new URL(forwarded.url);
+					// A followed redirect would reach origins outside the allow-list.
 					if (target.origin !== gatewayOrigin) {
-						return forwarded;
+						return new Request(forwarded, { redirect: "error" });
 					}
 					const backend = new URL(getGatewayBackendBaseUrl());
 					const publicPath = gatewayBase.pathname.replace(/\/+$/, "");
@@ -68,6 +90,11 @@ async function proxy(request: Request) {
 			},
 		})
 		.handle(proxyRequest);
+	// Let Fumadocs read the upstream URL for X-Forwarded-Host before
+	// stripping session headers from its response on the shared auth domain.
+	response.headers.delete("set-cookie");
+	response.headers.delete("set-auth-token");
+	return response;
 }
 
 export {

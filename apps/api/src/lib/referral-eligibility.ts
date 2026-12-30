@@ -1,9 +1,9 @@
 import { Decimal } from "decimal.js";
 
-import { emailDomain, isFreeMailDomain } from "@/lib/crm.js";
-
+import { emailDomain, isFreeMailDomain } from "@llmgateway/actions/crm";
 import { and, db, eq, gte, inArray, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { normalizeEmailForComparison } from "@llmgateway/shared/email-comparison";
 
 /**
  * Net paid credit purchases (USD, refunds subtracted) an organization needs
@@ -17,6 +17,8 @@ export const REFERRAL_MIN_NET_TOP_UPS_USD = 100;
 export const REFERRAL_MAX_PER_DAY = 10;
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+/** `db` or a transaction; both expose the same read API. */
+type Executor = Pick<typeof db, "query" | "select">;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -45,8 +47,11 @@ export type ReferralRejectionReason =
  * Credits bought with real money, net of refunds. `credit_refund` rows carry a
  * negative `creditAmount`, so a refunded purchase cancels itself out.
  */
-export async function getNetPaidTopUps(organizationId: string) {
-	const [row] = await db
+export async function getNetPaidTopUps(
+	organizationId: string,
+	executor: Executor = db,
+) {
+	const [row] = await executor
 		.select({
 			total: sql<string>`coalesce(sum(${tables.transaction.creditAmount}), 0)`,
 		})
@@ -67,12 +72,18 @@ export async function getNetPaidTopUps(organizationId: string) {
  */
 export async function checkReferrerEligibility(
 	referrerOrganizationId: string,
+	executor: Executor = db,
 ): Promise<
 	{ eligible: true } | { eligible: false; reason: ReferralRejectionReason }
 > {
-	const referrer = await db.query.organization.findFirst({
+	const referrer = await executor.query.organization.findFirst({
 		where: { id: { eq: referrerOrganizationId } },
-		columns: { id: true, status: true, riskFlagged: true },
+		columns: {
+			id: true,
+			status: true,
+			riskFlagged: true,
+			referralUnlocked: true,
+		},
 	});
 	if (!referrer) {
 		return { eligible: false, reason: "referrer_not_found" };
@@ -83,33 +94,15 @@ export async function checkReferrerEligibility(
 	if (referrer.riskFlagged) {
 		return { eligible: false, reason: "referrer_risk_flagged" };
 	}
-	const netPaid = await getNetPaidTopUps(referrerOrganizationId);
+	// An admin may unlock referrals for one org without the paid minimum.
+	if (referrer.referralUnlocked) {
+		return { eligible: true };
+	}
+	const netPaid = await getNetPaidTopUps(referrerOrganizationId, executor);
 	if (netPaid.lessThan(REFERRAL_MIN_NET_TOP_UPS_USD)) {
 		return { eligible: false, reason: "referrer_not_eligible" };
 	}
 	return { eligible: true };
-}
-
-/**
- * Collapses mailbox aliases so `a.b+x@gmail.com` and `ab@gmail.com` compare
- * equal. Dots are only insignificant for Gmail; the `+tag` suffix is dropped
- * for every domain.
- */
-export function normalizeEmailForComparison(email: string): string {
-	const lower = email.trim().toLowerCase();
-	const at = lower.lastIndexOf("@");
-	if (at < 0) {
-		return lower;
-	}
-	let local = lower.slice(0, at).split("+")[0];
-	let domain = lower.slice(at + 1);
-	if (domain === "googlemail.com") {
-		domain = "gmail.com";
-	}
-	if (domain === "gmail.com") {
-		local = local.replaceAll(".", "");
-	}
-	return `${local}@${domain}`;
 }
 
 /**
@@ -131,13 +124,19 @@ export async function checkReferralAllowed(params: {
 	{ allowed: true } | { allowed: false; reason: ReferralRejectionReason }
 > {
 	const { referrerOrganizationId, referredUser, ipAddress } = params;
+	// Every read uses the caller's transaction: a global-pool query inside it
+	// would wait for a second pooled connection while holding the first.
+	const executor: Executor = params.tx ?? db;
 
-	const referrer = await checkReferrerEligibility(referrerOrganizationId);
+	const referrer = await checkReferrerEligibility(
+		referrerOrganizationId,
+		executor,
+	);
 	if (!referrer.eligible) {
 		return { allowed: false, reason: referrer.reason };
 	}
 
-	const members = await db.query.userOrganization.findMany({
+	const members = await executor.query.userOrganization.findMany({
 		where: { organizationId: { eq: referrerOrganizationId } },
 		with: { user: { columns: { id: true, email: true } } },
 	});
@@ -169,7 +168,7 @@ export async function checkReferralAllowed(params: {
 
 	if (ipAddress && memberUsers.length > 0) {
 		const since = new Date(Date.now() - SELF_REFERRAL_IP_LOOKBACK_MS);
-		const sharedSession = await db.query.session.findFirst({
+		const sharedSession = await executor.query.session.findFirst({
 			where: {
 				userId: { in: memberUsers.map((user) => user.id) },
 				ipAddress: { eq: ipAddress },
@@ -185,7 +184,6 @@ export async function checkReferralAllowed(params: {
 	// Concurrent signups for one referrer must see each other's inserts before
 	// the cap is checked, so the count runs in the caller's transaction behind
 	// a per-referrer lock that is held until that transaction commits.
-	const executor = params.tx ?? db;
 	if (params.tx) {
 		await params.tx.execute(
 			sql`select pg_advisory_xact_lock(hashtext(${`referral:${referrerOrganizationId}`}))`,
@@ -217,7 +215,7 @@ export async function clawBackReferralEarnings(
 	referredOrganizationId: string,
 	refundedAmountUsd: number,
 	executor: typeof db | DbTransaction = db,
-): Promise<void> {
+): Promise<{ referrerId: string; amount: Decimal } | undefined> {
 	if (!(refundedAmountUsd > 0)) {
 		return;
 	}
@@ -227,20 +225,38 @@ export async function clawBackReferralEarnings(
 	if (!referral) {
 		return;
 	}
-	const clawback = new Decimal(refundedAmountUsd).times(0.01).toString();
-	const [updated] = await executor
+	const [referrer] = await executor
+		.select({ referralEarnings: tables.organization.referralEarnings })
+		.from(tables.organization)
+		.where(eq(tables.organization.id, referral.referrerOrganizationId))
+		.for("update")
+		.limit(1);
+	if (!referrer) {
+		return;
+	}
+	// Clamped to what the referrer has earned, so the returned amount is what
+	// was actually taken and can be given back exactly.
+	const amount = Decimal.max(
+		Decimal.min(
+			new Decimal(refundedAmountUsd).times(0.01),
+			new Decimal(referrer.referralEarnings ?? 0),
+		),
+		0,
+	);
+	if (amount.isZero()) {
+		return;
+	}
+	await executor
 		.update(tables.organization)
 		.set({
-			credits: sql`${tables.organization.credits} - LEAST(${clawback}::numeric, ${tables.organization.referralEarnings})`,
-			referralEarnings: sql`GREATEST(${tables.organization.referralEarnings} - ${clawback}::numeric, 0)`,
+			credits: sql`${tables.organization.credits} - ${amount.toString()}::numeric`,
+			referralEarnings: sql`${tables.organization.referralEarnings} - ${amount.toString()}::numeric`,
 		})
-		.where(eq(tables.organization.id, referral.referrerOrganizationId))
-		.returning({ id: tables.organization.id });
-	if (updated) {
-		logger.info("Clawed back referral earnings after refund", {
-			referrerOrgId: referral.referrerOrganizationId,
-			referredOrgId: referredOrganizationId,
-			clawback,
-		});
-	}
+		.where(eq(tables.organization.id, referral.referrerOrganizationId));
+	logger.info("Clawed back referral earnings after refund", {
+		referrerOrgId: referral.referrerOrganizationId,
+		referredOrgId: referredOrganizationId,
+		clawback: amount.toString(),
+	});
+	return { referrerId: referral.referrerOrganizationId, amount };
 }

@@ -58,6 +58,11 @@ const contentFilterBlockGroupsSchema = z.array(
 	z.enum(["csam", "sexual", "cyber"]),
 );
 
+// Further groups a verdict matched (CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS),
+// absent when none. A key of its own, and plain strings, so that a release that
+// does not know a group still parses the evaluation.
+const additionalGroupsSchema = z.array(z.string()).optional();
+
 export const contentFilterShadowVerdictSchema = z.object({
 	classifier: contentFilterClassifierSchema,
 	violation: z.boolean(),
@@ -65,6 +70,7 @@ export const contentFilterShadowVerdictSchema = z.object({
 	matchedCategories: z.array(z.string()),
 	categoryScores: z.record(z.string(), z.number()),
 	matchedGroups: contentFilterBlockGroupsSchema.optional(),
+	matchedAdditionalGroups: additionalGroupsSchema,
 	moderationFailed: z.boolean(),
 	durationMs: z.number().nonnegative(),
 	classifierDurationMs: z.number().nonnegative().optional(),
@@ -72,6 +78,30 @@ export const contentFilterShadowVerdictSchema = z.object({
 	imageDurationMs: z.number().nonnegative().optional(),
 	internalScope: z.enum(["full", "latest_turn"]).optional(),
 	moderationErrors: z.array(contentFilterModerationErrorSchema).optional(),
+});
+
+/**
+ * Verdict that stood in when the deciding classifier returned none on the
+ * request's text: the first configured shadow classifier's, from its text
+ * scores only. Kept apart from the evaluation's own `violation` and `action`,
+ * which stay the deciding classifier's.
+ */
+export const contentFilterFallbackVerdictSchema = z.object({
+	// `monitor` never blocks; also set where `enforce` cannot block, such as a
+	// log-only request.
+	mode: z.enum(["monitor", "enforce"]),
+	// No shadow classifier had a verdict in time either.
+	moderationFailed: z.boolean(),
+	// Absent when `moderationFailed`.
+	classifier: contentFilterClassifierSchema.optional(),
+	violation: z.boolean(),
+	action: z.enum(["blocked", "logged", "passed"]),
+	matchedCategories: z.array(z.string()),
+	matchedGroups: contentFilterBlockGroupsSchema,
+	categoryScores: z.record(z.string(), z.number()),
+	internalScope: z.enum(["full", "latest_turn"]).optional(),
+	// Milliseconds waited for the verdict after the deciding check ended.
+	waitMs: z.number().nonnegative(),
 });
 
 /** Which input a moderation result scored. */
@@ -98,14 +128,19 @@ export const gatewayContentFilterEvaluationSchema = z.object({
 	// Highest score per category across every moderation result.
 	categoryScores: z.record(z.string(), z.number()),
 	// Policy groups the matched categories belong to; absent on older
-	// evaluations. With `blockGroups` set, only these decide `action`.
+	// evaluations. With `blockGroups` set, only these and
+	// `matchedAdditionalGroups` decide `action`.
 	matchedGroups: contentFilterBlockGroupsSchema.optional(),
+	matchedAdditionalGroups: additionalGroupsSchema,
 	// Inputs whose moderation results matched, overall and per matched
 	// category. Set on violations only; absent on older evaluations.
 	matchedInputTypes: z.array(contentFilterInputTypeSchema).optional(),
 	categoryInputTypes: z
 		.record(z.string(), z.array(contentFilterInputTypeSchema))
 		.optional(),
+	// Set when the only finding was a `sexual/minors` score at or under the
+	// block bar: flagged and preserved, but `action` stays "logged".
+	belowCsamBlockBar: z.literal(true).optional(),
 	moderationFailed: z.boolean(),
 	// Absent on evaluations written before the classifier became selectable;
 	// those all ran on OpenAI moderation.
@@ -126,9 +161,21 @@ export const gatewayContentFilterEvaluationSchema = z.object({
 	// Moderation calls that failed during the check, at most a handful; why
 	// `moderationFailed` is set. Absent on older evaluations and on clean checks.
 	moderationErrors: z.array(contentFilterModerationErrorSchema).optional(),
+	// Set when the low-trust sexual image policy blocked the request: which
+	// OpenAI score fired, its value and the threshold it met.
+	lowTrustImageBlock: z
+		.object({
+			trigger: z.enum(["image_input", "image_prompt", "image_prompt_minors"]),
+			score: z.number(),
+			threshold: z.number(),
+		})
+		.optional(),
 	// Verdicts of the shadow classifiers that scored the same request in the
 	// background, one per classifier. They never change `action`.
 	shadows: z.array(contentFilterShadowVerdictSchema).optional(),
+	// Set when the deciding classifier had no verdict on the text and the
+	// fallback setting is on.
+	fallback: contentFilterFallbackVerdictSchema.optional(),
 	// Legacy: verdict of the single shadow classifier of older evaluations.
 	shadow: z
 		.object({
@@ -160,6 +207,9 @@ export type GatewayContentFilterResponse = z.infer<
 >;
 export type ContentFilterShadowVerdict = z.infer<
 	typeof contentFilterShadowVerdictSchema
+>;
+export type ContentFilterFallbackVerdict = z.infer<
+	typeof contentFilterFallbackVerdictSchema
 >;
 export type GatewayContentFilterEvaluation = z.infer<
 	typeof gatewayContentFilterEvaluationSchema

@@ -20,15 +20,36 @@ Listing on llmgateway.io carries a one-time **$5,000 listing fee** per provider 
 
 ## Review notifications
 
-Self-hosted operators can set `DISCORD_AIRSIDE_NOTIFICATION_URL` on the API to send pending carrier claims, branding and provider-key submissions, model listings and relist requests, price and metadata changes, and fare filings to a dedicated Discord channel. Set `ADMIN_URL` to your admin origin to include a review-queue link; without it, notifications omit the link. Delivery is best-effort: a Discord outage does not prevent filing.
+Self-hosted operators can set `DISCORD_AIRSIDE_NOTIFICATION_URL` on the API to send pending carrier claims, branding and provider-key submissions, attached [audit reports](#public-profile-and-certifications), model listings and relist requests, price and metadata changes, and fare filings to a dedicated Discord channel. Set `ADMIN_URL` to your admin origin to include a link to the page where each one is reviewed; without it, notifications omit the link. Delivery is best-effort: a Discord outage does not prevent filing.
 
 ## Crew
 
-A listing covers your whole team. Under **Crew**, company owners invite teammates by email — up to **10 members** per company, pending invites included. Only owners see pending invitee emails. Invites are limited to your team's domains (the ones that prove your claims); a teammate with an existing account joins instantly, anyone else joins the first time they sign in with the invited address.
+A listing covers your whole team. Under **Crew**, company owners invite teammates by email — up to **10 members** per company, pending invites included. Only owners see pending invitee emails. Invites are limited to your team's domains (the ones that prove your claims); a teammate whose account has a verified email joins instantly, anyone else joins the first time they sign in with the invited address verified.
 
 ## Registering a new carrier
 
 Not in the [provider catalogue](https://llmgateway.io/providers) yet? Register your provider as a **new carrier** from the onboarding page: pick a carrier id, display name, and the base URL of your **OpenAI-compatible API** (the gateway calls `<base URL>/v1/chat/completions`, unless a listing picks a different [upstream API](#upstream-api-and-preflight)). Enter the base URL only: a URL whose path contains `/v1` or `/chat/completions` is rejected, because the gateway appends the endpoint path itself and the doubled path would fail every request. The endpoint must live on your verified email's domain or a domain your company verified over DNS — the same anti-squatting rule as claiming — and registrations go through the same review. Once approved, your carrier appears on the public providers and models pages and its listings route like any other provider's.
+
+## Public profile and certifications
+
+[**Brand & profile**](/learn/airside-brand-profile) holds what developers see about you: name, logo, links, company, data policy, and certifications. A new name or logo on a live carrier is reviewed before it shows. The rest applies as soon as you save, on your provider page and in the [compliance policies](/features/compliance) that decide which organizations may route to you.
+
+Stating SOC 2 or ISO 27001 takes proof, attached as a PDF in the same save:
+
+| You state         | You attach                                        |
+| ----------------- | ------------------------------------------------- |
+| **SOC 2 Type I**  | The Type I report                                 |
+| **SOC 2 Type II** | The Type II report; a Type I report is not enough |
+| **ISO 27001**     | The certificate                                   |
+
+GDPR and HIPAA have no auditor's document to attach, so you declare them yourself. Without a report at hand, leave the certification on **Not stated**, save the rest, and set it later.
+
+- **File:** one PDF per certification, up to 10 MB, that opens without a password.
+- **Access:** your crew and LLM Gateway's admins can open it. It is never published.
+- **Renewal:** replacing a report deletes the previous one.
+- **Withdrawal:** a certification you no longer state loses its report on the next save.
+- **Catalogue providers:** a certification LLM Gateway already reviewed needs no report. You can still attach one, for example before an [Airworthy](https://airside.llmgateway.io/airworthy) inspection.
+- **Stated earlier:** a certification saved before reports were required stays on your profile, and the console asks for the missing report.
 
 ## Listing your fleet
 
@@ -49,6 +70,16 @@ Listings accepted before this rule can sit below the model's full window. They k
 Draft listings save immediately. On a live listing, a metadata change (description, context size, capabilities, quantization, and so on) is filed for review and applies once approved. Saving again while that change is pending replaces it in place, and saving the live values withdraws it. A pending price filing blocks metadata edits until it is reviewed.
 
 Carriers claiming a catalogue provider can also **import their catalogue models** in one click: each active catalogue model becomes a managed listing with its current price as an approved filing. Once approved, the listing serves the model at its filed fares and keeps the catalogue entry's request handling. Pausing or delisting an imported model takes it out of service instead of falling back to the catalogue entry; an approved relist or resuming puts it back. The LLM Gateway team can then remove the provider's static definition and mappings; only its active Airside listings remain available.
+
+### Images per request
+
+If your endpoint refuses chat requests above a number of images, set **Images per request** when editing an active vision listing: a whole number from 1 to 100, counted across every message. Leave it empty for no limit. The gateway then routes larger requests to another provider, or answers with a `400` that names the limit when there is none.
+
+- **Test:** we send your endpoint one request with exactly that many tiny images, on your [provider key](#provider-key-and-test-usage); a timeout is retried twice. A test that passes applies the limit at once, without review. While it is **pending**, or if it **fails**, the previous limit stays in force, and the form shows your endpoint's error. We do not test one image more: a limit below your real one is safe.
+- **Removing it:** clear the field. That applies at once, without a test.
+- **Allowance:** 5 tests per listing and 20 per company in 24 hours.
+- **Precedence:** a limit in the model catalogue comes first and cannot be edited. Next is a limit set by LLM Gateway, then yours. The form shows which one is in force. If LLM Gateway removes its limit, yours applies again.
+- **Later changes:** price changes, pauses and relists keep the limit. When your provider key or base URL changes, we test the limit again. [Daily verification](#daily-verification-and-regression-alerts) also tests limits of up to 100 images. A failure is reported, but the limit stays until you change it. To change the upstream model you register a new listing, which starts without a limit.
 
 ### Catalogue removal
 
@@ -237,7 +268,7 @@ Expand a row to see the top error shapes behind it: HTTP status, status text, a 
 
 Switch to **By error type** to group the same errors across mappings instead: each error shows its total, its streaming and non-streaming counts, and every model it hit with per-model counts. Use it to spot failures such as timeouts that are not specific to one model. The same per-mapping limit applies.
 
-Both views group errors that differ only by request-specific values: ids, hashes, UUIDs, dates (including HTTP dates), times of day, and numbers of four or more digits show as `<id>`, `<uuid>`, `<timestamp>`, `<time>`, and `<n>` in the excerpt. Numbers after a hyphen, such as dated model names, are kept. Turn off **Group similar errors** to see each exact response instead.
+Both views group errors that differ only by request-specific values: ids, hashes, UUIDs, dates (including HTTP dates), times of day, and numbers of four or more digits show as `<id>`, `<uuid>`, `<timestamp>`, `<time>`, and `<n>` in the excerpt. Numbers after a hyphen, such as dated model names, are kept. JSON responses of up to 2,000 characters that differ only by key order or whitespace also group together. Turn off **Group similar errors** to see each exact response instead.
 
 To focus on one mapping, pick it from the mapping filter or open `/dashboard/incidents?mapping=<provider>/<model>[:<region>]`. The **Errors** column on Traffic and the **Incidents** link on each active Fleet listing open the page pre-filtered.
 
@@ -246,7 +277,9 @@ To focus on one mapping, pick it from the mapping filter or open `/dashboard/inc
 Under **Fares** each claimed provider has two knobs:
 
 - **Traffic discount** (0–50%) — a discount you offer on routed traffic.
-- **Landing fee** (5–50%) — the gateway margin you accept; the baseline is **20%**.
+- **Landing fee** (5–90%) — the gateway margin you accept; the baseline is **20%**. You keep the rest of your billed traffic, so a 90% landing fee leaves you 10%.
+
+The [Fares guide](/learn/airside-fares) shows what each setting does to your price and your earnings.
 
 Accepting more than the baseline margin or offering a discount makes your traffic effectively cheaper, which boosts you in the [smart routing election](/features/routing); accepting less prices you up. Like price changes, fare changes are filed for review and only reach routing once the LLM Gateway team approves them, unless the carrier has [automatic fare approval](#automatic-fare-approval). The election scores every candidate provider on weighted factors — expected token cost after your discount and margin (`%routing.weights.price%`), availability/uptime (`%routing.weights.uptime%`), throughput (`%routing.weights.throughput%`), and latency (`%routing.weights.latency%`) — and the lowest score wins. Cache-read savings count toward token cost; cache support alone receives no additional preference by default.
 
@@ -264,6 +297,10 @@ Settings also shows each carrier's **billing mode**. It is view-only: the mode i
 ## Provider resources
 
 The [Airside resources](https://airside.llmgateway.io/resources) hub collects provider guides ([how to list your LLM API](https://airside.llmgateway.io/guides/list-your-llm-api), [LLM inference pricing](https://airside.llmgateway.io/guides/llm-inference-pricing)) and free calculators for [token costs](https://airside.llmgateway.io/tools/token-cost-calculator) and [rate limits](https://airside.llmgateway.io/tools/rate-limit-calculator). They run in the browser and need no account.
+
+## Alerts in your Slack or Discord channel
+
+Members with an active provider claim can [connect a channel](/learn/channel-bots) and opt in to [mapping error warnings](/features/channel-bots#send-airside-alerts-to-a-channel). The channel sees only the selected provider. Warnings start at 40% errors over four hours with at least 250 credit requests, excluding retried errors.
 
 ## Carrier Slack channel
 

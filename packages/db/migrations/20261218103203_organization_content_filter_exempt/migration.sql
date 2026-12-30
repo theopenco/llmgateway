@@ -1,0 +1,1 @@
+ALTER TABLE "organization" ADD COLUMN "content_filter_exempt" boolean DEFAULT false NOT NULL;

@@ -36,6 +36,7 @@ async function showGenerator() {
 			}
 		>
 			<GenerateSkill
+				visible
 				projectId="billing"
 				onGenerated={onGenerated}
 				onCancel={onCancel}
@@ -47,12 +48,12 @@ async function showGenerator() {
 
 test("generates a reviewable draft with the selected workspace key without saving it", async () => {
 	const { user, onGenerated } = await showGenerator();
-	expect(screen.getByRole("button", { name: "Generate draft" })).toBeDisabled();
+	expect(screen.getByRole("button", { name: "Write a draft" })).toBeDisabled();
 	await user.type(
 		screen.getByLabelText("What should this skill do?"),
 		"  Write clearly  ",
 	);
-	await user.press(screen.getByRole("button", { name: "Generate draft" }));
+	await user.press(screen.getByRole("button", { name: "Write a draft" }));
 	await waitFor(() => expect(onGenerated).toHaveBeenCalledWith(draft));
 	expect(ensureGatewayKey).toHaveBeenCalledWith("billing");
 	expect(client.POST).toHaveBeenCalledTimes(1);
@@ -74,14 +75,14 @@ test("keeps the request editable after a failure and retries it", async () => {
 		screen.getByLabelText("What should this skill do?"),
 		"Write clearly",
 	);
-	await user.press(screen.getByRole("button", { name: "Generate draft" }));
+	await user.press(screen.getByRole("button", { name: "Write a draft" }));
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"Generation unavailable",
 	);
 	expect(
 		screen.getByLabelText("What should this skill do?"),
 	).toHaveDisplayValue("Write clearly");
-	await user.press(screen.getByRole("button", { name: "Generate draft" }));
+	await user.press(screen.getByRole("button", { name: "Write a draft" }));
 	await waitFor(() => expect(onGenerated).toHaveBeenCalledWith(draft));
 });
 
@@ -99,7 +100,7 @@ test("cancel aborts generation and discards a late response", async () => {
 		screen.getByLabelText("What should this skill do?"),
 		"Write clearly",
 	);
-	await user.press(screen.getByRole("button", { name: "Generate draft" }));
+	await user.press(screen.getByRole("button", { name: "Write a draft" }));
 	await user.press(screen.getByRole("button", { name: "Cancel generation" }));
 	expect(onCancel).toHaveBeenCalled();
 	expect(client.POST).toHaveBeenCalledWith(
@@ -110,9 +111,7 @@ test("cancel aborts generation and discards a late response", async () => {
 	);
 	finish?.();
 	await waitFor(() =>
-		expect(
-			screen.getByRole("button", { name: "Generate draft" }),
-		).toBeEnabled(),
+		expect(screen.getByRole("button", { name: "Write a draft" })).toBeEnabled(),
 	);
 	expect(onGenerated).not.toHaveBeenCalled();
 });

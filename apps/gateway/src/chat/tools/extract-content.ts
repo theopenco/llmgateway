@@ -37,3 +37,44 @@ export function extractContent(data: any, provider: Provider): string {
 		}
 	}
 }
+
+/**
+ * Text and refusal together, for token estimates and logs; the API keeps
+ * them in separate fields. Content alone (null included) without a refusal.
+ */
+export function withRefusal(
+	content: string,
+	refusal: string | null | undefined,
+): string;
+export function withRefusal(
+	content: string | null | undefined,
+	refusal: string | null | undefined,
+): string | null;
+export function withRefusal(
+	content: string | null | undefined,
+	refusal: string | null | undefined,
+): string | null {
+	if (!refusal) {
+		return content ?? null;
+	}
+	return content ? `${content}\n\n${refusal}` : refusal;
+}
+
+/**
+ * Extracts `delta.refusal` text from an OpenAI-format streaming chunk.
+ */
+export function extractRefusal(data: unknown): string {
+	const choices = (data as { choices?: unknown } | null)?.choices;
+	if (!Array.isArray(choices)) {
+		return "";
+	}
+	let combined = "";
+	for (const choice of choices) {
+		const refusal = (choice as { delta?: { refusal?: unknown } } | null)?.delta
+			?.refusal;
+		if (typeof refusal === "string") {
+			combined += refusal;
+		}
+	}
+	return combined;
+}

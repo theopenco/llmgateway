@@ -30,6 +30,26 @@ const nextConfig: NextConfig = {
 		"@json-render/react-pdf",
 		"@json-render/image",
 	],
+	async headers() {
+		return [
+			{
+				// The author of a shared chat must not learn who reads it, so nothing in
+				// it loads from another site: images, players, diagrams or their styles.
+				source: "/share/:shareId",
+				headers: [
+					{
+						key: "Content-Security-Policy",
+						value: [
+							"img-src 'self' data: blob:",
+							"media-src 'self' data: blob:",
+							"font-src 'self' data:",
+							"style-src 'self' 'unsafe-inline'",
+						].join("; "),
+					},
+				],
+			},
+		];
+	},
 	async rewrites() {
 		return [
 			// First-party PostHog ingestion proxy — ad blockers block

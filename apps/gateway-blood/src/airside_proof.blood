@@ -1,0 +1,142 @@
+/// Probes that prove what a carrier serves. Each has a number, is counted before it is sent, and only goes to the deployment that is to
+/// be proven, with the key that serves it. Mirrors `dispatchProofAttempt` and `airside-proof-deployment.ts`.
+namespace gateway.airside_proof
+
+/// A probe that may be sent.
+pub struct Claim {
+    /// Whether it is certain that it was counted.
+    pub is_recorded: bool,
+}
+
+/// Counts the probe, or answers `None` when there is nothing to prove, not now, or not with this number.
+pub fn claim(mut d: gateway.desk.Desk, a: gateway.airside_call.Ask) -> Option<Claim> needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let window = gateway.airside_envelope.window(gateway.desk.now_ms(d))
+    let index = a.probe_index(window.size)?
+    let mapping_id = a.mapping_id.clone()?
+    let key_id = a.key_id.clone()?
+    let fingerprint = a.fingerprint.clone()?
+    if fingerprint.is_empty() { return .None }
+    gateway.desk.begin(mut d)?
+    let is_claimed = {
+        errdefer gateway.desk.roll_back(mut d)
+        count(mut d, a, mapping_id, key_id, fingerprint, index, window)?
+    }
+    if !is_claimed {
+        gateway.desk.roll_back(mut d)
+        return .None
+    }
+    // TypeScript has sent the request before it hears of the end of the transaction, so the probe goes out whatever that is.
+    let done: Option<()> = try gateway.desk.commit(mut d)
+    if done is .Some(_) { return .Some(Claim { is_recorded: true }) }
+    let again: Option<u64> = try gateway.desk.execute(
+        mut d,
+        "update \"provider_inference_proof\" set \"probe_count\" = greatest(\"probe_count\", $$1) where \"id\" = $$2",
+        [.Int(index + 1), .Text(a.run_id.clone())],
+    )
+    if again is .None { gateway.desk.tell(d, gateway.journal.error("Airside probe count recovery failed").cause("the database does not answer").text("runId", a.run_id).number("index", index.to_f64())) }
+    .Some(Claim { is_recorded: (again ?? 0) > 0 })
+}
+
+priv fn count(mut d: gateway.desk.Desk, a: gateway.airside_call.Ask, mapping_id: str, key_id: str, fingerprint: str, index: i64, window: gateway.airside_envelope.Window) -> bool
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let rows = gateway.desk.sql(mut d, DEPLOYMENT, [
+        .Text(mapping_id.clone()), .Text(a.provider.clone()), .Text(a.model.clone()), .Text(a.external_id.clone()), .Text(key_id.clone()),
+    ])?
+    let .Some(found) = rows.root().at(0) else { return false }
+    let deployment = read(found)
+    let zones: Option<gateway.endpoint.Zones> = .None
+    if d.catalogue.provider(a.provider) is .Some(known) && known.credentials is .Some(access) { zones = access.zones.clone() }
+    if !deployment.serves(a.model, zones) || deployment.fingerprint(d.cfg.hash_secrets[0]) != fingerprint { return false }
+    let changed = gateway.desk.execute(mut d, CLAIM, [
+        .Int(index + 1), .Text(deployment.draft_id.clone()), .Text(a.run_id.clone()), .Int(index),
+        .Text(gateway.queries.iso_time(window.starts_ms, "Z")), .Text(gateway.queries.iso_time(window.ends_ms, "Z")),
+    ])?
+    if changed == 0 { return false }
+    let at = gateway.desk.now_ms(d)
+    let is_over = at < window.starts_ms || at >= window.ends_ms || (if deployment.ends_ms is .Some(end) { at >= end } else { false })
+    !is_over && !gateway.desk.has_left(mut d)
+}
+
+priv const CLAIM: str = r#"update "provider_inference_proof" set "probe_count" = $1 where "draft_model_id" = $2 and "id" = $3 and "status" = 'pending' and "probe_count" = $4 and "created_at" >= $5 and "created_at" < $6"#
+
+/// The deployment as it is served now, which nobody can pause until the probe is counted.
+priv const DEPLOYMENT: str = r#"select l."id", floor(extract(epoch from m."deactivated_at") * 1000)::float8, to_json(o."output")::text, k."id", k."provider", k."token_ciphertext", k."config"::text, k."region", k."variant", to_json(k."allowed_models")::text, k."options"::text, coalesce(c."custom_base_url", k."base_url")
+from "provider_draft_model" l
+join "model_provider_mapping" m on m."id" = $1 and m."provider_id" = l."provider_id" and m."model_id" = l."model_name" and m."external_id" = l."external_id"
+join "provider_claim" c on c."provider_company_id" = l."provider_company_id" and c."provider_id" = l."provider_id"
+join "provider_key" k on k."id" = c."provider_key_id"
+join "model" o on o."id" = m."model_id"
+join "provider" p on p."id" = m."provider_id"
+where l."status" = 'active' and l."paused_at" is null and l."provider_id" = $2 and l."model_name" = $3 and l."external_id" = $4
+and m."source" = 'airside' and m."status" = 'active' and m."region" is null and m."decisions" = false and (m."api_format" is null or m."api_format" = 'openai-chat-completions')
+and o."status" = 'active' and p."status" = 'active' and c."status" = 'active'
+and k."id" = $5 and k."provider" = $2 and k."status" = 'active' and k."managed" = true and k."organization_id" is null
+for share"#
+
+/// A row of [[DEPLOYMENT]].
+pub struct Deployment {
+    pub draft_id: str,
+    pub ends_ms: Option<i64>,
+    /// JSON, like the lists and objects below.
+    pub outputs: str,
+    pub key_id: str,
+    pub provider: str,
+    pub ciphertext: str,
+    pub config: Option<str>,
+    pub zone: Option<str>,
+    pub variant: str,
+    pub models: Option<str>,
+    pub options: Option<str>,
+    pub base_url: Option<str>,
+}
+
+priv fn read(row: std.json.DocNode) -> Deployment {
+    Deployment {
+        draft_id: text(row, 0) ?? "",
+        ends_ms: if row.at(1) is .Some(cell) && cell.as_f64() is .Some(ms) { .Some(ms.to_i64()) } else { .None },
+        outputs: text(row, 2) ?? "[]",
+        key_id: text(row, 3) ?? "",
+        provider: text(row, 4) ?? "",
+        ciphertext: text(row, 5) ?? "",
+        config: text(row, 6),
+        zone: text(row, 7),
+        variant: text(row, 8) ?? "",
+        models: text(row, 9),
+        options: text(row, 10),
+        base_url: text(row, 11),
+    }
+}
+
+priv fn text(row: std.json.DocNode, at: u64) -> Option<str> { gateway.batches.text_at(.Some(row), at) }
+
+/// Whether it answers with text and its key may be used for the model, in the place where the provider's keys work by themselves.
+pub fn Deployment.serves(p: Deployment, model: str, zones: Option<gateway.endpoint.Zones>) -> bool {
+    let models = list(p.models)
+    if !list(.Some(p.outputs.clone())).contains("text") || !(models.is_empty() || models.contains(model)) { return false }
+    let zone = p.zone ?? ""
+    if zone.is_empty() { return true }
+    zones is .Some(known) && known.scoped && known.default == zone
+}
+
+priv fn list(json: Option<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(said) = json else { return found }
+    let all = gateway.value.parse(said) catch { std.json.Bad { .. } => return found }
+    if all is .List(items) { for item in items { if item is .Text(name) { found.push(name.clone()) } } }
+    found
+}
+
+/// `providerVerificationCredentialFingerprint`: the key and everything that decides where it leads.
+pub fn Deployment.fingerprint(p: Deployment, secret: str) -> str {
+    let bound: gateway.value.Value = .List([
+        .Text(p.key_id.clone()), .Text(p.provider.clone()), .Text(p.ciphertext.clone()), json(p.config), text_or_null(p.zone), .Text(p.variant.clone()),
+        json(p.models), json(p.options), text_or_null(p.base_url),
+    ])
+    std.enc.hex_str(std.crypto.hmac_sha256(secret, "airside-verification-credential:v1:${gateway.value.to_json(bound).into_str_lossy()}"))
+}
+
+priv fn text_or_null(said: Option<str>) -> gateway.value.Value { if said is .Some(found) { .Text(found.clone()) } else { .Null } }
+
+priv fn json(said: Option<str>) -> gateway.value.Value { if said is .Some(found) { gateway.value.parse(found) ?? .Null } else { .Null } }

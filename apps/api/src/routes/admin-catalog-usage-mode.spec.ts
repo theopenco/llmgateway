@@ -4,7 +4,14 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { setAirsideModelServing } from "@llmgateway/actions";
-import { and, db, eq, gt, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	gt,
+	MAPPING_HISTORY_CUTOVER_SETTING_ID,
+	tables,
+} from "@llmgateway/db";
 
 const MODEL_ID = "catalog-mode-model";
 const PROVIDER_ID = "catalog-mode-provider";
@@ -27,6 +34,9 @@ interface CatalogResponse {
 
 async function clearFixtures() {
 	await db
+		.delete(tables.systemSetting)
+		.where(eq(tables.systemSetting.id, MAPPING_HISTORY_CUTOVER_SETTING_ID));
+	await db
 		.delete(tables.providerCompany)
 		.where(eq(tables.providerCompany.id, "history-company"));
 	await db
@@ -37,7 +47,7 @@ async function clearFixtures() {
 		.where(eq(tables.modelHistory.modelId, MODEL_ID));
 	await db
 		.delete(tables.modelProviderMapping)
-		.where(eq(tables.modelProviderMapping.id, MAPPING_ID));
+		.where(eq(tables.modelProviderMapping.modelId, MODEL_ID));
 	await db.delete(tables.model).where(eq(tables.model.id, MODEL_ID));
 	await db.delete(tables.provider).where(eq(tables.provider.id, PROVIDER_ID));
 }
@@ -391,6 +401,61 @@ describe("admin catalog usage mode", () => {
 				avgTimeToFirstToken: null,
 			});
 		}
+	});
+
+	it("reports a root mapping's detail across its regional mappings", async () => {
+		// Exact layout: each request is stored on one mapping.
+		await db.insert(tables.systemSetting).values({
+			id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+			enabled: true,
+			value: new Date(BUCKET.getTime() - ONE_HOUR_MS).toISOString(),
+		});
+		await db.insert(tables.modelProviderMapping).values({
+			id: `${MAPPING_ID}-eu`,
+			modelId: MODEL_ID,
+			providerId: PROVIDER_ID,
+			externalId: MODEL_ID,
+			region: "eu",
+		});
+		await db.insert(tables.modelProviderMappingHistory).values({
+			modelId: MODEL_ID,
+			providerId: PROVIDER_ID,
+			modelProviderMappingId: `${MAPPING_ID}-eu`,
+			minuteTimestamp: BUCKET,
+			usedMode: "credits",
+			logsCount: 4,
+		});
+		const path = `providers/${PROVIDER_ID}/models/${MODEL_ID}`;
+		expect(await fetchDetailStats(path, "credits")).toMatchObject({
+			logsCount: 7,
+			region: null,
+		});
+		const response = await app.request(
+			`/admin/${path}?window=24h&mode=credits&region=eu`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(response.status).toBe(200);
+		expect((await response.json()).mapping).toMatchObject({
+			logsCount: 4,
+			region: "eu",
+		});
+
+		// An empty window must not pick up an inactive mapping's stale counters.
+		await db
+			.delete(tables.modelProviderMappingHistory)
+			.where(eq(tables.modelProviderMappingHistory.modelId, MODEL_ID));
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ status: "inactive", logsCount: 5 })
+			.where(eq(tables.modelProviderMapping.id, `${MAPPING_ID}-eu`));
+		expect(await fetchDetailStats(path, "total")).toMatchObject({
+			logsCount: 0,
+		});
+		const regional = await app.request(
+			`/admin/${path}?window=24h&mode=total&region=eu`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect((await regional.json()).mapping).toMatchObject({ logsCount: 0 });
 	});
 
 	it("rejects narrowed project-scoped model detail", async () => {

@@ -6,14 +6,12 @@ const fixture = vi.hoisted(() => ({
 	apiKey: "pk-fixture" as string | undefined,
 	user: { id: "fixture-user" } as { id: string } | null,
 }));
-vi.mock("next/headers", () => ({
-	cookies: async () => ({ get: () => undefined }),
-}));
 vi.mock("@/lib/getUser", () => ({
 	getUser: async () => fixture.user,
 }));
-vi.mock("@/lib/constants", () => ({
-	getPlaygroundKeyForRequest: () => fixture.apiKey,
+vi.mock("@/lib/playground-key", () => ({
+	missingKeyMessage: () => "Missing API key",
+	resolvePlaygroundKey: async () => fixture.apiKey,
 }));
 vi.mock("@llmgateway/shared/gateway-url", () => ({
 	getGatewayApiBaseUrl: () => "https://gateway.test/v1",
@@ -53,7 +51,9 @@ describe("POST /api/decisions", () => {
 
 	it("rejects a missing playground key", async () => {
 		fixture.apiKey = undefined;
-		const response = await POST(request({}));
+		const response = await POST(
+			request({ model: "m", input: "hello", questions }),
+		);
 		expect(response.status).toBe(400);
 		expect(await response.json()).toEqual({ error: "Missing API key" });
 	});
@@ -78,6 +78,22 @@ describe("POST /api/decisions", () => {
 		);
 		expect(badQuestion.status).toBe(400);
 		expect((await badQuestion.json()).error).toMatch(/two named options/);
+		const blankThird = await POST(
+			request({
+				model: "m",
+				input: "hello",
+				questions: [
+					{
+						type: "choice",
+						name: "",
+						instructions: "x",
+						choices: [{ value: "a" }, { value: "b" }, { value: "" }],
+					},
+				],
+			}),
+		);
+		expect(blankThird.status).toBe(400);
+		expect((await blankThird.json()).error).toMatch(/name or remove option 3/i);
 
 		const malformed = await POST(
 			request({ model: "m", input: "hello", questions: [{ type: "choice" }] }),

@@ -10,8 +10,9 @@ import { ContentNextStep } from "@/components/content-next-step";
 import { CopyMarkdownButton } from "@/components/copy-markdown-button";
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
+import { JsonLd } from "@/components/seo/json-ld";
 import { blogAuthorSlug } from "@/lib/blog-authors";
-import { serializeJsonLd } from "@/lib/json-ld";
+import { contentSocialCard } from "@/lib/og";
 import { pageTitle } from "@/lib/page-title";
 import { getMarkdownOptions } from "@/lib/utils/markdown";
 import { plainTextFromMarkdown } from "@/lib/utils/plain-text";
@@ -136,37 +137,15 @@ export default async function BlogEntryPage({ params }: BlogEntryPageProps) {
 		],
 	};
 
-	// Follow whichever offer the post's inline cards already make, so the
-	// closing card and the rail reinforce them instead of competing.
-	const offer = entry.content.includes('variant="devpass"')
-		? "devpass"
-		: "gateway";
+	const offer =
+		entry.offer ??
+		(entry.content.includes('variant="devpass"') ? "devpass" : "gateway");
 
 	return (
 		<>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: serializeJsonLd(articleSchema),
-				}}
-			/>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: serializeJsonLd(breadcrumbSchema),
-				}}
-			/>
-			{faqSchema ? (
-				<script
-					type="application/ld+json"
-					// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-					dangerouslySetInnerHTML={{
-						__html: serializeJsonLd(faqSchema),
-					}}
-				/>
-			) : null}
+			<JsonLd data={articleSchema} />
+			<JsonLd data={breadcrumbSchema} />
+			{faqSchema ? <JsonLd data={faqSchema} /> : null}
 			<HeroRSC />
 			<div className="min-h-screen bg-white text-black dark:bg-black dark:text-white pt-30">
 				<main className="container mx-auto px-4 py-8">
@@ -288,8 +267,6 @@ export default async function BlogEntryPage({ params }: BlogEntryPageProps) {
 			</div>
 			<ContentConversionRail
 				surface="blog"
-				// Follow whichever offer the post's inline cards already make, so the
-				// rail reinforces them instead of competing.
 				variant={offer}
 				model={entry.model}
 			/>
@@ -323,6 +300,8 @@ export async function generateMetadata({
 		return {};
 	}
 
+	const socialCard = contentSocialCard(entry);
+
 	return {
 		title: pageTitle(entry.title),
 		authors: entry.author
@@ -331,6 +310,7 @@ export async function generateMetadata({
 		description: entry.summary ?? "LLM Gateway blog post",
 		alternates: { canonical: `/blog/${entry.slug}` },
 		openGraph: {
+			...socialCard,
 			title: entry.title,
 			description: entry.summary ?? "LLM Gateway blog post",
 			type: "article",
@@ -340,6 +320,7 @@ export async function generateMetadata({
 			authors: entry.author?.url ? [entry.author.url] : undefined,
 		},
 		twitter: {
+			...socialCard,
 			card: "summary_large_image",
 			title: entry.title,
 			description: entry.summary ?? "LLM Gateway blog post",

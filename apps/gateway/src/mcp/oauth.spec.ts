@@ -76,7 +76,7 @@ async function token(params: Record<string, string>) {
 	};
 }
 
-async function callMcp(bearer: string): Promise<number> {
+async function callMcp(bearer: string, nameLength = 0): Promise<number> {
 	const response = await app.request("/mcp", {
 		method: "POST",
 		headers: {
@@ -91,7 +91,10 @@ async function callMcp(bearer: string): Promise<number> {
 			params: {
 				protocolVersion: LATEST_PROTOCOL_VERSION,
 				capabilities: {},
-				clientInfo: { name: "oauth-spec", version: "1.0.0" },
+				clientInfo: {
+					name: "oauth-spec".padEnd(nameLength),
+					version: "1.0.0",
+				},
 			},
 		}),
 	});
@@ -269,6 +272,7 @@ describe("MCP OAuth", () => {
 		expect(tokens.refresh_token).toBeDefined();
 		expect(JSON.stringify(tokens).includes(API_KEY)).toBe(false);
 		expect(await callMcp(tokens.access_token!)).toBe(200);
+		expect(await callMcp(tokens.access_token!, 1_000_000)).toBe(200);
 		expect(await callMcp("mcp_at_unknown")).toBe(401);
 
 		const replay = await token({

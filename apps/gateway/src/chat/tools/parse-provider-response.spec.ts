@@ -23,6 +23,109 @@ vi.mock("@llmgateway/logger", () => ({
 }));
 
 describe("parseProviderResponse", () => {
+	describe("refusals", () => {
+		const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+
+		it("reads a Responses API refusal part apart from content", () => {
+			const result = parseProviderResponse("openai", "gpt-5-mini", {
+				output: [
+					{
+						type: "message",
+						role: "assistant",
+						content: [{ type: "refusal", refusal: "I can't help." }],
+					},
+				],
+				usage,
+				status: "completed",
+			});
+			expect(result.refusal).toBe("I can't help.");
+			expect(result.content).toBeNull();
+			expect(result.finishReason).toBe("stop");
+		});
+
+		it("keeps mixed output text and refusal separate", () => {
+			const result = parseProviderResponse("openai", "gpt-5-mini", {
+				output: [
+					{
+						type: "message",
+						role: "assistant",
+						content: [
+							{ type: "output_text", text: "Partial answer." },
+							{ type: "refusal", refusal: "I can't continue." },
+						],
+					},
+				],
+				usage,
+				status: "completed",
+			});
+			expect(result.content).toBe("Partial answer.");
+			expect(result.refusal).toBe("I can't continue.");
+		});
+
+		it("captures a chat completions message.refusal", () => {
+			const result = parseProviderResponse("openai", "gpt-4o-mini", {
+				choices: [
+					{
+						index: 0,
+						message: {
+							role: "assistant",
+							content: null,
+							refusal: "I can't help.",
+						},
+						finish_reason: "stop",
+					},
+				],
+				usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+			});
+			expect(result.refusal).toBe("I can't help.");
+			expect(result.content).toBeNull();
+			expect(result.finishReason).toBe("stop");
+		});
+	});
+
+	describe("images a provider lists itself", () => {
+		const parse = (images: unknown) =>
+			parseProviderResponse("custom", "tenant-model", {
+				choices: [
+					{
+						message: { role: "assistant", content: "Here.", images },
+						finish_reason: "stop",
+					},
+				],
+			}).images;
+		const image = (index: number) => ({
+			type: "image_url",
+			image_url: { url: `https://cdn.example.com/${index}.png` },
+		});
+
+		it("keeps the first 16 to download and all inline ones", () => {
+			const listed = Array.from({ length: 100 }, (_, index) => image(index));
+			const inline = Array(20).fill({
+				type: "image_url",
+				image_url: { url: "data:image/png;base64,AAAA" },
+			});
+			expect(
+				parse([null, "https://x.test/a.png", { image_url: "b" }, ...listed]),
+			).toEqual(listed.slice(0, 16));
+			expect(parse([...inline, ...listed])).toEqual([
+				...inline,
+				...listed.slice(0, 16),
+			]);
+		});
+
+		it("types an image, so that image safety finds it", () => {
+			const { image_url } = image(0);
+			expect(parse([{ image_url }])).toEqual([image(0)]);
+		});
+
+		it.each([{ length: 100 }, "https://cdn.example.com/a.png", 7])(
+			"takes none from %j",
+			(images) => {
+				expect(parse(images)).toEqual([]);
+			},
+		);
+	});
+
 	describe("zai web search", () => {
 		it("counts requested web search when the response omits result metadata", () => {
 			const json = {
@@ -203,6 +306,35 @@ describe("parseProviderResponse", () => {
 
 			expect(result.images).toEqual([]);
 			expect(result.finishReason).toBe("content_filter");
+		});
+	});
+
+	describe("meta images api", () => {
+		it("extracts every Muse Image 2 image as a data URL with usage", () => {
+			// RIFF....WEBP header, the format Muse Image 2 returns by default.
+			const webp = Buffer.from("RIFF\0\0\0\0WEBPVP8 ").toString("base64");
+			const result = parseProviderResponse("meta", "muse-image-2.0", {
+				created: 1797466073,
+				data: [{ b64_json: webp }, { b64_json: webp }],
+				output_format: "webp",
+				background: "opaque",
+				usage: { input_tokens: 2982, output_tokens: 3009, total_tokens: 5991 },
+				size: "512x512",
+			});
+
+			expect(result.images).toEqual([
+				{
+					type: "image_url",
+					image_url: { url: `data:image/webp;base64,${webp}` },
+				},
+				{
+					type: "image_url",
+					image_url: { url: `data:image/webp;base64,${webp}` },
+				},
+			]);
+			expect(result.finishReason).toBe("stop");
+			expect(result.promptTokens).toBe(2982);
+			expect(result.completionTokens).toBe(3009);
 		});
 	});
 
@@ -1299,6 +1431,32 @@ describe("parseProviderResponse", () => {
 		});
 	});
 
+	describe("mistral finish reason mapping", () => {
+		it("maps 'model_length' finish reason to 'length'", () => {
+			const json = {
+				choices: [
+					{
+						message: { content: "Hello", role: "assistant" },
+						finish_reason: "model_length",
+					},
+				],
+				usage: {
+					prompt_tokens: 10,
+					completion_tokens: 5,
+					total_tokens: 15,
+				},
+			};
+
+			const result = parseProviderResponse(
+				"mistral",
+				"mistral-large-latest",
+				json,
+			);
+
+			expect(result.finishReason).toBe("length");
+		});
+	});
+
 	describe("novita finish reason mapping", () => {
 		it("maps 'abort' finish reason to 'upstream_error'", () => {
 			const json = {
@@ -1514,6 +1672,26 @@ describe("parseProviderResponse", () => {
 	});
 
 	describe("openai-format finish reason mapping", () => {
+		it("maps 'sensitive' finish reason to 'content_filter' for zai", () => {
+			const json = {
+				choices: [
+					{
+						message: { content: "", role: "assistant" },
+						finish_reason: "sensitive",
+					},
+				],
+				usage: {
+					prompt_tokens: 10,
+					completion_tokens: 0,
+					total_tokens: 10,
+				},
+			};
+
+			const result = parseProviderResponse("zai", "glm-5.2", json);
+
+			expect(result.finishReason).toBe("content_filter");
+		});
+
 		it("maps 'abort' finish reason to 'upstream_error' for minimax", () => {
 			const json = {
 				choices: [

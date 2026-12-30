@@ -60,12 +60,14 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import {
 	getClientSafetyIdentifierParams,
 	clientSafetyIdentifierFields,
 	formSafetyIdentifierFields,
 } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
+import { clientFacingUpstreamFailureMessage } from "@/lib/stealth-provider-errors.js";
 import { isTimeoutError } from "@/lib/timeout-config.js";
 import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
@@ -74,6 +76,7 @@ import {
 	getProviderHeaders,
 	getUpstreamRequestId,
 	createUpstreamClientRequestId,
+	logRefusedUrl,
 	providerKeyLabel,
 	readProviderKey,
 	trimTrailingSlashes,
@@ -81,14 +84,18 @@ import {
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { models as modelDefinitions } from "@llmgateway/models";
-import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import {
-	assertSafeUserContentUrl,
-	isTransientHostResolutionError,
-} from "@llmgateway/shared/url-safety-node";
+	isRefusedUrlError,
+	NUL_CHARACTER_MESSAGE,
+	REFUSED_URL_MESSAGE,
+	RefusedUrlError,
+} from "@llmgateway/shared";
+import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
 
 import {
 	buildTranscriptionBody,
+	getTranscriptionDefaultBaseUrl,
 	extractTranscriptionTokenUsage,
 	getTranscriptionHeaders,
 	getTranscriptionUpstreamPath,
@@ -113,7 +120,7 @@ const transcriptionFormSchema = z
 	.object({
 		model: z.string().openapi({
 			description: "ID of the transcription (speech-to-text) model to use.",
-			example: "grok-stt-1-0",
+			example: "grok-stt-2-0",
 		}),
 		file: z.any().optional().openapi({
 			type: "string",
@@ -163,6 +170,10 @@ const transcriptionResponseSchema = z
 		language: z.string().optional(),
 		duration: z.number().optional(),
 		words: z.array(transcriptionWordSchema).optional(),
+		segments: z.array(transcriptionWordSchema).optional().openapi({
+			description:
+				"Diarized segments with `speaker`, for models without word-level timestamps.",
+		}),
 		channels: z.array(z.record(z.string(), z.unknown())).optional(),
 		usage: usageWithCostSchema.optional(),
 	})
@@ -188,8 +199,8 @@ function findTranscriptionMapping(modelId: string): {
 	explicitProvider: boolean;
 } | null {
 	// Split an optional "<provider>/<model>" prefix so callers can pin a
-	// provider explicitly. Transcription currently resolves to a single
-	// provider, but the shape mirrors the ocr/speech endpoints for consistency.
+	// provider explicitly. Unprefixed, the first transcription mapping in
+	// catalogue order wins; there is no price routing or fallback.
 	let requestedProvider: string | undefined;
 	let modelKey = modelId;
 	const slashIdx = modelId.indexOf("/");
@@ -197,10 +208,14 @@ function findTranscriptionMapping(modelId: string): {
 		requestedProvider = modelId.slice(0, slashIdx);
 		modelKey = modelId.slice(slashIdx + 1);
 	}
+	const now = new Date();
 	for (const model of modelDefinitions) {
 		for (const mapping of model.providers) {
 			const candidate = mapping as ProviderModelMapping;
 			if (!candidate.transcriptions) {
+				continue;
+			}
+			if (candidate.deactivatedAt && candidate.deactivatedAt <= now) {
 				continue;
 			}
 			if (requestedProvider && candidate.providerId !== requestedProvider) {
@@ -345,6 +360,14 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 		);
 	}
 
+	if (
+		Object.values(formBody)
+			.flat()
+			.some((value) => typeof value === "string" && value.includes("\0"))
+	) {
+		throw new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
+	}
+
 	const firstString = (value: unknown): string | undefined => {
 		const single = Array.isArray(value) ? value[0] : value;
 		return typeof single === "string" && single.length > 0 ? single : undefined;
@@ -468,20 +491,24 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 		try {
 			// The guard lets data: URLs through; the provider must fetch the URL.
 			if (!/^https?:\/\//i.test(url)) {
-				throw new Error("Content URL must use https");
+				throw new RefusedUrlError({
+					reason: "not https",
+					host: URL.canParse(url) ? new URL(url).hostname : undefined,
+				});
 			}
 			await assertSafeUserContentUrl(url);
 		} catch (error) {
-			// A resolver outage is ours to retry, not the caller's input to fix.
-			if (isTransientHostResolutionError(error)) {
-				throw new HTTPException(503, {
-					message: error instanceof Error ? error.message : String(error),
-				});
+			if (!isRefusedUrlError(error)) {
+				throw error;
 			}
+			logRefusedUrl(error, {
+				organizationId: (await findProjectById(apiKey.projectId))
+					?.organizationId,
+			});
 			return c.json(
 				{
 					error: {
-						message: `Invalid audio URL: ${error instanceof Error ? error.message : String(error)}`,
+						message: REFUSED_URL_MESSAGE,
 						type: "invalid_request_error",
 						param: "url",
 						code: "invalid_url",
@@ -776,6 +803,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 					{ providerKey, managedKey },
 					{ configIndex, variant: envVariant },
 				) ??
+				getTranscriptionDefaultBaseUrl(providerId) ??
 				getProviderDefaultBaseUrl(providerId),
 		);
 		if (!resolvedBaseUrl) {
@@ -1032,9 +1060,14 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				return c.json(
 					{
 						error: {
-							message: isTimeout
-								? `Upstream provider timeout: ${fetchError.message}`
-								: `Failed to connect to provider: ${fetchError.message}`,
+							message: clientFacingUpstreamFailureMessage(
+								providerId,
+								isTimeout
+									? "Upstream provider timeout"
+									: "Failed to connect to provider",
+								fetchError.message,
+								credentialSource,
+							),
 							type: isTimeout ? "upstream_timeout" : "upstream_error",
 							param: null,
 							code: isTimeout ? "timeout" : "fetch_failed",
@@ -1165,6 +1198,23 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 					continue;
 				}
 
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
+					finishReason,
+					credentialSource,
+				});
+				if (accountError) {
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
+				}
+
 				const normalizedUpstreamError: TranscriptionErrorBody = {
 					error: {
 						message:
@@ -1248,10 +1298,17 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 			} else {
 				// Billed on audio duration: inputAudioHourPrice is USD per hour of
 				// input audio, the upstream reports duration in seconds.
-				const hourPrice = Number(mapping.inputAudioHourPrice ?? "0");
 				inputCost =
 					audioDurationSeconds !== null
-						? (audioDurationSeconds / 3600) * hourPrice
+						? new Decimal(
+								Math.max(
+									audioDurationSeconds,
+									mapping.minBilledAudioSeconds ?? 0,
+								),
+							)
+								.div(3600)
+								.times(mapping.inputAudioHourPrice ?? "0")
+								.toNumber()
 						: 0;
 			}
 			const cost = new Decimal(inputCost)

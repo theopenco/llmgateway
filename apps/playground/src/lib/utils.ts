@@ -1,6 +1,8 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 
+import { toLoungeErrorMessage } from "@/lib/gateway-error";
+
 export function cn(...inputs: ClassValue[]) {
 	return twMerge(clsx(inputs));
 }
@@ -35,13 +37,17 @@ function getStringErrorMessage(value: unknown): string | null {
 	}
 
 	try {
-		return getErrorMessage(JSON.parse(message));
+		return readErrorMessage(JSON.parse(message));
 	} catch {
 		return message;
 	}
 }
 
 export function getErrorMessage(error: unknown): string {
+	return toLoungeErrorMessage(readErrorMessage(error));
+}
+
+function readErrorMessage(error: unknown): string {
 	if (!error) {
 		return "An unknown error occurred";
 	}

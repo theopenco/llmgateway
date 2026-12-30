@@ -1,6 +1,10 @@
 import { cache } from "react";
 
-import { fetchModelsResponseFromApi } from "@llmgateway/shared/components";
+import { expandVirtualModels, getVirtualAliasName } from "@llmgateway/models";
+import {
+	fetchModelsResponseFromApi,
+	pickKeys,
+} from "@llmgateway/shared/components";
 
 export interface ApiProvider {
 	id: string;
@@ -25,6 +29,7 @@ export interface ApiModelProviderMapping {
 	externalId: string;
 	region?: string | null;
 	inputPrice: string | null;
+	inputCharacterPrice?: string | null;
 	outputPrice: string | null;
 	cachedInputPrice: string | null;
 	cacheWriteInputPrice: string | null;
@@ -54,6 +59,7 @@ export interface ApiModelProviderMapping {
 	jsonOutputSchema: boolean | null;
 	webSearch: boolean | null;
 	realtime: boolean | null;
+	realtimeProtocol: "live" | null;
 	realtimeTranscription: boolean | null;
 	realtimeTranscriptionTurnDetection: boolean | null;
 	speechGenerations: boolean | null;
@@ -90,6 +96,79 @@ export interface ApiModel {
 	mappings: ApiModelProviderMapping[];
 }
 
+const API_MODEL_KEYS = {
+	id: true,
+	createdAt: true,
+	releasedAt: true,
+	name: true,
+	aliases: true,
+	description: true,
+	family: true,
+	free: true,
+	output: true,
+	imageInputRequired: true,
+	stability: true,
+	status: true,
+	mappings: true,
+} satisfies Record<keyof ApiModel, true>;
+
+const API_MAPPING_KEYS = {
+	id: true,
+	createdAt: true,
+	modelId: true,
+	providerId: true,
+	externalId: true,
+	region: true,
+	inputPrice: true,
+	inputCharacterPrice: true,
+	outputPrice: true,
+	cachedInputPrice: true,
+	cacheWriteInputPrice: true,
+	cacheWriteInputPrice1h: true,
+	imageInputPrice: true,
+	imageOutputPrice: true,
+	imageInputTokensByResolution: true,
+	imageOutputTokensByResolution: true,
+	inputAudioPrice: true,
+	cachedInputAudioPrice: true,
+	outputAudioPrice: true,
+	requestPrice: true,
+	inputAudioHourPrice: true,
+	contextSize: true,
+	maxOutput: true,
+	streaming: true,
+	vision: true,
+	audio: true,
+	document: true,
+	reasoning: true,
+	reasoningEfforts: true,
+	reasoningOutput: true,
+	tools: true,
+	jsonOutput: true,
+	jsonOutputSchema: true,
+	webSearch: true,
+	realtime: true,
+	realtimeProtocol: true,
+	realtimeTranscription: true,
+	realtimeTranscriptionTurnDetection: true,
+	speechGenerations: true,
+	supportedVoices: true,
+	discount: true,
+	stability: true,
+	supportedParameters: true,
+	supportedVideoSizes: true,
+	supportedVideoDurationsSeconds: true,
+	supportedVideoDurationsSecondsImageToVideo: true,
+	supportsVideoAudio: true,
+	supportsVideoWithoutAudio: true,
+	perSecondPrice: true,
+	perImagePrice: true,
+	serviceTiers: true,
+	deprecatedAt: true,
+	deactivatedAt: true,
+	status: true,
+} satisfies Record<keyof ApiModelProviderMapping, true>;
+
 const API_URL =
 	process.env.API_BACKEND_URL ?? process.env.API_URL ?? "http://localhost:4002";
 
@@ -99,26 +178,52 @@ const API_URL =
 // catalogue 60s cross-request reuse and keeps serving the last good data
 // through an API blip. React's cache() stays as the per-request dedup layer.
 const MODELS_MEMO_TTL_MS = 60_000;
+// Concurrent callers share one in-flight refresh, so a stalled response must
+// not hold them all: the deadline covers the body read too, and on timeout
+// the catch below serves the last good memo while the slot frees.
+const MODELS_FETCH_TIMEOUT_MS = 30_000;
 let modelsMemo: { data: ApiModel[]; fetchedAt: number } | null = null;
+let modelsInFlight: Promise<ApiModel[]> | null = null;
 
-export const fetchModels = cache(async (): Promise<ApiModel[]> => {
-	if (modelsMemo && Date.now() - modelsMemo.fetchedAt < MODELS_MEMO_TTL_MS) {
-		return modelsMemo.data;
-	}
+async function loadModels(): Promise<ApiModel[]> {
 	try {
-		const response = await fetchModelsResponseFromApi(API_URL);
+		const response = await fetchModelsResponseFromApi(
+			API_URL,
+			AbortSignal.timeout(MODELS_FETCH_TIMEOUT_MS),
+		);
 		if (!response.ok) {
 			console.error("Failed to fetch models:", response.statusText);
 			return modelsMemo?.data ?? [];
 		}
 		const data = await response.json();
-		const models = (data.models ?? []) as ApiModel[];
+		const models: ApiModel[] = expandVirtualModels(
+			((data.models ?? []) as ApiModel[]).map((model) => ({
+				...pickKeys(model, API_MODEL_KEYS),
+				mappings: model.mappings.map((mapping) =>
+					pickKeys(mapping, API_MAPPING_KEYS),
+				),
+			})),
+			getVirtualAliasName,
+		);
 		modelsMemo = { data: models, fetchedAt: Date.now() };
 		return models;
 	} catch (error) {
 		console.error("Error fetching models:", error);
 		return modelsMemo?.data ?? [];
 	}
+}
+
+export const fetchModels = cache(async (): Promise<ApiModel[]> => {
+	if (modelsMemo && Date.now() - modelsMemo.fetchedAt < MODELS_MEMO_TTL_MS) {
+		return modelsMemo.data;
+	}
+	// Share one refresh across concurrent requests: the payload is large and
+	// every page calls this, so a memo expiry must not fan out one fetch,
+	// JSON parse and pickKeys pass per in-flight render.
+	modelsInFlight ??= loadModels().finally(() => {
+		modelsInFlight = null;
+	});
+	return await modelsInFlight;
 });
 
 export const fetchProviders = cache(async (): Promise<ApiProvider[]> => {

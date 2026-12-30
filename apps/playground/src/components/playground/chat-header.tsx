@@ -4,10 +4,10 @@ import { ModelSelector } from "@/components/model-selector";
 import { ConnectorsDialog } from "@/components/playground/connectors-dialog";
 import { ShareChatDialog } from "@/components/playground/share-chat-dialog";
 import { TempChatSwitcher } from "@/components/playground/temp-chat-switcher";
-import { Label } from "@/components/ui/label";
 import { SidebarTrigger } from "@/components/ui/sidebar";
-import { Switch } from "@/components/ui/switch";
 import { TooltipProvider } from "@/components/ui/tooltip";
+
+import { ComparisonToggle } from "./comparison-toggle";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Organization } from "@/lib/types";
@@ -19,7 +19,7 @@ interface ChatHeaderProps {
 	setSelectedModel: (model: string) => void;
 	comparisonEnabled: boolean;
 	onComparisonEnabledChange: (enabled: boolean) => void;
-	hideCompare?: boolean;
+	comparisonDisabled?: boolean;
 	showGlobalModelSelector: boolean;
 	isTemporaryChat: boolean;
 	onToggleTemporaryChat: () => void;
@@ -42,7 +42,7 @@ export const ChatHeader = ({
 	setSelectedModel,
 	comparisonEnabled,
 	onComparisonEnabledChange,
-	hideCompare = false,
+	comparisonDisabled = false,
 	showGlobalModelSelector,
 	isTemporaryChat,
 	onToggleTemporaryChat,
@@ -96,29 +96,13 @@ export const ChatHeader = ({
 				<TooltipProvider>
 					<ConnectorsDialog />
 				</TooltipProvider>
-				{isTemporaryChat ? null : !hideCompare || comparisonEnabled ? (
-					<div className="hidden items-center gap-2 md:flex">
-						{hideCompare ? (
-							<span className="text-muted-foreground text-xs">
-								Comparison mode
-							</span>
-						) : (
-							<>
-								<Label
-									htmlFor="comparison-mode"
-									className="text-muted-foreground text-xs"
-								>
-									Comparison mode
-								</Label>
-								<Switch
-									id="comparison-mode"
-									checked={comparisonEnabled}
-									onCheckedChange={onComparisonEnabledChange}
-								/>
-							</>
-						)}
-					</div>
-				) : null}
+				{!isTemporaryChat && (
+					<ComparisonToggle
+						checked={comparisonEnabled}
+						disabled={comparisonDisabled}
+						onChange={onComparisonEnabledChange}
+					/>
+				)}
 			</div>
 		</header>
 	);

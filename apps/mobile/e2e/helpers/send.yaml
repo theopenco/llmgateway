@@ -1,0 +1,10 @@
+appId: io.llmgateway.lounge
+---
+# Sends TEXT and waits for the whole reply.
+- tapOn:
+    id: "field-message"
+- inputText: ${TEXT}
+- tapOn: "Send message"
+- extendedWaitUntil:
+    visible: "Retry last response"
+    timeout: 45000

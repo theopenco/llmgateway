@@ -10,6 +10,8 @@ import {
 import { z } from "zod";
 
 import { findApiKeyByToken } from "@/lib/cached-queries.js";
+import { parseBearerToken } from "@/lib/extract-api-token.js";
+import { assertKeyCreatorVerified } from "@/lib/unverified-account.js";
 
 import { redisClient } from "@llmgateway/cache";
 import { getApiKeyHashSecrets } from "@llmgateway/shared/api-key-hash";
@@ -617,9 +619,7 @@ async function oauthRegisterHandler(c: Context): Promise<Response> {
 	}
 
 	const authHeader = c.req.header("Authorization");
-	const apiKey =
-		body.api_key ??
-		(authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : undefined);
+	const apiKey = body.api_key ?? parseBearerToken(authHeader) ?? undefined;
 	if (!apiKey) {
 		return oauthError(
 			c,
@@ -627,6 +627,7 @@ async function oauthRegisterHandler(c: Context): Promise<Response> {
 			"API key required. Provide your LLM Gateway API key in the request body as 'api_key' or in Authorization header.",
 		);
 	}
+	await assertKeyCreatorVerified(apiKey, c.req.path);
 	if (!(await isUsableApiKey(apiKey))) {
 		return oauthError(
 			c,

@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
-import { getModelIdsByProvider } from "@llmgateway/shared";
+import {
+	getModelIdsByProvider,
+	getModelIdsByProviderAndKind,
+} from "@llmgateway/shared";
 
 import { syncProviderKeyModels } from "./provider-key-model-sync.js";
 
@@ -14,6 +17,8 @@ import type { ProviderKeyModelSyncMetadata } from "@llmgateway/db";
 const originalHashSecret = process.env.GATEWAY_API_KEY_HASH_SECRET;
 const bedrockModels = getModelIdsByProvider().get("aws-bedrock") ?? [];
 const [allowedModel, workingModel] = bedrockModels;
+const bedrockKinds = getModelIdsByProviderAndKind().get("aws-bedrock");
+const rerankModels = bedrockKinds?.rerank ?? [];
 
 async function createKey(
 	values: {
@@ -21,6 +26,7 @@ async function createKey(
 		allowedModels?: string[] | null;
 		modelSyncExcluded?: string[];
 		modelSyncEnabled?: boolean;
+		trafficScope?: "all" | "internal";
 	} = {},
 ) {
 	const id = `model-sync-key-${randomUUID()}`;
@@ -35,6 +41,7 @@ async function createKey(
 				: values.allowedModels,
 		modelSyncExcluded: values.modelSyncExcluded,
 		modelSyncEnabled: values.modelSyncEnabled,
+		trafficScope: values.trafficScope,
 	});
 	return id;
 }
@@ -83,6 +90,7 @@ describe("syncProviderKeyModels", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await db.delete(tables.platformAuditLog);
 		await db
 			.delete(tables.providerKey)
@@ -112,7 +120,9 @@ describe("syncProviderKeyModels", () => {
 		const metadata = entry?.metadata as
 			ProviderKeyModelSyncMetadata | null | undefined;
 		expect(metadata?.added).toEqual([workingModel]);
-		expect(metadata?.probed).toBe(bedrockModels.length - 1);
+		expect(metadata?.probed).toBe(
+			bedrockModels.length - 1 - rerankModels.length,
+		);
 		expect(metadata?.failed).toContainEqual({
 			model: bedrockModels[2],
 			statusCode: 404,
@@ -141,6 +151,13 @@ describe("syncProviderKeyModels", () => {
 		expect(await historyOf(id)).toEqual([]);
 	});
 
+	it("skips an internal-only key", async () => {
+		await createKey({ trafficScope: "internal" });
+
+		expect(await syncProviderKeyModels({ probe })).toBe(0);
+		expect(probe).not.toHaveBeenCalled();
+	});
+
 	it("counts models without a live probe as skipped", async () => {
 		const id = await createKey();
 
@@ -159,6 +176,62 @@ describe("syncProviderKeyModels", () => {
 			added: [],
 		});
 		expect(await allowedModelsOf(id)).toEqual([allowedModel]);
+	});
+
+	// The two rerank cases run the real probe, so they also see its requests.
+	it("never tests or enables a rerank model, though it would pass", async () => {
+		expect(rerankModels.length).toBeGreaterThan(0);
+		const fetchMock = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async () =>
+				Response.json({
+					results: [
+						{ index: 0, relevance_score: 0.1 },
+						{ index: 1, relevance_score: 0.9 },
+					],
+				}),
+			);
+		const id = await createKey();
+
+		expect(await syncProviderKeyModels()).toBe(1);
+
+		const allowed = await allowedModelsOf(id);
+		for (const model of rerankModels) {
+			expect(allowed).not.toContain(model);
+		}
+		expect(
+			fetchMock.mock.calls.filter(([url]) => String(url).includes("rerank")),
+		).toEqual([]);
+		// Every other model type still syncs.
+		expect(allowed).toEqual(
+			expect.arrayContaining([
+				...(bedrockKinds?.text ?? []),
+				...(bedrockKinds?.embedding ?? []),
+			]),
+		);
+		const [entry] = await historyOf(id);
+		expect(entry?.metadata).toMatchObject({
+			skipped: rerankModels.length + (bedrockKinds?.video.length ?? 0),
+			failed: [],
+		});
+	});
+
+	it("keeps a rerank model allowed by hand, though it would fail", async () => {
+		const fetchMock = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async () =>
+				Response.json({ message: "no access" }, { status: 403 }),
+			);
+		const byHand = [allowedModel!, ...rerankModels];
+		const id = await createKey({ allowedModels: byHand });
+
+		expect(await syncProviderKeyModels()).toBe(1);
+
+		expect(await allowedModelsOf(id)).toEqual(byHand);
+		expect(fetchMock).toHaveBeenCalled();
+		expect(
+			fetchMock.mock.calls.filter(([url]) => String(url).includes("rerank")),
+		).toEqual([]);
 	});
 
 	it("passes the stop signal to probes and drops an aborted run", async () => {

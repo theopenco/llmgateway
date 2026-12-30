@@ -79,7 +79,8 @@ const capabilityTests: Record<
 	video: (mapping) => mapping.videoGenerations === true,
 	image: (mapping) => mapping.imageGenerations === true,
 	audio: (mapping) => mapping.speechGenerations === true,
-	calls: (mapping) => mapping.realtime === true,
+	calls: (mapping) =>
+		mapping.realtime === true && mapping.realtimeProtocol !== "live",
 	decisions: (mapping, output) =>
 		mapping.decisions === true || output.includes("decision"),
 };

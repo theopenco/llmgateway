@@ -278,6 +278,7 @@ const EXPECTED_REGIONS: Record<string, string[]> = {
 	"gpt-6.1-terra": ["global", "us", "us-east-1"],
 	"gpt-6.2-astra": ["global", "us", "us-east-1"],
 	"gpt-6.2-sol": ["global", "us", "us-east-1"],
+	"gpt-6.3-astra": ["global", "us", "us-east-1"],
 };
 
 const PRICE_FIELDS = [
@@ -507,6 +508,7 @@ describe("OpenAI models on AWS Bedrock", () => {
 			"gpt-6.1-terra",
 			"gpt-6.2-astra",
 			"gpt-6.2-sol",
+			"gpt-6.3-astra",
 		]);
 		for (const { modelId, routes } of mantleEntries) {
 			for (const route of routes) {

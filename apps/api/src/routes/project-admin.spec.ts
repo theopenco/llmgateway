@@ -309,6 +309,58 @@ describe("project admin access", () => {
 		);
 	});
 
+	test.each([
+		["developer", 404],
+		["project_admin", 200],
+		["admin", 200],
+		["owner", 200],
+	] as const)(
+		"a %s reading the IAM rules of a teammate's key gets %i",
+		async (role, status) => {
+			await db
+				.update(tables.userOrganization)
+				.set({ role })
+				.where(eq(tables.userOrganization.id, membershipId));
+			await db.insert(tables.apiKeyIamRule).values({
+				id: "peer-rule",
+				apiKeyId: `${projectId}-key`,
+				ruleType: "allow_ip_cidrs",
+				ruleValue: { ipCidrs: ["203.0.113.0/24"] },
+			});
+
+			const response = await request(`/keys/api/${projectId}-key/iam`);
+
+			expect(response.status).toBe(status);
+			expect((await response.text()).includes("203.0.113.0/24")).toBe(
+				status === 200,
+			);
+		},
+	);
+
+	test("a developer reads the IAM rules of their own key", async () => {
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "developer" })
+			.where(eq(tables.userOrganization.id, membershipId));
+		await db
+			.update(tables.apiKey)
+			.set({ createdBy: "test-user-id" })
+			.where(eq(tables.apiKey.id, `${projectId}-key`));
+		await db.insert(tables.apiKeyIamRule).values({
+			id: "own-rule",
+			apiKeyId: `${projectId}-key`,
+			ruleType: "allow_models",
+			ruleValue: { models: ["openai/gpt-4o-mini"] },
+		});
+
+		const response = await request(`/keys/api/${projectId}-key/iam`);
+
+		expect(response.status).toBe(200);
+		expect((await response.json()).rules).toEqual([
+			expect.objectContaining({ id: "own-rule" }),
+		]);
+	});
+
 	test("owners assign, change, and revoke project admin grants", async () => {
 		await db
 			.update(tables.userOrganization)

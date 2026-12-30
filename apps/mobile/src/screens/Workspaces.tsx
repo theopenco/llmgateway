@@ -1,9 +1,18 @@
 import { useMutation } from "@tanstack/react-query";
 import { useRef } from "react";
-import { Text, View } from "react-native";
+import { Text } from "react-native";
 
 import { api } from "@/api/client";
-import { Button, ErrorNotice, Loading, Screen, styles } from "@/components/ui";
+import {
+	Button,
+	ErrorNotice,
+	Icon,
+	ListRow,
+	ListSection,
+	Loading,
+	Screen,
+	styles,
+} from "@/components/ui";
 import { selectWorkspace } from "@/lib/workspace";
 
 export function Workspaces({
@@ -17,7 +26,7 @@ export function Workspaces({
 	onCancel?: () => void;
 	fullScreen?: boolean;
 }) {
-	const switching = useRef(false);
+	const switchingRef = useRef(false);
 	const organizations = api.useQuery("get", "/orgs", {
 		params: { query: { includeChat: "true" } },
 	});
@@ -25,47 +34,67 @@ export function Workspaces({
 		mutationFn: selectWorkspace,
 		onSuccess: onSelect,
 		onSettled: () => {
-			switching.current = false;
+			switchingRef.current = false;
 		},
 	});
 	return (
 		<Screen fullScreen={fullScreen}>
-			<Text style={styles.title}>Your workspaces</Text>
-			<Text style={styles.muted}>
-				Choose which workspace your conversations and usage belong to.
+			<Text role="heading" style={styles.title}>
+				Your workspaces
 			</Text>
-			<ErrorNotice error={organizations.error ?? select.error} />
+			<Text style={styles.muted}>
+				Conversations, creations, and usage belong to the workspace you choose.
+				Your skills and connected apps follow you everywhere.
+			</Text>
+			<ErrorNotice
+				error={organizations.error ?? select.error}
+				onRetry={
+					organizations.isError ? () => void organizations.refetch() : undefined
+				}
+			/>
 			{organizations.isPending && <Loading />}
+			{!!organizations.data && (
+				<ListSection>
+					{organizations.data.organizations.map((organization) => {
+						const personal = organization.kind === "chat";
+						const name = personal ? "Personal Lounge" : organization.name;
+						const current = organization.id === currentId;
+						return (
+							<ListRow
+								key={organization.id}
+								icon={personal ? "user" : "building"}
+								title={name}
+								accessibilityLabel={`Use ${name}`}
+								subtitle={
+									current
+										? "Current workspace"
+										: personal
+											? "Your personal membership"
+											: "Organization workspace"
+								}
+								chevron={false}
+								trailing={
+									current ? (
+										<Icon name="check" size={18} color="gold" weight="bold" />
+									) : select.isPending &&
+									  select.variables === organization.id ? (
+										<Loading />
+									) : undefined
+								}
+								disabled={current || select.isPending}
+								onPress={() => {
+									if (switchingRef.current) {
+										return;
+									}
+									switchingRef.current = true;
+									select.mutate(organization.id);
+								}}
+							/>
+						);
+					})}
+				</ListSection>
+			)}
 			{onCancel && <Button title="Back" secondary onPress={onCancel} />}
-			{organizations.data?.organizations.map((organization) => (
-				<View key={organization.id} style={styles.card}>
-					<Text style={styles.heading}>
-						{organization.kind === "chat"
-							? "Personal Lounge"
-							: organization.name}
-					</Text>
-					<Text style={styles.muted}>
-						{organization.id === currentId
-							? "Current workspace"
-							: organization.kind === "chat"
-								? "Your personal membership"
-								: "Organization workspace"}
-					</Text>
-					<Button
-						title={`Use ${organization.kind === "chat" ? "Personal Lounge" : organization.name}`}
-						secondary
-						disabled={organization.id === currentId || select.isPending}
-						busy={select.isPending && select.variables === organization.id}
-						onPress={() => {
-							if (switching.current) {
-								return;
-							}
-							switching.current = true;
-							select.mutate(organization.id);
-						}}
-					/>
-				</View>
-			))}
 		</Screen>
 	);
 }

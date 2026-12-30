@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	getDecisionsUpstreamPath,
+	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderEndpoint,
 	resolveAzureBaseUrl,
@@ -13,7 +14,6 @@ const originalVertexProject = process.env.LLM_GOOGLE_CLOUD_PROJECT;
 const originalVertexRegion = process.env.LLM_GOOGLE_VERTEX_REGION;
 const originalVertexTokenType = process.env.LLM_GOOGLE_VERTEX_TOKEN_TYPE;
 const originalXiaomiBaseUrl = process.env.LLM_XIAOMI_BASE_URL;
-const originalRunpodBaseUrl = process.env.LLM_RUNPOD_BASE_URL;
 const originalOpenaiBaseUrl = process.env.LLM_OPENAI_BASE_URL;
 const originalBedrockBaseUrl = process.env.LLM_AWS_BEDROCK_BASE_URL;
 const originalBedrockRegion = process.env.LLM_AWS_BEDROCK_REGION;
@@ -59,12 +59,6 @@ afterEach(() => {
 		process.env.LLM_XIAOMI_BASE_URL = originalXiaomiBaseUrl;
 	}
 
-	if (originalRunpodBaseUrl === undefined) {
-		delete process.env.LLM_RUNPOD_BASE_URL;
-	} else {
-		process.env.LLM_RUNPOD_BASE_URL = originalRunpodBaseUrl;
-	}
-
 	if (originalOpenaiBaseUrl === undefined) {
 		delete process.env.LLM_OPENAI_BASE_URL;
 	} else {
@@ -91,32 +85,6 @@ afterEach(() => {
 });
 
 describe("getProviderEndpoint", () => {
-	it("routes Runpod through its serverless OpenAI endpoint", () => {
-		delete process.env.LLM_RUNPOD_BASE_URL;
-
-		expect(getProviderDefaultBaseUrl("runpod")).toBe("https://api.runpod.ai");
-		expect(getProviderEndpoint("runpod", undefined, "kimi-k3")).toBe(
-			"https://api.runpod.ai/v2/moonshot-kimi/openai/v1/chat/completions",
-		);
-	});
-
-	it("uses the Runpod base URL override unless a key URL is provided", () => {
-		process.env.LLM_RUNPOD_BASE_URL = "https://runpod-override.example";
-
-		expect(getProviderEndpoint("runpod", undefined, "kimi-k3")).toBe(
-			"https://runpod-override.example/v2/moonshot-kimi/openai/v1/chat/completions",
-		);
-		expect(
-			getProviderEndpoint(
-				"runpod",
-				"https://proxy.example.com/runpod/",
-				"kimi-k3",
-			),
-		).toBe(
-			"https://proxy.example.com/runpod/v2/moonshot-kimi/openai/v1/chat/completions",
-		);
-	});
-
 	it("routes Tencent image generation to the Hy Image endpoint", () => {
 		const base = "https://tokenhub-intl.tencentcloudmaas.com";
 		const endpoint = (imageGenerations: boolean, model: string) =>
@@ -173,10 +141,31 @@ describe("getProviderEndpoint", () => {
 		);
 	});
 
-	it("rejects unsupported Runpod models", () => {
-		expect(() =>
-			getProviderEndpoint("runpod", undefined, "unregistered-model"),
-		).toThrow("Unsupported Runpod model: unregistered-model");
+	it("routes Muse Image 2 to the Images API and Muse Image 1 to Responses", () => {
+		const endpoint = (model: string) =>
+			getProviderEndpoint(
+				"meta",
+				undefined,
+				model,
+				undefined,
+				false,
+				false,
+				false,
+				undefined,
+				undefined,
+				true,
+			);
+
+		expect(endpoint("muse-image-2.0")).toBe(
+			"https://api.meta.ai/v1/images/generations",
+		);
+		expect(endpoint("muse-image-1.0")).toBe("https://api.meta.ai/v1/responses");
+	});
+
+	it("routes QuiverAI to its Responses API", () => {
+		expect(getProviderEndpoint("quiver", undefined, "arrow-2.5")).toBe(
+			"https://api.quiver.ai/v1/responses",
+		);
 	});
 
 	function getCustomEndpoint(
@@ -951,6 +940,34 @@ describe("getProviderEndpoint", () => {
 					"grok-4-6",
 				),
 			).toThrow("LLM_VERTEX_OPENAI_PROJECT");
+		});
+
+		it("sends Responses API mappings to the model's publisher", () => {
+			delete process.env.LLM_VERTEX_OPENAI_PROJECT;
+			delete process.env.LLM_VERTEX_OPENAI_REGION;
+
+			const endpoint = getProviderEndpoint(
+				"vertex-openai",
+				undefined,
+				"muse-wonder-1.0",
+				JSON.stringify({ project_id: "sa-project" }),
+				true,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				"global",
+				undefined,
+				"muse-wonder-1.0",
+				undefined,
+				undefined,
+				"openai-responses",
+			);
+
+			expect(endpoint).toBe(
+				"https://aiplatform.googleapis.com/v1/projects/sa-project/locations/global/publishers/meta/v1/responses",
+			);
 		});
 	});
 
@@ -1879,25 +1896,6 @@ it("routes GPT-6 Astra chat requests through Responses for tool support", () => 
 	).toBe("https://example.com/v1/responses");
 });
 
-it.each([
-	["kimi-k3.1-pro", "moonshot-kimi"],
-	["kimi-k3.1-pro-highspeed", "moonshot-kimi"],
-	["glm-5.3", "b1dd8hy2hqo1nb"],
-])("routes Runpod %s to its public endpoint", (model, endpoint) => {
-	delete process.env.LLM_RUNPOD_BASE_URL;
-	expect(getProviderEndpoint("runpod", undefined, model)).toBe(
-		`https://api.runpod.ai/v2/${endpoint}/openai/v1/chat/completions`,
-	);
-	process.env.LLM_RUNPOD_BASE_URL = "https://runpod-override.example";
-	expect(getProviderEndpoint("runpod", undefined, model)).toBe(
-		`https://runpod-override.example/v2/${endpoint}/openai/v1/chat/completions`,
-	);
-	expect(
-		getProviderEndpoint("runpod", "https://proxy.example.com/runpod/", model),
-	).toBe(
-		`https://proxy.example.com/runpod/v2/${endpoint}/openai/v1/chat/completions`,
-	);
-});
 function azureSlashRuns() {
 	const path = "https://proxy.example.com/" + "/".repeat(20_000) + "path";
 	for (const baseUrl of [path, path + "/".repeat(20_000)]) {
@@ -1915,9 +1913,21 @@ it(
 	azureSlashRuns,
 );
 
+describe("getOpenAiV1Prefix", () => {
+	it("returns each provider's OpenAI-compatible path prefix", () => {
+		expect(getOpenAiV1Prefix("openai")).toBe("/v1");
+		expect(getOpenAiV1Prefix("azure")).toBe("/openai/v1");
+		expect(getOpenAiV1Prefix("cohere")).toBe("/compatibility/v1");
+		expect(getProviderDefaultBaseUrl("cohere")).toBe("https://api.cohere.com");
+	});
+});
+
 describe("getDecisionsUpstreamPath", () => {
 	it("routes each decision wire format to its provider path", () => {
 		expect(getDecisionsUpstreamPath("openai")).toBe("/v1/decisions");
+		expect(getDecisionsUpstreamPath("google-ai-studio")).toBe(
+			"/v1beta/decisions",
+		);
 		expect(getDecisionsUpstreamPath("azure", "openai")).toBe(
 			"/openai/v1/decisions",
 		);
@@ -1925,6 +1935,14 @@ describe("getDecisionsUpstreamPath", () => {
 			"/providers/microsoft/v1/systemone",
 		);
 		expect(getDecisionsUpstreamPath("typesafe")).toBe("/v1/systemone");
+		expect(getDecisionsUpstreamPath("perplexity")).toBe("/v1/decisions");
+		expect(
+			getDecisionsUpstreamPath(
+				"cloudflare",
+				undefined,
+				"@cf/cloudflare/clef-2",
+			),
+		).toBe("/run/@cf/cloudflare/clef-2");
 		expect(getDecisionsUpstreamPath("custom-carrier", "openai")).toBe(
 			"/v1/decisions",
 		);

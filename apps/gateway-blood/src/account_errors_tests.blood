@@ -1,0 +1,85 @@
+/// Replays what the compiled TypeScript makes of errors about the platform's account, recorded by
+/// `golden/account/generate.mjs`.
+namespace gateway.account_errors_tests
+
+/// Nothing for null, too.
+fn text(node: std.json.DocNode, key: str) -> str { gateway.completion_tests.optional_text(node, key) ?? "" }
+
+fn flag(node: std.json.DocNode, key: str) -> bool {
+    let .Some(found) = node.get(key) else { return false }
+    found.as_bool() ?? false
+}
+
+/// The words a request brings along; none when TypeScript was given no request.
+fn excused(item: std.json.DocNode) -> Vec<str> {
+    if item.get("request") is .Some(body) && body.is_str() { gateway.account_errors.excused(body.as_str() ?? "") } else { [] }
+}
+
+/// A field as JSON, or nothing.
+fn json(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(value) { gateway.completion.printed(value) } else { "" } }
+
+test "provider errors about our account are worded like TypeScript words them" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/account-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let .Some(names) = root.get("names") else { fail std.NotFound {} }
+        assert names.len() >= 200
+        let items = names.elems()
+        while items.next(names) is .Some(item) {
+            let said = text(item, "text")
+            std.test.assert_eq("$said for ${text(item, "request")}", gateway.account_errors.names_account(said, excused(item)), flag(item, "names"))
+        }
+        let .Some(own) = root.get("own") else { fail std.NotFound {} }
+        let sentences = own.elems()
+        while sentences.next(own) is .Some(item) {
+            std.test.assert_eq(text(item, "text"), gateway.account_errors.is_own_message(502, text(item, "text")), flag(item, "own"))
+        }
+        let .Some(refusals) = root.get("refusals") else { fail std.NotFound {} }
+        let refused = refusals.elems()
+        while refused.next(refusals) is .Some(item) {
+            let said = text(item, "text")
+            for (key, reason) in [("client", gateway.retry.Reason.ClientError), ("gateway", gateway.retry.Reason.GatewayError)] {
+                let got = gateway.account_errors.platform_message(reason, said, true, [], []).message() ?? ""
+                std.test.assert_eq("$key $said", got, text(item, key))
+            }
+        }
+        let .Some(embedded) = root.get("embedded") else { fail std.NotFound {} }
+        assert embedded.len() >= 50
+        let errors = embedded.elems()
+        while errors.next(embedded) is .Some(item) {
+            let error = std.json.Doc.parse(text(item, "error"))?
+            let got = gateway.account_errors.embedded_message(error.root(), text(item, "text"), true, flag(item, "stealth"), excused(item)).message() ?? ""
+            std.test.assert_eq(text(item, "error"), got, text(item, "message"))
+        }
+    }
+}
+
+test "the error a stream ends with" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/account-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(bodies) = doc.root().get("bodies") else { fail std.NotFound {} }
+        assert bodies.len() >= 200
+        let items = bodies.elems()
+        while items.next(bodies) is .Some(item) {
+            let broken = gateway.account_errors.Broken {
+                reason: if text(item, "errorType") == "client_error" { .ClientError } else { .UpstreamError },
+                status: if item.get("statusCode") is .Some(node) { node.as_u64() ?? 0 } else { 0 },
+                message: text(item, "message"),
+                code: text(item, "code"),
+                provider_type: text(item, "providerType"),
+                param: text(item, "param"),
+                text: text(item, "responseText"),
+            }
+            let told = gateway.account_errors.stream_body(broken, flag(item, "platform"), flag(item, "stealth"), excused(item))
+            let .Some(want) = item.get("body") else { fail std.NotFound {} }
+            let name = "${text(item, "responseText")} ${text(item, "errorType")} platform: ${flag(item, "platform")} stealth: ${flag(item, "stealth")} ${text(item, "request")}"
+            std.test.assert_eq("$name: message", told.message, text(want, "message"))
+            std.test.assert_eq("$name: code", told.code, text(want, "code"))
+            std.test.assert_eq("$name: param", told.param, json(want, "param"))
+            std.test.assert_eq("$name: text", told.text, text(want, "responseText"))
+            std.test.assert_eq("$name: details", told.details, json(want, "details"))
+        }
+    }
+}

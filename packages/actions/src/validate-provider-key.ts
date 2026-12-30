@@ -9,8 +9,14 @@ import {
 	providers,
 	resolveVertexTokenType,
 	expandProviderRegions,
+	getProviderDefinition,
 } from "@llmgateway/models";
-import { getModelImageConfig, getProviderModelKind } from "@llmgateway/shared";
+import {
+	getModelImageConfig,
+	getProviderModelKind,
+	isRefusedUrlError,
+	REFUSED_URL_MESSAGE,
+} from "@llmgateway/shared";
 
 import {
 	getGcpServiceAccountAccessToken,
@@ -18,12 +24,16 @@ import {
 } from "./gcp-access-token.js";
 import {
 	getAzureFoundryBaseUrl,
+	getCloudflareWorkersAiBaseUrl,
 	resolveAzureBaseUrl,
 	getDecisionsUpstreamPath,
 	getGoogleVertexPublisherModelPath,
+	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderEndpoint,
+	getSystemOneModel,
 	ProviderConfigError,
+	getDecisionWireFormat,
 } from "./get-provider-endpoint.js";
 import { getProviderHeaders } from "./get-provider-headers.js";
 import { prepareRequestBody } from "./prepare-request-body.js";
@@ -34,6 +44,13 @@ import {
 import { hasFeatureAccessDeniedError } from "./provider-key/feature-access.js";
 import { describeNetworkFailure } from "./provider-key/network-error.js";
 import { redactToken } from "./provider-key/redact.js";
+import { readProbeText } from "./read-probe-text.js";
+import { logRefusedUrl } from "./refused-url-log.js";
+import {
+	getProviderFetch,
+	requestProviderUrl,
+} from "./request-provider-url.js";
+import { buildRerankRequest, isCompleteRanking } from "./rerank-request.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 import type { ProviderModelKind } from "@llmgateway/shared";
@@ -335,6 +352,15 @@ export function getWebSearchValidationModel(
 		: null;
 }
 
+/** Short enough to bill as the smallest rerank request a provider sells. */
+const VALIDATION_RERANK_INPUT = {
+	query: "What is the capital of France?",
+	documents: [
+		"Berlin is the capital of Germany.",
+		"Paris is the capital of France.",
+	],
+};
+
 const VALIDATION_IMAGE_DATA_URL =
 	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAACXBIWXMAAAABAAAAAQBPJcTWAAAC0UlEQVR4nO3TsQnEQBDAQB+4/5bXJTgwzz5opgIlOjNzQdW9HQCbDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAO8OOdsJ3wyM9sJf80ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGeDEz2wn8kAFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0h72yQz4sw8iuwAAAABJRU5ErkJggg==";
 
@@ -367,7 +393,12 @@ function getValidationBaseUrl(
 		(provider === "azure"
 			? resolveAzureBaseUrl({ providerKeyOptions, skipEnvVars: true })
 			: (providerKeyOptions?.env_config?.baseUrl ??
-				getProviderDefaultBaseUrl(provider)));
+				(provider === "cloudflare"
+					? getCloudflareWorkersAiBaseUrl(
+							providerKeyOptions?.env_config?.accountId ??
+								providerKeyOptions?.cloudflare_account_id,
+						)
+					: getProviderDefaultBaseUrl(provider))));
 	if (!resolved) {
 		throw new Error(`Provider ${provider} requires a base URL`);
 	}
@@ -512,10 +543,48 @@ export async function validateProviderKey(
 				? providerMapping.apiFormat
 				: undefined,
 		);
+		const decisionWireFormat =
+			validationModel.kind === "decision"
+				? getDecisionWireFormat(provider, modelDef?.family)
+				: undefined;
 		let payload: unknown;
 		let vertexTokenType: ReturnType<typeof resolveVertexTokenType> | undefined;
 
-		if (validationModel.kind === "embedding") {
+		// Bedrock serves embedding and rerank models from specific regions only,
+		// so use the model's own region, not the key's.
+		const getBedrockModelBaseUrl = () => {
+			const region =
+				providerMapping?.regions?.[0]?.id ?? providerMapping?.region;
+			const bedrockBaseUrl =
+				baseUrl ??
+				providerKeyOptions?.env_config?.baseUrl ??
+				(region
+					? getProviderDefinition(provider)?.regionConfig?.endpointMap[region]
+					: undefined);
+			return getValidationBaseUrl(provider, bedrockBaseUrl, providerKeyOptions);
+		};
+
+		if (validationModel.kind === "rerank") {
+			const request = buildRerankRequest(
+				provider,
+				provider === "aws-bedrock"
+					? getBedrockModelBaseUrl()
+					: getValidationBaseUrl(provider, baseUrl, providerKeyOptions),
+				validationModel.externalId,
+				VALIDATION_RERANK_INPUT,
+			);
+			endpoint = request.url;
+			payload = request.body;
+		} else if (
+			validationModel.kind === "embedding" &&
+			provider === "aws-bedrock"
+		) {
+			endpoint = appendPath(
+				getBedrockModelBaseUrl(),
+				`model/${validationModel.externalId}/invoke`,
+			);
+			payload = { inputText: "Hello" };
+		} else if (validationModel.kind === "embedding") {
 			const resolvedBaseUrl = getValidationBaseUrl(
 				provider,
 				baseUrl,
@@ -556,27 +625,13 @@ export async function validateProviderKey(
 			} else {
 				endpoint = appendPath(
 					resolvedBaseUrl,
-					provider === "deepinfra" ? "embeddings" : "v1/embeddings",
+					provider === "deepinfra"
+						? "embeddings"
+						: `${getOpenAiV1Prefix(provider).slice(1)}/embeddings`,
 				);
 				payload = { input: "Hello", model: validationModel.externalId };
 			}
-		} else if (validationModel.kind === "decision" && provider === "openai") {
-			endpoint = appendPath(
-				getValidationBaseUrl(provider, baseUrl, providerKeyOptions),
-				"v1/decisions",
-			);
-			payload = {
-				model: validationModel.externalId,
-				input: "Hello",
-				questions: [
-					{
-						type: "predicate",
-						name: "greeting",
-						instructions: "Is this a greeting?",
-					},
-				],
-			};
-		} else if (validationModel.kind === "decision") {
+		} else if (decisionWireFormat) {
 			const azureResource =
 				provider === "azure" && !baseUrl
 					? (providerKeyOptions?.azure_resource ??
@@ -586,14 +641,20 @@ export async function validateProviderKey(
 				azureResource && !providerKeyOptions?.env_config?.baseUrl
 					? getAzureFoundryBaseUrl(azureResource)
 					: getValidationBaseUrl(provider, baseUrl, providerKeyOptions),
-				getDecisionsUpstreamPath(provider),
+				getDecisionsUpstreamPath(
+					provider,
+					decisionWireFormat,
+					validationModel.externalId,
+				),
 			);
+			const instructions = "Is this a greeting?";
 			payload = {
-				model: validationModel.externalId,
-				state: "Hello",
-				questions: {
-					greeting: { type: "noul", instructions: "Is this a greeting?" },
-				},
+				model: getSystemOneModel(provider, validationModel.externalId),
+				[decisionWireFormat === "system-one" ? "state" : "input"]: "Hello",
+				questions:
+					decisionWireFormat === "openai"
+						? [{ type: "predicate", name: "greeting", instructions }]
+						: { greeting: { type: "noul", instructions } },
 			};
 		} else if (validationModel.kind === "ocr") {
 			endpoint = appendPath(
@@ -711,6 +772,7 @@ export async function validateProviderKey(
 		}
 
 		const headers = getProviderHeaders(requestProvider, requestToken, {
+			decisionWireFormat,
 			providerKeyOptions,
 			skipEnvVars: true,
 			tokenType: vertexTokenType,
@@ -729,7 +791,8 @@ export async function validateProviderKey(
 			endpoint: redactToken(endpoint, token),
 		});
 
-		const response = await fetch(endpoint, {
+		const requestUrl = endpoint;
+		const init: RequestInit = {
 			method: "POST",
 			// SSRF: never follow redirects when validating a tenant-supplied baseUrl,
 			// which could 3xx to an internal host (and would leak the upstream token).
@@ -737,10 +800,13 @@ export async function validateProviderKey(
 			signal: abortSignal,
 			headers,
 			body: payload instanceof FormData ? payload : JSON.stringify(payload),
-		});
+		};
+		const response = await requestProviderUrl(requestUrl, baseUrl, (send) =>
+			send(requestUrl, init),
+		);
 
 		if (!response.ok) {
-			const errorText = await response.text();
+			const errorText = await readProbeText(response);
 			let errorMessage = `${response.status} ${response.statusText}`;
 
 			try {
@@ -776,14 +842,44 @@ export async function validateProviderKey(
 				model: validationModel?.modelId,
 			};
 		}
-		try {
-			await response.body?.cancel();
-		} catch (error) {
-			logger.warn("Could not cancel provider key validation response body", {
-				provider,
-				model: validationModel.modelId,
-				error: error instanceof Error ? error.message : String(error),
-			});
+		if (validationModel.kind === "rerank") {
+			const answerText = await readProbeText(response);
+			let answer: unknown;
+			try {
+				answer = JSON.parse(answerText);
+			} catch {
+				// Not JSON, so not a ranking either: fails the check below.
+			}
+			if (
+				!isCompleteRanking(
+					provider,
+					answer,
+					VALIDATION_RERANK_INPUT.documents.length,
+				)
+			) {
+				const error = "The provider answered without a valid ranking";
+				logger.warn("Provider key validation returned no valid ranking", {
+					provider,
+					model: validationModel.modelId,
+					statusCode: response.status,
+				});
+				return {
+					valid: false,
+					error,
+					statusCode: response.status,
+					model: validationModel.modelId,
+				};
+			}
+		} else {
+			try {
+				await response.body?.cancel();
+			} catch (error) {
+				logger.warn("Could not cancel provider key validation response body", {
+					provider,
+					model: validationModel.modelId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
 		}
 
 		const webSearchDenied = await probeWebSearchAccess(
@@ -804,6 +900,15 @@ export async function validateProviderKey(
 		});
 		return { valid: true, model: validationModel.modelId };
 	} catch (error) {
+		if (isRefusedUrlError(error)) {
+			logRefusedUrl(error);
+			return {
+				valid: false,
+				error: REFUSED_URL_MESSAGE,
+				model: validationModel?.modelId,
+				unreachable: true,
+			};
+		}
 		const rawMessage =
 			error instanceof Error ? error.message : "Unknown error occurred";
 		// `fetch` collapses every connectivity failure into "fetch failed", which
@@ -930,7 +1035,7 @@ async function probeWebSearchAccess(
 
 	let response: Response;
 	try {
-		response = await fetch(endpoint, {
+		response = await getProviderFetch(baseUrl)(endpoint, {
 			method: "POST",
 			redirect: "error",
 			signal: abortSignal ? AbortSignal.any([abortSignal, timeout]) : timeout,
@@ -954,6 +1059,7 @@ async function probeWebSearchAccess(
 		if (abortSignal?.aborted) {
 			throw error;
 		}
+		logRefusedUrl(error);
 		logger.warn("Web search key probe did not complete", {
 			provider,
 			model: probe.modelId,
@@ -991,7 +1097,7 @@ async function probeWebSearchAccess(
 
 	let upstreamMessage = `${response.status} ${response.statusText}`;
 	try {
-		const errorJson = JSON.parse(await response.text());
+		const errorJson = JSON.parse(await readProbeText(response));
 		upstreamMessage =
 			errorJson.error?.message ?? errorJson.message ?? upstreamMessage;
 	} catch {}

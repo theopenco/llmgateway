@@ -19,7 +19,7 @@ const surfaces = [
 		icon: MessagesSquare,
 		title: "Lounge",
 		description:
-			"The members' lounge for AI — every frontier model in one chat, with projects, group chat, and media studios.",
+			"Use projects, group chat, and media studios in one workspace. Model access depends on the selected plan.",
 	},
 	{
 		icon: ImageIcon,
@@ -31,7 +31,7 @@ const surfaces = [
 		icon: Clapperboard,
 		title: "Video Studio",
 		description:
-			"Create AI-generated videos with Sora, Kling, and more. Set resolution, duration, and audio options from one interface.",
+			"Generate a video from a prompt and choose the resolution, duration, and audio options your model supports.",
 	},
 	{
 		icon: ShieldCheck,

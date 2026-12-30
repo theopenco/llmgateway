@@ -7,6 +7,7 @@ import { createServerQuery } from "@/lib/server-query";
 import { getTimeZonePreference } from "@/lib/timezone-server";
 
 import { thisWeekDayKeyRange } from "@llmgateway/shared";
+import { carrySignupMethod } from "@llmgateway/shared/signup-method";
 
 export default async function Dashboard({
 	params,
@@ -17,6 +18,7 @@ export default async function Dashboard({
 		days?: string;
 		from?: string;
 		to?: string;
+		signup_method?: string | string[];
 	}>;
 }) {
 	const [{ orgId, projectId }, orgsData, userData] = await Promise.all([
@@ -25,9 +27,16 @@ export default async function Dashboard({
 		getUserMe(),
 	]);
 
+	const searchParamsData = await searchParams;
+
 	const role = orgsData?.organizations?.find((o) => o.id === orgId)?.role;
 	if (role === "developer") {
-		redirect(`/dashboard/${orgId}/${projectId}/me`);
+		redirect(
+			carrySignupMethod(
+				`/dashboard/${orgId}/${projectId}/me`,
+				searchParamsData?.signup_method,
+			),
+		);
 	}
 
 	// Layouts can redirect in parallel. On a failed user lookup, leave
@@ -35,8 +44,6 @@ export default async function Dashboard({
 	if (!userData?.user) {
 		return <DashboardClient />;
 	}
-
-	const searchParamsData = await searchParams;
 
 	// Bucket and default the range in the user's display zone, the same key the
 	// client query builds, so it picks up this prefetch instead of refetching.

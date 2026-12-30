@@ -1,5 +1,7 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
+import { useRouter } from "next/navigation";
 import { useState } from "react";
 
 import { createAddPasskeyFunction } from "@/components/passkeys/add-passkey";
@@ -29,6 +31,32 @@ export default function SecurityPage() {
 	const addPasskey = createAddPasskeyFunction(authClient);
 
 	const updatePasswordMutation = useUpdatePassword();
+	const router = useRouter();
+	const queryClient = useQueryClient();
+	const [isSigningOutEverywhere, setIsSigningOutEverywhere] = useState(false);
+
+	const handleSignOutEverywhere = async () => {
+		setIsSigningOutEverywhere(true);
+		let message: string | null = null;
+		try {
+			const { error } = await authClient.revokeSessions();
+			message = error ? (error.message ?? "") : null;
+		} catch (error) {
+			message = error instanceof Error ? error.message : "";
+		}
+		if (message !== null) {
+			setIsSigningOutEverywhere(false);
+			toast({
+				title: "Error",
+				description: message || "Could not sign out of all devices",
+				variant: "destructive",
+			});
+			return;
+		}
+		// Drop the cached user, or the login page would send us straight back.
+		queryClient.clear();
+		router.push("/login");
+	};
 
 	const handleUpdatePassword = async () => {
 		if (newPassword !== confirmPassword) {
@@ -136,6 +164,27 @@ export default function SecurityPage() {
 								}}
 							>
 								Add Passkey
+							</Button>
+						</CardFooter>
+					</Card>
+
+					<Card>
+						<CardHeader>
+							<CardTitle>Sessions</CardTitle>
+							<CardDescription>
+								Sign out of LLM Gateway on every browser and device, including
+								this one. API keys keep working; revoke them separately.
+							</CardDescription>
+						</CardHeader>
+						<CardFooter>
+							<Button
+								variant="destructive"
+								onClick={handleSignOutEverywhere}
+								disabled={isSigningOutEverywhere}
+							>
+								{isSigningOutEverywhere
+									? "Signing out..."
+									: "Sign out of all devices"}
 							</Button>
 						</CardFooter>
 					</Card>

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -516,6 +516,62 @@ describe("systemone", () => {
 			logId: successLog?.id,
 		});
 	});
+
+	test.each([100, 40_000])(
+		"/v1/systemone estimates %i characters of base64 state by length",
+		async (length) => {
+			await seedKeys("systemone-estimate");
+			await seedProviderKey("systemone-estimate");
+			const originalFetch = globalThis.fetch;
+			let upstreamBody = "";
+			const fetch = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					if (!url.startsWith(harness.mockServerUrl)) {
+						return await originalFetch(input, init);
+					}
+					upstreamBody = String(init?.body);
+					return Response.json({
+						model: "jev-1.13.0",
+						answers: { urgency: { type: "noul", noul: 0.9 } },
+					});
+				});
+			try {
+				const res = await app.request("/v1/systemone", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token-systemone-estimate",
+					},
+					body: JSON.stringify({
+						model: "jev-1.13.0",
+						state: {
+							subject: "Invoice",
+							attachment: {
+								content_type: "application/pdf",
+								base64: "A".repeat(length),
+							},
+							// Named like Clef's image list, but still the customer's own data.
+							images: [
+								{ content_type: "image/png", base64: "A".repeat(length) },
+							],
+						},
+						questions: { urgency: QUESTIONS.urgency },
+					}),
+				});
+
+				expect(res.status).toBe(200);
+				const tokens = Math.ceil(upstreamBody.length / 4);
+				const [log] = await waitForLogs(1);
+				expect(log.estimatedCost).toBe(true);
+				expect(Number(log.promptTokens)).toBe(tokens);
+				expect(Number(log.cost)).toBeCloseTo(tokens * 0.042e-6, 12);
+			} finally {
+				fetch.mockRestore();
+			}
+		},
+	);
 
 	test("/v1/systemone does not persist payloads when retention is disabled", async () => {
 		await db

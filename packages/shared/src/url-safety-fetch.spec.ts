@@ -47,7 +47,7 @@ describe("fetchSafeUserUrl", () => {
 
 		await expect(
 			fetchSafeUserUrl("http://mcp.example.com/rpc"),
-		).rejects.toThrow("must use https");
+		).rejects.toMatchObject({ refusal: { reason: "not https" } });
 		expect(mocks.fetch).not.toHaveBeenCalled();
 	});
 
@@ -81,6 +81,9 @@ describe("fetchSafeUserUrl", () => {
 				});
 			},
 		);
-		expect(lookupError?.code).toBe("EACCES");
+		expect(lookupError).toMatchObject({
+			name: "RefusedUrlError",
+			refusal: { reason: "disallowed address", address: "127.0.0.1" },
+		});
 	});
 });

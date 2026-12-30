@@ -61,6 +61,7 @@ export const relations = defineRelations(schema, (r) => ({
 	organization: {
 		skills: r.many.organizationSkill(),
 		userOrganizations: r.many.userOrganization(),
+		creditBalanceAlerts: r.many.creditBalanceAlert(),
 		devPlanCardFingerprintHistory: r.many.devPlanCardFingerprintHistory(),
 		teams: r.many.organizationTeam(),
 		ssoTeamMappings: r.many.ssoTeamMapping(),
@@ -689,6 +690,12 @@ export const relations = defineRelations(schema, (r) => ({
 			to: r.organization.id,
 		}),
 	},
+	creditBalanceAlert: {
+		organization: r.one.organization({
+			from: r.creditBalanceAlert.organizationId,
+			to: r.organization.id,
+		}),
+	},
 	paymentFailure: {
 		organization: r.one.organization({
 			from: r.paymentFailure.organizationId,
@@ -808,6 +815,16 @@ export const relations = defineRelations(schema, (r) => ({
 			from: r.providerClaim.id,
 			to: r.providerCertification.providerClaimId,
 		}),
+		auditReports: r.many.providerAuditReport({
+			from: r.providerClaim.id,
+			to: r.providerAuditReport.providerClaimId,
+		}),
+	},
+	providerAuditReport: {
+		providerClaim: r.one.providerClaim({
+			from: r.providerAuditReport.providerClaimId,
+			to: r.providerClaim.id,
+		}),
 	},
 	providerCertification: {
 		providerClaim: r.one.providerClaim({
@@ -824,9 +841,17 @@ export const relations = defineRelations(schema, (r) => ({
 			from: r.providerDraftModel.id,
 			to: r.providerPriceFiling.draftModelId,
 		}),
+		inferenceProofs: r.many.providerInferenceProof({
+			from: r.providerDraftModel.id,
+			to: r.providerInferenceProof.draftModelId,
+		}),
 		modelVerifications: r.many.providerModelVerification({
 			from: r.providerDraftModel.id,
 			to: r.providerModelVerification.draftModelId,
+		}),
+		imageLimitVerification: r.one.providerModelVerification({
+			from: r.providerDraftModel.imageLimitVerificationId,
+			to: r.providerModelVerification.id,
 		}),
 	},
 	providerPriceFiling: {

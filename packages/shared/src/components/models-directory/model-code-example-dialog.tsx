@@ -16,8 +16,15 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 
-import type { Language } from "prism-react-renderer";
+import { getModelCodeExamples } from "./model-code-examples";
+
+import type {
+	ModelCodeExample,
+	ModelCodeExampleOptions,
+} from "./model-code-examples";
 import type { ReactNode } from "react";
+
+const exampleNames = new Intl.ListFormat("en-US", { type: "conjunction" });
 
 // prism-react-renderer only paints inside the opened dialog, yet a static
 // import would ship it with every models-directory page.
@@ -56,16 +63,9 @@ class HighlightErrorBoundary extends Component<
 	}
 }
 
-interface ModelCodeExampleDialogProps {
-	modelId: string;
-}
-
-export function ModelCodeExampleDialog({
-	modelId,
-}: ModelCodeExampleDialogProps) {
-	const [activeTab, setActiveTab] = useState<"curl" | "openai" | "ai-sdk">(
-		"curl",
-	);
+export function ModelCodeExampleDialog(options: ModelCodeExampleOptions) {
+	const { modelId } = options;
+	const [activeTab, setActiveTab] = useState<ModelCodeExample["id"]>("curl");
 	const { resolvedTheme } = useTheme();
 	const [mounted, setMounted] = useState(false);
 
@@ -73,61 +73,9 @@ export function ModelCodeExampleDialog({
 		setMounted(true);
 	}, []);
 
-	const codeExamples: {
-		[key: string]: {
-			label: string;
-			language: Language;
-			code: string;
-		};
-	} = {
-		curl: {
-			label: "cURL",
-			language: "bash",
-			code: `curl -X POST https://api.llmgateway.io/v1/chat/completions \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \\
-  -d '{
-  "model": "${modelId}",
-  "messages": [
-    {"role": "user", "content": "Hello, how are you?"}
-  ]
-}'`,
-		},
-		openai: {
-			label: "OpenAI SDK",
-			language: "typescript",
-			code: `import OpenAI from "openai";
-
-const client = new OpenAI({
-  apiKey: process.env.LLM_GATEWAY_API_KEY, // or your API key string
-  baseURL: "https://api.llmgateway.io/v1/"
-});
-
-const response = await client.chat.completions.create({
-  model: "${modelId}",
-  messages: [
-    { role: "user", content: "Hello, how are you?" }
-  ]
-});
-
-console.log(response.choices[0].message.content);`,
-		},
-		"ai-sdk": {
-			label: "AI SDK",
-			language: "typescript",
-			code: `import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
-import { generateText } from "ai";
-
-const llmgateway = createLLMGateway({ apiKey: process.env.LLM_GATEWAY_API_KEY });
-
-const { text } = await generateText({
-  model: llmgateway("${modelId}"),
-  prompt: "Write a vegetarian lasagna recipe for 4 people.",
-});`,
-		},
-	};
-
-	const currentExample = codeExamples[activeTab];
+	const examples = getModelCodeExamples(options);
+	const currentExample =
+		examples.find(({ id }) => id === activeTab) ?? examples[0];
 
 	const copyToClipboard = async (text: string, languageLabel: string) => {
 		try {
@@ -168,32 +116,34 @@ const { text } = await generateText({
 						<code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
 							{modelId}
 						</code>{" "}
-						using cURL, the OpenAI SDK, and the AI SDK.
+						using{" "}
+						{exampleNames.format(
+							examples.map(({ id, label }) =>
+								id === "curl" ? label : `the ${label}`,
+							),
+						)}
+						.
 					</DialogDescription>
 				</DialogHeader>
 
 				<div className="space-y-4">
 					<div className="flex flex-wrap gap-2">
-						{(
-							Object.keys(codeExamples) as Array<"curl" | "openai" | "ai-sdk">
-						).map((key) => {
-							const example = codeExamples[key];
-							return (
-								<button
-									key={key}
-									type="button"
-									onClick={() => setActiveTab(key)}
-									className={cn(
-										"rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-										activeTab === key
-											? "bg-primary text-primary-foreground"
-											: "bg-muted text-muted-foreground hover:bg-muted/80",
-									)}
-								>
-									{example.label}
-								</button>
-							);
-						})}
+						{examples.map(({ id, label }) => (
+							<button
+								key={id}
+								type="button"
+								onClick={() => setActiveTab(id)}
+								aria-pressed={currentExample.id === id}
+								className={cn(
+									"rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+									currentExample.id === id
+										? "bg-primary text-primary-foreground"
+										: "bg-muted text-muted-foreground hover:bg-muted/80",
+								)}
+							>
+								{label}
+							</button>
+						))}
 					</div>
 
 					<div className="overflow-hidden rounded-md border bg-card">

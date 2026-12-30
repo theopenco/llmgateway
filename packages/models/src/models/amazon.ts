@@ -73,4 +73,53 @@ export const amazonModels = [
 			},
 		],
 	},
+	{
+		id: "titan-embed-text-v2",
+		name: "Titan Text Embeddings V2",
+		description:
+			"Amazon's multilingual text embedding model for retrieval, search and clustering. Returns normalized 1024-dim vectors by default, 512 or 256 via dimensions. Takes one input of up to 8,192 tokens per request.",
+		family: "amazon",
+		output: ["embedding"],
+		releasedAt: new Date("2024-04-30"),
+		providers: [
+			{
+				providerId: "aws-bedrock",
+				externalId: "amazon.titan-embed-text-v2:0",
+				inputPrice: "0.02e-6",
+				outputPrice: "0",
+				requestPrice: "0",
+				contextSize: 8192,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				embeddings: true,
+				regions: [{ id: "us-east-1" }],
+			},
+		],
+	},
+	{
+		id: "rerank-v1",
+		name: "Amazon Rerank 1.0",
+		description:
+			"Amazon's multilingual reranker for search and RAG. Scores up to 1,000 documents per query; billed per search unit of up to 100 document chunks of 512 tokens.",
+		family: "amazon",
+		output: ["rerank"],
+		releasedAt: new Date("2024-12-01"),
+		providers: [
+			{
+				providerId: "aws-bedrock",
+				externalId: "amazon.rerank-v1:0",
+				inputPrice: "0",
+				outputPrice: "0",
+				requestPrice: "0.001",
+				requestPriceUnit: "search_unit",
+				contextSize: 512,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				rerank: true,
+				regions: [{ id: "us-west-2" }],
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];

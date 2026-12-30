@@ -1,5 +1,7 @@
 import { createPublicKey, verify } from "node:crypto";
 
+import { getOrganizationEnvVariant } from "@llmgateway/models";
+
 import {
 	ENTERPRISE_FEATURES,
 	LEGACY_ENTERPRISE_FEATURES,
@@ -479,4 +481,26 @@ export function effectivePlanWithoutEnterpriseAccess(
 		return "free";
 	}
 	return plan ?? "free";
+}
+
+type OrganizationForVariant =
+	| (Exclude<Parameters<typeof getOrganizationEnvVariant>[0], undefined> & {
+			id: string;
+	  })
+	| undefined;
+
+export function getLicensedOrganizationEnvVariant(
+	organization: OrganizationForVariant,
+): ReturnType<typeof getOrganizationEnvVariant> {
+	if (!organization) {
+		return undefined;
+	}
+
+	return getOrganizationEnvVariant({
+		...organization,
+		plan: effectivePlanWithoutEnterpriseAccess(
+			organization.id,
+			organization.plan as "free" | "pro" | "enterprise",
+		),
+	});
 }

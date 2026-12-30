@@ -169,9 +169,10 @@ export async function assertProjectWithinBudget(
 }
 
 /**
- * Fail closed when a normal user key's creator no longer has project access.
- * Like the budget check below, a failed read (cold cache during a DB outage)
- * fails OPEN — only a confirmed missing grant rejects.
+ * Refuse a normal user key whose creator no longer has project access. While
+ * Postgres is unavailable the last known answer counts, as it does for the key
+ * itself, and revoking access evicts it. With no answer at all the request is
+ * refused as retryable: unlike the budgets, this decides who may call.
  */
 export async function assertMemberProjectAccess(
 	apiKey: ApiKey,
@@ -189,7 +190,7 @@ export async function assertMemberProjectAccess(
 		);
 	} catch (e) {
 		logger.error(
-			"member project access check unavailable, allowing request",
+			"member project access check unavailable, refusing request",
 			toError(e),
 			{
 				userId: apiKey.createdBy,
@@ -197,7 +198,11 @@ export async function assertMemberProjectAccess(
 				projectId: apiKey.projectId,
 			},
 		);
-		return;
+		throw new HTTPException(503, {
+			message:
+				"Unable to verify this API key's project access. Please retry shortly.",
+			cause: e,
+		});
 	}
 	if (!allowed) {
 		throw new HTTPException(403, {

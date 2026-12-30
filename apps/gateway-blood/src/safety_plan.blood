@@ -1,0 +1,495 @@
+/// Whether the tiered content filter looks at a request and what it may do about it: `content-filter.ts` of
+/// `packages/shared` (the settings) and `resolveTieredContentFilterPlan`. Pure; the caller brings time, chance and what the
+/// organization has spent.
+namespace gateway.safety_plan
+
+/// Who scores a request.
+@derive(Copy, Eq, Show)
+pub enum Classifier { OpenAi, Jev, Internal }
+
+pub fn Classifier.name(c: Classifier) -> view str {
+    match c {
+        .OpenAi => "openai",
+        .Jev => "jev",
+        .Internal => "internal",
+    }
+}
+
+priv fn classifier(name: str) -> Option<Classifier> {
+    match name {
+        "openai" => .Some(.OpenAi),
+        "jev" => .Some(.Jev),
+        "internal" => .Some(.Internal),
+        _ => .None,
+    }
+}
+
+/// How much of a conversation is read: all of it, or the system prompt and what follows the last answer.
+@derive(Copy, Eq, Show)
+pub enum Scope { Full, LatestTurn }
+
+pub fn Scope.name(s: Scope) -> view str { if s is .Full { "full" } else { "latest_turn" } }
+
+/// What the verdict of a shadow does when the deciding classifier has none on the text.
+@derive(Copy, Eq, Show)
+pub enum Fallback { Off, Monitor, Enforce }
+
+pub const CSAM: str = "csam"
+pub const CSAM_CATEGORY: str = "sexual/minors"
+
+/// `lowTrustSexualImages`.
+@derive(Copy)
+pub struct LowTrust {
+    pub enabled: bool,
+    pub max_age_days: f64 = 30.0,
+    pub min_spend: f64 = 100.0,
+    pub sexual_threshold: f64 = 0.5,
+}
+
+/// `childSafetyReview`: when a hit opens a case for a person to look at.
+@derive(Copy)
+pub struct Review {
+    pub enabled: bool,
+    pub image_sexual: f64 = 0.9,
+    pub image_text_minors: f64 = 0.9,
+    pub openai_minors: f64 = 0.9,
+    pub internal_csam: f64 = 0.9,
+    pub auto_suspend: bool,
+    pub max_age_days: f64 = 30.0,
+    pub max_spend: f64 = 100.0,
+    pub min_hits: f64 = 3.0,
+    pub min_hit_rate: f64 = 1.0,
+}
+
+/// `ContentFilterSettings` as far as text is judged by them.
+pub struct Settings {
+    pub enabled: bool = true,
+    pub providers: Vec<str> = [],
+    pub sample_rate: f64 = 100.0,
+    pub enforce: bool = false,
+    pub enforce_providers: Vec<str> = [],
+    pub enforce_sample_rate: f64 = 100.0,
+    pub dev_pass_enforce_providers: Vec<str> = [],
+    pub enforce_enterprise: bool = false,
+    pub classifier: Classifier = .OpenAi,
+    pub shadows: Vec<Classifier> = [],
+    pub fallback: Fallback = .Off,
+    pub fallback_groups: Vec<str> = ["csam", "cyber"],
+    pub internal_scope: Scope = .Full,
+    pub openai_scope: Scope = .LatestTurn,
+    pub spread_keys: bool = false,
+    pub moderate_images: bool = true,
+    pub moderate_embeddings: bool = false,
+    /// Null in the settings means that every match blocks.
+    pub block_groups: Option<Vec<str>> = .None,
+    pub more_block_groups: Vec<str> = [],
+    pub csam_threshold: f64 = 0.01,
+    pub csam_block_threshold: Option<f64> = .None,
+    pub low_trust_minors: Option<f64> = .None,
+    pub preserve: bool = true,
+    pub preserve_enterprise: bool = false,
+    pub preserve_groups: Vec<str> = ["csam", "sexual"],
+    pub preserve_images: bool = false,
+    pub hash_preserved_images: bool = false,
+    pub preserve_images_minors: f64 = 0.9,
+    pub review: Review,
+    pub low_trust: LowTrust,
+    pub store_image_hashes: bool = false,
+    pub store_video_hashes: bool = false,
+    pub image_safety: Screen = Screen { timeout_ms: 1_500 },
+    pub video_safety: Screen = Screen { timeout_ms: 20_000 },
+}
+
+/// How pictures or videos are screened by the moderation service (`imageSafetySettingsSchema`).
+@derive(Copy)
+pub struct Screen {
+    pub enabled: bool = false,
+    /// The request waits for it and is blocked if it says so.
+    pub enforce: bool = false,
+    /// The service gets the files, not only their hashes.
+    pub sends_files: bool = false,
+    pub timeout_ms: u64,
+    pub fail_mode: FailMode = .Open,
+    pub in_eu: bool = false,
+}
+
+pub fn Screen.is_on(s: Screen, is_eu: bool) -> bool { s.enabled && (!is_eu || s.in_eu) }
+
+/// What a scan that failed means.
+@derive(Copy, Eq)
+pub enum FailMode { Open, ClosedLowTrust, Closed }
+
+pub fn FailMode.name(m: FailMode) -> str {
+    match m {
+        .Open => "open",
+        .ClosedLowTrust => "closed_low_trust",
+        .Closed => "closed",
+    }
+}
+
+pub const MORE_GROUPS: [str; 9] = [
+    "violence", "hate_harassment", "self_harm", "illicit", "deception", "evasion", "minor_safety", "explicit", "general_harm",
+]
+
+/// `parseContentFilterSettings`. What an administrator stored counts as a whole or not at all.
+pub fn settings(stored: Option<str>, hosted: bool) -> Settings {
+    let s = Settings { review: Review { enabled: hosted, auto_suspend: hosted }, low_trust: LowTrust { enabled: hosted } }
+    let .Some(json) = stored else { return s }
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return s }
+    let root = doc.root()
+    if !gateway.filter_settings.is_valid(root) { return s }
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) { take(mut s, field.key_str(), field.value) }
+    s
+}
+
+/// `toEuContentFilterSettings`: only the classifier in the same cluster runs, and nothing is kept. Without settings of
+/// its own the filter is off there.
+pub fn eu_settings(stored: Option<str>, hosted: bool) -> Settings {
+    let is_usable = if stored is .Some(json) {
+        if (try std.json.Doc.parse(json)) is .Ok(doc) { gateway.filter_settings.is_valid(doc.root()) } else { false }
+    } else { false }
+    let s = settings(stored, hosted)
+    if !is_usable { s.enabled = false }
+    s.classifier = .Internal
+    s.shadows = []
+    s.fallback = .Off
+    s.spread_keys = false
+    s.moderate_images = false
+    s.preserve = false
+    s.preserve_enterprise = false
+    s.preserve_images = false
+    s.hash_preserved_images = false
+    s.store_image_hashes = false
+    s.store_video_hashes = false
+    s
+}
+
+priv fn take(mut s: Settings, name: str, value: std.json.DocNode) {
+    match name {
+        "enabled" => s.enabled = value.as_bool() ?? s.enabled,
+        "providerIds" => s.providers = names(value),
+        "sampleRatePercent" => s.sample_rate = value.as_f64() ?? s.sample_rate,
+        "enforce" => s.enforce = value.as_bool() ?? s.enforce,
+        "enforceProviderIds" => s.enforce_providers = names(value),
+        "enforceSampleRatePercent" => s.enforce_sample_rate = value.as_f64() ?? s.enforce_sample_rate,
+        "devPassEnforceProviderIds" => s.dev_pass_enforce_providers = names(value),
+        "enforceEnterprise" => s.enforce_enterprise = value.as_bool() ?? s.enforce_enterprise,
+        "classifier" => s.classifier = classifier(value.as_str() ?? "") ?? s.classifier,
+        "shadowClassifiers" => {
+            s.shadows = []
+            for entry in names(value) { if classifier(entry) is .Some(known) && !s.shadows.contains(known) { s.shadows.push(known) } }
+        },
+        "decidingFailureFallback" => s.fallback = match value.as_str() ?? "" {
+            "monitor" => .Monitor,
+            "enforce" => .Enforce,
+            _ => .Off,
+        },
+        "decidingFailureFallbackGroups" => s.fallback_groups = names(value),
+        "internalScope" => s.internal_scope = read_scope(value),
+        "openaiScope" => s.openai_scope = read_scope(value),
+        "spreadModerationKeys" => s.spread_keys = value.as_bool() ?? s.spread_keys,
+        "moderateImages" => s.moderate_images = value.as_bool() ?? s.moderate_images,
+        "moderateEmbeddings" => s.moderate_embeddings = value.as_bool() ?? s.moderate_embeddings,
+        "blockGroups" => s.block_groups = if value.is_null() { .None } else { .Some(names(value)) },
+        "additionalBlockGroups" => {
+            s.more_block_groups = []
+            for entry in names(value) { if MORE_GROUPS.any({ known => known == entry }) { s.more_block_groups.push(entry.clone()) } }
+        },
+        "csamScoreThreshold" => s.csam_threshold = value.as_f64() ?? s.csam_threshold,
+        "csamBlockScoreThreshold" => s.csam_block_threshold = value.as_f64(),
+        "lowTrustImageMinorsThreshold" => s.low_trust_minors = value.as_f64(),
+        "preserveFlaggedPayloads" => s.preserve = value.as_bool() ?? s.preserve,
+        "preserveFlaggedPayloadsEnterprise" => s.preserve_enterprise = value.as_bool() ?? s.preserve_enterprise,
+        "preserveFlaggedGroups" => s.preserve_groups = names(value),
+        "preserveFlaggedImages" => s.preserve_images = value.as_bool() ?? s.preserve_images,
+        "hashFlaggedPayloadImages" => s.hash_preserved_images = value.as_bool() ?? s.hash_preserved_images,
+        "preserveImagesMinorsThreshold" => s.preserve_images_minors = value.as_f64() ?? s.preserve_images_minors,
+        "childSafetyReview" => {
+            let r = s.review
+            r.enabled = flag(value, "enabled", r.enabled)
+            r.image_sexual = amount(value, "imageSexualThreshold", r.image_sexual)
+            r.image_text_minors = amount(value, "imageTextMinorsThreshold", r.image_text_minors)
+            r.openai_minors = amount(value, "openaiMinorsThreshold", r.openai_minors)
+            r.internal_csam = amount(value, "internalCsamThreshold", r.internal_csam)
+            r.auto_suspend = flag(value, "autoSuspend", r.auto_suspend)
+            r.max_age_days = amount(value, "autoSuspendMaxOrgAgeDays", r.max_age_days)
+            r.max_spend = amount(value, "autoSuspendMaxLifetimeSpend", r.max_spend)
+            r.min_hits = amount(value, "autoSuspendMinHits", r.min_hits)
+            r.min_hit_rate = amount(value, "autoSuspendMinHitRatePercent", r.min_hit_rate)
+            s.review = r
+        },
+        "lowTrustSexualImages" => {
+            let t = s.low_trust
+            t.enabled = flag(value, "enabled", t.enabled)
+            t.max_age_days = amount(value, "maxOrgAgeDays", t.max_age_days)
+            t.min_spend = amount(value, "minLifetimeSpend", t.min_spend)
+            t.sexual_threshold = amount(value, "sexualThreshold", t.sexual_threshold)
+            s.low_trust = t
+        },
+        "storeImageHashes" => s.store_image_hashes = value.as_bool() ?? false,
+        "storeVideoHashes" => s.store_video_hashes = value.as_bool() ?? false,
+        "imageSafety" => s.image_safety = screen_of(value, "sendImages", s.image_safety),
+        "videoSafety" => {
+            s.video_safety = screen_of(value, "sendVideos", s.video_safety)
+            // Whoever turned it on before there was a choice sends the files.
+            if s.video_safety.enabled && value.get("sendVideos") is .None { s.video_safety.sends_files = true }
+        },
+        _ => {},
+    }
+}
+
+priv fn screen_of(value: std.json.DocNode, files: str, usual: Screen) -> Screen {
+    Screen {
+        enabled: flag(value, "enabled", usual.enabled),
+        enforce: flag(value, "enforce", usual.enforce),
+        sends_files: flag(value, files, usual.sends_files),
+        timeout_ms: amount(value, "timeoutMs", usual.timeout_ms.to_f64()).to_u64(),
+        fail_mode: match if value.get("failMode") is .Some(mode) { mode.as_str() ?? "" } else { "" } {
+            "closed" => .Closed,
+            "closed_low_trust" => .ClosedLowTrust,
+            _ => usual.fail_mode,
+        },
+        in_eu: flag(value, "allowInEu", usual.in_eu),
+    }
+}
+
+priv fn read_scope(value: std.json.DocNode) -> Scope { if (value.as_str() ?? "") == "full" { .Full } else { .LatestTurn } }
+
+priv fn flag(node: std.json.DocNode, field: str, fallback: bool) -> bool { if node.get(field) is .Some(value) { value.as_bool() ?? fallback } else { fallback } }
+
+priv fn amount(node: std.json.DocNode, field: str, fallback: f64) -> f64 { if node.get(field) is .Some(value) { value.as_f64() ?? fallback } else { fallback } }
+
+priv fn names(node: std.json.DocNode) -> Vec<str> {
+    let list: Vec<str> = []
+    let items = node.elems()
+    while items.next(node) is .Some(item) { if item.as_str() is .Some(name) { list.push(name) } }
+    list
+}
+
+/// Scores above which a category counts, for organizations that are new and for those that have been around.
+@derive(Copy)
+pub struct Thresholds {
+    pub strict: f64 = 0.5,
+    pub lenient: f64 = 0.9,
+}
+
+/// `getContentFilterScoreThresholds`: a pair that would be harder on trusted organizations than on new ones is dropped.
+pub fn thresholds(strict: Option<str>, lenient: Option<str>) -> Thresholds {
+    let usual = Thresholds {}
+    let found = Thresholds { strict: threshold(strict, usual.strict), lenient: threshold(lenient, usual.lenient) }
+    if found.strict > found.lenient { usual } else { found }
+}
+
+/// A score from the environment, unless it is none.
+pub fn threshold(raw: Option<str>, usual: f64) -> f64 {
+    let text = gateway.safety_text.trim(raw ?? "")
+    if text.is_empty() { return usual }
+    let score = std.num.parse_f64(text) catch { std.Malformed { .. } => return usual }
+    if score >= 0.0 && score <= 1.0 { score } else { usual }
+}
+
+/// What the operator sets.
+pub struct Environment {
+    /// Where the internal classifier is, if there is one.
+    pub internal_url: Option<str> = .None,
+    pub bars: Thresholds = Thresholds {},
+    /// From which probability on Jev's answers mark a category.
+    pub jev_threshold: f64 = 0.75,
+    /// The filter for everybody, if it is on.
+    pub rules: Option<gateway.safety_env.Rules> = .None,
+    /// Where the service that screens pictures and videos is (`LLM_MODERATION_URL`), without a slash at the end.
+    pub moderation_url: Option<str> = .None,
+}
+
+priv fn service_url(value: Option<str>) -> Option<str> {
+    let url = (value ?? "").trim()
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    if url.is_empty() { .None } else { .Some(url[..end].clone()) }
+}
+
+pub fn environment(get: str -> Option<str>) -> Environment {
+    Environment {
+        internal_url: gateway.safety_calls.internal_url(get("LLM_CONTENT_FILTER_INTERNAL_URL")),
+        bars: thresholds(get("LLM_CONTENT_FILTER_TIER_STRICT_SCORE_THRESHOLD"), get("LLM_CONTENT_FILTER_TIER_LENIENT_SCORE_THRESHOLD")),
+        jev_threshold: threshold(get("LLM_CONTENT_FILTER_JEV_SCORE_THRESHOLD"), 0.75),
+        rules: gateway.safety_env.rules(get),
+        moderation_url: service_url(get("LLM_MODERATION_URL")),
+    }
+}
+
+/// What the filter goes by about an organization.
+pub struct Who {
+    pub enterprise: bool = false,
+    pub dev_pass: bool = false,
+    pub created_at_ms: i64,
+    pub trust_pin: Option<i64> = .None,
+    pub filter_pin: Option<i64> = .None,
+    pub log_only: bool = false,
+    pub exempt: bool = false,
+}
+
+/// What a request does with pictures.
+@derive(Copy)
+pub struct Images {
+    pub sent: bool = false,
+    pub generated: bool = false,
+}
+
+/// The scores an organization that is new or has spent little is held to when pictures are involved.
+@derive(Copy)
+pub struct Gate {
+    pub sexual: f64,
+    pub minors: f64,
+    /// Whether the text is what a picture is made from, and counts as well.
+    pub checks_prompt: bool,
+}
+
+/// `TieredContentFilterPlan`.
+pub struct Plan {
+    pub provider: str,
+    pub tier: u64,
+    pub pinned: bool,
+    pub lenient: bool,
+    /// Why a violation is only noted. Without a reason it may block.
+    pub exempt: Option<str> = .None,
+    pub classifier: Classifier,
+    pub shadows: Vec<Classifier> = [],
+    /// Set when the verdict of a shadow stands in for one that is missing, and whether it may block.
+    pub fallback: Option<bool> = .None,
+    pub fallback_groups: Vec<str> = [],
+    pub internal_scope: Scope,
+    pub openai_scope: Scope,
+    pub moderate_images: bool,
+    pub block_groups: Option<Vec<str>> = .None,
+    pub more_block_groups: Vec<str> = [],
+    /// The general score threshold of the organization's level.
+    pub threshold: f64,
+    pub csam_threshold: f64,
+    pub csam_block_threshold: f64,
+    pub preserve: bool,
+    pub preserve_groups: Vec<str> = [],
+    pub preserve_images: bool,
+    pub preserve_images_minors: f64,
+    pub hash_preserved_images: bool,
+    pub review: Review,
+    pub gate: Option<Gate> = .None,
+}
+
+/// For the operator's own filter, which only wants to know what `classifier` makes of the whole conversation.
+pub fn Plan.screening(classifier: Classifier) -> Plan {
+    Plan {
+        provider: "",
+        tier: 0,
+        pinned: false,
+        lenient: false,
+        classifier,
+        internal_scope: .Full,
+        openai_scope: .Full,
+        moderate_images: true,
+        threshold: 1.0,
+        csam_threshold: 1.0,
+        csam_block_threshold: 1.0,
+        preserve: false,
+        preserve_images: false,
+        preserve_images_minors: 1.0,
+        hash_preserved_images: false,
+        review: Review { enabled: false, auto_suspend: false },
+    }
+}
+
+pub fn Plan.enforces(p: Plan) -> bool { p.exempt is .None }
+
+/// Whether the provider is only called once the verdict is in.
+pub fn Plan.holds(p: Plan) -> bool { p.exempt is .None || p.gate is .Some(_) }
+
+pub fn Plan.level(p: Plan) -> view str { if p.lenient { "lenient" } else { "strict" } }
+
+pub enum Decision {
+    /// Nobody looks at the request.
+    Skip,
+    /// It depends on what the organization has spent; ask again with that.
+    NeedsSpend,
+    Run(Plan),
+}
+
+priv const DAY_MS: f64 = 86_400_000.0
+/// Organizations of this tier and above are held to the lenient threshold.
+priv const LENIENT_FROM: u64 = 3
+priv const HIGHEST_TIER: i64 = 4
+
+/// `getOrgContentFilterTier`. What the organization has spent does not matter when its tier is pinned.
+pub fn tier(who: Who, spent: f64, limits: gateway.limits.Settings, now_ms: i64) -> u64 {
+    if who.filter_pin is .Some(pin) { std.num.clamp(pin, 0, HIGHEST_TIER).to_u64() } else { gateway.limits.tier_index(limits, who.created_at_ms, who.trust_pin, spent, now_ms) }
+}
+
+pub fn is_lenient(tier: u64) -> bool { tier >= LENIENT_FROM }
+
+/// `resolveTieredContentFilterPlan`. `draws` are two numbers from zero to one, the same when it is asked again.
+pub fn decide(s: Settings, who: Who, provider: str, images: Images, limits: gateway.limits.Settings, bars: Thresholds, draws: (f64, f64), spent: Option<f64>, is_eu: bool, now_ms: i64) -> Decision {
+    if !s.enabled || who.exempt { return .Skip }
+    let gate: Option<Gate> = .None
+    if !is_eu && (images.sent || images.generated) && s.low_trust.enabled && !who.enterprise && who.trust_pin is .None && !who.log_only {
+        let is_low = (now_ms - who.created_at_ms).to_f64() < s.low_trust.max_age_days * DAY_MS
+        if !is_low {
+            let .Some(dollars) = spent else { return .NeedsSpend }
+            is_low = dollars < s.low_trust.min_spend
+        }
+        if is_low { gate = .Some(Gate { sexual: s.low_trust.sexual_threshold, minors: s.low_trust_minors ?? s.csam_threshold, checks_prompt: images.generated }) }
+    }
+    let is_enforced = s.enforce_providers.contains(provider) || (who.dev_pass && s.dev_pass_enforce_providers.contains(provider))
+    let is_listed = is_enforced || s.providers.contains(provider)
+    if !is_listed && gate is .None { return .Skip }
+    let (first, second) = draws
+    let general = first
+    let blocks = false
+    if is_enforced && !s.enforce {
+        blocks = is_sampled(s.enforce_sample_rate, first)
+        if draws_for(s.enforce_sample_rate) { general = second }
+    }
+    let sampled = is_listed && (blocks || is_sampled(s.sample_rate, general))
+    if !sampled && gate is .None { return .Skip }
+    if who.filter_pin is .None && spent is .None { return .NeedsSpend }
+    let tier = tier(who, spent ?? 0.0, limits, now_ms)
+    let exempt: Option<str> = if !sampled || (!s.enforce && !blocks) {
+        .Some("global_log_only")
+    } else if who.enterprise && !s.enforce_enterprise {
+        .Some("enterprise")
+    } else if who.log_only {
+        .Some("org_log_only")
+    } else { .None }
+    let shadows: Vec<Classifier> = if sampled { s.shadows.filter { shadow => shadow != s.classifier } } else { [] }
+    let fallback: Option<bool> = if s.fallback is .Off || shadows.is_empty() { .None } else { .Some(s.fallback is .Enforce && exempt is .None) }
+    .Run(Plan {
+        provider: provider.clone(),
+        tier,
+        pinned: who.filter_pin.is_some(),
+        lenient: is_lenient(tier),
+        exempt,
+        classifier: s.classifier,
+        shadows,
+        fallback,
+        fallback_groups: s.fallback_groups.clone(),
+        internal_scope: s.internal_scope,
+        openai_scope: s.openai_scope,
+        moderate_images: s.moderate_images || gate is .Some(_),
+        more_block_groups: if s.block_groups is .Some(_) { s.more_block_groups.clone() } else { [] },
+        block_groups: s.block_groups.clone(),
+        threshold: if is_lenient(tier) { bars.lenient } else { bars.strict },
+        csam_threshold: s.csam_threshold,
+        csam_block_threshold: s.csam_block_threshold ?? s.csam_threshold,
+        preserve: s.preserve && (!who.enterprise || s.preserve_enterprise),
+        preserve_groups: s.preserve_groups.clone(),
+        preserve_images: s.preserve_images,
+        preserve_images_minors: s.preserve_images_minors,
+        hash_preserved_images: s.hash_preserved_images,
+        review: s.review,
+        gate,
+    })
+}
+
+/// Whether chance has a say at this rate.
+priv fn draws_for(percent: f64) -> bool { percent > 0.0 && percent < 100.0 }
+
+priv fn is_sampled(percent: f64, draw: f64) -> bool { percent >= 100.0 || (percent > 0.0 && draw * 100.0 < percent) }

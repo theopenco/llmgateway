@@ -1,5 +1,8 @@
 export type ContentFilterViolationsWindow = "24h" | "7d" | "30d";
-export type ContentFilterViolationsSort = "violations" | "rate";
+// "failed" and "shadow" list the organizations the other two make look clean:
+// nobody scored them, or only a shadow classifier flagged them.
+export type ContentFilterViolationsSort =
+	"violations" | "rate" | "failed" | "shadow";
 
 /**
  * Sample floor applied when ranking by rate, so one flagged request cannot

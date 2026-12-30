@@ -102,6 +102,41 @@ test("shows completed branches while later children are still streaming", () => 
 	expect(() => parseCanvas(JSON.stringify(partial))).toThrow("later");
 });
 
+test("leaves out a part the model named but never wrote", async () => {
+	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
+		onDelta({
+			content: JSON.stringify({
+				...spec,
+				elements: {
+					...spec.elements,
+					root: { ...spec.elements.root, children: ["heading", "forgotten"] },
+				},
+			}),
+			reasoning: "",
+		});
+	});
+	const generate = () =>
+		generateCanvas({
+			projectId: "project",
+			requestId: "request",
+			model: "model",
+			prompt: "A dashboard",
+			signal: new AbortController().signal,
+			onProgress: jest.fn(),
+		});
+	expect(await generate()).toEqual(spec);
+	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
+		onDelta({
+			content: JSON.stringify({
+				root: "root",
+				elements: { root: spec.elements.root },
+			}),
+			reasoning: "",
+		});
+	});
+	await expect(generate()).rejects.toThrow("heading");
+});
+
 test("generates with the selected billing project, model and canonical component prompt", async () => {
 	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
 		onDelta({ content: JSON.stringify(spec), reasoning: "" });
@@ -111,6 +146,7 @@ test("generates with the selected billing project, model and canonical component
 	expect(
 		await generateCanvas({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			prompt: "  A dashboard  ",
 			signal,
@@ -120,6 +156,7 @@ test("generates with the selected billing project, model and canonical component
 	expect(streamCompletion).toHaveBeenCalledWith(
 		expect.objectContaining({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			signal,
 			messages: [
@@ -146,6 +183,7 @@ test("preserves the last valid preview when the stream fails", async () => {
 	await expect(
 		generateCanvas({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			prompt: "A dashboard",
 			signal: new AbortController().signal,
@@ -159,6 +197,7 @@ test("surfaces invalid final output and rejects empty prompts before calling a m
 	await expect(
 		generateCanvas({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			prompt: " ",
 			signal: new AbortController().signal,
@@ -172,6 +211,7 @@ test("surfaces invalid final output and rejects empty prompts before calling a m
 	await expect(
 		generateCanvas({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			prompt: "A dashboard",
 			signal: new AbortController().signal,

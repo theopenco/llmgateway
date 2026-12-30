@@ -291,7 +291,7 @@ describe("video and session pricing", () => {
 			);
 		},
 	);
-	it("discounts each video token rate without treating the estimate as a charge", () => {
+	it("keeps video cards at list price, which video jobs are billed at", () => {
 		const prices = formatModelOgPricing(
 			{
 				...base,
@@ -304,13 +304,21 @@ describe("video and session pricing", () => {
 		);
 		expect(prices).toBe(
 			[
-				"Estimate from $0.016 / second",
-				"Input $1.2 · Video output $9.6 / 1M tokens",
-				"Non-video output & reasoning $7.2 / 1M tokens",
+				"Estimate from $0.02 / second",
+				"Input $1.5 · Video output $12 / 1M tokens",
+				"Non-video output & reasoning $9 / 1M tokens",
 			].join("\n"),
 		);
 	});
-	it("shows the discounted range of resolution-specific video rates", () => {
+	it("does not say from when every clip costs the same", () => {
+		const model: ModelDefinition = models.find(
+			({ id }) => id === "muse-video-2.0",
+		)!;
+		expect(formatModelOgPricing(model.providers[0], model.output)).toBe(
+			"$0.08 / second",
+		);
+	});
+	it("shows the range of resolution-specific video rates", () => {
 		const prices = formatModelOgPricing(
 			{
 				...base,
@@ -320,10 +328,36 @@ describe("video and session pricing", () => {
 				},
 			},
 			["video"],
-			"0.25",
 		);
-		expect(prices).toContain("Video output $3–$6 / 1M tokens");
+		expect(prices).toContain("Video output $4–$8 / 1M tokens");
 		expect(prices).not.toContain("Non-video output");
+	});
+	it("ignores discounts when picking a video model's cheapest provider", () => {
+		const mapping = { ...base, inputPrice: "2e-6", outputPrice: "2e-6" };
+		const model: ModelDefinition = {
+			...liveModel,
+			output: ["video"],
+			providers: [
+				{ ...mapping, providerId: "google-vertex" },
+				{ ...mapping, providerId: "openai", inputPrice: "3e-6" },
+			],
+		};
+		const discount = {
+			id: "test",
+			provider: "openai",
+			model: null,
+			discountPercent: "0.50",
+			createdAt: "2026-01-01",
+			expiresAt: null,
+			reason: null,
+		};
+		expect(getCheapestOgMapping(model, [discount])?.providerId).toBe(
+			"google-vertex",
+		);
+		expect(
+			getCheapestOgMapping({ ...model, output: ["text"] }, [discount])
+				?.providerId,
+		).toBe("openai");
 	});
 	it("shows text items alongside the audio session rate, not as tokens", () => {
 		const mapping = {
@@ -336,6 +370,35 @@ describe("video and session pricing", () => {
 		};
 		expect(formatModelOgPricing(mapping, ["text", "audio"])).toBe(
 			"$4.8 / hour · $0.004 / text input",
+		);
+	});
+});
+
+describe("image pricing", () => {
+	const card = (modelId: string, providerId: string, discount?: string) => {
+		const model: ModelDefinition = models.find(({ id }) => id === modelId)!;
+		const mapping = model.providers.find(
+			(provider) => provider.providerId === providerId,
+		)!;
+		return formatModelOgPricing(mapping, model.output, discount);
+	};
+	it("adds the reference image charge", () => {
+		expect(card("seedream-5-5", "bytedance")).toBe(
+			"From $0.02 / image\n+ $0.008 / reference image",
+		);
+		expect(card("seedream-5-0-pro", "bytedance", "0.5")).toBe(
+			"From $0.0225 / image\n+ $0.0015 / reference image after the first",
+		);
+	});
+	it("estimates the price of an image billed by tokens", () => {
+		expect(card("gemini-3-pro-image", "google-vertex")).toMatch(
+			/^Estimate from \$0\.1344 \/ image\nText input /,
+		);
+		expect(card("gemini-3.1-flash-lite-image", "google-vertex")).toMatch(
+			/^Estimate \$0\.0336 \/ image\n/,
+		);
+		expect(card("gemini-2.5-flash-image", "google-ai-studio")).toContain(
+			"Text and image input $0.3",
 		);
 	});
 });

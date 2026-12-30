@@ -34,18 +34,22 @@ export function useSidebarShortcut(
 		const handleKeyDown = (event: KeyboardEvent) => {
 			const target = event.target;
 			if (
-				target instanceof HTMLElement &&
-				target.closest(
-					'input, textarea, select, [role="textbox"], [contenteditable]:not([contenteditable="false"])',
-				)
+				event.isComposing ||
+				(target instanceof HTMLElement &&
+					(key !== "k" || !!target.closest("[role=dialog]")) &&
+					target.closest(
+						'input, textarea, select, [role="textbox"], [contenteditable]:not([contenteditable="false"])',
+					))
 			) {
 				return;
 			}
 
 			const pressed = event.key?.toLowerCase();
-			const withModifier = isMac
-				? event.metaKey && !event.altKey && !event.ctrlKey
-				: event.altKey && !event.metaKey && !event.ctrlKey;
+			const withModifier =
+				(key === "k" && event.ctrlKey && !event.altKey && !event.metaKey) ||
+				(isMac
+					? event.metaKey && !event.altKey && !event.ctrlKey
+					: event.altKey && !event.metaKey && !event.ctrlKey);
 
 			if (
 				pressed !== key ||
@@ -99,13 +103,14 @@ export function SidebarChatSearch({
 			<SidebarMenuItem>
 				<SidebarMenuButton
 					type="button"
+					aria-keyshortcuts={isMac ? "Meta+K Control+K" : "Control+K Alt+K"}
 					tooltip="Search Chats"
 					disabled={disabled}
 					onClick={() => setIsSearchOpen(true)}
 				>
 					<Search className="h-4 w-4" />
 					<span>Search Chats</span>
-					{!disabled && <SidebarShortcutKbd keys={isMac ? "⌘K" : "Alt+K"} />}
+					{!disabled && <SidebarShortcutKbd keys={isMac ? "⌘K" : "Ctrl+K"} />}
 				</SidebarMenuButton>
 			</SidebarMenuItem>
 			{!disabled && (

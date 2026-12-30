@@ -116,12 +116,10 @@ export function extractTokenUsage(
 	fullContent?: string,
 	imageByteSize?: number,
 ) {
-	if (provider === "runpod" && !data.usage && data.choices?.[0]?.usage) {
-		data = { ...data, usage: data.choices[0].usage };
-	}
-
 	let promptTokens = null;
 	let completionTokens = null;
+	// Google only: the output count without the estimate added for a missing one.
+	let reportedOutputTokens: number | null = null;
 	let totalTokens = null;
 	let toolUsePromptTokens = 0;
 	let reasoningTokens = null;
@@ -178,6 +176,8 @@ export function extractTokenUsage(
 						toolUsePromptTokens,
 					);
 				}
+
+				reportedOutputTokens = (rawCandidates ?? 0) + (reasoningTokens ?? 0);
 
 				// If candidatesTokenCount is missing and we have content or images, estimate it
 				if (
@@ -382,6 +382,8 @@ export function extractTokenUsage(
 	return {
 		promptTokens,
 		completionTokens,
+		/** What the provider counted, never an estimate. */
+		reportedCompletionTokens: reportedOutputTokens ?? completionTokens,
 		totalTokens,
 		reasoningTokens,
 		cachedTokens,

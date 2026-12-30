@@ -1,0 +1,38 @@
+appId: io.llmgateway.lounge
+---
+# Slides the row above a studio's text field to OPTION, right first, then back.
+- repeat:
+    times: 5
+    while:
+      notVisible: ${OPTION}
+    commands:
+      - swipe:
+          start: 80%, 88%
+          end: 30%, 88%
+          duration: 300
+- runFlow:
+    when:
+      visible: ${OPTION}
+    commands:
+      # An option cut off by the edge counts as visible, so bring it in.
+      - swipe:
+          start: 60%, 88%
+          end: 40%, 88%
+          duration: 300
+- runFlow:
+    when:
+      notVisible: ${OPTION}
+    commands:
+      - repeat:
+          times: 7
+          while:
+            notVisible: ${OPTION}
+          commands:
+            - swipe:
+                start: 20%, 88%
+                end: 80%, 88%
+                duration: 300
+      - swipe:
+          start: 40%, 88%
+          end: 60%, 88%
+          duration: 300

@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
+
 import { validateRealtimeTools } from "./mcp.js";
 
 const mocks = vi.hoisted(() => ({
@@ -159,7 +161,10 @@ describe("realtime MCP validation", () => {
 		);
 		const result = validate([mcp(), mcp({ server_label: "second" })]);
 		deadline.abort(new DOMException("deadline", "TimeoutError"));
-		expect(await result).toMatchObject({ code: "tools_validation_timeout" });
+		expect(await result).toMatchObject({
+			code: "invalid_mcp_url",
+			message: REFUSED_URL_MESSAGE,
+		});
 		resolveDns(new URL("https://mcp.example.com/api"));
 		await Promise.resolve();
 		expect(mocks.resolve).toHaveBeenCalledTimes(1);

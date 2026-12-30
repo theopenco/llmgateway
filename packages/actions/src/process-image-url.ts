@@ -1,14 +1,19 @@
 import { logger } from "@llmgateway/logger";
-import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
+import {
+	isProviderUrlGuardEnabled,
+	isRefusedUrlError,
+	REFUSED_URL_MESSAGE,
+	RefusedUrlError,
+} from "@llmgateway/shared";
 import {
 	assertSafeUserContentUrl,
-	isTransientHostResolutionError,
 	fetchSafeUserUrl,
 } from "@llmgateway/shared/url-safety-node";
 
-import { fetchNoRedirect } from "./fetch-no-redirect.js";
-import { imageFormatFromBase64, imageMimeType } from "./image-format.js";
+import { fetchNoRedirect, RedirectError } from "./fetch-no-redirect.js";
+import { sniffRasterImageMimeType } from "./image-format.js";
 import { parseDataUrl } from "./parse-data-url.js";
+import { logRefusedUrl } from "./refused-url-log.js";
 import { RequestError } from "./request-error.js";
 
 // Types file hosts send for any download; the body decides whether it is an image.
@@ -16,14 +21,6 @@ const GENERIC_BINARY_TYPES = new Set([
 	"application/octet-stream",
 	"binary/octet-stream",
 ]);
-
-// Raster formats only: an SVG served as a generic binary is not trusted as an image.
-function sniffRasterImageMimeType(bytes: Buffer): string | undefined {
-	const format = imageFormatFromBase64(
-		bytes.subarray(0, 12).toString("base64"),
-	);
-	return format && format !== "svg" ? imageMimeType(format) : undefined;
-}
 
 const DEFAULT_IMAGE_FETCH_TIMEOUT_MS = 15_000;
 const MAX_IMAGE_FETCH_TIMEOUT_MS = 2_147_483_647;
@@ -57,6 +54,19 @@ function urlHostForLog(url: string): string {
 	return URL.canParse(url) ? new URL(url).host : "invalid";
 }
 
+function refuseImageUrl(error: RefusedUrlError): RequestError {
+	logRefusedUrl(error);
+	return new RequestError(REFUSED_URL_MESSAGE);
+}
+
+function hasUrlCredentials(url: string): boolean {
+	if (!URL.canParse(url)) {
+		return false;
+	}
+	const { username, password } = new URL(url);
+	return username !== "" || password !== "";
+}
+
 /**
  * Generates a user-friendly error message for image size limits
  */
@@ -71,12 +81,13 @@ function getImageSizeErrorMessage(
 	// Round the reported size up: `toFixed` alone rounds a 1,048,577-byte image
 	// down onto its own 1MB limit, printing "1.0MB exceeds your limit of 1MB".
 	const reportedSizeMB = (Math.ceil(actualSizeMB * 10) / 10).toFixed(1);
+	const reportedLimitMB = Math.floor(maxSizeMB * 10) / 10;
 
 	// Callers without plan context (the fixed per-endpoint caps on image/video
 	// inputs) must not claim the cap is the org's plan limit, or upsell a plan
 	// the org may already be on.
 	if (!userPlan) {
-		return `Image size (${reportedSizeMB}MB) exceeds the ${maxSizeMB}MB limit for image inputs.`;
+		return `Image size (${reportedSizeMB}MB) exceeds the ${reportedLimitMB}MB limit for image inputs.`;
 	}
 
 	let message = `Image size (${reportedSizeMB}MB) exceeds your current limit of ${maxSizeMB}MB.`;
@@ -168,10 +179,12 @@ export async function processImageUrl(
 		}
 
 		const { data, isBase64 } = parsed;
-		const mimeType = parsed.mediaType.toLowerCase();
+		let mimeType = parsed.mediaType.toLowerCase();
+		// A generic binary type is identified by its bytes, as for remote URLs.
+		const sniffMimeType = GENERIC_BINARY_TYPES.has(mimeType);
 
 		// Validate it's an image MIME type
-		if (!mimeType.startsWith("image/")) {
+		if (!sniffMimeType && !mimeType.startsWith("image/")) {
 			logger.warn("Non-image MIME type in data URL", { mimeType });
 			throw new RequestError("Data URL must contain an image");
 		}
@@ -216,6 +229,16 @@ export async function processImageUrl(
 			);
 		}
 
+		if (sniffMimeType) {
+			const head = Buffer.from(base64Data.slice(0, 16), "base64");
+			const sniffed = sniffRasterImageMimeType(head);
+			if (!sniffed) {
+				logger.warn("Non-image MIME type in data URL", { mimeType });
+				throw new RequestError("Data URL must contain an image");
+			}
+			mimeType = sniffed;
+		}
+
 		return {
 			data: base64Data,
 			mimeType,
@@ -224,10 +247,16 @@ export async function processImageUrl(
 
 	// Validate HTTPS URLs only in production environment
 	if (!url.startsWith("https://") && isProd) {
-		logger.warn("Non-HTTPS URL provided for image fetch in production", {
-			host: urlHostForLog(url),
-		});
-		throw new RequestError("Image URLs must use HTTPS protocol in production");
+		throw refuseImageUrl(
+			new RefusedUrlError({ reason: "not https", host: urlHostForLog(url) }),
+		);
+	}
+
+	// `fetch` throws on a URL with credentials, which is the caller's input.
+	if (hasUrlCredentials(url)) {
+		throw refuseImageUrl(
+			new RefusedUrlError({ reason: "login in URL", host: urlHostForLog(url) }),
+		);
 	}
 
 	// SSRF: remote content must not resolve to an internal host. This also
@@ -239,8 +268,8 @@ export async function processImageUrl(
 	let urlValidated = false;
 	try {
 		await validateImageUrl(url, signal);
-		signal.throwIfAborted();
 		urlValidated = true;
+		signal.throwIfAborted();
 		// Validate the socket's DNS result too: it can change after preflight.
 		const init = signal ? { signal } : undefined;
 		response = await fetchNoRedirect(
@@ -321,29 +350,31 @@ export async function processImageUrl(
 			mimeType,
 		};
 	} catch (error) {
-		// Preserve preflight DNS errors and their transient/non-transient classification.
-		if (!urlValidated && !signal.aborted) {
-			throw error;
+		if (isRefusedUrlError(error)) {
+			throw refuseImageUrl(error);
+		}
+		if (error instanceof RedirectError) {
+			throw refuseImageUrl(
+				new RefusedUrlError({ reason: "redirect", host: urlHostForLog(url) }),
+			);
 		}
 		// Preserve client errors for the gateway's 4xx response and request log.
 		if (error instanceof RequestError) {
 			throw error;
-		}
-		// The guarded connector rejects a rebinding DNS result with EACCES.
-		if (
-			isProviderUrlGuardEnabled() &&
-			error instanceof Error &&
-			(error.cause as NodeJS.ErrnoException | undefined)?.code === "EACCES"
-		) {
-			throw new RequestError(
-				"Image URL is invalid or points to a disallowed host",
-			);
 		}
 		// The caller cancelled or timed out the download; it decides how to report it.
 		if (callerSignal?.aborted) {
 			throw callerSignal.reason;
 		}
 		if (signal.aborted && signal.reason === deadline.timeoutReason) {
+			if (!urlValidated) {
+				throw refuseImageUrl(
+					new RefusedUrlError({
+						reason: "DNS lookup failed",
+						host: urlHostForLog(url),
+					}),
+				);
+			}
 			logger.warn("Timed out fetching image from URL", {
 				timeoutMs: deadline.timeoutMs,
 				host: urlHostForLog(url),
@@ -443,13 +474,7 @@ function validateImageUrl(url: string, signal: AbortSignal): Promise<void> {
 			},
 			(error: unknown) => {
 				signal.removeEventListener("abort", onAbort);
-				reject(
-					isTransientHostResolutionError(error)
-						? (error as Error)
-						: new RequestError(
-								"Image URL is invalid or points to a disallowed host",
-							),
-				);
+				reject(error as Error);
 			},
 		);
 	});

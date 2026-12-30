@@ -17,7 +17,11 @@ export type AspectRatio =
 	| "1:4"
 	| "4:1"
 	| "1:8"
-	| "8:1";
+	| "8:1"
+	| "2:1"
+	| "1:2"
+	| "7:5"
+	| "5:7";
 
 // Common gpt-image-2 sizes shown as presets in the playground. OpenAI also
 // accepts arbitrary WxH sizes (both sides divisible by 16, max edge 3840).
@@ -46,6 +50,19 @@ const HY_IMAGE_SIZES = [
 	"1024x1536",
 ] as const;
 
+// Muse Image 2 takes any WxH from 1:4 to 4:1 with 262,144-4,608,000 pixels;
+// these presets cover common aspect ratios up to about 4 MP.
+const MUSE_IMAGE_2_SIZES = [
+	"1024x1024",
+	"1536x1024",
+	"1024x1536",
+	"1280x720",
+	"720x1280",
+	"2048x2048",
+	"2560x1440",
+	"1440x2560",
+] as const;
+
 // fal bills these models by megapixel, so the catalogue prices each preset
 // and the gateway rejects any other size.
 export const FAL_IMAGE_SIZES = [
@@ -57,11 +74,21 @@ export const FAL_IMAGE_SIZES = [
 	"2048x2048",
 ] as const;
 
+// SVG has no resolution, so these only set the canvas shape.
+const SVG_CANVAS_SIZES = [
+	"1024x1024",
+	"1536x1024",
+	"1024x1536",
+	"1344x768",
+	"768x1344",
+] as const;
+
 const FAL_IMAGE_MODELS = [
 	"flux-2-klein-4b",
 	"flux-3-klein",
 	"z-image-turbo",
 	"recraft-v4.1-flash",
+	"recraft-v4.1-flash-v2",
 ];
 
 export function isFalImageModel(model: string): boolean {
@@ -86,19 +113,42 @@ const MINIMAX_H3_IMAGE_ASPECT_RATIOS: AspectRatio[] = [
 	"21:9",
 ];
 
+// FLUX 3.1 Image takes these ratios with a 1K/2K/4K resolution tier.
+const FLUX_31_IMAGE_ASPECT_RATIOS: AspectRatio[] = [
+	"auto",
+	"1:1",
+	"16:9",
+	"9:16",
+	"4:3",
+	"3:4",
+	"3:2",
+	"2:3",
+	"5:4",
+	"4:5",
+	"7:5",
+	"5:7",
+	"2:1",
+	"1:2",
+	"21:9",
+];
+
 export function getModelImageConfig(model: string) {
 	const lower = model.toLowerCase();
 
 	const isGptImage = lower.includes("gpt-image");
 	const hasGptImageMaxQuality = /gpt-image-2\.[56]-/.test(lower);
 	const isMuseImage = lower.includes("muse-image");
+	const isMuseImage2 = lower.includes("muse-image-2");
 	const isHyImage = lower.includes("hy-image");
 	const isWanImagePro = lower.includes("wan-2-7-image-pro");
 	const isWanImage = lower.includes("wan-2-7-image");
 	const isFalImage = isFalImageModel(lower);
+	// Draws nothing but SVG, one image at a time, so there is no format to pick.
+	const svgOnly = everyMappingDeclares(model, "svgOnly");
 
 	const usesPixelDimensions =
 		isGptImage ||
+		svgOnly ||
 		isFalImage ||
 		isMuseImage ||
 		isHyImage ||
@@ -126,39 +176,43 @@ export function getModelImageConfig(model: string) {
 
 	const availableSizes = isGptImage
 		? GPT_IMAGE_SIZES
-		: isFalImage
-			? FAL_IMAGE_SIZES
-			: isMuseImage
-				? (["1024x1024", "1024x1536", "1536x1024"] as const)
-				: isHyImage
-					? HY_IMAGE_SIZES
-					: isWanImagePro
-						? (["1K", "2K", "4K"] as const)
-						: isWanImage
-							? (["1K", "2K"] as const)
-							: usesPixelDimensions
-								? ([
-										"1024x1024",
-										"720x1280",
-										"1280x720",
-										"1024x1536",
-										"1536x1024",
-										"2048x1024",
-										"1024x2048",
-									] as const)
-								: isGrokImagine20
+		: svgOnly
+			? SVG_CANVAS_SIZES
+			: isFalImage
+				? FAL_IMAGE_SIZES
+				: isMuseImage2
+					? MUSE_IMAGE_2_SIZES
+					: isMuseImage
+						? (["1024x1024", "1024x1536", "1536x1024"] as const)
+						: isHyImage
+							? HY_IMAGE_SIZES
+							: isWanImagePro
+								? (["1K", "2K", "4K"] as const)
+								: isWanImage
 									? (["1K", "2K"] as const)
-									: isSeedreamPro || isSeedreamFlash || isSeedream55
-										? (["1K", "1.5K", "2K"] as const)
-										: isSeedream
-											? (["2K", "4K"] as const)
-											: isGemini31FlashLiteImage || isGemini25FlashImage
-												? (["1K"] as const)
-												: isGemini31FlashImage
-													? (["0.5K", "1K", "2K", "4K"] as const)
-													: isNanoBanana3
-														? (["1K", "2K", "4K", "8K"] as const)
-														: (["1K", "2K", "4K"] as const);
+									: usesPixelDimensions
+										? ([
+												"1024x1024",
+												"720x1280",
+												"1280x720",
+												"1024x1536",
+												"1536x1024",
+												"2048x1024",
+												"1024x2048",
+											] as const)
+										: isGrokImagine20
+											? (["1K", "2K"] as const)
+											: isSeedreamPro || isSeedreamFlash || isSeedream55
+												? (["1K", "1.5K", "2K"] as const)
+												: isSeedream
+													? (["2K", "4K"] as const)
+													: isGemini31FlashLiteImage || isGemini25FlashImage
+														? (["1K"] as const)
+														: isGemini31FlashImage
+															? (["0.5K", "1K", "2K", "4K"] as const)
+															: isNanoBanana3
+																? (["1K", "2K", "4K", "8K"] as const)
+																: (["1K", "2K", "4K"] as const);
 
 	const defaultSize = usesPixelDimensions
 		? "1024x1024"
@@ -166,19 +220,22 @@ export function getModelImageConfig(model: string) {
 			? "2K"
 			: "1K";
 
-	const supportsQuality = isGptImage || isGrokImagine20;
-	const availableQualities = hasGptImageMaxQuality
-		? (["auto", "low", "medium", "high", "xhigh", "max"] as const)
-		: isGptImage
-			? (["auto", "low", "medium", "high"] as const)
-			: isGrokImagine20
-				? (["low", "medium"] as const)
-				: ([] as readonly string[]);
+	const supportsQuality = isGptImage || isGrokImagine20 || svgOnly;
+	const availableQualities =
+		hasGptImageMaxQuality || svgOnly
+			? (["auto", "low", "medium", "high", "xhigh", "max"] as const)
+			: isGptImage
+				? (["auto", "low", "medium", "high"] as const)
+				: isGrokImagine20
+					? (["low", "medium"] as const)
+					: ([] as readonly string[]);
 	const defaultQuality: string | undefined = isGptImage
 		? "low"
 		: isGrokImagine20
 			? "medium"
-			: undefined;
+			: svgOnly
+				? "auto"
+				: undefined;
 
 	// GPT Image is the only family exposing an explicit moderation control.
 	const supportsModeration = isGptImage;
@@ -192,13 +249,17 @@ export function getModelImageConfig(model: string) {
 	const maxInputImages =
 		catalogueMaxInputImages(model) ?? getMaxInputImages(lower);
 
-	const supportsSvgOutput = modelSupportsSvgOutput(model);
+	// Whether the caller can choose SVG over a raster image.
+	const supportsSvgOutput =
+		!svgOnly && everyMappingDeclares(model, "svgOutput");
 
 	const supportedAspectRatios: AspectRatio[] | undefined = lower.includes(
 		"minimax-h3-image",
 	)
 		? MINIMAX_H3_IMAGE_ASPECT_RATIOS
-		: undefined;
+		: lower.includes("flux-3.1-image")
+			? FLUX_31_IMAGE_ASPECT_RATIOS
+			: undefined;
 
 	return {
 		usesPixelDimensions,
@@ -218,6 +279,7 @@ export function getModelImageConfig(model: string) {
 		maxInputImages,
 		supportedAspectRatios,
 		supportsSvgOutput,
+		svgOnly,
 	};
 }
 
@@ -237,11 +299,14 @@ function activeImageMappings(model: string): ProviderModelMapping[] {
 	);
 }
 
-// Mirrors the gateway's check: a bare model id needs SVG output on every active
+// Mirrors the gateway's check: a bare model id needs the flag on every active
 // mapping, a "provider/model" id only on that provider's mapping.
-function modelSupportsSvgOutput(model: string): boolean {
+function everyMappingDeclares(
+	model: string,
+	flag: "svgOutput" | "svgOnly",
+): boolean {
 	const mappings = activeImageMappings(model);
-	return mappings.length > 0 && mappings.every((p) => p.svgOutput === true);
+	return mappings.length > 0 && mappings.every((p) => p[flag] === true);
 }
 
 // The catalogue's limit, lowest across the mappings a request can route to.
@@ -287,4 +352,18 @@ function getMaxInputImages(lowerModel: string): number {
 		return 1;
 	}
 	return 4;
+}
+
+// What may precede the root element, as in the gateway's format check.
+const SVG_PROLOG = /^(?:\s+|<\?xml[^>]*\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)*/i;
+
+/** The AI SDK sniffs raster signatures only and labels an SVG a PNG. */
+export function generatedImageMediaType(image: {
+	base64: string;
+	mediaType?: string;
+}): string {
+	const head = atob(image.base64.slice(0, 2048)).replace(/^\xEF\xBB\xBF/, "");
+	return /^<svg[\s/>]/i.test(head.replace(SVG_PROLOG, ""))
+		? "image/svg+xml"
+		: image.mediaType || "image/png";
 }

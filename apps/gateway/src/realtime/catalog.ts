@@ -32,12 +32,14 @@ function splitPinnedModel(requestedModel: string): {
 /**
  * Resolve a requested realtime model ("gpt-realtime", an alias, or a
  * "provider/model" pinned form) to its catalogue definition and provider
- * mapping. Only mappings with `realtime: true` that are not deactivated are
- * eligible; the first eligible mapping in definition order wins.
+ * mapping. Only active `realtime: true` mappings speaking the requested wire
+ * protocol are eligible (`/v1/realtime` by default, OpenAI Live for
+ * `/v1/live/sessions`); the first eligible mapping in definition order wins.
  */
 export function findRealtimeMapping(
 	requestedModel: string,
 	now: Date = new Date(),
+	protocol?: ProviderModelMapping["realtimeProtocol"],
 ): RealtimeMappingMatch | null {
 	const { provider: requestedProvider, modelKey } =
 		splitPinnedModel(requestedModel);
@@ -49,7 +51,10 @@ export function findRealtimeMapping(
 		}
 		for (const mapping of model.providers) {
 			const candidate = mapping as ProviderModelMapping;
-			if (candidate.realtime !== true) {
+			if (
+				candidate.realtime !== true ||
+				candidate.realtimeProtocol !== protocol
+			) {
 				continue;
 			}
 			if (requestedProvider && candidate.providerId !== requestedProvider) {

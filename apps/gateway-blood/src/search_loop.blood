@@ -1,0 +1,876 @@
+/// A search of the gateway that behaves as if the provider had it: the model gets a function `web_search`, decides what to
+/// look for, reads what was found, may look again and then answers. Every call of the model is a chat of its own, pinned to
+/// the deployment that serves the request, so it is routed, logged and billed like any other; the searches run in between.
+///
+/// This is the pure part, a [[gateway.surface]] that hears one chat after the other. [[gateway.ride]] asks for them.
+/// Mirrors `web-search-loop.ts`.
+namespace gateway.search_loop
+
+pub const FUNCTION: str = "web_search"
+
+priv const FUNCTION_JSON: str = "{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"description\":\"Search the web. Use it whenever the answer depends on current events, recent releases, prices, or other facts you may not know or that may have changed. Write a short keyword query, not a sentence. Call it again with a refined query when the results are not enough; answer once you have what you need.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The search query.\"}},\"required\":[\"query\"]}}}"
+priv const CHOICE_JSON: str = "{\"type\":\"function\",\"function\":{\"name\":\"web_search\"}}"
+priv const NONE_RAN: str = "{\"error\":{\"message\":\"Web search is required by tool_choice, but no search could run. Please retry.\",\"type\":\"upstream_error\",\"param\":null,\"code\":\"web_search_unavailable\"}}"
+
+priv const USUAL_SEARCHES: f64 = 5.0
+priv const MOST_ROUNDS: u64 = 6
+/// UTF-16 units of a query.
+priv const MOST_OF_QUERY: u64 = 400
+
+/// The searches a chat pays for besides its own work.
+@derive(Eq, Show)
+pub struct Bill {
+    pub engine: str,
+    /// Of one search, in dollars.
+    pub price: str,
+    pub count: u64,
+}
+
+/// What a chat of the loop has to know of it (`WebSearchLoopRound`).
+@derive(Eq, Show)
+pub struct Round {
+    /// It comes after a search. The first one has put the caller's messages past every check already.
+    pub follows: bool = false,
+    /// The searches since the chat before.
+    pub bill: Option<Bill> = .None,
+}
+
+/// The next chat to ask for.
+pub struct Next {
+    /// Which one it is, from 0 on.
+    pub number: u64,
+    pub body: std.bytes.Bytes,
+    pub round: Round,
+}
+
+/// A field of the body as the caller sent it.
+priv struct Kept {
+    key: str,
+    json: str,
+}
+
+/// What the loop is told once.
+pub struct Plan {
+    /// The deployment routing chose. Later chats stay with the provider of the one before, which alone reads its own reasoning.
+    pub provider: str,
+    pub model: str,
+    pub location: Option<str>,
+    pub streamed: bool,
+    pub tool: gateway.search.Tool,
+    /// Whether the deployment can be told to call one function.
+    pub can_force: bool,
+    pub engine: gateway.web_search.Engine,
+    pub about: gateway.web_search.About,
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// A chat is asked for and has not answered yet.
+    Asked,
+    /// Its answer is taken in whole: it is no stream, or a refusal.
+    Whole,
+    Events,
+    /// Searches run.
+    Searching,
+    Over,
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Unnamed, Search, Other }
+
+/// A call as a stream puts it together.
+priv struct Call {
+    index: f64,
+    id: str,
+    name: str = "",
+    arguments: std.bytes.Bytes = std.bytes.Bytes.new(),
+    kind: Kind = .Unnamed,
+    /// Its place among those the client hears of.
+    place: Option<u64> = .None,
+}
+
+/// What one chat has said so far.
+priv struct Heard {
+    provider: str = "",
+    content: std.bytes.Bytes = std.bytes.Bytes.new(),
+    details: Vec<Vec<gateway.value.Field>> = [],
+    /// Where the details are, by index and type.
+    thoughts: gateway.places.Places = gateway.places.Places {},
+    calls: Vec<Call> = [],
+    places: gateway.places.Places = gateway.places.Places {},
+    others: u64 = 0,
+    /// Chunks that are told only once it is known that no chat follows.
+    held: Vec<gateway.value.Value> = [],
+    has_failed: bool = false,
+    is_done: bool = false,
+    /// The end of the stream that is no whole line yet, and the data of an event without its end.
+    rest: std.bytes.Bytes = std.bytes.Bytes.new(),
+    data: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub struct State {
+    // Of the request.
+    fields: Vec<Kept>,
+    /// The caller's messages without the bracket at the end.
+    messages: str,
+    /// The caller's functions without brackets.
+    tools: str,
+    choice: Option<str>,
+    stream_options: Vec<gateway.value.Field>,
+    model: str,
+    location: Option<str>,
+    streamed: bool,
+    can_force: bool,
+    tool: gateway.search.Tool,
+    engine: gateway.web_search.Engine,
+    about: gateway.web_search.About,
+    // Of the loop.
+    provider: str,
+    phase: Phase = .Asked,
+    round: u64 = 0,
+    /// Answers and results since the caller's messages, each behind a comma.
+    history: std.bytes.Bytes = std.bytes.Bytes.new(),
+    has_searched: bool = false,
+    /// The pages nobody has cited yet, and those somebody has.
+    pages: Vec<gateway.web_search.Page> = [],
+    cited: Vec<str> = [],
+    count: f64 = 0.0,
+    usage: gateway.value.Value = .Undefined,
+    // Of the chat at hand.
+    status: u16 = 0,
+    lines: str = "",
+    limited: Option<gateway.limits.Limited> = .None,
+    /// The id it answers under, which is not the one the request came with.
+    request_id: str = "",
+    /// One of the chats has left a row in the log.
+    has_row: bool = false,
+    answer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    heard: Heard = Heard {},
+    /// The calls whose searches run: their ids, and what they look for.
+    calls: Vec<(gateway.value.Value, Option<str>)> = [],
+    /// Of the stream to the client.
+    events: u64 = 0,
+}
+
+/// Begins the loop for the body of a caller. `None` when that is no object, which no request with a search has.
+pub fn State.new(body: [u8], move plan: Plan) -> Option<State> {
+    let Plan { provider, model, location, streamed, tool, can_force, engine, about } = move plan
+    let .Object(given) = gateway.value.parse(body) ?? .Null else { return .None }
+    let fields: Vec<Kept> = []
+    let messages = "["
+    let tools = std.bytes.Bytes.new()
+    let choice: Option<str> = .None
+    let stream_options: Vec<gateway.value.Field> = []
+    for field in given {
+        match field.key {
+            "web_search" | "web_search_options" => continue,
+            "messages" => {
+                messages = json_of(field.value)
+                if messages.ends_with("]") { messages = messages[..(messages.len() - 1)].clone() }
+            },
+            "tools" => if field.value is .List(items) {
+                for item in items {
+                    if gateway.value.says(item, "type", FUNCTION) { continue }
+                    if !tools.is_empty() { tools.push_byte(',') }
+                    gateway.value.push(mut tools, item)
+                }
+            },
+            "tool_choice" => if !gateway.value.says(field.value, "type", FUNCTION) { choice = .Some(json_of(field.value)) },
+            "stream_options" => {
+                if field.value is .Object(options) { stream_options = options.clone() }
+                fields.push(Kept { key: field.key.clone(), json: json_of(field.value) })
+                continue
+            },
+            "model" | "stream" => {},
+            _ => {
+                fields.push(Kept { key: field.key.clone(), json: json_of(field.value) })
+                continue
+            },
+        }
+        // Its value is written anew for every chat, at the same place.
+        fields.push(Kept { key: field.key.clone(), json: "" })
+    }
+    for key in ["tools", "tool_choice", "model", "messages", "stream"] {
+        if !(fields.any { kept => kept.key == key }) { fields.push(Kept { key: key.clone(), json: "" }) }
+    }
+    if streamed && !(fields.any { kept => kept.key == "stream_options" }) { fields.push(Kept { key: "stream_options", json: "" }) }
+    .Some(State { fields, messages, tools: tools.into_str_lossy(), choice, stream_options, model, location, streamed, can_force, tool, engine, about, provider })
+}
+
+priv fn json_of(value: gateway.value.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.value.push(mut out, value)
+    out.into_str_lossy()
+}
+
+/// The first chat.
+pub fn State.first(s: State) -> Next { Next { number: 0, body: body_of(s, true, s.tool.forced && s.can_force), round: Round {} } }
+
+/// The caller's body for the next chat (`buildRound`).
+priv fn body_of(s: State, offers: bool, forces: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.messages.len() + s.history.len() + s.tools.len() + 1_024)
+    let has_tools = offers || !s.tools.is_empty()
+    out.push_byte('{')
+    let first = true
+    for kept in s.fields {
+        match kept.key {
+            "model" => {
+                gateway.value.push_key(mut out, "model", mut first)
+                gateway.js.push_str(mut out, if s.location is .Some(location) && !location.is_empty() { "${s.provider}/${s.model}:$location" } else { "${s.provider}/${s.model}" })
+            },
+            "messages" => {
+                gateway.value.push_key(mut out, "messages", mut first)
+                out.push_str(s.messages)
+                let more = s.history.view_of()
+                out.push_bytes(if s.messages.len() == 1 && more.len() > 0 { more[1..] } else { more })
+                out.push_byte(']')
+            },
+            "stream" => {
+                gateway.value.push_key(mut out, "stream", mut first)
+                out.push_str("${s.streamed}")
+            },
+            "tools" => if has_tools {
+                gateway.value.push_key(mut out, "tools", mut first)
+                out.push_byte('[')
+                out.push_str(s.tools)
+                if offers && !s.tools.is_empty() { out.push_byte(',') }
+                if offers { out.push_str(FUNCTION_JSON) }
+                out.push_byte(']')
+            },
+            "tool_choice" => if forces {
+                gateway.value.push_key(mut out, "tool_choice", mut first)
+                out.push_str(CHOICE_JSON)
+            } else if has_tools && s.choice is .Some(choice) {
+                gateway.value.push_key(mut out, "tool_choice", mut first)
+                out.push_str(choice)
+            },
+            "stream_options" => {
+                gateway.value.push_key(mut out, "stream_options", mut first)
+                if s.streamed {
+                    let options = s.stream_options.clone()
+                    gateway.value.set(mut options, "include_usage", .Bool(true))
+                    gateway.value.push(mut out, .Object(options))
+                } else {
+                    out.push_str(kept.json)
+                }
+            },
+            "parallel_tool_calls" => if has_tools {
+                gateway.value.push_key(mut out, kept.key, mut first)
+                out.push_str(kept.json)
+            },
+            _ => {
+                gateway.value.push_key(mut out, kept.key, mut first)
+                out.push_str(kept.json)
+            },
+        }
+    }
+    out.push_byte('}')
+    gateway.value.settle(mut out, 0)
+    out
+}
+
+priv fn State.most(s: State) -> f64 { s.tool.max_uses ?? USUAL_SEARCHES }
+
+/// Whether another search may follow chat `round`.
+priv fn State.may_search(s: State, round: u64) -> bool { s.count < s.most() && round + 1 < MOST_ROUNDS }
+
+/// Whether the chat at hand was offered the search.
+priv fn State.was_offered(s: State) -> bool { s.round == 0 || s.may_search(s.round - 1) }
+
+// ---------------------------------------------------------------------------
+// Hearing
+// ---------------------------------------------------------------------------
+
+priv const EVENTS: str = "content-type: text/event-stream\r\ncache-control: no-cache\r\n"
+
+pub fn State.hear(mut s: State, news: gateway.surface.News, mut out: gateway.surface.Out) {
+    match news {
+        .Head { status, headers } => {
+            s.status = status
+            let is_good = status >= 200 && status < 300
+            if s.round == 0 && status >= 500 {
+                decline(mut s, mut out)
+                return
+            }
+            s.has_row = s.has_row || headers.any({ header => header.name == gateway.desk.LOGGED })
+            s.limited = limits_of(headers)
+            for header in headers { if header.name == "x-request-id" { s.request_id = header.value.clone() } }
+            s.lines = lines_of(headers)
+            s.phase = if s.streamed && is_good { .Events } else { .Whole }
+            if s.phase is .Events && s.round == 0 { out.head = .Some(gateway.surface.Head { status: 200, lines: EVENTS, is_stream: true }) }
+        },
+        .Piece(bytes) => if s.phase is .Events { feed(mut s, bytes, mut out.body) } else if s.phase is .Whole { s.answer.push_bytes(bytes) },
+        .Whole => match s.phase {
+            .Events => {
+                end_events(mut s, mut out.body)
+                end_round(mut s, mut out)
+            },
+            .Whole => if s.streamed && s.round > 0 { tell_refusal(mut s, mut out) } else { read_answer(mut s, mut out) },
+            _ => {},
+        },
+        .Broken(_) => match s.phase {
+            .Asked | .Whole => if s.round == 0 && s.phase is .Asked {
+                decline(mut s, mut out)
+            } else if s.streamed && s.round > 0 {
+                tell_refusal(mut s, mut out)
+            } else {
+                out.answer(500, "", gateway.desk.error_body("/v1/chat/completions", gateway.refuse.unexpected()))
+            },
+            // Hono ends the stream when what fills it fails.
+            .Events => out.is_over = true,
+            _ => {},
+        },
+        .Errand(outcome) => if s.phase is .Searching {
+            // Without an outcome every search has failed, and none of that has a date.
+            if outcome is .Searched { found, now_ms } { go_on(mut s, found, now_ms, mut out) } else { go_on(mut s, [], 0, mut out) }
+        },
+        .Tick => {},
+    }
+    if out.is_over { s.phase = .Over }
+}
+
+/// Nothing has been told the client, so the request can be served another way.
+priv fn decline(mut s: State, mut out: gateway.surface.Out) {
+    s.phase = .Over
+    out.is_declined = true
+}
+
+/// The headers of a chat's answer that go on to the client (`forwardHeaders`).
+priv fn lines_of(headers: [gateway.desk.Header]) -> str {
+    let lines = ""
+    for header in headers {
+        // What says how long a body is and how it is framed is written anew.
+        if header.name is "content-length" | "content-encoding" | "transfer-encoding" | "connection" | "keep-alive" | "date" { continue }
+        if header.name == gateway.desk.LOGGED { continue }
+        lines.push("${header.name}: ${header.value}\r\n")
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// Whole answers
+// ---------------------------------------------------------------------------
+
+/// Answers with what the last chat said, status and headers included. A refusal that is in no row yet is told as this
+/// request's own.
+priv fn pass(mut s: State, body: [u8], mut out: gateway.surface.Out) {
+    if s.status >= 400 && s.status < 500 && !s.has_row {
+        out.refusal = .Some(refusal_in(s, body))
+        out.refused_as = s.request_id.clone()
+        s.phase = .Over
+        return
+    }
+    out.head = .Some(gateway.surface.Head { status: s.status, lines: s.lines.clone(), is_stream: false })
+    out.body.push_bytes(body)
+    out.is_over = true
+}
+
+priv fn refusal_in(s: State, body: [u8]) -> gateway.auth.Refusal {
+    let refusal = gateway.auth.Refusal { status: s.status, message: "", limited: s.limited }
+    let given = gateway.value.parse(body) ?? .Null
+    let .Some(error) = gateway.value.get(given, "error") else { return refusal }
+    refusal.message = (gateway.value.text_at(error, "message") ?? "").to_owned()
+    refusal.kind = .Some((gateway.value.text_at(error, "type") ?? "").to_owned())
+    if gateway.value.text_at(error, "code") is .Some(code) { refusal.code = .Some(code.to_owned()) }
+    if gateway.value.text_at(error, "param") is .Some(param) { refusal.param = .Some(param.to_owned()) }
+    refusal.has_param = gateway.value.get(error, "param") is .Some(_)
+    refusal
+}
+
+priv fn limits_of(headers: [gateway.desk.Header]) -> Option<gateway.limits.Limited> {
+    let limited = gateway.limits.Limited {}
+    for header in headers {
+        let n: Option<f64> = try std.num.parse_f64(header.value)
+        match header.name {
+            "ratelimit-limit" => limited.limit = n,
+            "ratelimit-remaining" => limited.remaining = n,
+            "ratelimit-reset" => limited.reset = n,
+            "retry-after" => limited.retry_after = n,
+            "x-ratelimit-limit" => limited.x_limit = n,
+            "x-ratelimit-remaining" => limited.x_remaining = n,
+            "x-ratelimit-reset" => limited.x_reset_at = n,
+            _ => {},
+        }
+    }
+    .Some(limited)
+}
+
+priv fn read_answer(mut s: State, mut out: gateway.surface.Out) {
+    let answer = std.mem.replace(mut s.answer, std.bytes.Bytes.new())
+    if s.status < 200 || s.status >= 300 {
+        pass(mut s, answer, mut out)
+        return
+    }
+    let .Object(given) = gateway.value.parse(answer) ?? .Null else {
+        out.answer(500, "", gateway.desk.error_body("/v1/chat/completions", gateway.refuse.unexpected()))
+        return
+    }
+    let whole = given.clone()
+    s.usage = sum(s.usage, gateway.value.or_undefined(gateway.value.get_in(whole, "usage")))
+    if gateway.value.get_in(whole, "metadata") is .Some(metadata) && gateway.value.text_at(metadata, "used_provider") is .Some(provider) { note_provider(mut s, provider.to_owned()) }
+    let message = message_of(whole)
+    let searches: Vec<gateway.value.Value> = []
+    let others: Vec<gateway.value.Value> = []
+    if gateway.value.get_in(message, "tool_calls") is .Some(list) && list is .List(calls) {
+        for call in calls { if name_of(call) == FUNCTION { searches.push(call.clone()) } else { others.push(call.clone()) } }
+    }
+    if !searches.is_empty() && others.is_empty() && s.was_offered() {
+        let content = if gateway.value.text_in(message, "content") is .Some(text) { text.to_owned() } else { "" }
+        let details: Vec<gateway.value.Value> = []
+        if gateway.value.get_in(message, "reasoning_details") is .Some(list) && list is .List(items) { details = items.clone() }
+        search(mut s, content, move details, move searches, mut out)
+        return
+    }
+    if s.round == 0 && s.tool.forced && searches.is_empty() {
+        out.answer(503, "", std.bytes.of_str(NONE_RAN))
+        return
+    }
+    if !searches.is_empty() { if others.is_empty() { gateway.value.drop_key(mut message, "tool_calls") } else { gateway.value.set(mut message, "tool_calls", .List(others)) } }
+    let citations = new_citations(mut s)
+    if !citations.is_empty() {
+        if gateway.value.get_in(message, "annotations") is .Some(list) && list is .List(own) { for item in own { citations.push(item.clone()) } }
+        gateway.value.set(mut message, "annotations", .List(citations))
+    }
+    put_message(mut whole, move message)
+    if !(s.usage is .Undefined) { gateway.value.set(mut whole, "usage", s.usage.clone()) }
+    pass(mut s, gateway.value.to_json(.Object(whole)), mut out)
+}
+
+/// `choices[0].message`.
+priv fn message_of(whole: Vec<gateway.value.Field>) -> Vec<gateway.value.Field> {
+    let nothing: Vec<gateway.value.Field> = []
+    let .Some(choices) = gateway.value.get_in(whole, "choices") else { return nothing }
+    let .List(all) = choices else { return nothing }
+    let .Some(first) = all.get_view(0) else { return nothing }
+    let .Some(message) = gateway.value.get(first, "message") else { return nothing }
+    if message is .Object(fields) { fields.clone() } else { nothing }
+}
+
+priv fn put_message(mut whole: Vec<gateway.value.Field>, move message: Vec<gateway.value.Field>) {
+    let .Some(at) = gateway.value.find(whole, "choices") else { return }
+    let .List(given) = std.mem.replace(mut whole[at].value, gateway.value.Value.Null) else { return }
+    let choices = given
+    if choices.len() > 0 {
+        let first = std.mem.replace(mut choices[0], gateway.value.Value.Null)
+        choices[0] = match move first {
+            .Object(fields) => {
+                let choice = fields
+                if gateway.value.find(choice, "message") is .Some(_) { gateway.value.set(mut choice, "message", .Object(message)) }
+                .Object(choice)
+            },
+            other => other,
+        }
+    }
+    whole[at].value = .List(choices)
+}
+
+priv fn name_of(call: gateway.value.Value) -> str {
+    if gateway.value.get(call, "function") is .Some(function) && gateway.value.text_at(function, "name") is .Some(name) { name.to_owned() } else { "" }
+}
+
+priv fn note_provider(mut s: State, provider: str) { if !provider.is_empty() { s.provider = provider.clone() } }
+
+/// `sumUsage`: numbers are added, objects field by field, and of anything else the later one counts.
+pub fn sum(a: gateway.value.Value, b: gateway.value.Value) -> gateway.value.Value {
+    match b {
+        .Number(y) => if a is .Number(x) { return .Number(gateway.decimal.of(x).plus(gateway.decimal.of(y)).to_f64()) },
+        .Object(more) => if a is .Object(fields) {
+            let all = fields.clone()
+            for field in more {
+                let value = if gateway.value.find(all, field.key) is .Some(at) { sum(all[at].value, field.value) } else { field.value.clone() }
+                gateway.value.set(mut all, field.key.clone(), value)
+            }
+            return .Object(all)
+        },
+        .Undefined | .Null => return if a is .Undefined && b is .Null { .Undefined } else { a.clone() },
+        _ => {},
+    }
+    b.clone()
+}
+
+/// The citations of the pages that have none yet.
+priv fn new_citations(mut s: State) -> Vec<gateway.value.Value> {
+    let list = std.bytes.Bytes.new()
+    list.push_byte('[')
+    let first = true
+    for page in std.mem.take(mut s.pages) {
+        if s.cited.contains(page.url) { continue }
+        s.cited.push(page.url.clone())
+        gateway.web_search.push_citation(mut list, page, mut first)
+    }
+    list.push_byte(']')
+    let written = gateway.value.parse_again(list.into_str_lossy()) ?? .Null
+    match move written {
+        .List(citations) => citations,
+        _ => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Between two chats
+// ---------------------------------------------------------------------------
+
+/// The query of a call, or `None` when its arguments are no good.
+priv fn query_in(call: gateway.value.Value) -> Option<str> {
+    let arguments = "{}"
+    if gateway.value.get(call, "function") is .Some(function) && gateway.value.text_at(function, "arguments") is .Some(text) && !text.is_empty() { arguments = text.to_owned() }
+    let given = gateway.value.parse_again(arguments) ?? .Null
+    let query = if gateway.value.text_at(given, "query") is .Some(text) { gateway.web_search.squeezed(text.to_owned()) } else { "" }
+    if query.is_empty() { .None } else { .Some(gateway.halves.first_units(query, MOST_OF_QUERY)) }
+}
+
+/// Notes what the model said and runs the searches it calls for.
+priv fn search(mut s: State, content: str, move details: Vec<gateway.value.Value>, move calls: Vec<gateway.value.Value>, mut out: gateway.surface.Out) {
+    let message: Vec<gateway.value.Field> = [gateway.value.named("role", .Text("assistant")), gateway.value.named("content", .Text(content.clone())), gateway.value.named("tool_calls", .List(calls.clone()))]
+    if !details.is_empty() { message.push(gateway.value.named("reasoning_details", .List(details))) }
+    s.history.push_byte(',')
+    gateway.value.push(mut s.history, .Object(message))
+    let jobs: Vec<gateway.web_search.Job> = []
+    s.calls = []
+    for call in calls {
+        let query = query_in(call)
+        if query is .Some(words) && s.count + s.calls.len().to_f64() < s.most() {
+            jobs.push(gateway.web_search.Job { engine: s.engine.clone(), queries: [words.clone()], tool: s.tool.clone(), about: s.about.clone() })
+        }
+        s.calls.push((gateway.value.or_undefined(gateway.value.get(call, "id")), query))
+    }
+    s.phase = .Searching
+    out.errand = .Some(.Searches(jobs))
+}
+
+/// The searches are over: tells the model what they found, in the order it called for them, and asks it again.
+priv fn go_on(mut s: State, results: Vec<Option<gateway.web_search.Found>>, now_ms: i64, mut out: gateway.surface.Out) {
+    let billed: u64 = 0
+    let ran: u64 = 0
+    let calls = std.mem.take(mut s.calls)
+    for at in 0..calls.len() {
+        let content = "Invalid arguments: pass a non-empty query string."
+        if calls[at].1 is .Some(_) && s.count + at.to_f64() >= s.most() {
+            content = "Search limit reached. Answer with the results you have."
+        } else if calls[at].1 is .Some(_) {
+            let found: Option<gateway.web_search.Found> = if ran < results.len() { results[ran].clone() } else { .None }
+            ran += 1
+            content = gateway.web_search.tool_result(found, now_ms)
+            if found is .Some(search) {
+                billed += 1
+                s.has_searched = true
+                for page in search.pages { s.pages.push(page.clone()) }
+            }
+        }
+        s.history.push_byte(',')
+        gateway.value.push(mut s.history, .Object([gateway.value.named("role", .Text("tool")), gateway.value.named("tool_call_id", calls[at].0.clone()), gateway.value.named("content", .Text(content))]))
+    }
+    s.count += calls.len().to_f64()
+    if s.streamed { cite(mut s, now_ms, mut out.body) }
+    if s.round == 0 && s.tool.forced && !s.has_searched {
+        if s.streamed {
+            write(mut s, std.bytes.of_str(NONE_RAN), mut out.body)
+            finish(mut s, mut out)
+        } else {
+            out.answer(503, "", std.bytes.of_str(NONE_RAN))
+        }
+        return
+    }
+    let bill: Option<Bill> = if billed > 0 { .Some(Bill { engine: s.engine.id.clone(), price: s.engine.price.clone(), count: billed }) } else { .None }
+    let offers = s.may_search(s.round)
+    s.round += 1
+    s.phase = .Asked
+    s.answer = std.bytes.Bytes.new()
+    s.heard = Heard {}
+    out.next = .Some(Next { number: s.round, body: body_of(s, offers, false), round: Round { follows: true, bill } })
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+/// An event as Hono writes it, with a number of its own.
+priv fn write(mut s: State, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("data: ")
+    for b in data { if b == '\n' { out.push_str("\ndata: ") } else { out.push_byte(b) } }
+    out.push_str("\nid: ${s.events}\n\n")
+    s.events += 1
+}
+
+priv fn write_value(mut s: State, value: gateway.value.Value, mut out: std.bytes.Bytes) { write(mut s, gateway.value.to_json(value), mut out) }
+
+priv fn finish(mut s: State, mut out: gateway.surface.Out) {
+    write(mut s, b"[DONE]", mut out.body)
+    out.is_over = true
+}
+
+/// A later chat was refused, in the middle of the stream.
+priv fn tell_refusal(mut s: State, mut out: gateway.surface.Out) {
+    let answer = std.mem.replace(mut s.answer, std.bytes.Bytes.new())
+    let error: gateway.value.Value = .Null
+    let given = gateway.value.parse(answer) catch {
+        std.json.Bad { .. } => {
+            let words = std.text.from_utf8_lossy(answer)
+            .Object([gateway.value.named("error", .Object([gateway.value.named("message", .Text(words)), gateway.value.named("type", .Text("upstream_error"))]))])
+        },
+    }
+    if gateway.value.get(given, "error") is .Some(own) && !gateway.value.is_nullish(own) { error = own.to_owned() } else { error = given.clone() }
+    write_value(mut s, .Object([gateway.value.named("error", error)]), mut out.body)
+    finish(mut s, mut out)
+}
+
+/// Takes the next bytes of a chat's stream apart into events.
+priv fn feed(mut s: State, piece: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < piece.len() {
+        let stop = std.bytes.find_byte(piece, at, piece.len(), '\n')
+        s.heard.rest.push_bytes(piece[at..stop])
+        if stop == piece.len() { return }
+        at = stop + 1
+        let line = std.mem.replace(mut s.heard.rest, std.bytes.Bytes.new())
+        take_line(mut s, line, mut out)
+        line.clear()
+        s.heard.rest = move line
+    }
+}
+
+priv fn take_line(mut s: State, line: [u8], mut out: std.bytes.Bytes) {
+    let bare = if line.len() > 0 && line[line.len() - 1] == '\r' { line[..(line.len() - 1)] } else { line }
+    if bare.len() == 0 {
+        take_event(mut s, mut out)
+    } else if std.bytes.starts_with(bare, "data:") {
+        if !s.heard.data.is_empty() { s.heard.data.push_byte('\n') }
+        s.heard.data.push_bytes(gateway.completion.trimmed_start(bare[5..]))
+    }
+}
+
+/// What came last may lack the line that ends it.
+priv fn end_events(mut s: State, mut out: std.bytes.Bytes) {
+    let line = std.mem.replace(mut s.heard.rest, std.bytes.Bytes.new())
+    take_line(mut s, line, mut out)
+    take_event(mut s, mut out)
+}
+
+priv fn take_event(mut s: State, mut out: std.bytes.Bytes) {
+    if s.heard.data.is_empty() { return }
+    let data = std.mem.replace(mut s.heard.data, std.bytes.Bytes.new())
+    if std.bytes.eq(data, "[DONE]") { s.heard.is_done = true } else { take_chunk(mut s, data, mut out) }
+    data.clear()
+    s.heard.data = move data
+}
+
+/// Passes on what a chat says as it comes: texts and thoughts at once, calls for a search not at all, the caller's own
+/// calls numbered as if there were no others, and the end once it is known to be one (`pipeRound`).
+priv fn take_chunk(mut s: State, data: [u8], mut out: std.bytes.Bytes) {
+    let .Object(given) = gateway.value.parse(data) ?? .Null else {
+        write(mut s, data, mut out)
+        return
+    }
+    let chunk = given.clone()
+    if gateway.value.get_in(chunk, "error") is .Some(error) && gateway.value.is_truthy(error) {
+        s.heard.has_failed = true
+        write(mut s, data, mut out)
+        return
+    }
+    if gateway.value.get_in(chunk, "metadata") is .Some(metadata) && gateway.value.text_at(metadata, "used_provider") is .Some(provider) { s.heard.provider = provider.to_owned() }
+    let choice = choice_of(chunk)
+    let delta: Option<Vec<gateway.value.Field>> = if gateway.value.get_in(choice, "delta") is .Some(found) && found is .Object(fields) { .Some(fields.clone()) } else { .None }
+    if delta is .Some(fields) {
+        let changed = fields.clone()
+        if read_delta(mut s.heard, mut changed) { put_delta(mut chunk, changed.clone()) }
+        delta = .Some(changed)
+    }
+    let closes = if gateway.value.get_in(choice, "finish_reason") is .Some(why) { gateway.value.is_truthy(why) } else { false }
+    let bills = if gateway.value.get_in(chunk, "usage") is .Some(usage) { gateway.value.is_truthy(usage) } else { false }
+    if closes || bills {
+        if delta is .Some(fields) && (fields.any { field => field.key != "role" && field.key != "tool_calls" }) {
+            write_value(mut s, .Object(live_part(chunk, choice, fields)), mut out)
+            let left: Vec<gateway.value.Field> = []
+            if gateway.value.get_in(fields, "tool_calls") is .Some(calls) { left.push(gateway.value.named("tool_calls", calls.to_owned())) }
+            put_delta(mut chunk, left)
+        }
+        s.heard.held.push(.Object(chunk))
+        return
+    }
+    // To the client it is one turn, which only the first chat opens.
+    let says = match delta {
+        .None => true,
+        .Some(fields) => (fields.any { field => field.key != "role" }) || gateway.value.find(chunk, "metadata") is .Some(_)
+            || (s.round == 0 && gateway.value.find(fields, "role") is .Some(_)),
+    }
+    if says { write_value(mut s, .Object(chunk), mut out) }
+}
+
+priv fn choice_of(chunk: Vec<gateway.value.Field>) -> Vec<gateway.value.Field> {
+    let nothing: Vec<gateway.value.Field> = []
+    let .Some(choices) = gateway.value.get_in(chunk, "choices") else { return nothing }
+    let .List(all) = choices else { return nothing }
+    let .Some(first) = all.get_view(0) else { return nothing }
+    if first is .Object(fields) { fields.clone() } else { nothing }
+}
+
+/// `choices[0].<key> = value`.
+priv fn put_in_choice(mut chunk: Vec<gateway.value.Field>, key: str, move value: gateway.value.Value) {
+    let .Some(at) = gateway.value.find(chunk, "choices") else { return }
+    let .List(given) = std.mem.replace(mut chunk[at].value, gateway.value.Value.Null) else { return }
+    let choices = given
+    if choices.len() > 0 {
+        let first = std.mem.replace(mut choices[0], gateway.value.Value.Null)
+        choices[0] = match move first {
+            .Object(fields) => {
+                let choice = fields
+                gateway.value.set(mut choice, key.clone(), value)
+                .Object(choice)
+            },
+            other => other,
+        }
+    }
+    chunk[at].value = .List(choices)
+}
+
+priv fn put_delta(mut chunk: Vec<gateway.value.Field>, move delta: Vec<gateway.value.Field>) { put_in_choice(mut chunk, "delta", .Object(delta)) }
+
+/// The text on a chunk that ends the answer goes out at once; only the end waits.
+priv fn live_part(chunk: Vec<gateway.value.Field>, choice: Vec<gateway.value.Field>, delta: Vec<gateway.value.Field>) -> Vec<gateway.value.Field> {
+    let live = delta.clone()
+    gateway.value.drop_key(mut live, "tool_calls")
+    let shown = choice.clone()
+    gateway.value.set(mut shown, "delta", .Object(live))
+    gateway.value.set(mut shown, "finish_reason", .Null)
+    let part = chunk.clone()
+    gateway.value.set(mut part, "usage", .Undefined)
+    gateway.value.set(mut part, "metadata", .Undefined)
+    gateway.value.set(mut part, "choices", .List([.Object(shown)]))
+    part
+}
+
+/// Notes what a delta says and leaves only the caller's own calls in it. Tells whether it is another one now.
+priv fn read_delta(mut heard: Heard, mut delta: Vec<gateway.value.Field>) -> bool {
+    if gateway.value.text_in(delta, "content") is .Some(text) { heard.content.push_str(text) }
+    if gateway.value.get_in(delta, "reasoning_details") is .Some(list) && list is .List(items) {
+        for item in items { if item is .Object(fields) { merge_detail(mut heard, fields) } }
+    }
+    let .Some(at) = gateway.value.find(delta, "tool_calls") else { return false }
+    let .List(calls) = delta[at].value.clone() else { return false }
+    let kept: Vec<gateway.value.Value> = []
+    for call in calls { if take_call(mut heard, call) is .Some(shown) { kept.push(shown.clone()) } }
+    if kept.is_empty() { gateway.value.drop_key(mut delta, "tool_calls") } else { delta[at].value = .List(kept) }
+    true
+}
+
+/// Adds a piece of a call to what is known of it. Answers with the piece as the client gets it, if it does.
+priv fn take_call(mut heard: Heard, piece: gateway.value.Value) -> Option<gateway.value.Value> {
+    let index: f64 = if gateway.value.get(piece, "index") is .Some(found) && found is .Number(n) { n } else { 0.0 }
+    let at = if heard.places.find(gateway.places.of_number(index)) is .Some(known) { known } else {
+        heard.places.put(gateway.places.of_number(index), heard.calls.len())
+        let number = std.bytes.Bytes.new()
+        gateway.js.push_number(mut number, index)
+        heard.calls.push(Call { index, id: "call_${number.into_str_lossy()}" })
+        heard.calls.len() - 1
+    }
+    if gateway.value.text_at(piece, "id") is .Some(id) && !id.is_empty() { heard.calls[at].id = id.to_owned() }
+    if gateway.value.get(piece, "function") is .Some(function) {
+        if gateway.value.text_at(function, "name") is .Some(name) && !name.is_empty() {
+            heard.calls[at].name = name.to_owned()
+            heard.calls[at].kind = if name == FUNCTION { .Search } else { .Other }
+        }
+        if gateway.value.text_at(function, "arguments") is .Some(text) { heard.calls[at].arguments.push_str(text) }
+    }
+    if heard.calls[at].kind != .Other { return .None }
+    if heard.calls[at].place is .None {
+        heard.calls[at].place = .Some(heard.others)
+        heard.others += 1
+    }
+    let .Object(fields) = piece else { return .None }
+    let shown = fields.clone()
+    gateway.value.set(mut shown, "index", .Number((heard.calls[at].place ?? 0).to_f64()))
+    .Some(.Object(shown))
+}
+
+/// Pieces of a thought that share type and index are one for the next chat, as in an answer that is no stream.
+priv fn merge_detail(mut heard: Heard, detail: Vec<gateway.value.Field>) {
+    let name = ""
+    if gateway.value.get_in(detail, "index") is .Some(index) && index is .Number(n) {
+        name = "${gateway.places.of_number(n)} ${json_of(gateway.value.or_undefined(gateway.value.get_in(detail, "type")))}"
+    }
+    let known: Option<u64> = if name.is_empty() { .None } else { heard.thoughts.find(name) }
+    let .Some(at) = known else {
+        if !name.is_empty() { heard.thoughts.put(move name, heard.details.len()) }
+        heard.details.push(detail.clone())
+        return
+    }
+    for field in detail {
+        if field.value is .Text(more) && (field.key == "text" || field.key == "summary") && gateway.value.extends_text(mut heard.details[at], field.key, more) { continue }
+        if !gateway.value.is_nullish(field.value) && !(field.value is .Text(text) && text.is_empty()) {
+            gateway.value.set(mut heard.details[at], field.key.clone(), field.value.clone())
+        }
+    }
+}
+
+/// The sources go out when the search is back, before the text that cites them, where a provider's own search puts them.
+priv fn cite(mut s: State, now_ms: i64, mut out: std.bytes.Bytes) {
+    let citations = new_citations(mut s)
+    if citations.is_empty() { return }
+    let id: gateway.value.Value = .Text("chatcmpl-$now_ms")
+    let created: gateway.value.Value = .Number((now_ms / 1000).to_f64())
+    let model: gateway.value.Value = .Undefined
+    if s.heard.held.get_view(0) is .Some(template) {
+        if gateway.value.get(template, "id") is .Some(own) && !gateway.value.is_nullish(own) { id = own.to_owned() }
+        if gateway.value.get(template, "created") is .Some(own) && !gateway.value.is_nullish(own) { created = own.to_owned() }
+        model = gateway.value.or_undefined(gateway.value.get(template, "model"))
+    }
+    let delta: Vec<gateway.value.Field> = [gateway.value.named("role", .Text("assistant")), gateway.value.named("content", .Text("")), gateway.value.named("annotations", .List(citations))]
+    let choice: Vec<gateway.value.Field> = [gateway.value.named("index", .Number(0.0)), gateway.value.named("delta", .Object(delta)), gateway.value.named("finish_reason", .Null)]
+    let chunk: Vec<gateway.value.Field> = [
+        gateway.value.named("id", id),
+        gateway.value.named("object", .Text("chat.completion.chunk")),
+        gateway.value.named("created", created),
+        gateway.value.named("model", model),
+        gateway.value.named("choices", .List([.Object(choice)])),
+    ]
+    write_value(mut s, .Object(chunk), mut out)
+}
+
+/// The stream of a chat is over: another one follows, or the client gets its end.
+priv fn end_round(mut s: State, mut out: gateway.surface.Out) {
+    let last: Option<u64> = .None
+    for i in 0..s.heard.held.len() { if gateway.value.get(s.heard.held[i], "usage") is .Some(usage) && gateway.value.is_truthy(usage) { last = .Some(i) } }
+    if last is .Some(i) { s.usage = sum(s.usage, gateway.value.or_undefined(gateway.value.get(s.heard.held[i], "usage"))) }
+    let provider = s.heard.provider.clone()
+    note_provider(mut s, provider)
+    let searches: Vec<gateway.value.Value> = []
+    let others: u64 = 0
+    for call in s.heard.calls {
+        if call.name != FUNCTION {
+            others += 1
+            continue
+        }
+        searches.push(.Object([
+            gateway.value.named("id", .Text(call.id.clone())),
+            gateway.value.named("type", .Text("function")),
+            gateway.value.named("function", .Object([gateway.value.named("name", .Text(call.name.clone())), gateway.value.named("arguments", .Text(std.text.from_utf8_lossy(call.arguments)))])),
+        ]))
+    }
+    if !s.heard.has_failed && !searches.is_empty() && others == 0 && s.was_offered() {
+        let content = std.text.from_utf8_lossy(s.heard.content)
+        let details: Vec<gateway.value.Value> = []
+        for detail in s.heard.details { details.push(.Object(detail.clone())) }
+        search(mut s, content, move details, move searches, mut out)
+        return
+    }
+    if s.round == 0 && s.tool.forced && searches.is_empty() {
+        write(mut s, std.bytes.of_str(NONE_RAN), mut out.body)
+        finish(mut s, mut out)
+        return
+    }
+    let held = std.mem.take(mut s.heard.held)
+    for i in 0..held.len() {
+        let .Object(given) = held[i] else { continue }
+        let chunk = given.clone()
+        let ends_in_calls = if gateway.value.get_in(choice_of(chunk), "finish_reason") is .Some(why) && why is .Text(name) { name == "tool_calls" } else { false }
+        if ends_in_calls && others == 0 && !searches.is_empty() { put_in_choice(mut chunk, "finish_reason", .Text("stop")) }
+        if last == .Some(i) && !(s.usage is .Undefined) { gateway.value.set(mut chunk, "usage", s.usage.clone()) }
+        write_value(mut s, .Object(chunk), mut out.body)
+    }
+    if s.heard.is_done || !s.heard.has_failed { write(mut s, b"[DONE]", mut out.body) }
+    out.is_over = true
+}
+
+/// The client hung up in the middle of a chat, which ends with that. Whether anything is left to do: a model that has
+/// called for a search by then gets it, and the chat after it, which nobody waits for, is there to be billed.
+pub fn State.goes_on_alone(s: State) -> bool { s.phase is .Events | .Searching }

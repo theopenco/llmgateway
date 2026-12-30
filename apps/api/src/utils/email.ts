@@ -16,6 +16,7 @@ import {
 	getBillingPageUrl,
 	type BillingOrganizationKind,
 } from "./billing-url.js";
+import { errorForLog } from "./error-for-log.js";
 
 import type { EmailCategory } from "@llmgateway/shared/email-unsubscribe";
 
@@ -49,6 +50,12 @@ export interface TransactionalEmailOptions {
 	 */
 	logSafe?: boolean;
 	/**
+	 * For mail to people without an account: every log line carries these fields
+	 * and an error's class, code and status, never the recipient, the subject,
+	 * the body or an error's message.
+	 */
+	logAs?: { kind: string } & Record<string, string>;
+	/**
 	 * When set, the email is only sent if the organization's owner has a
 	 * verified account email. If the owner is unverified the send is skipped
 	 * and logged (policy: never send transactional emails to unverified
@@ -73,7 +80,7 @@ export interface TransactionalEmailOptions {
 /** The provider did not answer in time; the email may still go out. */
 export class EmailTimeoutError extends Error {}
 
-function withTimeout<T>(
+export function withTimeout<T>(
 	promise: Promise<T>,
 	ms: number,
 	message: string,
@@ -83,6 +90,18 @@ function withTimeout<T>(
 		timer = setTimeout(() => reject(new EmailTimeoutError(message)), ms);
 	});
 	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** The provider refused the email. Leaves out its text, which can quote it. */
+export class EmailRejectedError extends Error {
+	public readonly code: string;
+	public readonly status: number | null;
+
+	public constructor(error: { name: string; statusCode: number | null }) {
+		super("The mail service refused the email");
+		this.code = error.name;
+		this.status = error.statusCode;
+	}
 }
 
 export function isReservedEmailAddress(email: string): boolean {
@@ -107,6 +126,10 @@ export function isReservedEmailAddress(email: string): boolean {
 	);
 }
 
+/**
+ * Resolves true once the provider accepted the email, false when it was not
+ * sent: outside production, to a reserved domain, or skipped by policy.
+ */
 export async function sendTransactionalEmail({
 	to,
 	subject: rawSubject,
@@ -115,17 +138,16 @@ export async function sendTransactionalEmail({
 	attachments,
 	strict = false,
 	logSafe = false,
+	logAs,
 	organizationId,
 	timeoutMs,
 	category = "transactional",
-}: TransactionalEmailOptions): Promise<void> {
+}: TransactionalEmailOptions): Promise<boolean> {
 	const subject = sanitizeEmailSubject(rawSubject);
+	const logFields = logAs ?? { to, subject };
 	if (process.env.NODE_ENV === "production" && isReservedEmailAddress(to)) {
-		logger.info("Skipping transactional email to reserved domain", {
-			to,
-			subject,
-		});
-		return;
+		logger.info("Skipping transactional email to reserved domain", logFields);
+		return false;
 	}
 
 	// Policy gate: never send org-scoped transactional emails to an
@@ -133,9 +155,9 @@ export async function sendTransactionalEmail({
 	if (organizationId && !(await isOrgOwnerEmailVerified(organizationId))) {
 		logger.warn(
 			"Skipping transactional email: organization owner email not verified",
-			{ to, subject, organizationId },
+			{ ...logFields, organizationId },
 		);
-		return;
+		return false;
 	}
 
 	// Optional mail is gated on the recipient's suppression list. Transactional
@@ -147,18 +169,17 @@ export async function sendTransactionalEmail({
 
 	if (category !== "transactional" && (await isEmailSuppressed(to, category))) {
 		logger.info("Skipping email: recipient opted out of category", {
-			subject,
+			...(logAs ?? { subject }),
 			category,
 		});
-		return;
+		return false;
 	}
 
 	// In non-production environments, just log the email content
 	if (process.env.NODE_ENV !== "production") {
 		logger.info("Email content (not sent in non-production)", {
-			to,
-			subject,
-			...(logSafe ? {} : { html, text }),
+			...logFields,
+			...(logSafe || logAs ? {} : { html, text }),
 			attachments: attachments?.map((a) => ({
 				filename: a.filename,
 				size: a.content.length,
@@ -166,13 +187,15 @@ export async function sendTransactionalEmail({
 			from: fromEmail,
 			replyTo: replyToEmail,
 		});
-		return;
+		return false;
 	}
 
 	const client = getResendClient();
 	if (!client) {
 		const err = new Error(
-			`Resend not configured for email to ${to} with subject: ${subject}`,
+			logAs
+				? "Resend not configured"
+				: `Resend not configured for email to ${to} with subject: ${subject}`,
 		);
 		logger.error(
 			"RESEND_API_KEY is not configured. Transactional email will not be sent.",
@@ -181,7 +204,7 @@ export async function sendTransactionalEmail({
 		if (strict) {
 			throw err;
 		}
-		return;
+		return false;
 	}
 
 	try {
@@ -212,23 +235,30 @@ export async function sendTransactionalEmail({
 			: send);
 
 		if (error) {
-			throw new Error(`Resend API error: ${error.message}`);
+			throw logAs
+				? new EmailRejectedError(error)
+				: new Error(`Resend API error: ${error.message}`);
 		}
 
 		logger.info("Transactional email sent successfully", {
-			to,
-			subject,
+			...logFields,
 			hasAttachments: !!attachments?.length,
 			messageId: data?.id,
 		});
+		return true;
 	} catch (error) {
 		logger.error(
 			"Failed to send transactional email",
-			error instanceof Error ? error : new Error(String(error)),
+			logAs
+				? { ...logAs, ...errorForLog(error) }
+				: error instanceof Error
+					? error
+					: new Error(String(error)),
 		);
 		if (strict) {
 			throw error instanceof Error ? error : new Error(String(error));
 		}
+		return false;
 	}
 }
 

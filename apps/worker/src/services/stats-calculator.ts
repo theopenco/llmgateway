@@ -15,11 +15,17 @@ import {
 	log,
 	sql,
 	asc,
+	systemSetting,
+	getMappingHistoryCutover,
+	MAPPING_HISTORY_CUTOVER_SETTING_ID,
+	countMappingHistoryOnce,
 	eq,
 	ne,
 	or,
 	gte,
 	lt,
+	lte,
+	aliasedTable,
 	and,
 	inArray,
 	ROUTED_SERVICE_TIERS,
@@ -344,6 +350,80 @@ function mergeMappingMinuteStats(
 		target[column] += source[column];
 	}
 	return target;
+}
+
+/**
+ * Legacy layout, written for minutes before the cutover (see
+ * MAPPING_HISTORY_CUTOVER_SETTING_ID): each region-less root row also carries
+ * its regional mappings' traffic. Both worker versions write it until then, so
+ * they can overlap during a deploy without mixing layouts within a bucket.
+ */
+function mergeRegionalStatsIntoRoots(
+	allMappings: Array<{
+		modelId: string;
+		providerId: string;
+		region: string | null;
+	}>,
+	activeMappingsMap: Map<string, MappingMinuteStats>,
+) {
+	const regionalMappingsByRootKey = new Map<
+		string,
+		Array<{ modelId: string; providerId: string; region: string }>
+	>();
+	for (const mapping of allMappings) {
+		if (!mapping.region) {
+			continue;
+		}
+
+		const rootKey = `${mapping.modelId}-${mapping.providerId}-`;
+		const regionalMappings = regionalMappingsByRootKey.get(rootKey) ?? [];
+		regionalMappings.push({
+			modelId: mapping.modelId,
+			providerId: mapping.providerId,
+			region: mapping.region,
+		});
+		regionalMappingsByRootKey.set(rootKey, regionalMappings);
+	}
+
+	for (const mapping of allMappings) {
+		if (mapping.region) {
+			continue;
+		}
+
+		const rootKey = `${mapping.modelId}-${mapping.providerId}-`;
+		const regionalMappings = regionalMappingsByRootKey.get(rootKey);
+		if (!regionalMappings || regionalMappings.length === 0) {
+			continue;
+		}
+
+		for (const usedMode of HISTORY_USAGE_MODES) {
+			const modeRootKey = `${rootKey}-${usedMode}`;
+			const existingRootStat = activeMappingsMap.get(modeRootKey);
+			let aggregateStat = existingRootStat
+				? { ...existingRootStat, region: null }
+				: createEmptyMappingMinuteStats(
+						mapping.modelId,
+						mapping.providerId,
+						usedMode,
+					);
+
+			let hasRegionalTraffic = false;
+			for (const regionalMapping of regionalMappings) {
+				const regionalKey = `${regionalMapping.modelId}-${regionalMapping.providerId}-${regionalMapping.region}-${usedMode}`;
+				const regionalStat = activeMappingsMap.get(regionalKey);
+				if (!regionalStat) {
+					continue;
+				}
+
+				aggregateStat = mergeMappingMinuteStats(aggregateStat, regionalStat);
+				hasRegionalTraffic = true;
+			}
+
+			if (existingRootStat || hasRegionalTraffic) {
+				activeMappingsMap.set(modeRootKey, aggregateStat);
+			}
+		}
+	}
 }
 
 // Metrics shared by minute and hourly history upserts.
@@ -905,7 +985,12 @@ async function calculateHistoryForMinute(
 ) {
 	const roundedTargetMinute = roundToMinuteStart(targetMinute);
 	if (roundedTargetMinute < getLogRetentionCutoff()) {
-		return { totalMappings: 0, activeMappings: 0, inactiveMappings: 0 };
+		return {
+			totalMappings: 0,
+			activeMappings: 0,
+			inactiveMappings: 0,
+			exactLayout: false,
+		};
 	}
 	const writeCache = options.incremental
 		? getMinuteWriteCache(
@@ -1085,16 +1170,45 @@ async function calculateHistoryForMinute(
 		)
 		.groupBy(usedBaseModelSql, log.usedProvider, usedRegionSql, log.usedMode);
 
-	// Only active catalogue mappings receive usage history.
+	// From the cutover on, each log lands on exactly one mapping: the regional
+	// one when it names a region, the region-less root otherwise.
+	const cutover = await getMappingHistoryCutover();
+	const exactLayout = cutover !== null && roundedTargetMinute >= cutover;
+
+	// Only active catalogue mappings receive usage history. A full rewrite in
+	// the exact layout also covers mappings deactivated since the minute was
+	// last written, so a legacy row of theirs (a root still holding its
+	// regions' traffic) is rewritten or removed instead of left behind.
+	const mappingFields = {
+		id: modelProviderMapping.id, // The mapping ID
+		modelId: modelProviderMapping.modelId, // LLMGateway model name
+		providerId: modelProviderMapping.providerId,
+		region: modelProviderMapping.region,
+	};
 	const allMappings = await database
-		.select({
-			id: modelProviderMapping.id, // The mapping ID
-			modelId: modelProviderMapping.modelId, // LLMGateway model name
-			providerId: modelProviderMapping.providerId,
-			region: modelProviderMapping.region,
-		})
+		.select(mappingFields)
 		.from(modelProviderMapping)
-		.where(eq(modelProviderMapping.status, "active"));
+		.where(
+			exactLayout && !options.incremental
+				? or(
+						eq(modelProviderMapping.status, "active"),
+						inArray(
+							modelProviderMapping.id,
+							database
+								.selectDistinct({
+									id: modelProviderMappingHistory.modelProviderMappingId,
+								})
+								.from(modelProviderMappingHistory)
+								.where(
+									eq(
+										modelProviderMappingHistory.minuteTimestamp,
+										roundedTargetMinute,
+									),
+								),
+						),
+					)
+				: eq(modelProviderMapping.status, "active"),
+		);
 
 	// Create a map of active mappings that had logs
 	const activeMappingsMap = new Map<string, MappingMinuteStats>();
@@ -1105,63 +1219,8 @@ async function calculateHistoryForMinute(
 		}
 	}
 
-	const regionalMappingsByRootKey = new Map<
-		string,
-		Array<{ modelId: string; providerId: string; region: string }>
-	>();
-	for (const mapping of allMappings) {
-		if (!mapping.region) {
-			continue;
-		}
-
-		const rootKey = `${mapping.modelId}-${mapping.providerId}-`;
-		const regionalMappings = regionalMappingsByRootKey.get(rootKey) ?? [];
-		regionalMappings.push({
-			modelId: mapping.modelId,
-			providerId: mapping.providerId,
-			region: mapping.region,
-		});
-		regionalMappingsByRootKey.set(rootKey, regionalMappings);
-	}
-
-	for (const mapping of allMappings) {
-		if (mapping.region) {
-			continue;
-		}
-
-		const rootKey = `${mapping.modelId}-${mapping.providerId}-`;
-		const regionalMappings = regionalMappingsByRootKey.get(rootKey);
-		if (!regionalMappings || regionalMappings.length === 0) {
-			continue;
-		}
-
-		for (const usedMode of HISTORY_USAGE_MODES) {
-			const modeRootKey = `${rootKey}-${usedMode}`;
-			const existingRootStat = activeMappingsMap.get(modeRootKey);
-			let aggregateStat = existingRootStat
-				? { ...existingRootStat, region: null }
-				: createEmptyMappingMinuteStats(
-						mapping.modelId,
-						mapping.providerId,
-						usedMode,
-					);
-
-			let hasRegionalTraffic = false;
-			for (const regionalMapping of regionalMappings) {
-				const regionalKey = `${regionalMapping.modelId}-${regionalMapping.providerId}-${regionalMapping.region}-${usedMode}`;
-				const regionalStat = activeMappingsMap.get(regionalKey);
-				if (!regionalStat) {
-					continue;
-				}
-
-				aggregateStat = mergeMappingMinuteStats(aggregateStat, regionalStat);
-				hasRegionalTraffic = true;
-			}
-
-			if (existingRootStat || hasRegionalTraffic) {
-				activeMappingsMap.set(modeRootKey, aggregateStat);
-			}
-		}
+	if (!exactLayout) {
+		mergeRegionalStatsIntoRoots(allMappings, activeMappingsMap);
 	}
 
 	// Process all model-provider mappings
@@ -1355,11 +1414,19 @@ async function calculateHistoryForMinute(
 		totalMappings: allMappings.length,
 		activeMappings: activeMappingIds.size,
 		inactiveMappings: allMappings.length - activeMappingIds.size,
+		exactLayout,
 	};
 }
 
+// Marks a minute this version wrote in the exact mapping-history layout.
+const EXACT_LAYOUT_JOB = "mapping-exact-layout";
+
 type AggregationJob =
-	"minute-usage" | "hourly-usage" | "routing" | "content-filter";
+	| "minute-usage"
+	| "hourly-usage"
+	| "routing"
+	| "content-filter"
+	| typeof EXACT_LAYOUT_JOB;
 
 async function beginProgress(job: AggregationJob, bucket: Date) {
 	await db
@@ -1371,10 +1438,16 @@ async function beginProgress(job: AggregationJob, bucket: Date) {
 		});
 }
 
+/**
+ * `refreshedAt`, when given, records when the work started instead of now and
+ * never moves an existing timestamp back, so a write by another worker that
+ * landed during this one stays newer.
+ */
 async function recordProgress(
 	job: AggregationJob,
 	bucket: Date,
 	finalized: boolean,
+	refreshedAt?: Date,
 ) {
 	const now = new Date();
 	await db
@@ -1382,12 +1455,17 @@ async function recordProgress(
 		.values({
 			job,
 			bucketTimestamp: bucket,
-			refreshedAt: now,
+			refreshedAt: refreshedAt ?? now,
 			finalizedAt: finalized ? now : null,
 		})
 		.onConflictDoUpdate({
 			target: [aggregationProgress.job, aggregationProgress.bucketTimestamp],
-			set: { refreshedAt: now, ...(finalized ? { finalizedAt: now } : {}) },
+			set: {
+				refreshedAt: refreshedAt
+					? sql`greatest(${aggregationProgress.refreshedAt}, ${refreshedAt.toISOString()}::timestamp)`
+					: now,
+				...(finalized ? { finalizedAt: now } : {}),
+			},
 		});
 }
 
@@ -1422,6 +1500,7 @@ async function refreshMinute(minute: Date, incremental = false) {
 	return await serializeBucket(
 		`usage:${roundToHourStart(minute).getTime()}`,
 		async () => {
+			const startedAt = new Date();
 			await beginProgress("minute-usage", minute);
 			await db
 				.update(aggregationProgress)
@@ -1438,15 +1517,51 @@ async function refreshMinute(minute: Date, incremental = false) {
 			const modelResult = await calculateModelHistoryForMinute(minute, {
 				incremental,
 			});
-			await recordProgress("minute-usage", minute, !incremental);
+			// Exact-layout minutes stamp their progress and marker with the start
+			// of this refresh. A pre-change worker writing the minute any time
+			// after that, even before this refresh records its progress, leaves
+			// the progress newer than the marker (see
+			// repairLegacyMinutesAfterCutover).
+			const stamp = mappingResult.exactLayout ? startedAt : undefined;
+			await recordProgress("minute-usage", minute, !incremental, stamp);
+			if (stamp) {
+				await recordProgress(EXACT_LAYOUT_JOB, minute, true, stamp);
+			}
 			return { mappingResult, modelResult };
 		},
 	);
 }
 
+// Long enough for every pre-change worker pod to have stopped before the
+// cutover in a normal rollout. One still writing after it is repaired by
+// repairLegacyMinutesAfterCutover.
+const MAPPING_HISTORY_CUTOVER_DELAY_MS = 2 * ONE_HOUR_MS;
+
+/**
+ * Records the exact-layout cutover once: the first hour boundary at least
+ * MAPPING_HISTORY_CUTOVER_DELAY_MS ahead. On an hour boundary, every hourly
+ * rollup holds a single layout too.
+ */
+export async function ensureMappingHistoryCutover(now = new Date()) {
+	const cutover = new Date(
+		Math.ceil(
+			(now.getTime() + MAPPING_HISTORY_CUTOVER_DELAY_MS) / ONE_HOUR_MS,
+		) * ONE_HOUR_MS,
+	);
+	await db
+		.insert(systemSetting)
+		.values({
+			id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+			enabled: true,
+			value: cutover.toISOString(),
+		})
+		.onConflictDoNothing();
+}
+
 // Persist the discovery boundary before starting live writers. A pending boundary
 // survives a failed/capped recovery and cannot be advanced by current-bucket work.
 export async function initializeMinuteRecovery() {
+	await ensureMappingHistoryCutover();
 	const cutoff = new Date(
 		Math.ceil(
 			Math.max(
@@ -1528,7 +1643,77 @@ export async function backfillHistoryIfNeeded(maxBuckets = 1440) {
 		await refreshMinute(new Date(ms));
 		computed++;
 	}
-	return true;
+	const remaining = maxBuckets - computed;
+	if (remaining === 0) {
+		return true;
+	}
+	return (await repairLegacyMinutesAfterCutover(remaining)) < remaining;
+}
+
+/**
+ * Rewrites, from `log`, minutes at or after the cutover that a pre-change
+ * worker wrote last, in the legacy layout: a rollout still running old pods
+ * past the cutover, or a revert followed by a re-land. Each minute this version
+ * writes there gets an exact-layout marker stamped with the start of the
+ * write, so a minute whose progress is newer than its marker (or has none) was
+ * also written by an older worker since; rebuilding it is safe either way. Hours holding a repaired minute are reopened and re-rolled
+ * by the hourly backfill. Only whole hours inside log retention are rebuilt:
+ * older minutes, and those of the hour that straddles the retention edge, are
+ * left as written.
+ * Returns how many minutes it repaired, at most `maxBuckets`.
+ */
+export async function repairLegacyMinutesAfterCutover(maxBuckets: number) {
+	const cutover = await getMappingHistoryCutover();
+	if (!cutover) {
+		return 0;
+	}
+	// Whole hours only: rebuilding a minute reopens its hour, and an hour whose
+	// first minutes are already pruned would be re-rolled from the rest.
+	const retained =
+		Math.ceil(getLogRetentionCutoff().getTime() / ONE_HOUR_MS) * ONE_HOUR_MS;
+	const from = new Date(Math.max(cutover.getTime(), retained));
+	await db
+		.delete(aggregationProgress)
+		.where(
+			and(
+				eq(aggregationProgress.job, EXACT_LAYOUT_JOB),
+				lt(aggregationProgress.bucketTimestamp, from),
+			),
+		);
+	const marker = aliasedTable(aggregationProgress, "exact_layout_marker");
+	const stale = await db
+		.select({ minute: aggregationProgress.bucketTimestamp })
+		.from(aggregationProgress)
+		.leftJoin(
+			marker,
+			and(
+				eq(marker.job, EXACT_LAYOUT_JOB),
+				eq(marker.bucketTimestamp, aggregationProgress.bucketTimestamp),
+			),
+		)
+		.where(
+			and(
+				eq(aggregationProgress.job, "minute-usage"),
+				gte(aggregationProgress.bucketTimestamp, from),
+				lte(aggregationProgress.bucketTimestamp, getPreviousMinuteStart()),
+				isNotNull(aggregationProgress.refreshedAt),
+				or(
+					isNull(marker.refreshedAt),
+					lt(marker.refreshedAt, aggregationProgress.refreshedAt),
+				),
+			),
+		)
+		.orderBy(asc(aggregationProgress.bucketTimestamp))
+		.limit(maxBuckets);
+	for (const { minute } of stale) {
+		await refreshMinute(minute);
+	}
+	if (stale.length > 0) {
+		logger.warn(
+			`Rewrote ${stale.length} legacy-layout history minutes after the cutover`,
+		);
+	}
+	return stale.length;
 }
 
 /**
@@ -2053,6 +2238,7 @@ export async function backfillHourlyHistoryIfNeeded(
 				and(
 					// Keep the finalized hour even after its first minutes expire.
 					gte(aggregationProgress.bucketTimestamp, roundToHourStart(cutoff)),
+					ne(aggregationProgress.job, EXACT_LAYOUT_JOB),
 					or(
 						ne(aggregationProgress.job, "minute-usage"),
 						gte(aggregationProgress.bucketTimestamp, cutoff),
@@ -2287,6 +2473,14 @@ export async function calculateAggregatedStatistics() {
 		const minuteMs = 60 * 1000;
 		const windowMs = STATS_ROLLUP_WINDOW_MINUTES * minuteMs;
 		const oneHourAgo = new Date(now.getTime() - windowMs);
+		// Provider and model totals sum across mappings, so they skip rows whose
+		// requests a legacy root row also counts; per-mapping totals keep them.
+		const countedOnce = countMappingHistoryOnce(
+			modelProviderMappingHistory,
+			modelProviderMappingHistory.minuteTimestamp,
+		);
+		const sumOnce = (column: Column) =>
+			sql<number>`coalesce(sum(case when ${countedOnce} then ${column} else 0 end), 0)::bigint`;
 
 		const mappingAggregates = await database
 			.select({
@@ -2317,6 +2511,24 @@ export async function calculateAggregatedStatistics() {
 					sql<number>`coalesce(sum(${modelProviderMappingHistory.cachedCount}), 0)::bigint`.as(
 						"total_cached",
 					),
+				onceLogs: sumOnce(modelProviderMappingHistory.logsCount).as(
+					"once_logs",
+				),
+				onceErrors: sumOnce(modelProviderMappingHistory.errorsCount).as(
+					"once_errors",
+				),
+				onceClientErrors: sumOnce(
+					modelProviderMappingHistory.clientErrorsCount,
+				).as("once_client_errors"),
+				onceGatewayErrors: sumOnce(
+					modelProviderMappingHistory.gatewayErrorsCount,
+				).as("once_gateway_errors"),
+				onceUpstreamErrors: sumOnce(
+					modelProviderMappingHistory.upstreamErrorsCount,
+				).as("once_upstream_errors"),
+				onceCached: sumOnce(modelProviderMappingHistory.cachedCount).as(
+					"once_cached",
+				),
 			})
 			.from(modelProviderMappingHistory)
 			.where(
@@ -2371,12 +2583,12 @@ export async function calculateAggregatedStatistics() {
 		};
 
 		for (const row of mappingAggregates) {
-			const totalLogs = Number(row.totalLogs ?? 0);
-			const totalErrors = Number(row.totalErrors ?? 0);
-			const totalClientErrors = Number(row.totalClientErrors ?? 0);
-			const totalGatewayErrors = Number(row.totalGatewayErrors ?? 0);
-			const totalUpstreamErrors = Number(row.totalUpstreamErrors ?? 0);
-			const totalCached = Number(row.totalCached ?? 0);
+			const totalLogs = Number(row.onceLogs ?? 0);
+			const totalErrors = Number(row.onceErrors ?? 0);
+			const totalClientErrors = Number(row.onceClientErrors ?? 0);
+			const totalGatewayErrors = Number(row.onceGatewayErrors ?? 0);
+			const totalUpstreamErrors = Number(row.onceUpstreamErrors ?? 0);
+			const totalCached = Number(row.onceCached ?? 0);
 
 			if (row.providerId) {
 				addToRollup(

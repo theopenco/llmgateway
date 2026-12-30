@@ -37,7 +37,6 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { Textarea } from "@/components/ui/textarea";
 import {
-	PROJECT_BINARY_FILE_MAX_BYTES,
 	PROJECT_DESCRIPTION_MAX,
 	PROJECT_FILE_MAX_BYTES,
 	PROJECT_MEMORY_MAX,
@@ -55,7 +54,16 @@ import {
 	useUploadProjectFile,
 } from "@/hooks/useChatProjects";
 import { useOrganization } from "@/hooks/useOrganization";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { cn, withOrgParam } from "@/lib/utils";
+
+import {
+	isPdfFile,
+	knowledgeFileRefusal,
+	MAX_KNOWLEDGE_PDF_BYTES,
+	pdfTooLargeMessage,
+} from "@llmgateway/shared/knowledge-file";
+import { formatBytes } from "@llmgateway/shared/number-format";
 
 import type {
 	ChatProject,
@@ -64,12 +72,15 @@ import type {
 } from "@/hooks/useChatProjects";
 import type { Organization } from "@/lib/types";
 
-// Text-based formats are read client-side; PDF and Excel files are sent as
-// base64 and their text is extracted server-side.
+// Text-based formats are read client-side; PDF files are sent as base64
+// and their text is extracted server-side.
 const ACCEPTED_FILE_EXTENSIONS =
-	".txt,.md,.markdown,.mdx,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.log,.js,.jsx,.ts,.tsx,.py,.rb,.go,.rs,.java,.c,.cpp,.h,.css,.pdf,.xlsx";
+	".txt,.md,.markdown,.mdx,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.log,.js,.jsx,.ts,.tsx,.py,.rb,.go,.rs,.java,.c,.cpp,.h,.css,.pdf";
 
-const BINARY_FILE_EXTENSIONS = [".pdf", ".xlsx"];
+const BINARY_FILE_EXTENSIONS = [".pdf"];
+
+// Enough to tell the file type; the API checks the whole file.
+const FILE_TYPE_BYTES = 64 * 1024;
 
 function isBinaryKnowledgeFile(name: string) {
 	const lower = name.toLowerCase();
@@ -85,16 +96,6 @@ function toBase64(bytes: Uint8Array) {
 		);
 	}
 	return btoa(binary);
-}
-
-function formatBytes(bytes: number) {
-	if (bytes < 1024) {
-		return `${bytes} B`;
-	}
-	if (bytes < 1024 * 1024) {
-		return `${(bytes / 1024).toFixed(1)} KB`;
-	}
-	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 interface ProjectsPageClientProps {
@@ -200,7 +201,7 @@ export default function ProjectsPageClient({
 								<p className="text-muted-foreground text-sm mb-4">
 									{projects.length === 0
 										? "Create a project to group chats and give the AI a knowledge base"
-										: "Select a project to view its knowledge base and chats"}
+										: "Projects give your chats shared files, instructions and memory. Select a project to view its chats."}
 								</p>
 								{projects.length === 0 && (
 									<Button onClick={() => setCreateOpen(true)}>
@@ -268,6 +269,7 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 	const updateProject = useUpdateChatProject();
 	const uploadFile = useUploadProjectFile();
 	const deleteFile = useDeleteProjectFile();
+	const refusalText = useRefusalText();
 
 	const fileInputRef = useRef<HTMLInputElement | null>(null);
 	const [uploadingNames, setUploadingNames] = useState<string[]>([]);
@@ -312,12 +314,37 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 			return;
 		}
 		for (const file of Array.from(fileList)) {
+			let refusal = knowledgeFileRefusal(file.name, file.type);
+			if (!refusal) {
+				try {
+					const start = await file.slice(0, FILE_TYPE_BYTES).arrayBuffer();
+					refusal = knowledgeFileRefusal(
+						file.name,
+						file.type,
+						new Uint8Array(start),
+					);
+				} catch {
+					toast.error(`Could not read ${file.name}`);
+					continue;
+				}
+			}
+			if (refusal) {
+				toast.error(refusal);
+				continue;
+			}
+			if (
+				isPdfFile(file.name, file.type) &&
+				file.size > MAX_KNOWLEDGE_PDF_BYTES
+			) {
+				toast.error(pdfTooLargeMessage(file.name));
+				continue;
+			}
+
 			const isBinary = isBinaryKnowledgeFile(file.name);
-			const maxBytes = isBinary
-				? PROJECT_BINARY_FILE_MAX_BYTES
-				: PROJECT_FILE_MAX_BYTES;
-			if (file.size > maxBytes) {
-				toast.error(`${file.name} is larger than ${formatBytes(maxBytes)}`);
+			if (!isBinary && file.size > PROJECT_FILE_MAX_BYTES) {
+				toast.error(
+					`${file.name} is larger than ${formatBytes(PROJECT_FILE_MAX_BYTES)}`,
+				);
 				continue;
 			}
 
@@ -539,8 +566,8 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 						>
 							<FileTextIcon className="mx-auto mb-2 h-8 w-8 text-muted-foreground/50" />
 							<p className="text-sm text-muted-foreground">
-								Upload PDF, spreadsheet, text, or markdown files to build the
-								knowledge base
+								Upload PDF, CSV, text, or markdown files to build the knowledge
+								base
 							</p>
 						</button>
 					) : (
@@ -575,7 +602,7 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 										</div>
 										<div className="text-xs text-muted-foreground">
 											{file.status === "error"
-												? (file.error ?? "Indexing failed")
+												? refusalText(file.error ?? "Indexing failed")
 												: `${formatBytes(file.size)} · ${file.chunkCount} ${
 														file.chunkCount === 1 ? "chunk" : "chunks"
 													}`}

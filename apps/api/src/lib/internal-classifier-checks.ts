@@ -144,7 +144,10 @@ export function internalClassifierChecksFromLog(
 			internalScope,
 			tier: evaluation?.tier ?? null,
 			level: evaluation?.level ?? null,
-			action: evaluation?.action ?? null,
+			action:
+				evaluation?.fallback?.action === "blocked"
+					? "blocked"
+					: (evaluation?.action ?? null),
 			decision: verdict.decision ?? (block ? "block" : "allow"),
 			rule: verdict.rule ?? (block ? (reasons[0] ?? "") : ""),
 			reasons,

@@ -80,7 +80,10 @@ export async function resolveDynamicRouteClassification(
 	// cache and its SWR mirror are gone.
 	let hasCredential = false;
 	try {
-		hasCredential = await hasContentFilterCredential("typesafe");
+		hasCredential = await hasContentFilterCredential(
+			"typesafe",
+			params.context.project.organizationId,
+		);
 	} catch {
 		return null;
 	}

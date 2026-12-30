@@ -1,3 +1,5 @@
+import { extractAnthropicErrorDetails } from "@/lib/error-response.js";
+
 // Canonical Anthropic `error.type` values per
 // https://platform.claude.com/docs/en/api/errors. The docs explicitly note this
 // enum will grow over time, so unknown strings on the passthrough path are
@@ -24,6 +26,8 @@ export function mapInternalErrorTypeToAnthropic(
 	switch (internalType) {
 		case "client_error":
 			return "invalid_request_error";
+		case "upstream_timeout":
+			return "timeout_error";
 		case "gateway_error":
 		case "upstream_error":
 			return "api_error";
@@ -36,10 +40,13 @@ export function mapInternalErrorTypeToAnthropic(
 
 export function buildAnthropicErrorEvent(chunk: unknown): {
 	type: "error";
-	error: { type: string; message: string };
+	error: { type: string; message: string; details?: Record<string, unknown> };
 } {
 	if (chunk && typeof chunk === "object") {
 		const obj = chunk as Record<string, unknown>;
+		// Anthropic's machine-readable `error.details` (e.g. Claude Code's
+		// `auto_mode_gateway_check_retired`) is kept on both shapes.
+		const details = extractAnthropicErrorDetails(obj);
 		// Passthrough: upstream already produced a valid Anthropic error shape.
 		// Preserve `inner.type` as-is (the Anthropic enum is documented to grow),
 		// only falling back to api_error when the field is missing/non-string.
@@ -56,6 +63,7 @@ export function buildAnthropicErrorEvent(chunk: unknown): {
 						typeof inner.message === "string"
 							? inner.message
 							: JSON.stringify(inner),
+					...(details && { details }),
 				},
 			};
 		}
@@ -70,6 +78,7 @@ export function buildAnthropicErrorEvent(chunk: unknown): {
 						typeof inner.message === "string"
 							? inner.message
 							: JSON.stringify(inner),
+					...(details && { details }),
 				},
 			};
 		}

@@ -82,29 +82,19 @@ export function formatPerUnitPrice(value: number): string {
 
 /**
  * Label for a per-second price map: the default_video/default_audio pair as
- * "$a – $b", else the default tier as "$a". `original` is the label before
- * discount. Callers add "/sec" and handle the null (no default tier) case.
+ * "$a – $b" (one price when both match), else the default tier. Callers add
+ * "/sec" and handle the null (no default tier) case.
  */
 export function formatPerSecondPriceLabel(
 	perSecondPrice: Record<string, string | number>,
 	discount?: string | null,
-	multiplier = 1,
-): { value: string; original: string; tiers: string[] } | null {
-	const label = (tiers: string[], d?: string | null): string | null => {
-		const parts: string[] = [];
-		for (const tier of tiers) {
-			const price = effectiveUnitPrice(perSecondPrice[tier], d);
-			if (price === null) {
-				return null;
-			}
-			parts.push(formatPerUnitPrice(price * multiplier));
-		}
-		return parts.join(" – ");
-	};
+): string | null {
 	for (const tiers of [["default_video", "default_audio"], ["default"]]) {
-		const value = label(tiers, discount);
-		if (value !== null) {
-			return { value, original: label(tiers) ?? value, tiers };
+		const prices = tiers.map((tier) =>
+			effectiveUnitPrice(perSecondPrice[tier], discount),
+		);
+		if (prices.every((price) => price !== null)) {
+			return Array.from(new Set(prices.map(formatPerUnitPrice))).join(" – ");
 		}
 	}
 	return null;

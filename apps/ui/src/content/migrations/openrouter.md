@@ -10,7 +10,7 @@ fromProvider: OpenRouter
 
 LLM Gateway works just like OpenRouter — same OpenAI-compatible API, same `provider/model` naming — with built-in analytics and the option to self-host. Migration takes two lines of code.
 
-If [Stripe's acquisition of OpenRouter](/blog/stripe-openrouter-acquisition) (announced August 19, 2026) is what brought you here: OpenRouter says nothing changes for customers, so there is no fire to put out. This guide is for teams that want an open-source gateway they can run themselves, or that want to stop paying 5% on bring-your-own-key traffic above $25,000 a month.
+If [Stripe's acquisition of OpenRouter](/blog/stripe-openrouter-acquisition) (announced August 19, 2026) is what brought you here: OpenRouter says nothing changes for customers, so there is no fire to put out. This guide is for teams that want an open-source gateway they can run themselves, or that want to avoid the 5% BYOK fee above OpenRouter’s pay-as-you-go allowance of $25,000 in list-price inference per month. [Enterprise allowances are custom](https://openrouter.ai/docs/use-cases/byok).
 
 ## Quick Migration
 

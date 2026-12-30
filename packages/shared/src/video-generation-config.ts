@@ -24,8 +24,8 @@ export interface VideoCatalogMapping extends VideoPricing {
  * this figure against the org's spend counters at submission and gates
  * submission on it; the Lounge shows the same number before generating.
  * Resolves the rate the way billing does (resolution key, then the default
- * tier) but prefers the audio-inclusive (higher) rate: overestimating is the
- * safe direction, and finalization settles the exact cost.
+ * tier). Reservations use the audio-inclusive rate. Only an explicit silent
+ * preview uses the video-only rate; finalization settles the exact cost.
  */
 export function estimateVideoCostUsd(
 	pricing: VideoPricing,
@@ -33,15 +33,16 @@ export function estimateVideoCostUsd(
 	durationSeconds: number,
 	inputImageCount: number,
 	inputVideoDurationSeconds = 0,
+	includeAudio = true,
 ): number {
 	let outputCost = new Decimal(0);
 	const perSecondPrice = pricing.perSecondPrice;
 	if (perSecondPrice) {
 		const candidates = [
-			`${resolution}_audio`,
+			...(includeAudio ? [`${resolution}_audio`] : []),
 			`${resolution}_video`,
 			resolution,
-			"default_audio",
+			...(includeAudio ? ["default_audio"] : []),
 			"default_video",
 			"default",
 		];
@@ -83,6 +84,27 @@ export interface VideoCatalogModel {
 	mappings: VideoCatalogMapping[];
 }
 
+/**
+ * `perSecondPrice` keys in the order billing tries them: the reference-video
+ * rate when the request carries one, then the rate for the requested audio
+ * setting at each resolution, then the plain resolution rate.
+ */
+export function videoPerSecondPriceKeys(
+	resolutions: readonly string[],
+	includesAudio: boolean | null,
+	hasVideoInput = false,
+): string[] {
+	const suffixed = (suffix: string) =>
+		resolutions.map((resolution) => `${resolution}_${suffix}`);
+	return [
+		...(hasVideoInput ? suffixed("video_input") : []),
+		...(includesAudio === null
+			? []
+			: suffixed(includesAudio ? "audio" : "video")),
+		...resolutions,
+	];
+}
+
 function parseVideoModel(modelId: string) {
 	const [selection, region] = modelId.split(":");
 	const [providerId, canonicalModelId] = selection.includes("/")
@@ -106,6 +128,10 @@ export type VideoSize =
 	| "540x960"
 	| "1280x720"
 	| "720x1280"
+	| "960x720"
+	| "720x720"
+	| "720x960"
+	| "1680x720"
 	| "1366x768"
 	| "768x1366"
 	| "1696x960"
@@ -116,7 +142,15 @@ export type VideoSize =
 	| "2560x1440"
 	| "1440x2560"
 	| "3840x2160"
-	| "2160x3840";
+	| "2160x3840"
+	| "752x560"
+	| "640x640"
+	| "560x752"
+	| "992x432"
+	| "1664x1248"
+	| "1440x1440"
+	| "1248x1664"
+	| "2206x946";
 
 export type VideoResolution =
 	| "360p"
@@ -130,37 +164,10 @@ export type VideoResolution =
 	| "2k"
 	| "4k";
 
-export type VideoOrientation = "landscape" | "portrait";
+export type VideoOrientation =
+	"landscape" | "portrait" | "4:3" | "1:1" | "3:4" | "21:9";
 
-export type VideoDuration =
-	| 3
-	| 4
-	| 5
-	| 6
-	| 7
-	| 8
-	| 9
-	| 10
-	| 11
-	| 12
-	| 13
-	| 14
-	| 15
-	| 16
-	| 17
-	| 18
-	| 19
-	| 20
-	| 21
-	| 22
-	| 23
-	| 24
-	| 25
-	| 26
-	| 27
-	| 28
-	| 29
-	| 30;
+export type VideoDuration = (typeof VIDEO_DURATIONS)[number];
 
 export interface VideoInputImage {
 	dataUrl: string;
@@ -190,6 +197,7 @@ export interface VideoGalleryModelResult {
 	modelId: string;
 	modelName: string;
 	job: VideoJob | null;
+	jobId?: string | null;
 	videoUrl: string | null;
 	expiresAt: number | null;
 	error?: string;
@@ -215,10 +223,11 @@ export interface VideoGalleryItem {
 
 export type VideoInputMode = "none" | "frames" | "reference";
 
-const VIDEO_DURATIONS: VideoDuration[] = [
+const VIDEO_DURATIONS = [
 	3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-	24, 25, 26, 27, 28, 29, 30,
-];
+	24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+	43, 44, 45,
+] as const;
 
 interface VideoSizeSpec {
 	resolution: VideoResolution;
@@ -283,6 +292,30 @@ const VIDEO_SIZE_SPECS: Record<VideoSize, VideoSizeSpec> = {
 		orientation: "portrait",
 		width: 720,
 		height: 1280,
+	},
+	"960x720": {
+		resolution: "720p",
+		orientation: "4:3",
+		width: 960,
+		height: 720,
+	},
+	"720x720": {
+		resolution: "720p",
+		orientation: "1:1",
+		width: 720,
+		height: 720,
+	},
+	"720x960": {
+		resolution: "720p",
+		orientation: "3:4",
+		width: 720,
+		height: 960,
+	},
+	"1680x720": {
+		resolution: "720p",
+		orientation: "21:9",
+		width: 1680,
+		height: 720,
 	},
 	"1366x768": {
 		resolution: "768p",
@@ -350,6 +383,54 @@ const VIDEO_SIZE_SPECS: Record<VideoSize, VideoSizeSpec> = {
 		width: 2160,
 		height: 3840,
 	},
+	"752x560": {
+		resolution: "480p",
+		orientation: "4:3",
+		width: 752,
+		height: 560,
+	},
+	"640x640": {
+		resolution: "480p",
+		orientation: "1:1",
+		width: 640,
+		height: 640,
+	},
+	"560x752": {
+		resolution: "480p",
+		orientation: "3:4",
+		width: 560,
+		height: 752,
+	},
+	"992x432": {
+		resolution: "480p",
+		orientation: "21:9",
+		width: 992,
+		height: 432,
+	},
+	"1664x1248": {
+		resolution: "1080p",
+		orientation: "4:3",
+		width: 1664,
+		height: 1248,
+	},
+	"1440x1440": {
+		resolution: "1080p",
+		orientation: "1:1",
+		width: 1440,
+		height: 1440,
+	},
+	"1248x1664": {
+		resolution: "1080p",
+		orientation: "3:4",
+		width: 1248,
+		height: 1664,
+	},
+	"2206x946": {
+		resolution: "1080p",
+		orientation: "21:9",
+		width: 2206,
+		height: 946,
+	},
 };
 
 const VIDEO_RESOLUTIONS: VideoResolution[] = [
@@ -378,11 +459,22 @@ const VIDEO_RESOLUTION_LABELS: Record<VideoResolution, string> = {
 	"4k": "4K",
 };
 
-const VIDEO_ORIENTATIONS: VideoOrientation[] = ["landscape", "portrait"];
+const VIDEO_ORIENTATIONS: VideoOrientation[] = [
+	"landscape",
+	"portrait",
+	"4:3",
+	"1:1",
+	"3:4",
+	"21:9",
+];
 
 const VIDEO_ORIENTATION_LABELS: Record<VideoOrientation, string> = {
 	landscape: "Landscape",
 	portrait: "Portrait",
+	"4:3": "4:3",
+	"1:1": "1:1",
+	"3:4": "3:4",
+	"21:9": "21:9",
 };
 
 export function getVideoSizeLabel(size: VideoSize): string {
@@ -455,7 +547,7 @@ export function findVideoSize(
 }
 
 export function getVideoDurations(): VideoDuration[] {
-	return VIDEO_DURATIONS;
+	return [...VIDEO_DURATIONS];
 }
 
 function isGeminiOmniVideoModel(canonicalModelId: string): boolean {
@@ -528,6 +620,8 @@ function isSeedance2ReferenceModel(canonicalModelId: string): boolean {
 		canonicalModelId === "seedance-2-0" ||
 		canonicalModelId === "seedance-2-0-fast" ||
 		canonicalModelId === "seedance-2-0-mini" ||
+		canonicalModelId === "seedance-2-6" ||
+		canonicalModelId === "seedance-2-6-flash" ||
 		canonicalModelId === "seedance-2-5" ||
 		canonicalModelId === "seedance-2-5-flash"
 	);
@@ -575,16 +669,104 @@ function isAtlasCloudKlingVideoModel(canonicalModelId: string): boolean {
 		canonicalModelId === "kling-v3-0" ||
 		canonicalModelId === "kling-v3-0-pro" ||
 		canonicalModelId === "kling-v3-0-turbo" ||
+		isKling45Preview(canonicalModelId) ||
 		isKlingOmniVideoModel(canonicalModelId)
 	);
+}
+
+export function isKling45Preview(modelId: string): boolean {
+	return (
+		modelId === "kling-v4-5-preview" ||
+		modelId === "atlascloud/kling-v4-5-preview"
+	);
+}
+
+export const KLING_DRAFT_TTL_MS = 14 * 86_400_000;
+
+export const animeShots = [
+	{
+		id: "coast",
+		title: "Last train home",
+		camera: "Tracking shot",
+		setting:
+			"A vermilion train runs along a coastal viaduct under towering summer clouds.",
+		opening:
+			"Start wide over the sparkling sea. A gull crosses the foreground.",
+		motion:
+			"Track sideways with the train as sunlight flickers across its windows.",
+		ending: "Let the train slip out of frame and hold on the bright horizon.",
+		sound: "Distant surf, cicadas and rhythmic rail joints.",
+	},
+	{
+		id: "signal",
+		title: "Rooftop signal",
+		camera: "Slow push-in",
+		setting: "A courier in a red scarf looks out over a violet city at sunset.",
+		opening: "Begin behind the courier. Windows light up in the distance.",
+		motion:
+			"Push in slowly as a gust lifts the scarf and sends a ripple through the courier's hair.",
+		ending:
+			"Settle into a still silhouette as a shooting star crosses the skyline.",
+		sound: "Soft wind, rustling fabric and a distant radio chime.",
+	},
+	{
+		id: "lanterns",
+		title: "Lantern flight",
+		camera: "Rising arc",
+		setting:
+			"A white paper crane hovers above a forest shrine among amber sky lanterns.",
+		opening: "Open on the paper folds catching warm lantern light.",
+		motion:
+			"Arc upward with the paper crane as its wings unfold and lanterns drift past.",
+		ending: "Reveal the moon above the treetops. The crane glides across it.",
+		sound: "A paper flutter, a single temple bell and crickets.",
+	},
+] as const;
+
+export type AnimeShot = (typeof animeShots)[number];
+
+export function buildAnimePrompt(
+	shot: AnimeShot,
+	seconds: VideoDuration,
+	audio: boolean,
+	hasCustomFrame: boolean,
+): string {
+	const first = Math.round(seconds / 3);
+	const second = Math.round((2 * seconds) / 3);
+	const beats =
+		seconds < 6
+			? [`${seconds}s: ${shot.motion}`]
+			: [
+					`0–${first}s: ${shot.opening}`,
+					`${first}–${second}s: ${shot.motion}`,
+					`${second}–${seconds}s: ${shot.ending}`,
+				];
+	return [
+		"Hand-drawn anime, clean ink contours and cel shading. " +
+			(hasCustomFrame
+				? "Keep the supplied frame's composition and character design."
+				: shot.setting),
+		...beats,
+		...(audio ? ["Sound: " + shot.sound] : []),
+	].join("\n");
 }
 
 function isKlingOmniVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "kling-v3-0-omni";
 }
 
+/** Whether adding a reference video turns the output silent. */
+export function isVideoReferenceInputSilent(modelId: string): boolean {
+	return isKlingOmniVideoModel(parseVideoModel(modelId).canonicalModelId);
+}
+
 function isLumaRayVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "luma-ray-3-2";
+}
+
+// Muse Video: only reference images are wired, not its video or audio references.
+function isMuseVideoModel(canonicalModelId: string): boolean {
+	return canonicalModelId === "muse-video-2.0";
 }
 
 function isVeedFabricVideoModel(canonicalModelId: string): boolean {
@@ -615,6 +797,10 @@ export function supportsVideoReferenceInput(modelId: string): boolean {
 
 	if (isAlibabaImageInputVideoModel(canonicalModelId)) {
 		return providerId === undefined || providerId === "alibaba";
+	}
+
+	if (isMuseVideoModel(canonicalModelId)) {
+		return providerId === undefined || providerId === "meta";
 	}
 
 	if (providerId === "bytedance") {
@@ -681,11 +867,20 @@ export function getSelectedVideoMappings(
 	);
 }
 
-function mappingSupportsVideoRequest(
-	mapping: VideoCatalogMapping,
+export function mappingSupportsVideoRequest(
+	mapping: Pick<
+		VideoCatalogMapping,
+		| "modelId"
+		| "providerId"
+		| "supportedVideoSizes"
+		| "supportedVideoDurationsSeconds"
+	> &
+		Partial<
+			Pick<VideoCatalogMapping, "supportedVideoDurationsSecondsImageToVideo">
+		>,
 	inputMode: VideoInputMode,
 	size: VideoSize,
-	duration: VideoDuration,
+	duration: number,
 ): boolean {
 	if (
 		mapping.supportedVideoSizes?.length &&
@@ -755,12 +950,17 @@ function mappingSupportsVideoRequest(
 		if (mapping.providerId === "atlascloud") {
 			return (
 				isVeedFabricVideoModel(mapping.modelId) ||
-				isKlingOmniVideoModel(mapping.modelId)
+				(isKlingOmniVideoModel(mapping.modelId) &&
+					getVideoResolution(size) !== "4k")
 			);
 		}
 
 		if (mapping.providerId === "alibaba") {
 			return isAlibabaImageInputVideoModel(mapping.modelId);
+		}
+
+		if (mapping.providerId === "meta") {
+			return isMuseVideoModel(mapping.modelId);
 		}
 
 		// Veo reference images are only supported on the veo-3.1 family.
@@ -921,6 +1121,7 @@ export function estimateVideoSelectionCostUsd(
 	duration: VideoDuration,
 	inputImageCount: number,
 	inputVideoCount = 0,
+	includeAudio?: (modelId: string) => boolean,
 ): number | null {
 	if (selectedModels.length === 0) {
 		return null;
@@ -944,6 +1145,7 @@ export function estimateVideoSelectionCostUsd(
 					duration,
 					inputImageCount,
 					estimateVideoInputDurationSeconds(mapping, inputVideoCount > 0),
+					includeAudio?.(modelId),
 				),
 			);
 		if (estimates.length === 0) {
@@ -979,15 +1181,35 @@ export function mergeVideoModelResults<T extends VideoModelResultSnapshot>(
 	existing: T[],
 	incoming: T[],
 ): T[] {
-	return incoming.map((next, index) => {
-		const current =
-			existing[index]?.modelId === next.modelId
-				? existing[index]
-				: existing.find((model) => model.modelId === next.modelId);
-		return current && videoModelResultRank(current) > videoModelResultRank(next)
-			? current
-			: next;
+	if (!existing.length) {
+		return incoming;
+	}
+	const results = existing.slice();
+	const slots = new Map<string, number>();
+	existing.forEach((result, index) => {
+		if (result.jobId) {
+			slots.set(result.jobId, index);
+		}
 	});
+	incoming.forEach((next, index) => {
+		const known =
+			next.jobId && existing[index]?.jobId !== next.jobId
+				? slots.get(next.jobId)
+				: undefined;
+		const slot = known ?? index;
+		const current = results[slot];
+		if (
+			!current ||
+			current.modelId !== next.modelId ||
+			(current.jobId && current.jobId !== next.jobId)
+		) {
+			return;
+		}
+		if (videoModelResultRank(current) <= videoModelResultRank(next)) {
+			results[slot] = next;
+		}
+	});
+	return results;
 }
 const GOOGLE_AI_STUDIO_FILE_NAME_PATTERN = /^files\/[A-Za-z0-9_-]+$/;
 

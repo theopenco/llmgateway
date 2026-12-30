@@ -1,0 +1,194 @@
+/// The process log: one line of JSON for each thing that happened, as `packages/logger` writes it with pino. Searches and
+/// alerts go by these lines, so their words, levels and fields are those of TypeScript.
+///
+/// A [[Line]] is put together where something happens and written by whoever has the output: [[gateway.desk.tell]] on a
+/// thread, [[gateway.server.tell]] in a reactor.
+namespace gateway.journal
+
+@derive(Copy, Eq)
+pub enum Level { Debug, Info, Warn, Error }
+
+/// How long a text in a field may be, `MAX_FIELD_LENGTH`.
+priv const MOST_UNITS: u64 = 10_000
+
+/// What every line of the process has in common.
+pub struct Style {
+    /// Lines below it are left out.
+    pub least: Level = .Info,
+    /// Only in production lines name their trace.
+    pub names_trace: bool = true,
+    /// `GOOGLE_CLOUD_PROJECT`, by which Google's log finds the trace.
+    pub project: str = "",
+}
+
+pub fn style(node_env: str, project: str) -> Style {
+    Style {
+        least: if node_env == "test" { .Warn } else if node_env == "production" { .Info } else { .Debug },
+        names_trace: node_env == "production",
+        project: project.clone(),
+    }
+}
+
+pub struct Line {
+    pub level: Level,
+    pub message: str,
+    /// The logger that writes it.
+    pub name: str = "llmgateway",
+    priv fields: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn debug(message: str) -> Line { Line { level: .Debug, message: message.clone() } }
+
+pub fn info(message: str) -> Line { Line { level: .Info, message: message.clone() } }
+
+pub fn warn(message: str) -> Line { Line { level: .Warn, message: message.clone() } }
+
+pub fn error(message: str) -> Line { Line { level: .Error, message: message.clone() } }
+
+/// By the logger `name` instead of the usual one.
+pub fn Line.by(move l: Line, name: str) -> Line {
+    let l = l
+    l.name = name.clone()
+    l
+}
+
+priv fn Line.key(mut l: Line, name: str) {
+    l.fields.push_byte(',')
+    gateway.js.push_str(mut l.fields, name)
+    l.fields.push_byte(':')
+}
+
+/// A field with a text, cut off where TypeScript cuts it.
+pub fn Line.text(move l: Line, name: str, value: str) -> Line {
+    let l = l
+    l.key(name)
+    gateway.js.push_str(mut l.fields, shortened(value))
+    l
+}
+
+/// The same for a text that may be missing: then the field is too, as with `undefined`.
+pub fn Line.maybe(move l: Line, name: str, value: Option<str>) -> Line { if value is .Some(text) { l.text(name, text) } else { l } }
+
+/// The same with `null` for a text that is missing.
+pub fn Line.or_null(move l: Line, name: str, value: Option<str>) -> Line { if value is .Some(text) { l.text(name, text) } else { l.json(name, b"null") } }
+
+pub fn Line.number(move l: Line, name: str, value: f64) -> Line {
+    let l = l
+    l.key(name)
+    gateway.js.push_number(mut l.fields, value)
+    l
+}
+
+pub fn Line.count(move l: Line, name: str, value: u64) -> Line { l.number(name, value.to_f64()) }
+
+pub fn Line.flag(move l: Line, name: str, value: bool) -> Line { l.json(name, "$value") }
+
+/// A field with JSON that is ready.
+pub fn Line.json(move l: Line, name: str, value: [u8]) -> Line {
+    let l = l
+    l.key(name)
+    l.fields.push_bytes(value)
+    l
+}
+
+/// The field `err` of an error, with its class. There is no stack here that could be told.
+pub fn Line.cause(move l: Line, message: str, kind: str = "Error") -> Line {
+    let out = std.bytes.Bytes.with_capacity(message.len() * 2 + 64)
+    out.push_str("{\"type\":")
+    gateway.js.push_str(mut out, kind)
+    out.push_str(",\"message\":")
+    gateway.js.push_str(mut out, message)
+    out.push_str(",\"stack\":")
+    gateway.js.push_str(mut out, "$kind: $message")
+    out.push_byte('}')
+    l.json("err", out)
+}
+
+/// A field with an error. pino writes `{}` for an error under any name but `err`; here its message stays, because the line is
+/// of no use without it. Give no message that quotes a customer.
+pub fn Line.fault(move l: Line, name: str, message: str) -> Line {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"message\":")
+    gateway.js.push_str(mut out, message)
+    out.push_byte('}')
+    l.json(name, out)
+}
+
+/// The start of a text, `slice(0, 10000)`. A character is not cut in half, so one of two units may be missing.
+priv fn shortened(text: str) -> view str from { text } {
+    if text.len() <= MOST_UNITS { return text }
+    let units: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 0x80 && b < 0xC0 { continue }
+        units += if b >= 0xF0 { 2 } else { 1 }
+        if units > MOST_UNITS { return text[..i] }
+    }
+    text
+}
+
+/// Appends the line, or nothing when lines of its level are left out. `trace` is the request it is about.
+pub fn Line.push(l: Line, mut out: std.bytes.Bytes, style: Style, trace: Option<view gateway.trace.Trace>, now_ms: i64) {
+    if rank(l.level) < rank(style.least) { return }
+    let (severity, number): (str, u64) = match l.level {
+        .Debug => ("DEBUG", 20),
+        .Info => ("INFO", 30),
+        .Warn => ("WARNING", 40),
+        .Error => ("ERROR", 50),
+    }
+    out.push_str("{\"severity\":\"$severity\",\"level\":$number,\"time\":$now_ms,\"name\":\"${l.name}\"")
+    if style.names_trace && trace is .Some(spot) && !spot.id.is_empty() { push_trace(mut out, style, spot) }
+    out.push_bytes(l.fields)
+    out.push_str(",\"msg\":")
+    gateway.js.push_str(mut out, l.message)
+    out.push_str("}\n")
+}
+
+/// Writes a line about the process itself, which belongs to no request.
+pub fn write(style: Style, line: Line) needs { std.sys.Clock, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    line.push(mut out, style, .None, std.sys.Clock.wall().ns / 1_000_000)
+    if !out.is_empty() { let _ = try std.sys.Stdio.write_out(out) }
+}
+
+priv fn rank(level: Level) -> u64 {
+    match level {
+        .Debug => 0,
+        .Info => 1,
+        .Warn => 2,
+        .Error => 3,
+    }
+}
+
+/// The fields by which Google's log joins a line to its trace.
+pub fn push_trace(mut out: std.bytes.Bytes, style: Style, trace: gateway.trace.Trace) {
+    out.push_str(",\"logging.googleapis.com/trace\":")
+    gateway.js.push_str(mut out, if style.project.is_empty() { trace.id.clone() } else { "projects/${style.project}/traces/${trace.id}" })
+    out.push_str(",\"logging.googleapis.com/spanId\":\"${trace.span}\",\"logging.googleapis.com/trace_sampled\":${trace.is_sampled}")
+    out.push_str(",\"traceId\":\"${trace.id}\",\"spanId\":\"${trace.span}\",\"traceFlags\":\"${if trace.is_sampled { "1" } else { "0" }}\"")
+}
+
+test "a line reads as pino writes it" {
+    let out = std.bytes.Bytes.new()
+    let spot = gateway.trace.Trace { id: "4bf92f3577b34da6a3ce929d0e0e4736", span: "00f067aa0ba902b7", is_sampled: true }
+    warn("HTTP client error").count("status", 401).text("message", "say \"hi\"").maybe("code", .None).or_null("key", .None).push(mut out, style("production", "p"), .Some(spot), 5)
+    assert out.into_str_lossy() == "{\"severity\":\"WARNING\",\"level\":40,\"time\":5,\"name\":\"llmgateway\",\"logging.googleapis.com/trace\":\"projects/p/traces/4bf92f3577b34da6a3ce929d0e0e4736\",\"logging.googleapis.com/spanId\":\"00f067aa0ba902b7\",\"logging.googleapis.com/trace_sampled\":true,\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"traceFlags\":\"1\",\"status\":401,\"message\":\"say \\\"hi\\\"\",\"key\":null,\"msg\":\"HTTP client error\"}\n"
+}
+
+test "lines below the level of the environment are left out" {
+    let out = std.bytes.Bytes.new()
+    debug("a").push(mut out, style("production", ""), .None, 1)
+    info("a").push(mut out, style("test", ""), .None, 1)
+    assert out.len() == 0
+    debug("a").push(mut out, style("development", ""), .None, 1)
+    assert out.into_str_lossy() == "{\"severity\":\"DEBUG\",\"level\":20,\"time\":1,\"name\":\"llmgateway\",\"msg\":\"a\"}\n"
+}
+
+test "a long text is cut off by units of UTF-16" {
+    let text: str = ""
+    for _i in 0..5_001 { text.push("😀") }
+    assert shortened(text).len() == 20_000
+    let plain: str = ""
+    for _i in 0..10_001 { plain.push("a") }
+    assert shortened(plain).len() == 10_000
+}

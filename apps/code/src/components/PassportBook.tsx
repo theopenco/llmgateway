@@ -4,6 +4,7 @@ import { motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 
 import { DevPassCodeIcon } from "@llmgateway/shared/components";
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 
 interface StampSpec {
 	name: string;
@@ -274,7 +275,9 @@ export function PassportBook() {
 										</div>
 										<div>
 											<dt className="text-stone-400">Access</dt>
-											<dd>100+ models · all tiers</dd>
+											<dd>
+												{MARKETING_STATS.codingModels} coding models · all tiers
+											</dd>
 										</div>
 									</dl>
 								</div>

@@ -1,10 +1,11 @@
 "use client";
 
-import { AlertCircle, Check, Code2, Copy, Scale } from "lucide-react";
+import { Check, Code2, Copy, Scale } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import { ModelError } from "@/components/playground/model-error";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -39,7 +40,6 @@ interface DecisionsGalleryProps {
 	items: DecisionGalleryItem[];
 	// Item id → React key, so a run keeps its element when its id changes.
 	itemKeys?: ReadonlyMap<string, string>;
-	comparisonMode: boolean;
 	onScenarioClick?: (scenario: DecisionScenario) => void;
 }
 
@@ -225,11 +225,18 @@ function AnswerCard({
 					</div>
 					{answer.confidence !== undefined && (
 						<div className="text-[11px] text-muted-foreground">
-							{formatProbability(answer.confidence)} confident
+							Model confidence: {formatProbability(answer.confidence)}
 						</div>
 					)}
 				</div>
 			</div>
+			{answer.confidence !== undefined && (
+				<p className="text-xs text-muted-foreground">
+					Confidence describes the model’s certainty in its answer. The bars
+					show the probabilities it assigned to the options, not a guarantee of
+					the outcome.
+				</p>
+			)}
 			{answer.type === "predicate" && <PredicateAnswer answer={answer} />}
 			{answer.type === "choice" && (
 				<ChoiceAnswer answer={answer} question={question} />
@@ -338,10 +345,7 @@ function ModelResult({
 				)}
 			</div>
 			{result.error ? (
-				<div className="flex items-center gap-2 rounded-lg border border-destructive/50 bg-destructive/5 p-4">
-					<AlertCircle className="h-4 w-4 shrink-0 text-destructive" />
-					<p className="text-sm text-destructive">{result.error}</p>
-				</div>
+				<ModelError message={result.error} />
 			) : result.isLoading ? (
 				<LoadingSkeleton count={item.questions.length} />
 			) : showJson && result.answers ? (
@@ -515,7 +519,6 @@ function EmptyState({
 export function DecisionsGallery({
 	items,
 	itemKeys,
-	comparisonMode,
 	onScenarioClick,
 }: DecisionsGalleryProps) {
 	if (items.length === 0) {
@@ -531,7 +534,7 @@ export function DecisionsGallery({
 					className="space-y-4"
 				>
 					<RunHeader item={item} />
-					{comparisonMode || item.models.length > 1 ? (
+					{item.models.length > 1 ? (
 						<div
 							className={cn(
 								"grid gap-6",

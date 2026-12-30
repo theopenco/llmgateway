@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { client } from "@/api/client";
-import { errorMessage } from "@/api/errors";
+import { errorMessage, ApiError } from "@/api/errors";
 
 import {
 	loungeConnectorIds,
@@ -148,6 +148,7 @@ export class ToolClaimRejectedError extends Error {
 }
 
 export async function answerToolCall({
+	chatId,
 	parts,
 	toolCallId,
 	messageId,
@@ -158,6 +159,7 @@ export async function answerToolCall({
 	parts: ToolPart[];
 	toolCallId: string;
 	messageId?: string;
+	chatId?: string;
 	approved: boolean;
 	persist: (parts: ToolPart[], serverSaved?: boolean) => Promise<void>;
 	signal: AbortSignal;
@@ -206,6 +208,7 @@ export async function answerToolCall({
 					? {
 							headers: {
 								"x-tool-message-id": messageId,
+								...(chatId ? { "x-tool-chat-id": chatId } : {}),
 								"x-tool-call-id": toolCallId,
 								"x-tool-approved": String(approved),
 							},
@@ -234,6 +237,9 @@ export async function answerToolCall({
 		await persist(completed);
 		return completed;
 	} catch (cause) {
+		if (messageId && cause instanceof ApiError && cause.status === 409) {
+			throw new ToolClaimRejectedError(cause.message);
+		}
 		if (cause instanceof ToolClaimRejectedError) {
 			throw cause;
 		}

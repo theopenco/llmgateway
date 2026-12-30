@@ -46,6 +46,7 @@ import {
 	getEffectiveRateLimit,
 	addApiKeyPeriodDuration,
 	getHourlyBudgetWindowStart,
+	onlySignsInThroughOwnCompany,
 	organizationCacheTag,
 	organizationTeam as organizationTeamTable,
 	organizationTeamIamRule as organizationTeamIamRuleTable,
@@ -66,6 +67,8 @@ import {
 	userOrganization as userOrganizationTable,
 	userProject as userProjectTable,
 	wallet as walletTable,
+	BLOOD_GATEWAY_CACHE_TAG,
+	BLOOD_GATEWAY_SETTING_ID,
 } from "@llmgateway/db";
 import { managedKeySelectionsTotal } from "@llmgateway/instrumentation/metrics";
 import { logger } from "@llmgateway/logger";
@@ -80,9 +83,16 @@ import {
 	isProviderBaseUrlOverrideAllowed,
 	parseContentFilterSettings,
 	parseEuContentFilterSettings,
+	RESPONSES_ARCHIVE_SETTING_ID,
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
+import {
+	parseSettingObject,
+	parseUnverifiedAccountSettings,
+	SIGN_IN_PROTECTION_SETTING_ID,
+	type UnverifiedAccountSettings,
+} from "@llmgateway/shared/unverified-accounts";
 
 import {
 	getApiKeyFingerprint,
@@ -537,6 +547,177 @@ export async function getContentFilterSettings(): Promise<ContentFilterSettings>
 	return eu ? toEuContentFilterSettings(settings) : settings;
 }
 
+const BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS = 10;
+
+/**
+ * Ids of the organizations whose requests go to the Blood gateway; none while
+ * the master switch is off. The admin API evicts the tag on every change.
+ */
+export async function getBloodGatewayOrganizationIds(): Promise<string[]> {
+	// Without the stale copy others fall back to: the master switch has to win.
+	const rows = await db
+		.select({ id: organizationTable.id })
+		.from(organizationTable)
+		.where(
+			and(
+				eq(organizationTable.bloodGatewayEnabled, true),
+				sql`${organizationTable.status} is distinct from 'deleted'`,
+				sql`not exists (select 1 from ${systemSettingTable} where ${systemSettingTable.id} = ${BLOOD_GATEWAY_SETTING_ID} and not ${systemSettingTable.enabled})`,
+			),
+		)
+		.$withCache({
+			tag: BLOOD_GATEWAY_CACHE_TAG,
+			autoInvalidate: false,
+			config: { ex: BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS },
+		});
+	return rows.map((row) => row.id);
+}
+
+const RESPONSES_ARCHIVE_SETTING_TTL_SECONDS = 60;
+
+/** "never": the switch has not been used, so nothing was ever archived. */
+export type ResponsesArchiveSetting = "never" | "off" | "on";
+
+/**
+ * Whether stored responses move to object storage. Pinned to a fixed TTL like
+ * the content filter settings above, but without their stale fallback: a value
+ * hours old could hide archived responses or upload after a switch-off, so
+ * without the database this throws and the caller picks the safe side.
+ */
+export async function getResponsesArchiveSetting(): Promise<ResponsesArchiveSetting> {
+	const rows = await db
+		.select({ enabled: systemSettingTable.enabled })
+		.from(systemSettingTable)
+		.where(eq(systemSettingTable.id, RESPONSES_ARCHIVE_SETTING_ID))
+		.limit(1)
+		.$withCache({
+			tag: `system-setting:${RESPONSES_ARCHIVE_SETTING_ID}`,
+			autoInvalidate: false,
+			config: { ex: RESPONSES_ARCHIVE_SETTING_TTL_SECONDS },
+		});
+	if (!rows[0]) {
+		return "never";
+	}
+	return rows[0].enabled ? "on" : "off";
+}
+
+const UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS = 60;
+
+/**
+ * What the admin lets unverified accounts do. Pinned to a fixed TTL like the
+ * content filter settings above.
+ */
+export async function getUnverifiedAccountSettings(): Promise<UnverifiedAccountSettings> {
+	return await swrWrap(
+		`systemSetting:${SIGN_IN_PROTECTION_SETTING_ID}:unverified`,
+		[systemSettingTableName],
+		async () => {
+			const rows = await db
+				.select({ value: systemSettingTable.value })
+				.from(systemSettingTable)
+				.where(eq(systemSettingTable.id, SIGN_IN_PROTECTION_SETTING_ID))
+				.limit(1)
+				.$withCache({
+					tag: `system-setting:${SIGN_IN_PROTECTION_SETTING_ID}`,
+					autoInvalidate: false,
+					config: { ex: UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS },
+				});
+			return parseUnverifiedAccountSettings(parseSettingObject(rows[0]?.value));
+		},
+	);
+}
+
+/** Who created an API key, as far as email verification goes (cacheable). */
+export async function findKeyCreatorVerification(
+	userId: string,
+): Promise<Pick<User, "emailVerified" | "createdAt"> | undefined> {
+	const columns = {
+		emailVerified: userTable.emailVerified,
+		createdAt: userTable.createdAt,
+	};
+	const cached = await swrWrap(
+		`userVerification:${userId}`,
+		[userTableName],
+		async () => {
+			const rows = await db
+				.select(columns)
+				.from(userTable)
+				.where(eq(userTable.id, userId))
+				.limit(1);
+			return rows[0];
+		},
+	);
+	if (!cached || cached.emailVerified) {
+		return cached;
+	}
+	// The API verifies emails through the uncached client: read again with a
+	// short TTL, so a key works right after its owner opens the link. No SWR
+	// mirror: in an outage it would serve an old "unverified", while a failed
+	// read lets the request pass.
+	const [fresh] = await readFromPostgres(
+		async () =>
+			await db
+				.select(columns)
+				.from(userTable)
+				.where(eq(userTable.id, userId))
+				.limit(1)
+				.$withCache({
+					tag: `user-verification-fresh:${userId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return fresh;
+}
+
+/**
+ * Whether an account only signs in through its own company, read as fresh as
+ * the unverified state above.
+ */
+export async function isCompanyAccountCached(userId: string): Promise<boolean> {
+	const rows = await readFromPostgres(
+		async () =>
+			await db
+				.select({ id: userTable.id })
+				.from(userTable)
+				.where(and(eq(userTable.id, userId), onlySignsInThroughOwnCompany()))
+				.limit(1)
+				.$withCache({
+					tag: `company-account:${userId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return rows.length > 0;
+}
+
+/** Whether one of an organization's owners has verified their email (cacheable). */
+export async function hasVerifiedOwner(
+	organizationId: string,
+): Promise<boolean> {
+	const rows = await readFromPostgres(
+		async () =>
+			await db
+				.select({ id: userOrganizationTable.id })
+				.from(userOrganizationTable)
+				.innerJoin(userTable, eq(userTable.id, userOrganizationTable.userId))
+				.where(
+					and(
+						eq(userOrganizationTable.organizationId, organizationId),
+						eq(userOrganizationTable.role, "owner"),
+						eq(userTable.emailVerified, true),
+					),
+				)
+				.limit(1)
+				.$withCache({
+					tag: `verified-owner:${organizationId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return rows.length > 0;
+}
+
 /**
  * Find an end-user wallet by ID with a short-TTL fresh read (for near-fresh
  * balance checks when the wallet shows <= 0 balance). Uses a distinct Drizzle
@@ -960,18 +1141,15 @@ function providerKeyUsable(key: ProviderKey): boolean {
 }
 
 /**
- * The organization's own keys for a provider that can serve this request, in
- * selection order (index 0 is the primary). This is exactly the candidate set
- * findProviderKey picks from, before health failover and per-attempt
- * exclusions narrow it — the "which of my keys could have been used" answer
- * surfaced in routing metadata.
+ * Every active own key of an organization for a provider, in selection order,
+ * including those policy keeps out of use. To pick a key for a request, use
+ * {@link listEligibleProviderKeys}.
  */
-export async function listEligibleProviderKeys(
+export async function listOrganizationProviderKeys(
 	organizationId: string,
 	provider: string,
-	filter?: (key: ProviderKey) => boolean,
 ): Promise<ProviderKey[]> {
-	const results = await swrWrap(
+	return await swrWrap(
 		`providerKey:${organizationId}:${provider}`,
 		[providerKeyTableName],
 		async () =>
@@ -995,6 +1173,21 @@ export async function listEligibleProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
+}
+
+/**
+ * The organization's own keys for a provider that can serve this request, in
+ * selection order (index 0 is the primary). This is exactly the candidate set
+ * findProviderKey picks from, before health failover and per-attempt
+ * exclusions narrow it — the "which of my keys could have been used" answer
+ * surfaced in routing metadata.
+ */
+export async function listEligibleProviderKeys(
+	organizationId: string,
+	provider: string,
+	filter?: (key: ProviderKey) => boolean,
+): Promise<ProviderKey[]> {
+	const results = await listOrganizationProviderKeys(organizationId, provider);
 	const usable = results.filter(providerKeyUsable);
 	return filter ? usable.filter(filter) : usable;
 }
@@ -1131,13 +1324,26 @@ export interface FindManagedProviderKeyOptions {
 	 */
 	variant?: EnvVarVariant;
 	/**
+	 * Kind of the organization a gateway-internal call is made for. Those calls
+	 * select base credentials whatever the plan (`variant` unset), but must still
+	 * respect a credential's `audience`. Defaults to `variant`.
+	 */
+	onBehalfOf?: EnvVarVariant;
+	/**
 	 * Region the request routes to. Region-scoped credentials win for their own
 	 * region; region-agnostic ones (region IS NULL) serve everything else,
 	 * mirroring `{ENV}__{REGION}` falling back to `{ENV}`.
 	 */
 	region?: string;
+	/**
+	 * Offer unpinned credentials after those pinned to `region`, not only without
+	 * any. Round-robin credentials of both kinds share one rotation.
+	 */
+	includeUnpinned?: boolean;
 	selectionScope?: string;
 	excludedKeyIds?: ReadonlySet<string>;
+	/** A new billable task bound to an existing credential must recheck the live fleet. */
+	pinnedKeyId?: string;
 	filter?: (key: ProviderKey) => boolean;
 	rateLimitExemption?: ProviderKeyRateLimitExemption;
 	/** Canonical model id served; the credentials' caps for it apply too. */
@@ -1146,16 +1352,43 @@ export interface FindManagedProviderKeyOptions {
 	advanceRoundRobin?: boolean;
 	/**
 	 * Rotate over every eligible credential on each call, whatever its
-	 * selection strategy. Gateway-internal calls (moderation) only; customer
-	 * traffic keeps the configured strategy.
+	 * selection strategy. Gateway-internal calls and, while
+	 * `spreadModerationKeys` is on, `/v1/moderations`; other customer traffic
+	 * keeps the configured strategy.
 	 */
 	rotateEveryCall?: boolean;
+	/** With `rotateEveryCall`: equal shares for the keys left after exclusions. */
+	spreadEvenly?: boolean;
 	/**
 	 * Organization the request serves. Selection is scoped to its dedicated
 	 * credentials when it has any (followed by the shared fleet when they all
 	 * have `dedicatedFallback`); omitted means the shared fleet only.
 	 */
 	organizationId?: string;
+	/** Defaults to "customer", which never sees an internal-only credential. */
+	traffic?: ManagedKeyTraffic;
+}
+
+/**
+ * Who a managed-credential lookup is for: customer requests, or the calls the
+ * gateway makes itself.
+ */
+export type ManagedKeyTraffic = "customer" | "internal";
+
+/** Whether a credential serves only the gateway's own calls. */
+export function isInternalOnlyManagedKey(
+	key: Pick<ProviderKey, "trafficScope">,
+): boolean {
+	return key.trafficScope === "internal";
+}
+
+function managedKeyServesTraffic(
+	key: Pick<ProviderKey, "trafficScope">,
+	traffic: ManagedKeyTraffic,
+): boolean {
+	return traffic === "internal"
+		? key.trafficScope !== "customer"
+		: !isInternalOnlyManagedKey(key);
 }
 
 interface DedicatedScope {
@@ -1228,37 +1461,92 @@ export function scopeManagedKeysToOrganization<T extends DedicatedScope>(
 	];
 }
 
+/** Undefined is the kind of an organization without a plan. */
+const MANAGED_KEY_KINDS = [
+	undefined,
+	"enterprise",
+	"plans",
+] as const satisfies readonly (EnvVarVariant | undefined)[];
+
+/** Whether a credential names the organization kinds it serves. */
+export function hasManagedKeyAudience(
+	key: Pick<ProviderKey, "audience">,
+): boolean {
+	// Optional: rows cached by the previous release lack the field.
+	return Boolean(key.audience?.length);
+}
+
+/** Whether a credential's `audience` leaves a kind out. */
+export function managedKeyExcludesKind(
+	key: Pick<ProviderKey, "audience">,
+): boolean {
+	return MANAGED_KEY_KINDS.some((kind) => !managedKeyAdmitsKind(key, kind));
+}
+
+/**
+ * Whether a credential's `audience` admits an organization of this kind. One
+ * without an audience excludes nobody; its `variant` decides instead.
+ */
+export function managedKeyAdmitsKind(
+	key: Pick<ProviderKey, "audience">,
+	kind: EnvVarVariant | undefined,
+): boolean {
+	return (
+		!hasManagedKeyAudience(key) ||
+		(key.audience?.includes(kind ?? "default") ?? false)
+	);
+}
+
 /**
  * Narrows managed credentials to the request's env-var variant, per tier: the
  * organization's dedicated credentials and the shared fleet each fall back
- * from the variant to `default` on their own, dedicated ones first.
+ * from the variant to `default` on their own, dedicated ones first. A
+ * credential with an `audience` is a match for the kinds it lists and is
+ * dropped for the others, fallback included. `onBehalfOf` is the kind checked
+ * against it, see {@link FindManagedProviderKeyOptions.onBehalfOf}.
  */
 export function narrowManagedKeysToVariant<
-	T extends { variant: string; dedicatedOrganizationIds: string[] | null },
->(keys: T[], variant: EnvVarVariant | undefined): T[] {
+	T extends Pick<
+		ProviderKey,
+		"variant" | "audience" | "dedicatedOrganizationIds"
+	>,
+>(
+	keys: T[],
+	variant: EnvVarVariant | undefined,
+	onBehalfOf: EnvVarVariant | undefined = variant,
+): T[] {
 	const effectiveVariant = variant ?? "default";
+	const admitted = keys.filter((key) => managedKeyAdmitsKind(key, onBehalfOf));
 	const narrow = (tier: T[]) => {
 		const variantMatches = tier.filter(
-			(key) => key.variant === effectiveVariant,
+			(key) => hasManagedKeyAudience(key) || key.variant === effectiveVariant,
 		);
 		return variantMatches.length > 0
 			? variantMatches
 			: tier.filter((key) => key.variant === "default");
 	};
 	return [
-		...narrow(keys.filter(isDedicatedManagedKey)),
-		...narrow(keys.filter((key) => !isDedicatedManagedKey(key))),
+		...narrow(admitted.filter(isDedicatedManagedKey)),
+		...narrow(admitted.filter((key) => !isDedicatedManagedKey(key))),
 	];
 }
 
 /**
  * Whether a managed credential may serve the organization, including one that
- * is no longer active (a reasoning pin to a key pending deletion).
+ * is no longer active (a reasoning pin to a key pending deletion). `variant` is
+ * the organization's kind, checked against the credential's `audience`.
  */
 export async function managedKeyServesOrganization(
-	key: Pick<DedicatedScope, "provider" | "dedicatedOrganizationIds">,
+	key: Pick<
+		ProviderKey,
+		"provider" | "dedicatedOrganizationIds" | "trafficScope" | "audience"
+	>,
 	organizationId: string,
+	variant: EnvVarVariant | undefined,
 ): Promise<boolean> {
+	if (isInternalOnlyManagedKey(key) || !managedKeyAdmitsKind(key, variant)) {
+		return false;
+	}
 	if (isDedicatedManagedKey(key)) {
 		return isDedicatedTo(key, organizationId);
 	}
@@ -1274,42 +1562,52 @@ export async function managedKeyServesOrganization(
  * use (cacheable; see {@link scopeManagedKeysToOrganization}). These rows are
  * the database-backed replacement for the `LLM_*` environment variables: they
  * are not owned by any organization and carry their own base URL, project,
- * region and other provider settings.
+ * region and other provider settings. Internal-only credentials are left out
+ * unless `traffic` asks for them.
  */
 export async function listManagedProviderKeys(
 	provider: string,
 	organizationId: string | undefined,
+	fresh = false,
+	traffic: ManagedKeyTraffic = "customer",
 ): Promise<ProviderKey[]> {
-	const keys = await swrWrap(
-		`providerKey:managed:${provider}`,
-		[providerKeyTableName],
-		async () =>
-			await db
-				.select()
-				.from(providerKeyTable)
-				.where(
-					and(
-						eq(providerKeyTable.status, "active"),
-						eq(providerKeyTable.managed, true),
-						eq(providerKeyTable.provider, provider),
-					),
-				)
-				.orderBy(
-					// Explicit position first (Postgres sorts ASC as NULLS LAST, so
-					// unpositioned keys keep the age order they always had), then the
-					// original createdAt/id tiebreak. Index 0 of this array is what
-					// selectProviderKeyWithFailover treats as the primary key.
-					asc(providerKeyTable.sortOrder),
-					asc(providerKeyTable.createdAt),
-					asc(providerKeyTable.id),
+	const load = async () =>
+		await (fresh ? uncachedDb : db)
+			.select()
+			.from(providerKeyTable)
+			.where(
+				and(
+					eq(providerKeyTable.status, "active"),
+					eq(providerKeyTable.managed, true),
+					eq(providerKeyTable.provider, provider),
 				),
+			)
+			.orderBy(
+				// Explicit position first (Postgres sorts ASC as NULLS LAST, so
+				// unpositioned keys keep the age order they always had), then the
+				// original createdAt/id tiebreak. Index 0 of this array is what
+				// selectProviderKeyWithFailover treats as the primary key.
+				asc(providerKeyTable.sortOrder),
+				asc(providerKeyTable.createdAt),
+				asc(providerKeyTable.id),
+			);
+	const keys = fresh
+		? await load()
+		: await swrWrap(
+				`providerKey:managed:${provider}`,
+				[providerKeyTableName],
+				load,
+			);
+	return scopeManagedKeysToOrganization(
+		keys.filter((key) => managedKeyServesTraffic(key, traffic)),
+		organizationId,
 	);
-	return scopeManagedKeysToOrganization(keys, organizationId);
 }
 
 /**
- * Whether the provider has any active managed credential at all — regardless of
- * variant, region or model restrictions.
+ * Whether the provider has any active managed credential for customers at all —
+ * regardless of variant, region or model restrictions. An internal-only
+ * credential does not count.
  *
  * Managed credentials do not sit alongside the provider's `LLM_*` environment
  * variables, they replace them: once a single one exists, the environment is
@@ -1406,6 +1704,10 @@ async function selectManagedCandidate(
 			...rateLimited,
 		]),
 		advanceRoundRobin: options.advanceRoundRobin,
+		spreadEvenly: options.spreadEvenly,
+		// The content filter shares its request with chat, whose order it must
+		// not change.
+		degradeRequest: options.spreadEvenly && options.traffic !== "internal",
 	};
 	const selectOrdered = (items: ProviderKey[]) =>
 		selectProviderKeyWithFailover(items, options.selectionScope);
@@ -1427,35 +1729,54 @@ export async function listManagedProviderKeyCandidates(
 	provider: string,
 	options: Pick<
 		FindManagedProviderKeyOptions,
-		"variant" | "region" | "filter" | "organizationId"
+		| "variant"
+		| "onBehalfOf"
+		| "region"
+		| "includeUnpinned"
+		| "filter"
+		| "organizationId"
+		| "pinnedKeyId"
+		| "traffic"
 	> = {},
 ): Promise<ProviderKey[]> {
 	const results = await listManagedProviderKeys(
 		provider,
 		options.organizationId,
+		options.pinnedKeyId !== undefined,
+		options.traffic,
 	);
 
-	const candidates = (
-		options.filter ? results.filter(options.filter) : results
-	).filter(isEuResidentManagedKey);
+	const candidates = results.filter(
+		(key) =>
+			(options.pinnedKeyId === undefined || key.id === options.pinnedKeyId) &&
+			(options.filter?.(key) ?? true) &&
+			isEuResidentManagedKey(key),
+	);
 	if (candidates.length === 0) {
 		return [];
 	}
 
 	// Each tier is narrowed on its own, so the dedicated credentials stay
 	// ahead of the shared fleet they fall back to.
-	const byVariant = narrowManagedKeysToVariant(candidates, options.variant);
+	const byVariant = narrowManagedKeysToVariant(
+		candidates,
+		options.variant,
+		options.onBehalfOf,
+	);
+	const narrow = (tier: ProviderKey[]) => {
+		const matches = narrowManagedKeysToRegion(tier, provider, options.region);
+		return options.includeUnpinned
+			? [
+					...new Set([
+						...matches,
+						...narrowManagedKeysToRegion(tier, provider, undefined),
+					]),
+				]
+			: matches;
+	};
 	return [
-		...narrowManagedKeysToRegion(
-			byVariant.filter(isDedicatedManagedKey),
-			provider,
-			options.region,
-		),
-		...narrowManagedKeysToRegion(
-			byVariant.filter((key) => !isDedicatedManagedKey(key)),
-			provider,
-			options.region,
-		),
+		...narrow(byVariant.filter(isDedicatedManagedKey)),
+		...narrow(byVariant.filter((key) => !isDedicatedManagedKey(key))),
 	];
 }
 
@@ -1476,7 +1797,8 @@ export async function listManagedProviderKeyCandidates(
  *
  * - Variant: an `enterprise`/`plans` request may fall back to a `default`
  *   credential, but a `default` request can never use a variant-scoped one,
- *   and a variant that has its own credentials never falls back.
+ *   and a variant that has its own credentials never falls back. A credential
+ *   whose `audience` leaves the organization's kind out serves it nowhere.
  * - Region: routing picks a provider before a region is known, so a request
  *   that resolves no region is served from the provider's default region. Both
  *   a region-agnostic credential (`usable`) and one pinned to that default
@@ -1507,7 +1829,8 @@ export interface ManagedProviderAvailability {
 	 */
 	defaultRegionUsable: ReadonlySet<string>;
 	/**
-	 * Regions each provider has a region-pinned managed credential for, by
+	 * Regions each provider has a region-pinned managed credential for that
+	 * admits the organization's kind, by
 	 * `getEffectiveCredentialRegion` (Alibaba's unpinned ones count as its
 	 * default region). Variant-
 	 * and model-agnostic, matching how `hasRegionSpecificEnvKey` reads the
@@ -1516,6 +1839,7 @@ export interface ManagedProviderAvailability {
 	pinnedRegions: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+/** Customer routing only, so internal-only credentials are left out. */
 function listManagedProviderScopes() {
 	// Fetched whole and narrowed in memory so the request's variant stays out
 	// of the cache key, the same way findManagedProviderKey keeps variant,
@@ -1529,6 +1853,7 @@ function listManagedProviderScopes() {
 					id: providerKeyTable.id,
 					provider: providerKeyTable.provider,
 					variant: providerKeyTable.variant,
+					audience: providerKeyTable.audience,
 					dedicatedOrganizationIds: providerKeyTable.dedicatedOrganizationIds,
 					dedicatedFallback: providerKeyTable.dedicatedFallback,
 					region: providerKeyTable.region,
@@ -1547,6 +1872,7 @@ function listManagedProviderScopes() {
 					and(
 						eq(providerKeyTable.status, "active"),
 						eq(providerKeyTable.managed, true),
+						ne(providerKeyTable.trafficScope, "internal"),
 					),
 				),
 	);
@@ -1590,6 +1916,8 @@ export async function withModelRateLimitedManagedKeyIds(
  * `rateLimitedKeyIds`, when given, replaces the cap check and must already
  * include the credentials capped for `modelId`. `organizationId` scopes the
  * fleet to that organization's dedicated credentials; omitted means shared only.
+ * `onBehalfOf` is the organization's kind for a caller that leaves `variant`
+ * unset; credentials whose `audience` leaves it out are not advertised.
  */
 export async function findManagedProviderAvailability(
 	variant?: EnvVarVariant,
@@ -1597,6 +1925,7 @@ export async function findManagedProviderAvailability(
 	rateLimitedKeyIds?: ReadonlySet<string>,
 	rateLimitExemption?: ProviderKeyRateLimitExemption,
 	organizationId?: string,
+	onBehalfOf: EnvVarVariant | undefined = variant,
 ): Promise<ManagedProviderAvailability> {
 	const rows = scopeManagedKeysToOrganization(
 		await listManagedProviderScopes(),
@@ -1623,6 +1952,9 @@ export async function findManagedProviderAvailability(
 	for (const row of rows) {
 		if (managedKeySupersedesEnvironment(row)) {
 			configured.add(row.provider);
+		}
+		if (!managedKeyAdmitsKind(row, onBehalfOf)) {
+			continue;
 		}
 		// Still supersedes the env vars, but cannot serve EU traffic.
 		if (!isEuResidentManagedKey(row)) {
@@ -1653,9 +1985,11 @@ export async function findManagedProviderAvailability(
 	for (const [provider, candidates] of byProvider) {
 		// Pick the variant before dropping capped credentials, as selection
 		// does, so a capped variant is not reported as served by another.
-		const byVariant = narrowManagedKeysToVariant(candidates, variant).filter(
-			(key) => !rateLimited.has(key.id),
-		);
+		const byVariant = narrowManagedKeysToVariant(
+			candidates,
+			variant,
+			onBehalfOf,
+		).filter((key) => !rateLimited.has(key.id));
 
 		const regions = byVariant.map((key) =>
 			getEffectiveCredentialRegion(provider, key.region),

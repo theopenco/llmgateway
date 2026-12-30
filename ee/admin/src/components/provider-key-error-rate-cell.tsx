@@ -264,10 +264,13 @@ function ModelErrorBreakdown({
 					const rate = credentialErrorRate(row);
 					return (
 						<li
-							key={`${row.usedProvider}:${row.usedModel}`}
+							key={`${row.usedProvider}:${row.usedModel}:${row.internal}`}
 							className="flex items-baseline justify-between gap-3"
 						>
-							<span className="truncate">{row.usedModel}</span>
+							<span className="truncate">
+								{row.usedModel}
+								{row.internal && " (internal)"}
+							</span>
 							<span className="shrink-0 tabular-nums">
 								{rate.fraction === null
 									? "—"

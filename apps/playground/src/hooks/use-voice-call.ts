@@ -24,6 +24,8 @@ interface UseVoiceCallOptions {
 	 */
 	provider: string | null;
 	transcriptionModel: string | null;
+	/** The project the call bills. */
+	projectId?: string | null;
 	onCallError?: (message: string) => void;
 }
 
@@ -39,6 +41,7 @@ export function useVoiceCall({
 	voice,
 	provider,
 	transcriptionModel,
+	projectId,
 	onCallError,
 }: UseVoiceCallOptions) {
 	const isGemini = provider === GEMINI_PROVIDER_ID;
@@ -46,11 +49,13 @@ export function useVoiceCall({
 		model: isGemini ? null : model,
 		voice,
 		transcriptionModel,
+		projectId,
 		onCallError,
 	});
 	const geminiCall = useGeminiRealtimeCall({
 		model: isGemini ? model : null,
 		voice,
+		projectId,
 		onCallError,
 	});
 	const startOpenai = openaiCall.start;

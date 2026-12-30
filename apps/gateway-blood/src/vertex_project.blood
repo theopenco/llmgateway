@@ -1,0 +1,144 @@
+/// The Google Cloud project an API key of Vertex AI belongs to (`vertex-api-key-project.ts`). Without it only some models
+/// can be reached, and Google names it when it is asked for a model that does not exist.
+namespace gateway.vertex_project
+
+pub struct Ask {
+    /// Where the request would go: a proxy in front of Google answers for itself.
+    pub base: str,
+    pub key: str,
+    /// Whether that is an organization's own choice, and hosts are checked.
+    pub is_guarded: bool = false,
+    pub trace: gateway.trace.Trace,
+}
+
+priv struct Known {
+    project: Option<str>,
+    until_ms: i64,
+}
+
+/// What the process has learned, by address and key.
+pub struct Memory {
+    priv known: Map<str, Known> = Map.new<str, Known>(),
+    /// Questions somebody is asking already.
+    priv asked: Map<str, bool> = Map.new<str, bool>(),
+}
+
+pub fn Memory.new() -> Memory { Memory {} }
+
+priv const HIT_MS: i64 = 86_400_000
+priv const MISS_MS: i64 = 300_000
+priv const MOST_KNOWN: u64 = 10_000
+priv const PROBE_MS: u64 = 5_000
+/// How often somebody looks whether another request has its answer.
+priv const LOOK_MS: u64 = 20
+priv const MOST_BYTES: u64 = 1_048_576
+priv const PROBE: str = "/v1/publishers/google/models/llmgateway-project-probe:generateContent?key="
+
+priv fn Ask.name(a: Ask) -> str { "${a.base}\n${a.key}" }
+
+/// The project, `Some(None)` when there is none to be found, and `None` when Google has to be asked.
+pub fn Memory.find(m: Memory, ask: Ask, now_ms: i64) -> Option<Option<str>> {
+    if m.known.lookup_str(ask.name()) is .Some(entry) && entry.until_ms > now_ms { return .Some(entry.project.clone()) }
+    .None
+}
+
+/// Whether the caller is the one to ask.
+priv fn Memory.claim(mut m: Memory, name: str) -> bool {
+    if m.asked.lookup_str(name).is_some() { return false }
+    m.asked.insert(name.clone(), true)
+    true
+}
+
+priv fn Memory.learn(mut m: Memory, name: str, project: Option<str>, now_ms: i64) {
+    if m.known.len() >= MOST_KNOWN { m.known.clear() }
+    m.known.insert(name.clone(), Known { project: project.clone(), until_ms: now_ms + (if project.is_some() { HIT_MS } else { MISS_MS }) })
+}
+
+/// `resolveVertexApiKeyProject`. Requests that want to know the same wait for the first of them.
+pub fn run(mut d: gateway.desk.Desk, ask: Ask) -> Option<str> needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let name = ask.name()
+    loop {
+        let now = gateway.desk.now_ms(d)
+        let known: Option<Option<str>> = d.world.state.projects.with { mut memory => memory.find(ask, now) }
+        if known is .Some(project) { return project.clone() }
+        let is_first: bool = d.world.state.projects.with { mut memory => memory.claim(name) }
+        if is_first { break }
+        gateway.desk.pause(mut d, LOOK_MS)?
+    }
+    let found = try probe(mut d, ask)
+    let now = gateway.desk.now_ms(d)
+    d.world.state.projects.with { mut memory =>
+        let _ = memory.asked.remove(name)
+        if found is .Ok(project) { memory.learn(name, project, now) }
+    }
+    found?
+}
+
+/// What the process log may say of an address: the rest may hold a key.
+pub fn host_of(address: str) -> str {
+    let start = address.find("://") ?? address.len()
+    let rest: view str = if start < address.len() { address[(start + 3)..] } else { address[0..] }
+    let place: view str = rest[..(rest.find("/") ?? rest.len())]
+    let at = place.find("@") ?? place.len()
+    if at < place.len() { place[(at + 1)..].clone() } else { place.to_owned() }
+}
+
+/// `probeVertexApiKeyProject`.
+priv fn probe(mut d: gateway.desk.Desk, ask: Ask) -> Option<str> needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let url = std.bytes.Bytes.new()
+    url.push_str(ask.base)
+    url.push_str(PROBE)
+    gateway.endpoint.push_encoded(mut url, ask.key)
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}")
+    let request = gateway.desk.Request {
+        method: "POST",
+        url: url.into_str_lossy(),
+        headers: [gateway.desk.Header { name: "Content-Type", value: "application/json" }],
+        body: .Bytes(body),
+        guard: if ask.is_guarded { .Tenant } else { .Provider },
+        // What asks for the chat itself says so too.
+        is_quiet: true,
+        total_ms: .Some(PROBE_MS),
+        // Others wait for the answer too.
+        heeds_client: false,
+        most_bytes: .Some(MOST_BYTES),
+        trace: .Some(ask.trace.clone()),
+    }
+    let said: str = ""
+    let status: u16 = 0
+    try {
+        let res = gateway.desk.fetch(mut d, move request)?
+        status = res.status
+        if status == 404 { said = gateway.desk.text(mut d, mut res)? } else { gateway.desk.abandon(mut d, mut res) }
+    } catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        failed => {
+            gateway.desk.tell(d, gateway.journal.warn("Vertex API key project probe failed").text("host", host_of(ask.base)).text("error", failed.as_failure().text))
+            return .None
+        },
+    }
+    let project = if (try std.json.Doc.parse(said)) is .Ok(doc) { named_in(doc.root()) } else { .None }
+    if project is .None { gateway.desk.tell(d, gateway.journal.warn("Vertex API key project probe returned no project").count("status", status.to_u64()).text("host", host_of(ask.base))) }
+    project
+}
+
+priv fn named_in(root: std.json.DocNode) -> Option<str> {
+    if root.get("error") is .Some(error) && error.get("message") is .Some(message) && message.as_str() is .Some(text) { project_in(text) } else { .None }
+}
+
+/// `parseVertexProjectFromError`: what stands between `projects/` and `/locations/`.
+pub fn project_in(message: str) -> Option<str> {
+    let small = std.text.ascii_lower_str(message.clone())
+    let bytes: [u8] = small
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(bytes, from, bytes.len(), b"projects/")
+        if at == bytes.len() { return .None }
+        let start = at + 9
+        let end = start
+        while end < bytes.len() && ((bytes[end] >= 'a' && bytes[end] <= 'z') || (bytes[end] >= '0' && bytes[end] <= '9') || bytes[end] == '-') { end += 1 }
+        if end > start && std.bytes.starts_with(bytes[end..], b"/locations/") { return .Some(message[start..end].clone()) }
+        from = start
+    }
+}

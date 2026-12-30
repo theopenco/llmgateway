@@ -3,43 +3,49 @@ appId: io.llmgateway.lounge
 - evalScript: ${output.chatTitle = "A native garden " + Date.now(); output.search = "Sunflowers " + Date.now()}
 - runFlow: helpers/sign-in.yaml
 - runFlow: helpers/organization.yaml
-- tapOn: "New conversation"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: Auto"
+- runFlow:
+    file: helpers/new-chat.yaml
+    env:
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${output.chatTitle}
 - tapOn:
-    id: "field-search-models"
-- inputText: "gpt-4o-mini"
-- tapOn: "Done typing"
-- tapOn: "Choose GPT-4o Mini"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
-- inputText: ${output.chatTitle}
-- tapOn: "Send message"
-- extendedWaitUntil:
-    visible: "Retry last response"
-    timeout: 30000
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
+    id: "field-message"
 - inputText: ${output.search}
 - tapOn: "Send message"
+- extendedWaitUntil:
+    visible: ${output.search}
+    timeout: 15000
 - extendedWaitUntil:
     visible: "Retry last response"
     timeout: 30000
 - launchApp
 - runFlow: helpers/organization.yaml
+# The words are in a message, not in the title.
 - runFlow:
-    file: helpers/navigate.yaml
+    file: helpers/find-chat.yaml
     env:
-      DESTINATION: "Conversations"
-- tapOn:
-    id: "field-search-conversations"
-- inputText: ${output.search}
-- tapOn: "Done typing"
-- assertVisible: ".*4 messages"
+      QUERY: ${output.search}
+- extendedWaitUntil:
+    visible: ${"Open " + output.chatTitle + ", 4 messages.*"}
+    timeout: 15000
+- swipe:
+    from: ${"Open " + output.chatTitle + ".*"}
+    direction: LEFT
 - tapOn: "Archive"
-- assertVisible: "No matching conversations."
-- tapOn: "Show archived conversations"
-- assertVisible: ".*4 messages"
+- extendedWaitUntil:
+    visible: "No matching conversations"
+    timeout: 10000
+- tapOn: "Archived"
+- extendedWaitUntil:
+    visible: ${"Open " + output.chatTitle + ", 4 messages.*"}
+    timeout: 10000
+- longPressOn: ${"Open " + output.chatTitle + ".*"}
 - tapOn: "Restore"
-- tapOn: "Show active conversations"
-- assertVisible: ".*4 messages"
+- tapOn: "Active"
+- extendedWaitUntil:
+    visible: ${"Open " + output.chatTitle + ", 4 messages.*"}
+    timeout: 10000

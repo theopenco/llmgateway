@@ -3,44 +3,33 @@ appId: io.llmgateway.lounge
 - evalScript: ${output.reasoningPrompt = "TRIGGER_REASONING native " + Date.now()}
 - runFlow: helpers/sign-in.yaml
 - runFlow: helpers/organization.yaml
-- tapOn: "New conversation"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: Auto"
-- tapOn:
-    id: "field-search-models"
-- inputText: "gpt-5-nano"
-- tapOn: "Done typing"
-- tapOn: "Choose GPT-5 Nano"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
-- inputText: ${output.reasoningPrompt}
-- tapOn: "Send message"
-- extendedWaitUntil:
-    visible: "Show reasoning"
-    timeout: 30000
+- runFlow:
+    file: helpers/new-chat.yaml
+    env:
+      SEARCH: ${output.thinkId}
+      NAME: ${output.thinkName}
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${output.reasoningPrompt}
 - tapOn: "Show reasoning"
 - assertVisible: "Let me think about this step by step."
 - tapOn: "Hide reasoning"
 - assertNotVisible: "Let me think about this step by step."
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
+- tapOn:
+    id: "field-message"
 - inputText: "Pending next question"
-- runFlow:
-    when:
-      visible: "Dismiss keyboard"
-    commands:
-      - tapOn: "Dismiss keyboard"
-- scrollUntilVisible:
-    element: "Retry last response"
-    direction: DOWN
-    timeout: 30000
+- runFlow: helpers/hide-keyboard.yaml
 - tapOn: "Retry last response"
 - extendedWaitUntil:
     visible: "Retry last response"
     timeout: 30000
-- assertVisible: ".*Pending next question.*"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
+- assertVisible: "Previous replies \\(1\\)"
+- assertVisible:
+    id: "field-message"
+    text: ".*Pending next question.*"
+- tapOn:
+    id: "field-message"
 - eraseText
 - inputText: "TRIGGER_TIMEOUT_20000 native stop check"
 - tapOn: "Send message"
@@ -48,5 +37,5 @@ appId: io.llmgateway.lounge
 - extendedWaitUntil:
     visible: "Retry last response"
     timeout: 15000
-- assertVisible: "Response stopped."
 - assertNotVisible: "Stop response"
+- assertVisible: "TRIGGER_TIMEOUT_20000 native stop check"

@@ -1,6 +1,11 @@
 import { HTTPException } from "hono/http-exception";
 
+import { setRefusedUrlOrganization } from "@llmgateway/actions";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
+import {
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+} from "@llmgateway/shared/child-safety-review";
 
 import type { InferSelectModel, tables } from "@llmgateway/db";
 
@@ -30,6 +35,14 @@ export function getOrganizationBlockReason(
 			),
 		};
 	}
+	// Suspended pending a child-safety review. The neutral message never
+	// echoes the internal reason.
+	if (
+		organization.status === "inactive" &&
+		organization.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+	) {
+		return { status: 403, message: CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE };
+	}
 	// Flagged by the abuse-IP check at sign-up or email verification and not yet
 	// approved by an admin. No inference of any kind until then.
 	if (organization.riskFlagged) {
@@ -38,11 +51,15 @@ export function getOrganizationBlockReason(
 	return null;
 }
 
-/** Throws when the organization is disabled or flagged as high risk. */
+/**
+ * Throws when the organization is disabled or flagged as high risk, and names
+ * it in the log of the URLs that this request has refused.
+ */
 export function assertOrganizationUsable(
-	organization: Pick<Organization, "status" | "riskFlagged"> &
+	organization: Pick<Organization, "id" | "status" | "riskFlagged"> &
 		Partial<Pick<Organization, "blockReason">>,
 ): void {
+	setRefusedUrlOrganization(organization.id);
 	const blocked = getOrganizationBlockReason(organization);
 	if (blocked) {
 		throw new HTTPException(blocked.status, { message: blocked.message });

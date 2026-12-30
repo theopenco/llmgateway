@@ -5,6 +5,12 @@ import {
 	type ProviderModelMapping,
 } from "@llmgateway/models";
 import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
+import {
+	getMediaPriceRange,
+	getMediaPricing,
+	getTextInputLabel,
+	takesDiscounts,
+} from "@llmgateway/shared/media-pricing";
 
 import { findPublicModelDefinition } from "./airside-model-fallback";
 import {
@@ -66,11 +72,12 @@ export function getCheapestOgMapping(
 	);
 	const active = mappings.filter((mapping) => !isMappingDeactivated(mapping));
 	const candidates = active.length > 0 ? active : mappings;
+	const applicable = takesDiscounts(model.output) ? discounts : [];
 	const tokenCost = (mapping: ProviderModelMapping) =>
 		mappingPrice(
 			mapping,
 			Number(mapping.inputPrice ?? 0) + Number(mapping.outputPrice ?? 0),
-			getEffectiveProviderDiscount(discounts, mapping.providerId, model.id),
+			getEffectiveProviderDiscount(applicable, mapping.providerId, model.id),
 		);
 	const priced = candidates.filter((mapping) => tokenCost(mapping) > 0);
 
@@ -96,8 +103,9 @@ export function formatModelOgPricing(
 	discount?: string,
 	imageInputRequired?: boolean,
 ) {
+	const applicable = takesDiscounts(output) ? discount : undefined;
 	const rate = (amount: number) =>
-		dollars.format(mappingPrice(mapping, amount, discount));
+		dollars.format(mappingPrice(mapping, amount, applicable));
 	if (mapping.ocr && Number(mapping.ocrPagePrice) > 0) {
 		return `${rate(Number(mapping.ocrPagePrice) * 1000)} / 1K pages`;
 	}
@@ -126,14 +134,30 @@ export function formatModelOgPricing(
 		.filter((value) => value !== null);
 	if (amounts.length) {
 		const unit = perSecond ? "second" : "image";
+		const varies = new Set(amounts).size > 1;
 		const prefix = videoAmounts.length
-			? amounts.length > 1
+			? varies
 				? "Estimate from "
 				: "Estimate "
-			: amounts.length > 1
+			: varies
 				? "From "
 				: "";
 		prices.push(`${prefix}${rate(Math.min(...amounts))} / ${unit}`);
+	}
+	const metersImages = !amounts.length && Number(mapping.imageOutputPrice) > 0;
+	const imagePricing = metersImages
+		? getMediaPricing({ ...mapping, modelId: mapping.externalId }, output)
+		: null;
+	const imageRange = imagePricing && getMediaPriceRange(imagePricing);
+	if (imageRange && !video) {
+		prices.push(
+			`Estimate ${imageRange.min < imageRange.max ? "from " : ""}${rate(imageRange.min)} / image`,
+		);
+	}
+	if (Number(mapping.perInputImagePrice) > 0) {
+		prices.push(
+			`+ ${rate(Number(mapping.perInputImagePrice))} / reference image${mapping.freeInputImages ? " after the first" : ""}`,
+		);
 	}
 	if (video && Number(mapping.imageInputPrice) > 0) {
 		const requirement = imageInputRequired ? "required" : "optional";
@@ -192,7 +216,8 @@ export function formatModelOgPricing(
 		audio || image
 			? [
 					tokenRow({
-						"Text input": mapping.inputPrice,
+						[image ? getTextInputLabel(mapping) : "Text input"]:
+							mapping.inputPrice,
 						"Text output":
 							!speechOnly && Number(mapping.outputPrice) > 0
 								? mapping.outputPrice
@@ -213,5 +238,5 @@ export function formatModelOgPricing(
 	if (tokens && !mapping.ocr) {
 		prices.push(`${prefix}${tokens} / 1M tokens`);
 	}
-	return prices.join(video ? "\n" : " · ");
+	return prices.join(video || output?.includes("image") ? "\n" : " · ");
 }

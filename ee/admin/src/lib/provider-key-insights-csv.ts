@@ -5,6 +5,7 @@ import {
 	formatCsvNumber,
 } from "@llmgateway/shared";
 
+import type { UnstableErrorScope } from "@/lib/unstable-mappings-params";
 import type { CsvFormat } from "@llmgateway/shared";
 
 interface ErrorSplit {
@@ -27,6 +28,7 @@ export interface ProviderKeyCsvPoint extends ErrorSplit {
 export interface ProviderKeyCsvModel extends ErrorSplit {
 	usedModel: string;
 	usedProvider: string;
+	internal: boolean;
 	cacheCount: number;
 	lengthLimitCount: number;
 	contentFilterCount: number;
@@ -77,6 +79,7 @@ export interface ProviderKeyCsvReport {
 		window: string;
 		includeRetried: boolean;
 		groupSimilar: boolean;
+		errorScope: UnstableErrorScope;
 		sampledErrors: number;
 		errors: ProviderKeyCsvErrorType[];
 	} | null;
@@ -94,6 +97,12 @@ function errorRatePercent(row: ErrorSplit, format: CsvFormat) {
 		format,
 	);
 }
+
+const ERROR_SCOPE_TITLES: Record<UnstableErrorScope, string> = {
+	non_client: "upstream and gateway errors",
+	all: "upstream, gateway and client errors",
+	client: "client errors only",
+};
 
 const ERROR_SPLIT_COLUMNS = [
 	"requestCount",
@@ -235,6 +244,7 @@ export function buildProviderKeyReportCsv(
 				[
 					"usedModel",
 					"usedProvider",
+					"internal",
 					...ERROR_SPLIT_COLUMNS,
 					"lengthLimitCount",
 					"contentFilterCount",
@@ -246,6 +256,7 @@ export function buildProviderKeyReportCsv(
 				report.models.map((model) => [
 					model.usedModel,
 					model.usedProvider,
+					model.internal,
 					...errorSplitCells(model, format),
 					formatCsvNumber(model.lengthLimitCount, format),
 					formatCsvNumber(model.contentFilterCount, format),
@@ -276,8 +287,8 @@ export function buildProviderKeyReportCsv(
 		const { errorTypes } = report;
 		sections.push({
 			title: `Error details (last ${errorTypes.window}, ${
-				errorTypes.includeRetried ? "including" : "excluding"
-			} retried, ${
+				ERROR_SCOPE_TITLES[errorTypes.errorScope]
+			}, ${errorTypes.includeRetried ? "including" : "excluding"} retried, ${
 				errorTypes.groupSimilar ? "similar errors grouped" : "exact errors"
 			}, ${errorTypes.sampledErrors} errors)`,
 			csv: buildCsv(

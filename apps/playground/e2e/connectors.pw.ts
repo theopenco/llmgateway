@@ -229,6 +229,7 @@ for (const approvalCount of [1, 2]) {
 			const first = turns === 1;
 			if (!first) {
 				const last = body.messages.at(-1);
+				expect(last.metadata.usage.totalCost).toBe(0.01);
 				const tools = last.parts.filter(
 					(part: { type: string }) => part.type === "dynamic-tool",
 				);
@@ -257,7 +258,13 @@ for (const approvalCount of [1, 2]) {
 							},
 						]).flat(),
 						{ type: "finish-step" },
-						{ type: "finish", finishReason: "tool-calls" },
+						{
+							type: "finish",
+							finishReason: "tool-calls",
+							messageMetadata: {
+								usage: { totalCost: 0.01, steps: 1, pricedSteps: 1 },
+							},
+						},
 					]
 				: [
 						{ type: "start", messageId: assistantId },
@@ -275,7 +282,13 @@ for (const approvalCount of [1, 2]) {
 						},
 						{ type: "text-end", id: "browser-answer" },
 						{ type: "finish-step" },
-						{ type: "finish", finishReason: "stop" },
+						{
+							type: "finish",
+							finishReason: "stop",
+							messageMetadata: {
+								usage: { totalCost: 0.03, steps: 2, pricedSteps: 2 },
+							},
+						},
 					];
 			await route.fulfill({
 				headers: {
@@ -292,18 +305,24 @@ for (const approvalCount of [1, 2]) {
 		await page.reload();
 		await keyReady;
 		await expect(
-			page.getByRole("button", { name: "Connectors", exact: true }),
+			page.getByRole("button", { name: "Connectors, 1 enabled", exact: true }),
 		).toContainText("1");
 		await expect(
 			page.getByRole("button", { name: "Submit", exact: true }),
-		).toBeEnabled();
+		).toBeDisabled();
 		await page
 			.locator('textarea[name="message"]')
 			.fill("Search my email for the connector test");
-		await page.getByRole("button", { name: "Submit", exact: true }).click();
 		await expect(
-			page.getByRole("button", { name: "Allow once", exact: true }),
-		).toHaveCount(approvalCount);
+			page.getByRole("button", { name: "Submit", exact: true }),
+		).toBeEnabled();
+		await page.getByRole("button", { name: "Submit", exact: true }).click();
+		const approvals = page.getByRole("button", {
+			name: "Allow once",
+			exact: true,
+		});
+		await expect(approvals).toHaveCount(approvalCount);
+		await expect(approvals.first()).toBeEnabled();
 		await expect(page).toHaveURL(/[?&]id=[^&]+/);
 		const saved = page.waitForResponse(
 			(response) =>
@@ -326,8 +345,13 @@ for (const approvalCount of [1, 2]) {
 		).toBeVisible();
 		expect(turns).toBe(2);
 		expect((await saved).ok()).toBe(true);
+		expect(
+			(await saved).request().postDataJSON().metadata.toolContinuation,
+		).toBe(false);
+		await expect(page.getByText("Chat total: $0.03")).toBeVisible();
 		await expect(page).toHaveURL(/[?&]id=[^&]+/);
 		await page.reload();
+		await expect(page.getByText("Chat total: $0.03")).toBeVisible();
 		await expect(
 			page.getByText("Here is the email summary.", { exact: true }),
 		).toHaveCount(1);

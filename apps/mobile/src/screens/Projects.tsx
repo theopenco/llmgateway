@@ -1,15 +1,27 @@
 import { useState } from "react";
-import { Alert, Text, View } from "react-native";
+import { Alert, Pressable, Text, View } from "react-native";
 
-import { api, queryClient } from "@/api/client";
+import { api } from "@/api/client";
+import { ProjectForm, refreshProjects } from "@/components/ProjectForm";
 import {
 	Button,
+	Card,
+	EmptyState,
 	ErrorNotice,
-	Field,
+	Icon,
 	Loading,
+	Menu,
 	Screen,
 	styles,
 } from "@/components/ui";
+
+import type { ProjectDraft } from "@/components/ProjectForm";
+
+const blank: ProjectDraft = { name: "", description: "", instructions: "" };
+
+function count(amount: number, noun: string) {
+	return `${amount} ${noun}${amount === 1 ? "" : "s"}`;
+}
 
 export function Projects({
 	organizationId,
@@ -18,148 +30,133 @@ export function Projects({
 	organizationId: string;
 	onProject: (id: string) => void;
 }) {
+	const [editing, setEditing] = useState<ProjectDraft>();
 	const projects = api.useQuery("get", "/chat-projects", {
 		params: { query: { organizationId } },
 	});
-	const [id, setId] = useState<string>();
-	const [editing, setEditing] = useState(false);
-	const [name, setName] = useState("");
-	const [description, setDescription] = useState("");
-	const [instructions, setInstructions] = useState("");
-	const refresh = async () => {
-		await queryClient.invalidateQueries({
-			queryKey: ["get", "/chat-projects"],
-		});
-		await queryClient.invalidateQueries({
-			queryKey: ["get", "/chat-projects/{id}"],
-		});
-		await queryClient.invalidateQueries({ queryKey: ["get", "/chats"] });
-		await queryClient.invalidateQueries({ queryKey: ["get", "/chats/{id}"] });
-		await queryClient.invalidateQueries({ queryKey: ["get", "/chats/search"] });
-	};
-	const saved = () => {
-		setEditing(false);
-		void refresh();
-	};
-	const create = api.useMutation("post", "/chat-projects", {
-		onSuccess: saved,
-	});
-	const update = api.useMutation("patch", "/chat-projects/{id}", {
-		onSuccess: saved,
-	});
 	const remove = api.useMutation("delete", "/chat-projects/{id}", {
-		onSuccess: refresh,
+		onSuccess: refreshProjects,
 	});
+	const list = projects.data?.projects;
 	return (
 		<Screen>
-			<Text style={styles.title}>Projects</Text>
 			<Text style={styles.muted}>
-				A home for the context behind your conversations.
+				Keep the files, instructions, and memories behind related conversations
+				in one place.
 			</Text>
 			<ErrorNotice
-				error={projects.error ?? create.error ?? update.error ?? remove.error}
+				error={projects.error ?? remove.error}
+				onRetry={projects.isError ? () => void projects.refetch() : undefined}
 			/>
-			{editing ? (
-				<View style={styles.card}>
-					<Field
-						label="Project name"
-						value={name}
-						onChangeText={setName}
-						maxLength={100}
-					/>
-					<Field
-						label="Description"
-						value={description}
-						onChangeText={setDescription}
-						maxLength={2000}
-					/>
-					<Field
-						label="Project instructions"
-						value={instructions}
-						onChangeText={setInstructions}
-						maxLength={20000}
-						multiline
-						style={{ minHeight: 120 }}
-					/>
-					<Button
-						title="Save project"
-						disabled={!name.trim()}
-						busy={create.isPending || update.isPending}
-						onPress={() =>
-							id
-								? update.mutate({
-										params: { path: { id } },
-										body: { name, description, instructions },
-									})
-								: create.mutate({
-										body: { name, description, instructions, organizationId },
-									})
-						}
-					/>
-					<Button title="Cancel" secondary onPress={() => setEditing(false)} />
-				</View>
-			) : (
-				<Button
-					title="Create project"
-					onPress={() => {
-						setId(undefined);
-						setName("");
-						setDescription("");
-						setInstructions("");
-						setEditing(true);
-					}}
+			{projects.isPending && <Loading />}
+			{list?.map((project) => (
+				<Card key={project.id} style={{ padding: 0, gap: 0 }}>
+					<View style={{ flexDirection: "row" }}>
+						<Pressable
+							role="button"
+							aria-label={`Open ${project.name}`}
+							onPress={() => onProject(project.id)}
+							style={({ pressed }) => ({
+								flex: 1,
+								gap: 5,
+								padding: 16,
+								paddingRight: 0,
+								opacity: pressed ? 0.6 : 1,
+							})}
+						>
+							<View style={[styles.row, { gap: 9 }]}>
+								<Icon name="folder" size={18} color="gold" weight="medium" />
+								<Text style={[styles.heading, { flex: 1 }]}>
+									{project.name}
+								</Text>
+							</View>
+							{!!project.description && (
+								<Text numberOfLines={2} style={styles.muted}>
+									{project.description}
+								</Text>
+							)}
+							<Text style={styles.caption}>
+								{count(project.chatCount, "conversation")} ·{" "}
+								{count(project.fileCount, "file")}
+							</Text>
+						</Pressable>
+						<Menu
+							label={`Options for ${project.name}`}
+							actions={[
+								{
+									title: "Edit",
+									icon: "edit",
+									onPress: () =>
+										setEditing({
+											id: project.id,
+											name: project.name,
+											description: project.description,
+											instructions: project.instructions,
+										}),
+								},
+								{
+									title: "Delete",
+									icon: "trash",
+									destructive: true,
+									onPress: () =>
+										Alert.alert(
+											"Delete project?",
+											"This removes its files and memories. Its conversations are kept without the project.",
+											[
+												{ text: "Cancel", style: "cancel" },
+												{
+													text: "Delete",
+													style: "destructive",
+													onPress: () =>
+														remove.mutate({
+															params: { path: { id: project.id } },
+														}),
+												},
+											],
+										),
+								},
+							]}
+						>
+							<View
+								style={{
+									width: 50,
+									height: 52,
+									alignItems: "center",
+									justifyContent: "center",
+								}}
+							>
+								<Icon name="more" size={18} color="muted" />
+							</View>
+						</Menu>
+					</View>
+				</Card>
+			))}
+			{list?.length === 0 && (
+				<EmptyState
+					icon="folder"
+					title="Give your work a home"
+					message="A project remembers what matters, so you never explain the background twice."
 				/>
 			)}
-			{projects.isPending && <Loading />}
-			{projects.data?.projects.map((project) => (
-				<View key={project.id} style={styles.card}>
-					<Text style={styles.heading}>{project.name}</Text>
-					<Button
-						title={`Open ${project.name}`}
-						secondary
-						onPress={() => onProject(project.id)}
-					/>
-					<Text style={styles.muted}>{project.description}</Text>
-					<Text style={styles.muted}>
-						{project.fileCount} files · {project.chatCount} conversations
-					</Text>
-					<Button
-						title={`Edit ${project.name}`}
-						secondary
-						onPress={() => {
-							setId(project.id);
-							setName(project.name);
-							setDescription(project.description);
-							setInstructions(project.instructions);
-							setEditing(true);
-						}}
-					/>
-					<Button
-						title={`Delete ${project.name}`}
-						secondary
-						onPress={() =>
-							Alert.alert(
-								"Delete project?",
-								"This removes the project's files and memories. Its conversations are kept without project context.",
-								[
-									{ text: "Cancel", style: "cancel" },
-									{
-										text: "Delete",
-										style: "destructive",
-										onPress: () =>
-											remove.mutate({ params: { path: { id: project.id } } }),
-									},
-								],
-							)
-						}
-					/>
-				</View>
-			))}
-			{projects.data?.projects.length === 0 && (
-				<Text style={styles.muted}>
-					Start a project to keep related ideas together.
-				</Text>
+			{!!list && (
+				<Button
+					title="Create project"
+					icon="plus"
+					gold={list.length === 0}
+					secondary={list.length > 0}
+					onPress={() => setEditing(blank)}
+				/>
 			)}
+			<ProjectForm
+				project={editing}
+				organizationId={organizationId}
+				onClose={() => setEditing(undefined)}
+				onSaved={(id) => {
+					if (!editing?.id) {
+						onProject(id);
+					}
+				}}
+			/>
 		</Screen>
 	);
 }

@@ -24,8 +24,7 @@ const BASE_URL = "https://llmgateway.io";
 const faqs = [
 	{
 		question: "What is the best OpenRouter or Portkey alternative?",
-		answer:
-			"LLM Gateway is an open-source AI gateway that routes requests to multiple providers and 200+ models through one OpenAI-compatible endpoint. Unlike hosted-only alternatives, the core is AGPLv3 licensed, with separate commercial Enterprise features, so you can run it on your own infrastructure or use the managed service.",
+		answer: `LLM Gateway is an open-source AI gateway that routes requests to multiple providers and ${MARKETING_STATS.models} models through one OpenAI-compatible endpoint. Unlike hosted-only alternatives, the core is AGPLv3 licensed, with separate commercial Enterprise features, so you can run it on your own infrastructure or use the managed service.`,
 	},
 	{
 		question: "How does LLM Gateway price against other AI gateways?",

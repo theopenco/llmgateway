@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 
+import { isUsableApiKeyRecord } from "@/mcp/oauth.js";
+
 import { recordLimitHit } from "@llmgateway/actions";
 import { redisClient, swrWrap } from "@llmgateway/cache";
 import {
@@ -7,10 +9,12 @@ import {
 	cdb,
 	eq,
 	getTableName,
+	inArray,
 	sql,
 	project as projectTable,
 	projectHourlyStats,
 	transaction as transactionTable,
+	REFUND_TRANSACTION_TYPES,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -92,10 +96,10 @@ export async function resolveOrganizationIdForToken(
 	token: string,
 ): Promise<string | null> {
 	const apiKey = await findApiKeyByToken(token);
-	// Inactive/revoked keys must not consume the organization's buckets:
-	// downstream handlers reject them with a 401 anyway, and counting them
-	// would let anyone holding a revoked token throttle the org's valid keys.
-	if (!apiKey || apiKey.status !== "active") {
+	// Inactive, revoked and expired keys must not consume the organization's
+	// buckets: downstream handlers reject them with a 401 anyway, and counting
+	// them would let anyone holding one throttle the org's valid keys.
+	if (!apiKey || !isUsableApiKeyRecord(apiKey)) {
 		return null;
 	}
 	// Same for end-user session tokens whose session can no longer serve
@@ -144,59 +148,7 @@ export async function getOrganizationLifetimeSpend(
 	organizationId: string,
 ): Promise<number> {
 	try {
-		const ttl = Math.max(
-			1,
-			getRateLimitEnvNumber("GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS", 900),
-		);
-		return await swrWrap(
-			`orgSpend:${organizationId}`,
-			[projectHourlyStatsTableName, transactionTableName],
-			async () => {
-				const [usageRows, refundRows] = await Promise.all([
-					// creditsCost, NOT cost: only credits-billed usage qualifies. Total
-					// `cost` includes BYOK usage, which the spend caps don't bound —
-					// counting it would let free/stolen-provider-key traffic buy top
-					// tiers in a day.
-					cdb
-						.select({
-							total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
-						})
-						.from(projectHourlyStats)
-						.innerJoin(
-							projectTable,
-							eq(projectHourlyStats.projectId, projectTable.id),
-						)
-						.where(eq(projectTable.organizationId, organizationId))
-						.$withCache({
-							tag: `org-spend:${organizationId}`,
-							autoInvalidate: false,
-							config: { ex: ttl },
-						}),
-					// `credit_refund.amount` is the positive gross USD given back.
-					cdb
-						.select({
-							total: sql<string>`COALESCE(SUM(CAST(${transactionTable.amount} AS NUMERIC)), 0)`,
-						})
-						.from(transactionTable)
-						.where(
-							and(
-								eq(transactionTable.organizationId, organizationId),
-								eq(transactionTable.type, "credit_refund"),
-								eq(transactionTable.status, "completed"),
-							),
-						)
-						.$withCache({
-							tag: `org-spend-refunds:${organizationId}`,
-							autoInvalidate: false,
-							config: { ex: ttl },
-						}),
-				]);
-
-				const usage = Number(usageRows[0]?.total ?? "0") || 0;
-				const refunded = Number(refundRows[0]?.total ?? "0") || 0;
-				return Math.max(0, usage - refunded);
-			},
-		);
+		return await loadOrganizationLifetimeSpend(organizationId);
 	} catch (error) {
 		// Never let a spend-lookup failure break a request: fall back to the
 		// base tier (multiplier 1), which still applies the generous default
@@ -207,6 +159,68 @@ export async function getOrganizationLifetimeSpend(
 		);
 		return 0;
 	}
+}
+
+/** {@link getOrganizationLifetimeSpend} without the fallback: throws on failure. */
+export async function loadOrganizationLifetimeSpend(
+	organizationId: string,
+): Promise<number> {
+	const ttl = Math.max(
+		1,
+		getRateLimitEnvNumber("GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS", 900),
+	);
+	return await swrWrap(
+		`orgSpend:${organizationId}`,
+		[projectHourlyStatsTableName, transactionTableName],
+		async () => {
+			const [usageRows, refundRows] = await Promise.all([
+				// creditsCost, NOT cost: only credits-billed usage qualifies. Total
+				// `cost` includes BYOK usage, which the spend caps don't bound —
+				// counting it would let free/stolen-provider-key traffic buy top
+				// tiers in a day.
+				cdb
+					.select({
+						total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
+					})
+					.from(projectHourlyStats)
+					.innerJoin(
+						projectTable,
+						eq(projectHourlyStats.projectId, projectTable.id),
+					)
+					.where(eq(projectTable.organizationId, organizationId))
+					.$withCache({
+						tag: `org-spend:${organizationId}`,
+						autoInvalidate: false,
+						config: { ex: ttl },
+					}),
+				// Refund `amount` is the positive gross USD given back. Both refund
+				// types count: plan usage is served on platform credentials, so it
+				// lands in `creditsCost` above and raises the tier just like a
+				// top-up, and a refunded plan must give that tier back.
+				cdb
+					.select({
+						total: sql<string>`COALESCE(SUM(CAST(${transactionTable.amount} AS NUMERIC)), 0)`,
+					})
+					.from(transactionTable)
+					.where(
+						and(
+							eq(transactionTable.organizationId, organizationId),
+							inArray(transactionTable.type, [...REFUND_TRANSACTION_TYPES]),
+							eq(transactionTable.status, "completed"),
+						),
+					)
+					.$withCache({
+						tag: `org-spend-refunds:${organizationId}`,
+						autoInvalidate: false,
+						config: { ex: ttl },
+					}),
+			]);
+
+			const usage = Number(usageRows[0]?.total ?? "0") || 0;
+			const refunded = Number(refundRows[0]?.total ?? "0") || 0;
+			return Math.max(0, usage - refunded);
+		},
+	);
 }
 
 export interface RateLimitResult {

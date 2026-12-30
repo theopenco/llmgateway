@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { ibmModels } from "./models/ibm.js";
 import { inclusionaiModels } from "./models/inclusionai.js";
+import { tencentModels } from "./models/tencent.js";
 import { isLiveMapping } from "./providers.js";
 
 import type { ModelDefinition } from "./models.js";
@@ -56,5 +57,55 @@ describe("DeepInfra December 2026 retirements", () => {
 		expect(novita?.deprecatedAt).toBeUndefined();
 		expect(novita?.deactivatedAt).toBeUndefined();
 		expect(isLiveMapping(novita!, deactivatedAt)).toBe(true);
+	});
+});
+
+describe("DeepInfra January 2027 retirements", () => {
+	it("retires deepinfra/ling-3.2-flash on 2027-01-04 for ling-3.3-flash", () => {
+		const deactivatedAt = new Date("2027-01-04");
+		const find = (id: string) =>
+			(inclusionaiModels as readonly ModelDefinition[])
+				.find((model) => model.id === id)
+				?.providers.find((entry) => entry.providerId === "deepinfra");
+		const mapping = find("ling-3.2-flash");
+		const successor = find("ling-3.3-flash");
+
+		expect(mapping).toBeDefined();
+		expect(mapping?.externalId).toBe("inclusionAI/Ling-3.2-flash");
+		expect(mapping?.deprecatedAt).toEqual(deactivatedAt);
+		expect(mapping?.deactivatedAt).toEqual(deactivatedAt);
+		expect(mapping?.replacedBy).toBe("ling-3.3-flash");
+		expect(isLiveMapping(mapping!, new Date(deactivatedAt.getTime() - 1))).toBe(
+			true,
+		);
+		expect(isLiveMapping(mapping!, deactivatedAt)).toBe(false);
+		expect(successor).toBeDefined();
+		expect(isLiveMapping(successor!, deactivatedAt)).toBe(true);
+	});
+
+	it("retires deepinfra/hy4-flash on 2027-01-05 and keeps fireworks", () => {
+		const deactivatedAt = new Date("2027-01-05");
+		const find = (id: string, providerId: string) =>
+			(tencentModels as readonly ModelDefinition[])
+				.find((model) => model.id === id)
+				?.providers.find((entry) => entry.providerId === providerId);
+		const mapping = find("hy4-flash", "deepinfra");
+		const fireworks = find("hy4-flash", "fireworks");
+		const successor = find("hy4.1-flash", "deepinfra");
+
+		expect(mapping).toBeDefined();
+		expect(mapping?.externalId).toBe("tencent/Hy4-flash");
+		expect(mapping?.deprecatedAt).toEqual(deactivatedAt);
+		expect(mapping?.deactivatedAt).toEqual(deactivatedAt);
+		expect(mapping?.replacedBy).toBe("hy4.1-flash");
+		expect(isLiveMapping(mapping!, new Date(deactivatedAt.getTime() - 1))).toBe(
+			true,
+		);
+		expect(isLiveMapping(mapping!, deactivatedAt)).toBe(false);
+		expect(fireworks).toBeDefined();
+		expect(fireworks?.deactivatedAt).toBeUndefined();
+		expect(isLiveMapping(fireworks!, deactivatedAt)).toBe(true);
+		expect(successor).toBeDefined();
+		expect(isLiveMapping(successor!, deactivatedAt)).toBe(true);
 	});
 });

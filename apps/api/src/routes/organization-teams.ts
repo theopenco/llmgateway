@@ -19,7 +19,17 @@ import {
 import { createRoute } from "@/utils/create-route.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { and, cdb, db, eq, isNull, sql, tables } from "@llmgateway/db";
+import {
+	and,
+	cdb,
+	db,
+	drizzleCache,
+	eq,
+	getTableName,
+	isNull,
+	sql,
+	tables,
+} from "@llmgateway/db";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -421,7 +431,7 @@ organizationTeams.openapi(replaceProjects, async (c) => {
 			message: "One or more projects do not belong to this organization",
 		});
 	}
-	await cdb.transaction(async (tx) => {
+	await db.transaction(async (tx) => {
 		await tx
 			.delete(tables.organizationTeamProject)
 			.where(eq(tables.organizationTeamProject.teamId, teamId));
@@ -430,6 +440,10 @@ organizationTeams.openapi(replaceProjects, async (c) => {
 				.insert(tables.organizationTeamProject)
 				.values(projectIds.map((projectId) => ({ teamId, projectId })));
 		}
+	});
+	// After the commit: until then the gateway can cache the old grants again.
+	await drizzleCache.onMutate({
+		tables: [getTableName(tables.organizationTeamProject)],
 	});
 	await logAuditEvent({
 		organizationId,
@@ -537,7 +551,7 @@ organizationTeams.openapi(setDefault, async (c) => {
 		});
 	}
 	let assignedDevelopers = 0;
-	await cdb.transaction(async (tx) => {
+	await db.transaction(async (tx) => {
 		if (isDefault) {
 			// Clear before set: the partial unique index allows one default per org.
 			await tx
@@ -568,6 +582,13 @@ organizationTeams.openapi(setDefault, async (c) => {
 				.returning({ id: tables.userOrganization.id });
 			assignedDevelopers = assigned.length;
 		}
+	});
+	// After the commit: until then the gateway can cache the old teams again.
+	await drizzleCache.onMutate({
+		tables: [
+			getTableName(tables.organizationTeam),
+			getTableName(tables.userOrganization),
+		],
 	});
 	await logAuditEvent({
 		organizationId,

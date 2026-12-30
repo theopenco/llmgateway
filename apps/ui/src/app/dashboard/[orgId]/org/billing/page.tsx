@@ -1,4 +1,5 @@
 import { AutoTopUpSettings } from "@/components/billing/auto-topup-settings";
+import { CreditBalanceAlertsSettings } from "@/components/billing/credit-balance-alerts-settings";
 import { PlanManagement } from "@/components/billing/plan-management";
 import { SelfHostedEnterprisePanel } from "@/components/billing/self-hosted-enterprise-panel";
 import { PaymentMethodsManagement } from "@/components/credits/payment-methods-management";
@@ -72,6 +73,8 @@ export default async function BillingPage({
 					</Card>
 
 					<AutoTopUpSettings />
+
+					<CreditBalanceAlertsSettings />
 
 					<Card>
 						<CardHeader>

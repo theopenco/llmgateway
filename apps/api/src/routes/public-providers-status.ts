@@ -15,7 +15,7 @@ import {
 	and,
 	db,
 	eq,
-	excludeRegionalMappingRows,
+	countMappingHistoryOnce,
 	gt,
 	gte,
 	sql,
@@ -234,7 +234,7 @@ export async function loadMeasuredHistory(providerId: string, now: Date) {
 				gte(mph.hourTimestamp, from),
 				gt(mph.logsCount, 0),
 				eq(mph.usedMode, "credits"),
-				excludeRegionalMappingRows(mph),
+				countMappingHistoryOnce(mph, mph.hourTimestamp),
 			),
 		)
 		.groupBy(day);
@@ -312,7 +312,7 @@ async function loadLast24hByProvider(now: Date) {
 				gte(mph.hourTimestamp, last24hStart(now)),
 				gt(mph.logsCount, 0),
 				eq(mph.usedMode, "credits"),
-				excludeRegionalMappingRows(mph),
+				countMappingHistoryOnce(mph, mph.hourTimestamp),
 			),
 		)
 		.groupBy(mph.providerId);

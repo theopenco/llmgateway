@@ -115,7 +115,7 @@ export async function skillUpstream(
 		body.messages
 			?.filter((message) => message.role === "system")
 			.map((message) => String(message.content))
-			.join("\n") ?? "";
+			.join("\n\n") ?? "";
 	const expected = prompt.includes("SKILL_ENABLED_PROBE")
 		? "HARBOR"
 		: prompt.includes("SKILL_EDITED_PROBE")

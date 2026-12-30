@@ -1,5 +1,6 @@
 import { Decimal } from "decimal.js";
 
+import { shortenErrorDetails, shortModelName } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 import type { LogInsertData } from "@llmgateway/db";
@@ -35,7 +36,7 @@ export interface LogProcessEvent {
 	reasoningTokens: number | string | null | undefined;
 	cachedTokens: number | string | null | undefined;
 	cacheWriteTokens: number | string | null | undefined;
-	errorDetails: unknown;
+	errorDetails: LogInsertData["errorDetails"];
 	traceId: string | null | undefined;
 	unifiedFinishReason: string | null | undefined;
 }
@@ -43,7 +44,8 @@ export interface LogProcessEvent {
 /**
  * Emits the `kind: "log-process"` line once per log row. Log-based metrics
  * (request counts, model and provider failures) and their alerts count these
- * lines, so every row must produce exactly one, billed or not.
+ * lines, so every row must produce exactly one, billed or not. Long model names
+ * and error texts are cut.
  */
 export function logProcessEvent(event: LogProcessEvent): void {
 	const { hasError, ...fields } = event;
@@ -51,6 +53,10 @@ export function logProcessEvent(event: LogProcessEvent): void {
 		kind: "log-process",
 		status: hasError ? "error" : event.cached ? "cached" : "success",
 		...fields,
+		requestedModel: shortModelName(fields.requestedModel),
+		usedModel: shortModelName(fields.usedModel),
+		usedModelMapping: shortModelName(fields.usedModelMapping),
+		errorDetails: shortenErrorDetails(fields.errorDetails),
 		error: !!hasError,
 	});
 }

@@ -5,6 +5,12 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	adminAuditReportsByClaim,
+	adminAuditReportSchema,
+	auditReportKindSchema,
+	missingAuditReports,
+} from "@/lib/airside-audit-reports.js";
+import {
 	ICON_MAX_BYTES,
 	imageDataUrl,
 	LOGO_MAX_BYTES,
@@ -14,6 +20,7 @@ import { referenceContextSizes } from "@/lib/airside-context-size.js";
 import { assertActivationKind } from "@/lib/airside-decisions.js";
 import { delistAirsideListing } from "@/lib/airside-delist.js";
 import { applyRoutingFiling } from "@/lib/airside-fares.js";
+import { assertNoCatalogueImageLimit } from "@/lib/airside-image-limit.js";
 import {
 	airsideModelMetadataSchema,
 	type AirsideModelMetadataInput,
@@ -22,12 +29,18 @@ import {
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import { relistAirsideListing } from "@/lib/airside-relist.js";
 import {
+	isConfirmedByPasswordReset,
+	isEmailConfirmed,
+} from "@/lib/email-confirmed.js";
+import {
 	buildErrorMessageMatchExpr,
 	buildIgnoredErrorsClause,
 	buildIncidentErrorScopeClause,
 	errorScopeSchema,
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
+import { lockCheckCoverage } from "@/lib/internal-check-coverage.js";
+import { defaultAudience, picksNoKinds } from "@/lib/managed-key-kinds.js";
 import {
 	incidentErrorTypesSchema,
 	incidentsResponseSchema,
@@ -56,6 +69,7 @@ import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
+	activateAirsideProvider,
 	dematerializeAirsideModel,
 	materializeAirsideModel,
 	syncAirsideModelMetadata,
@@ -64,6 +78,7 @@ import {
 	readProviderEnvInventory,
 	hasMessageContentVerification,
 	hasPostQuantumTlsVerification,
+	isFullVerification,
 } from "@llmgateway/actions";
 import {
 	AIRSIDE_BASELINE_MARGIN,
@@ -76,12 +91,13 @@ import {
 	count,
 	db,
 	eq,
-	excludeRegionalMappingRows,
+	countMappingHistoryOnce,
 	gt,
 	gte,
 	inArray,
 	isNotNull,
 	isNull,
+	isRemovedProviderKeyStatus,
 	ne,
 	REMOVED_PROVIDER_KEY_STATUSES,
 	sql,
@@ -600,7 +616,10 @@ adminAirside.openapi(approveFiling, async (c) => {
 		);
 	if (filing.kind === "initial" || metadataWidening) {
 		const proof = await db.query.providerModelVerification.findFirst({
-			where: { draftModelId: { eq: filing.draftModelId } },
+			where: {
+				draftModelId: { eq: filing.draftModelId },
+				RAW: (run) => isFullVerification(run.target),
+			},
 			orderBy: { createdAt: "desc" },
 		});
 		const required = {
@@ -634,6 +653,8 @@ adminAirside.openapi(approveFiling, async (c) => {
 				.where(eq(tables.providerDraftModel.id, filing.draftModelId))
 				.$withCache(false);
 			if (draft) {
+				// Before the claim, the order adding a credential takes.
+				await lockCheckCoverage(tx, draft.providerId);
 				await tx
 					.select({ id: tables.providerClaim.id })
 					.from(tables.providerClaim)
@@ -843,6 +864,10 @@ const adminClaimSchema = z.object({
 	// replacement awaiting approval here.
 	providerKey: carrierKeySchema.nullable(),
 	pendingProviderKey: carrierKeySchema.nullable(),
+	// The auditor's documents behind the certifications the carrier states, and
+	// the ones missing.
+	auditReports: z.array(adminAuditReportSchema),
+	auditReportsMissing: z.array(auditReportKindSchema),
 	company: z.object({
 		id: z.string(),
 		name: z.string(),
@@ -873,7 +898,7 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 			),
 		),
 	];
-	const [claimers, domains, keys] = await Promise.all([
+	const [claimers, domains, keys, auditReports] = await Promise.all([
 		claimerIds.length > 0
 			? db.query.user.findMany({
 					where: { id: { in: claimerIds } },
@@ -895,6 +920,7 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 					columns: { id: true, tokenMasked: true, createdAt: true },
 				})
 			: [],
+		adminAuditReportsByClaim(rows.map((row) => row.id)),
 	]);
 	const emailByUser = new Map(claimers.map((user) => [user.id, user.email]));
 	const domainsByCompany = new Map<string, typeof domains>();
@@ -939,6 +965,11 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 		autoApproveFares: row.autoApproveFares,
 		providerKey: keySummary(row.providerKeyId),
 		pendingProviderKey: keySummary(row.pendingProviderKeyId),
+		auditReports: auditReports.get(row.id) ?? [],
+		auditReportsMissing: missingAuditReports(
+			row,
+			auditReports.get(row.id) ?? [],
+		),
 		company: {
 			id: row.providerCompany.id,
 			name: row.providerCompany.name,
@@ -1141,6 +1172,7 @@ async function promotePendingProviderKey(
 	claim: typeof tables.providerClaim.$inferSelect,
 	pendingId: string,
 ) {
+	await lockCheckCoverage(tx, claim.providerId);
 	const updated = await tx
 		.update(tables.providerClaim)
 		.set({ providerKeyId: pendingId, pendingProviderKeyId: null })
@@ -1148,6 +1180,9 @@ async function promotePendingProviderKey(
 			and(
 				eq(tables.providerClaim.id, claim.id),
 				eq(tables.providerClaim.pendingProviderKeyId, pendingId),
+				claim.providerKeyId
+					? eq(tables.providerClaim.providerKeyId, claim.providerKeyId)
+					: isNull(tables.providerClaim.providerKeyId),
 			),
 		)
 		.returning({ id: tables.providerClaim.id });
@@ -1156,16 +1191,35 @@ async function promotePendingProviderKey(
 			message: "The provider key changed in the meantime — reload.",
 		});
 	}
-	await tx
-		.update(tables.providerKey)
-		.set({ status: "active" })
-		.where(eq(tables.providerKey.id, pendingId));
+	// Retired first, so the kinds below are judged without it.
 	if (claim.providerKeyId) {
 		await tx
 			.update(tables.providerKey)
 			.set({ status: "deleted" })
 			.where(eq(tables.providerKey.id, claim.providerKeyId));
 	}
+	const [pending] = await tx
+		.select()
+		.from(tables.providerKey)
+		.where(eq(tables.providerKey.id, pendingId))
+		.for("update")
+		.$withCache(false);
+	if (!pending || isRemovedProviderKeyStatus(pending.status)) {
+		throw new HTTPException(409, {
+			message: "The provider key was deleted in the meantime — reload.",
+		});
+	}
+	// A carrier picks no kinds, so its key gets the default of the provider as
+	// it is now. Kinds an admin picked meanwhile stay.
+	await tx
+		.update(tables.providerKey)
+		.set({
+			status: "active",
+			...(picksNoKinds(pending)
+				? { audience: await defaultAudience(tx, claim.providerId, pendingId) }
+				: {}),
+		})
+		.where(eq(tables.providerKey.id, pendingId));
 }
 
 const approveClaim = createRoute({
@@ -1216,14 +1270,14 @@ adminAirside.openapi(approveClaim, async (c) => {
 		if (effectiveClaimKind(claim) === "custom") {
 			// A custom carrier only exists in the DB catalogue: create its
 			// provider row so /providers and /internal/providers list it.
-			await tx
-				.insert(tables.provider)
-				.values({
+			await activateAirsideProvider(
+				{
 					id: claim.providerId,
 					name: claim.customName ?? claim.providerId,
 					description: claim.customDescription ?? "",
-				})
-				.onConflictDoNothing();
+				},
+				tx,
+			);
 		}
 		const [settings] = await tx
 			.select()
@@ -1415,6 +1469,11 @@ const adminListingSchema = z.object({
 	// Below the model's full-window tier, so requests without a provider prefix
 	// skip it.
 	autoRouteExcluded: z.boolean(),
+	// Images one chat request may carry before routing skips the listing.
+	// Set by the catalogue or an admin; it takes precedence over the carrier's.
+	maxChatInputImages: z.number().nullable(),
+	// The carrier's own limit, proven by a test request.
+	carrierMaxChatInputImages: z.number().nullable(),
 	mappingIds: z.array(z.string()),
 	company: z.object({ id: z.string(), name: z.string() }),
 	delistedAt: z.string().nullable(),
@@ -1506,6 +1565,8 @@ async function adminListings(filter: {
 					(mapping) =>
 						mapping.contextSize !== null && mapping.contextSize < minSize,
 				),
+			maxChatInputImages: row.catalogueMetadata?.maxChatInputImages ?? null,
+			carrierMaxChatInputImages: row.carrierMaxChatInputImages,
 			mappingIds: own.map((mapping) => mapping.id),
 			company: {
 				id: row.providerCompanyId,
@@ -1551,6 +1612,70 @@ adminAirside.openapi(listListings, async (c) => {
 			relistRequested: relistRequested === "true",
 		}),
 	});
+});
+
+const updateListingLimits = createRoute({
+	method: "patch",
+	path: "/airside/listings/{id}",
+	request: {
+		params: z.object({ id: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						maxChatInputImages: z
+							.number()
+							.int()
+							.positive()
+							.max(10_000)
+							.nullable(),
+					}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({ listing: adminListingSchema }),
+				},
+			},
+			description:
+				"The updated listing. The image limit applies to every live row of the listing at once; null removes it.",
+		},
+	},
+});
+
+adminAirside.openapi(updateListingLimits, async (c) => {
+	const { id } = c.req.valid("param");
+	const { maxChatInputImages } = c.req.valid("json");
+	// cdb: the gateway caches listing resolution off these tables.
+	await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerDraftModel)
+			.where(eq(tables.providerDraftModel.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!locked) {
+			throw new HTTPException(404, { message: "Listing not found" });
+		}
+		assertNoCatalogueImageLimit(locked.providerId, locked.modelName);
+		const [updated] = await tx
+			.update(tables.providerDraftModel)
+			.set({
+				catalogueMetadata: {
+					...locked.catalogueMetadata,
+					maxChatInputImages: maxChatInputImages ?? undefined,
+				},
+			})
+			.where(eq(tables.providerDraftModel.id, id))
+			.returning();
+		await syncAirsideModelMetadata(updated, tx);
+	});
+	const [listing] = await adminListings({ listingId: id });
+	return c.json({ listing });
 });
 
 const delistListing = createRoute({
@@ -2235,7 +2360,7 @@ async function getCarrierTrafficSeries(
 				// this lets the planner use the partial active-rows index instead
 				// of reading every row in the window from the heap.
 				gt(history.logsCount, 0),
-				excludeRegionalMappingRows(history),
+				countMappingHistoryOnce(history, history.hourTimestamp),
 			),
 		)
 		.groupBy(history.providerId, bucketExpr);
@@ -2364,6 +2489,7 @@ adminAirside.openapi(listRoutingSettings, async (c) => {
 								inArray(providerKey.provider, providerIds),
 								eq(providerKey.managed, true),
 								eq(providerKey.status, "active"),
+								ne(providerKey.trafficScope, "internal"),
 							),
 						)
 						.orderBy(
@@ -2800,12 +2926,20 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	}
 	const nextOwner = await db.query.user.findFirst({
 		where: { email: { eq: email } },
-		columns: { id: true },
+		columns: { id: true, email: true, emailVerified: true, status: true },
 	});
 	if (!nextOwner) {
 		throw new HTTPException(404, {
 			message:
 				"No account exists for that email. The person must sign up first.",
+		});
+	}
+	if (!isEmailConfirmed(nextOwner)) {
+		throw new HTTPException(409, {
+			message:
+				process.env.HOSTED === "true"
+					? `The email address of that account is not verified. The person must verify it first${isConfirmedByPasswordReset(nextOwner) ? "; resetting the password does that too" : ""}.`
+					: "The email address of that account is on an admin list and not verified. The operator must verify it first.",
 		});
 	}
 	await db.transaction(async (tx) => {

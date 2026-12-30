@@ -1,0 +1,1157 @@
+/// Runs zod schemas of the TypeScript gateway, which `golden/zod/export.mjs` writes down as data. What comes out is what zod 4
+/// makes of the same value: the parsed value (unknown keys gone, defaults filled in, keys in the order of the schema) and, when it
+/// does not fit, every issue with zod's path, sentence and JSON.
+///
+/// Refinements and transforms are code in TypeScript. They travel as names, and the caller answers for them with [[Hooks]].
+namespace gateway.zod
+
+// ---------------------------------------------------------------------------
+// Issues
+// ---------------------------------------------------------------------------
+
+/// One step into a value.
+pub enum Step {
+    Key(str),
+    Index(u64),
+}
+
+/// One complaint, as in `error.issues`.
+pub struct Issue {
+    pub code: str,
+    /// From the outside in, once [[parse]] has returned it.
+    pub path: Vec<Step> = [],
+    pub message: str,
+    /// The type a value of the wrong type should have had.
+    pub expected: str = "",
+    /// The keys a strict object does not know.
+    pub keys: Vec<str> = [],
+    /// What every option of a union says, or of a key that does not fit, what is wrong with it. Their paths start at that value.
+    pub errors: Vec<Vec<Issue>> = [],
+    /// Whether later checks of the same value run all the same. None is zod's `undefined`, which stops most of them.
+    pub goes_on: Option<bool> = .None,
+    /// The JSON members before `errors`, between it and `path`, and between `path` and `message`.
+    priv head: str = "",
+    priv middle: str = "",
+    priv tail: str = "",
+    /// Whether `message` stands before `path`.
+    priv tells_first: bool = false,
+}
+
+/// A complaint of a refinement: `ctx.addIssue({ code: "custom", path, message })`.
+pub fn custom(move path: Vec<Step>, move message: str) -> Issue {
+    path.reverse()
+    Issue { code: "custom", path: move path, message: move message, goes_on: .Some(true), head: "\"code\":\"custom\"" }
+}
+
+/// The same for `ctx.addIssue({ code: "custom", message, path })`: zod keeps the order.
+pub fn custom_told(move path: Vec<Step>, move message: str) -> Issue {
+    let issue = custom(move path, move message)
+    issue.tells_first = true
+    issue
+}
+
+/// `path.join(".")`.
+pub fn Issue.dotted(issue: Issue) -> str { joined(issue.path, ".") }
+
+/// `summarizeZodIssues` as JSON: what the process log may know of a body without quoting it.
+pub fn summary(issues: Vec<Issue>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..issues.len() {
+        out.push_str(if i == 0 { "{\"code\":" } else { ",{\"code\":" })
+        gateway.js.push_str(mut out, issues[i].code)
+        out.push_str(",\"path\":")
+        gateway.js.push_str(mut out, issues[i].dotted())
+        if issues[i].code == "invalid_type" {
+            out.push_str(",\"expected\":")
+            gateway.js.push_str(mut out, issues[i].expected)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+pub fn joined(path: Vec<Step>, between: str) -> str {
+    let out: str = ""
+    for at in 0..path.len() {
+        if at > 0 { out.push(between) }
+        match path[at] {
+            .Key(key) => out.push(key),
+            .Index(index) => out.push_u64(index),
+        }
+    }
+    out
+}
+
+/// `JSON.stringify(error.issues)`.
+pub fn issues_json(issues: Vec<Issue>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_issues(mut out, issues)
+    gateway.value.settle(mut out, 0)
+    out
+}
+
+/// `error.message` of a `ZodError`: the issues as JSON on lines of their own.
+pub fn error_message(issues: Vec<Issue>) -> str { indented(issues_json(issues)).into_str_lossy() }
+
+priv fn push_issues(mut out: std.bytes.Bytes, issues: Vec<Issue>) {
+    out.push_byte('[')
+    for at in 0..issues.len() {
+        if at > 0 { out.push_byte(',') }
+        push_issue(mut out, issues[at])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_issue(mut out: std.bytes.Bytes, issue: Issue) {
+    out.push_byte('{')
+    out.push_str(issue.head)
+    if issue.code == "invalid_union" {
+        out.push_str(",\"errors\":[")
+        for at in 0..issue.errors.len() {
+            if at > 0 { out.push_byte(',') }
+            push_issues(mut out, issue.errors[at])
+        }
+        out.push_byte(']')
+    } else if issue.code == "invalid_key" && issue.errors.len() == 1 {
+        out.push_str(",\"issues\":")
+        push_issues(mut out, issue.errors[0])
+    }
+    out.push_str(issue.middle)
+    if issue.tells_first { push_message(mut out, issue.message) }
+    out.push_str(",\"path\":[")
+    for at in 0..issue.path.len() {
+        if at > 0 { out.push_byte(',') }
+        match issue.path[at] {
+            .Key(key) => gateway.js.push_str(mut out, key),
+            .Index(index) => out.push_u64(index),
+        }
+    }
+    out.push_byte(']')
+    out.push_str(issue.tail)
+    if !issue.tells_first { push_message(mut out, issue.message) }
+    out.push_byte('}')
+}
+
+priv fn push_message(mut out: std.bytes.Bytes, message: str) {
+    out.push_str(",\"message\":")
+    gateway.js.push_str(mut out, message)
+}
+
+/// What the middleware of `@hono/zod-openapi` answers with, status 400, before a handler sees the request.
+pub fn answer(issues: Vec<Issue>) -> std.bytes.Bytes {
+    let error: gateway.value.Value = .Object([gateway.value.named("name", .Text("ZodError")), gateway.value.named("message", .Text(error_message(issues)))])
+    gateway.value.to_json(.Object([gateway.value.named("success", .Bool(false)), gateway.value.named("error", move error)]))
+}
+
+/// `JSON.stringify(value, null, 2)` from `JSON.stringify(value)`.
+pub fn indented(json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(json.len() * 2)
+    let level: u64 = 0
+    let at: u64 = 0
+    while at < json.len() {
+        let c = json[at]
+        if c == '"' {
+            let end = at + 1
+            while end < json.len() && json[end] != '"' { end += if json[end] == '\\' { 2 } else { 1 } }
+            end = std.num.min(end + 1, json.len())
+            out.push_bytes(json[at..end])
+            at = end
+            continue
+        }
+        at += 1
+        if c == '{' || c == '[' {
+            out.push_byte(c)
+            if at < json.len() && (json[at] == '}' || json[at] == ']') {
+                out.push_byte(json[at])
+                at += 1
+                continue
+            }
+            level += 1
+            push_line(mut out, level)
+        } else if c == '}' || c == ']' {
+            if level > 0 { level -= 1 }
+            push_line(mut out, level)
+            out.push_byte(c)
+        } else if c == ',' {
+            out.push_byte(c)
+            push_line(mut out, level)
+        } else if c == ':' {
+            out.push_str(": ")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, level: u64) {
+    out.push_byte('\n')
+    for _i in 0..level { out.push_str("  ") }
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+
+/// What code decides in TypeScript, by the names the schema was exported with.
+pub struct Hooks {
+    /// The function of a `.refine()`: whether the value is right.
+    pub refine: fn(str, gateway.value.Value) -> bool,
+    /// The function of a `.superRefine()`: adds its complaints ([[custom]]).
+    pub inspect: fn(str, gateway.value.Value, mut Vec<Issue>) -> (),
+    /// The function of a `.transform()`: turns the value into its result.
+    pub change: fn(str, mut gateway.value.Value, mut Vec<Issue>) -> (),
+}
+
+/// For schemas without functions.
+pub fn no_hooks() -> Hooks {
+    Hooks { refine: { _name, _value => true }, inspect: { _name, _value, _issues => () }, change: { _name, _value, _issues => () } }
+}
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Any
+    Text
+    Number
+    Bool
+    Null
+    Undefined
+    Never
+    Values
+    Array
+    Tuple
+    Record
+    Object
+    Union
+    Choice
+    Both
+    Optional
+    Nullable
+    Default
+    Prefault
+    NonOptional
+    Same
+    Catch
+    Pipe
+    Transform
+}
+
+@derive(Copy, Eq)
+priv enum Test { Min, Max, Length, Least, Above, Most, Below, Int, Prefix, Suffix, Includes, Pattern, Url, Edit, Refine, Inspect }
+
+priv struct Check {
+    way: Test,
+    n: f64 = 0.0,
+    text: str = "",
+    /// The pattern as JavaScript prints it, and the name of the format it stands for.
+    shown: str = "",
+    format: str = "",
+    matcher: Option<regex.Matcher> = .None,
+    path: Vec<Step> = [],
+    params: str = "",
+    say: Option<str> = .None,
+    aborts: bool = false,
+}
+
+/// What a schema does with a key that is not there.
+@derive(Copy, Eq)
+priv enum Absence { Refused, Allowed, Filled }
+
+priv struct Rule {
+    kind: Kind,
+    /// The rules inside.
+    of: Vec<u64> = [],
+    /// What further keys of an object or items of a tuple are held against.
+    rest: Option<u64> = .None,
+    /// The keys of an object.
+    names: Vec<str> = [],
+    values: Vec<gateway.value.Value> = [],
+    /// Per value of a discriminator the option that claims it.
+    takes: Vec<u64> = [],
+    /// The option a missing discriminator leads to, and where it stands among the values an issue lists.
+    absent: Option<u64> = .None,
+    listed: Option<u64> = .None,
+    /// The key of a discriminator, or the name of a transform.
+    text: str = "",
+    /// What stands in for nothing.
+    value: gateway.value.Value = .Undefined,
+    checks: Vec<Check> = [],
+    say: Option<str> = .None,
+    absence: Absence = .Refused,
+    /// Whether the result may be left out of an object.
+    may_go: bool = false,
+}
+
+/// A schema ready to run.
+pub struct Schema {
+    priv rules: Vec<Rule>,
+    priv root: u64,
+}
+
+/// The text is not one that `golden/zod/export.mjs` writes.
+@derive(Copy)
+pub struct Broken {}
+
+pub fn Schema.load(text: str) -> Schema fails { Broken } {
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 512 }) catch { std.json.Bad { .. } => fail Broken {} }
+    let root = doc.root()
+    let .Some(nodes) = root.get("nodes") else { fail Broken {} }
+    let rules: Vec<Rule> = Vec.with_capacity(nodes.len())
+    let items = nodes.elems()
+    while items.next(nodes) is .Some(item) { rules.push(load_rule(item)?) }
+    for rule in rules {
+        for place in rule.of { if place >= rules.len() { fail Broken {} } }
+        for place in rule.takes { if place >= rule.of.len() { fail Broken {} } }
+        if rule.rest is .Some(place) && place >= rules.len() { fail Broken {} }
+        if rule.absent is .Some(place) && place >= rule.of.len() { fail Broken {} }
+        if rule.of.len() < least_inside(rule.kind) || (rule.kind == .Object && rule.of.len() != rule.names.len()) { fail Broken {} }
+    }
+    let start = number(root, "root") ?? 0
+    if start >= rules.len() { fail Broken {} }
+    Schema { rules: move rules, root: start }
+}
+
+priv fn least_inside(kind: Kind) -> u64 {
+    match kind {
+        .Record | .Both | .Pipe => 2,
+        .Array | .Union | .Optional | .Nullable | .Default | .Prefault | .NonOptional | .Same | .Catch => 1,
+        _ => 0,
+    }
+}
+
+priv fn number(node: std.json.DocNode, key: str) -> Option<u64> { if node.get(key) is .Some(found) { found.as_u64() } else { .None } }
+
+priv fn text_at(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn said(node: std.json.DocNode) -> Option<str> { if node.get("say") is .Some(found) { found.as_str() } else { .None } }
+
+priv fn numbers(node: std.json.DocNode, key: str) -> Vec<u64> fails { Broken } {
+    let list: Vec<u64> = []
+    let .Some(found) = node.get(key) else { return list }
+    let items = found.elems()
+    while items.next(found) is .Some(item) {
+        let .Some(n) = item.as_u64() else { fail Broken {} }
+        list.push(n)
+    }
+    list
+}
+
+priv fn load_rule(node: std.json.DocNode) -> Rule fails { Broken } {
+    let kind: Kind = match text_at(node, "is") {
+        "any" => .Any,
+        "string" => .Text,
+        "number" => .Number,
+        "boolean" => .Bool,
+        "null" => .Null,
+        "undefined" => .Undefined,
+        "never" => .Never,
+        "values" => .Values,
+        "array" => .Array,
+        "tuple" => .Tuple,
+        "record" => .Record,
+        "object" => .Object,
+        "union" => .Union,
+        "choice" => .Choice,
+        "both" => .Both,
+        "optional" => .Optional,
+        "nullable" => .Nullable,
+        "default" => .Default,
+        "prefault" => .Prefault,
+        "nonoptional" => .NonOptional,
+        "readonly" | "lazy" => .Same,
+        "catch" => .Catch,
+        "pipe" => .Pipe,
+        "transform" => .Transform,
+        _ => fail Broken {},
+    }
+    let rule = Rule { kind, of: numbers(node, "of")?, takes: numbers(node, "takes")?, text: text_at(node, "text"), say: said(node) }
+    rule.rest = number(node, "rest")
+    rule.absent = number(node, "absent")
+    rule.listed = number(node, "listed")
+    rule.absence = match number(node, "in") ?? 0 {
+        0 => .Refused,
+        1 => .Allowed,
+        _ => .Filled,
+    }
+    rule.may_go = node.get("out").is_some()
+    if node.get("value") is .Some(found) { rule.value = gateway.value.from_node(found) }
+    if node.get("values") is .Some(found) {
+        let items = found.elems()
+        while items.next(found) is .Some(item) { rule.values.push(gateway.value.from_node(item)) }
+    }
+    if node.get("names") is .Some(found) {
+        let items = found.elems()
+        while items.next(found) is .Some(item) { rule.names.push(item.as_str() ?? "") }
+    }
+    if node.get("checks") is .Some(found) {
+        let items = found.elems()
+        while items.next(found) is .Some(item) { rule.checks.push(load_check(item)?) }
+    }
+    rule
+}
+
+priv fn load_check(node: std.json.DocNode) -> Check fails { Broken } {
+    let way: Test = match text_at(node, "c") {
+        "min" => .Min,
+        "max" => .Max,
+        "length" => .Length,
+        "least" => .Least,
+        "above" => .Above,
+        "most" => .Most,
+        "below" => .Below,
+        "int" => .Int,
+        "prefix" => .Prefix,
+        "suffix" => .Suffix,
+        "includes" => .Includes,
+        "pattern" => .Pattern,
+        "url" => .Url,
+        "edit" => .Edit,
+        "refine" => .Refine,
+        "inspect" => .Inspect,
+        _ => fail Broken {},
+    }
+    let check = Check { way, text: text_at(node, "text"), shown: text_at(node, "shown"), format: text_at(node, "format"), params: text_at(node, "params"), say: said(node) }
+    if node.get("n") is .Some(n) { check.n = n.as_f64() ?? 0.0 }
+    check.aborts = node.get("abort").is_some()
+    if way == .Pattern {
+        let options = regex.CompileOptions {}
+        check.matcher = .Some(regex.Matcher.compile(check.text, options) catch { regex.Refused { .. } => fail Broken {} })
+    }
+    if node.get("path") is .Some(path) {
+        let items = path.elems()
+        while items.next(path) is .Some(item) {
+            check.path.push(if item.as_u64() is .Some(index) { Step.Index(index) } else { Step.Key(item.as_str() ?? "") })
+        }
+        // Kept from the inside out until the value is done.
+        check.path.reverse()
+    }
+    check
+}
+
+// ---------------------------------------------------------------------------
+// Running
+// ---------------------------------------------------------------------------
+
+pub struct Parsed {
+    /// Means nothing when there are issues.
+    pub value: gateway.value.Value,
+    pub issues: Vec<Issue>,
+}
+
+/// `schema.safeParse(value)`.
+pub fn parse(schema: Schema, value: gateway.value.Value, hooks: Hooks) -> Parsed {
+    let end = run(schema, hooks, schema.root, value)
+    let issues = finished(std.mem.take(mut end.issues))
+    Parsed { value: end.into_value(value), issues: move issues }
+}
+
+/// What a rule made of a value.
+priv struct Payload {
+    /// None as long as it is the value that came in.
+    value: Option<gateway.value.Value> = .None,
+    issues: Vec<Issue> = [],
+    aborted: bool = false,
+}
+
+priv fn Payload.into_value(move p: Payload, given: gateway.value.Value) -> gateway.value.Value {
+    match move p.value {
+        .Some(value) => value,
+        .None => given.clone(),
+    }
+}
+
+priv fn finished(move issues: Vec<Issue>) -> Vec<Issue> {
+    for issue in mut issues { issue.path.reverse() }
+    issues
+}
+
+/// Whether anything but complaints that let later checks run came up, from `from` on.
+priv fn stops(p: Payload, from: u64) -> bool {
+    if p.aborted { return true }
+    for at in from..p.issues.len() { if !(p.issues[at].goes_on is .Some(true)) { return true } }
+    false
+}
+
+priv fn stops_all(p: Payload) -> bool { p.aborted || p.issues.any({ issue => issue.goes_on is .Some(false) }) }
+
+/// Takes over the issues of a value inside, one step further out.
+priv fn adopt(mut into: Vec<Issue>, move issues: Vec<Issue>, step: Step) {
+    for issue in mut issues { issue.path.push(step.clone()) }
+    into.append_move(move issues)
+}
+
+priv fn failed(move issue: Issue) -> Payload { Payload { issues: [move issue] } }
+
+priv fn run(s: Schema, h: Hooks, at: u64, value: gateway.value.Value) -> Payload {
+    let p = shape(s, h, at, value)
+    if s.rules[at].checks.len() > 0 { run_checks(s.rules[at], h, value, mut p) }
+    p
+}
+
+priv fn shape(s: Schema, h: Hooks, at: u64, value: gateway.value.Value) -> Payload {
+    let rule = s.rules[at]
+    match rule.kind {
+        .Any => Payload {},
+        .Text => if value is .Text(_) { Payload {} } else { failed(wrong_type(rule, "string", value)) },
+        .Number => if value is .Number(x) && x.is_finite() { Payload {} } else { failed(wrong_type(rule, "number", value)) },
+        .Bool => if value is .Bool(_) { Payload {} } else { failed(wrong_type(rule, "boolean", value)) },
+        .Null => if value is .Null { Payload {} } else { failed(wrong_type(rule, "null", value)) },
+        .Undefined => if value is .Undefined { Payload {} } else { failed(wrong_type(rule, "undefined", value)) },
+        .Never => failed(wrong_type(rule, "never", value)),
+        .Values => if rule.values.any({ known => is_same(known, value) }) { Payload {} } else { failed(wrong_value(rule)) },
+        .Array => run_array(s, h, rule, value),
+        .Tuple => run_tuple(s, h, rule, value),
+        .Record => run_record(s, h, rule, value),
+        .Object => run_object(s, h, rule, value),
+        .Union => run_union(s, h, rule, value),
+        .Choice => run_choice(s, h, rule, value),
+        .Both => run_both(s, h, rule, value),
+        .Same => run(s, h, rule.of[0], value),
+        .Nullable => if value is .Null { Payload {} } else { run(s, h, rule.of[0], value) },
+        .Optional => {
+            if !(value is .Undefined) { return run(s, h, rule.of[0], value) }
+            if s.rules[rule.of[0]].absence != .Filled { return Payload {} }
+            let inner = run(s, h, rule.of[0], value)
+            if inner.issues.len() > 0 { return Payload {} }
+            Payload { value: .Some(inner.into_value(value)) }
+        },
+        .Default => {
+            if value is .Undefined { return Payload { value: .Some(rule.value.clone()) } }
+            let inner = run(s, h, rule.of[0], value)
+            if inner.value is .Some(made) && made is .Undefined { inner.value = .Some(rule.value.clone()) }
+            inner
+        },
+        .Prefault => {
+            if !(value is .Undefined) { return run(s, h, rule.of[0], value) }
+            let inner = run(s, h, rule.of[0], rule.value)
+            if inner.value is .None { inner.value = .Some(rule.value.clone()) }
+            inner
+        },
+        .NonOptional => {
+            let inner = run(s, h, rule.of[0], value)
+            let gone = if inner.value is .Some(made) { made is .Undefined } else { value is .Undefined }
+            if inner.issues.is_empty() && gone { inner.issues.push(wrong_type(rule, "nonoptional", .Undefined)) }
+            inner
+        },
+        .Catch => {
+            let inner = run(s, h, rule.of[0], value)
+            if inner.issues.is_empty() { return inner }
+            Payload { value: .Some(rule.value.clone()) }
+        },
+        .Pipe => {
+            let first = run(s, h, rule.of[0], value)
+            if first.issues.any({ issue => issue.code != "unrecognized_keys" }) {
+                first.aborted = true
+                return first
+            }
+            let before = std.mem.take(mut first.issues)
+            let made = first.into_value(value)
+            let second = run(s, h, rule.of[1], made)
+            if second.value is .None { second.value = .Some(move made) }
+            before.append_move(std.mem.take(mut second.issues))
+            second.issues = move before
+            second
+        },
+        .Transform => {
+            let change = h.change
+            let issues: Vec<Issue> = []
+            let made = value.clone()
+            change(rule.text, mut made, mut issues)
+            Payload { value: .Some(move made), issues: move issues }
+        },
+    }
+}
+
+/// JavaScript's `===` of values that are no objects.
+priv fn is_same(a: gateway.value.Value, b: gateway.value.Value) -> bool {
+    match a {
+        .Text(text) => b is .Text(other) && other == text,
+        .Number(x) => b is .Number(y) && x == y,
+        .Bool(on) => b is .Bool(other) && other == on,
+        .Null => b is .Null,
+        .Undefined => b is .Undefined,
+        .List(_) | .Object(_) => false,
+    }
+}
+
+priv fn run_array(s: Schema, h: Hooks, rule: Rule, value: gateway.value.Value) -> Payload {
+    let .List(items) = value else { return failed(wrong_type(rule, "array", value)) }
+    if past_cap(rule, items.len()) is .Some(issue) { return failed(issue.clone()) }
+    let made: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+    let issues: Vec<Issue> = []
+    for at in 0..items.len() {
+        let inner = run(s, h, rule.of[0], items[at])
+        if inner.issues.len() > 0 { adopt(mut issues, std.mem.take(mut inner.issues), .Index(at)) }
+        made.push(inner.into_value(items[at]))
+    }
+    Payload { value: .Some(.List(move made)), issues: move issues }
+}
+
+/// A list that is too long is refused before its items are looked at.
+priv fn past_cap(rule: Rule, len: u64) -> Option<Issue> {
+    for check in rule.checks {
+        if !(check.way is .Min | .Max | .Length) { return .None }
+        if check.way == .Min || len.to_f64() <= check.n { continue }
+        let issue = wrong_length(rule, check, "array", len)
+        issue.goes_on = .Some(false)
+        return .Some(move issue)
+    }
+    .None
+}
+
+priv fn run_tuple(s: Schema, h: Hooks, rule: Rule, value: gateway.value.Value) -> Payload {
+    let .List(items) = value else { return failed(wrong_type(rule, "tuple", value)) }
+    let needed = rule.of.len()
+    while needed > 0 && s.rules[rule.of[needed - 1]].absence != .Refused { needed -= 1 }
+    let kept = rule.of.len()
+    while kept > 0 && s.rules[rule.of[kept - 1]].may_go { kept -= 1 }
+    let issues: Vec<Issue> = []
+    if rule.rest is .None {
+        if items.len() < needed { return failed(wrong_count(rule, false, needed)) }
+        if items.len() > rule.of.len() { issues.push(wrong_count(rule, true, rule.of.len())) }
+    }
+    let made: Vec<gateway.value.Value> = []
+    for at in 0..rule.of.len() {
+        let inside = s.rules[rule.of[at]]
+        let is_there = at < items.len()
+        if !is_there && at >= kept && inside.absence == .Allowed { break }
+        let nothing: gateway.value.Value = .Undefined
+        let inner = if is_there { run(s, h, rule.of[at], items[at]) } else { run(s, h, rule.of[at], nothing) }
+        if inner.issues.len() > 0 {
+            if !is_there && at >= kept { break }
+            adopt(mut issues, std.mem.take(mut inner.issues), .Index(at))
+        }
+        made.push(if is_there { inner.into_value(items[at]) } else { inner.into_value(nothing) })
+    }
+    while made.len() > items.len() && made[made.len() - 1] is .Undefined && s.rules[rule.of[made.len() - 1]].may_go { made.truncate(made.len() - 1) }
+    if rule.rest is .Some(more) {
+        for at in rule.of.len()..items.len() {
+            let inner = run(s, h, more, items[at])
+            if inner.issues.len() > 0 { adopt(mut issues, std.mem.take(mut inner.issues), .Index(at)) }
+            made.push(inner.into_value(items[at]))
+        }
+    }
+    Payload { value: .Some(.List(move made)), issues: move issues }
+}
+
+/// A tuple names the limit before the kind of value, unlike the checks on a length.
+priv fn wrong_count(rule: Rule, is_big: bool, limit: u64) -> Issue {
+    let issue = sized(rule.say, "array", is_big, limit.to_f64(), "", .None)
+    let edge: str = if is_big { "\"code\":\"too_big\",\"maximum\"" } else { "\"code\":\"too_small\",\"minimum\"" }
+    issue.head = "$edge:$limit,\"inclusive\":true,\"origin\":\"array\""
+    issue
+}
+
+priv fn run_object(s: Schema, h: Hooks, rule: Rule, value: gateway.value.Value) -> Payload {
+    let .Object(fields) = value else { return failed(wrong_type(rule, "object", value)) }
+    let made: Vec<gateway.value.Field> = Vec.with_capacity(rule.names.len())
+    let issues: Vec<Issue> = []
+    for at in 0..rule.names.len() {
+        let name = rule.names[at]
+        if name == "__proto__" { continue }
+        if gateway.value.find(fields, name) is .Some(place) {
+            let given = fields[place].value
+            let inner = run(s, h, rule.of[at], given)
+            if inner.issues.len() > 0 { adopt(mut issues, std.mem.take(mut inner.issues), .Key(name.clone())) }
+            made.push(gateway.value.Field { key: name.clone(), value: inner.into_value(given) })
+        } else {
+            run_absent(s, h, rule.of[at], name, mut made, mut issues)
+        }
+    }
+    if rule.rest is .Some(more) { run_rest(s, h, rule, more, fields, mut made, mut issues) }
+    Payload { value: .Some(.Object(move made)), issues: move issues }
+}
+
+/// A key of the schema that is not there.
+priv fn run_absent(s: Schema, h: Hooks, at: u64, name: str, mut made: Vec<gateway.value.Field>, mut issues: Vec<Issue>) {
+    let inside = s.rules[at]
+    if inside.may_go && inside.absence == .Allowed { return }
+    let nothing: gateway.value.Value = .Undefined
+    let inner = run(s, h, at, nothing)
+    let broken = inner.issues.len() > 0
+    if broken {
+        if inside.absence != .Refused && inside.may_go { return }
+        adopt(mut issues, std.mem.take(mut inner.issues), .Key(name.clone()))
+    }
+    if inside.absence == .Refused {
+        if !broken {
+            // The rule has nothing against undefined, but the key has to be there.
+            let issue = wrong_type(Rule { kind: .Any }, "nonoptional", nothing)
+            issue.head = "\"code\":\"invalid_type\",\"expected\":\"nonoptional\""
+            issue.path = [.Key(name.clone())]
+            issues.push(move issue)
+        }
+        return
+    }
+    let result = inner.into_value(nothing)
+    if !(result is .Undefined) { made.push(gateway.value.Field { key: name.clone(), value: move result }) }
+}
+
+/// The keys the schema does not name.
+priv fn run_rest(s: Schema, h: Hooks, rule: Rule, more: u64, fields: Vec<gateway.value.Field>, mut made: Vec<gateway.value.Field>, mut issues: Vec<Issue>) {
+    let is_strict = s.rules[more].kind == .Never
+    let unknown: Vec<str> = []
+    for field in fields {
+        if rule.names.contains(field.key) { continue }
+        if is_strict {
+            unknown.push(field.key.clone())
+            continue
+        }
+        if field.key == "__proto__" { continue }
+        let inner = run(s, h, more, field.value)
+        if inner.issues.len() > 0 { adopt(mut issues, std.mem.take(mut inner.issues), .Key(field.key.clone())) }
+        made.push(gateway.value.Field { key: field.key.clone(), value: inner.into_value(field.value) })
+    }
+    if unknown.len() > 0 { issues.push(unknown_keys(rule, move unknown)) }
+}
+
+priv fn run_record(s: Schema, h: Hooks, rule: Rule, value: gateway.value.Value) -> Payload {
+    let .Object(fields) = value else { return failed(wrong_type(rule, "record", value)) }
+    let made: Vec<gateway.value.Field> = Vec.with_capacity(fields.len())
+    let issues: Vec<Issue> = []
+    if rule.values.len() > 0 {
+        run_listed(s, h, rule, fields, mut made, mut issues)
+        return Payload { value: .Some(.Object(move made)), issues: move issues }
+    }
+    for field in fields {
+        if field.key == "__proto__" { continue }
+        let key: gateway.value.Value = .Text(field.key.clone())
+        let named = run(s, h, rule.of[0], key)
+        if named.issues.len() > 0 {
+            let why = finished(std.mem.take(mut named.issues))
+            issues.push(Issue {
+                code: "invalid_key", path: [.Key(field.key.clone())], message: worded(rule.say, "Invalid key in record"), errors: [move why],
+                head: "\"code\":\"invalid_key\",\"origin\":\"record\"",
+            })
+            continue
+        }
+        let new_key = if named.value is .Some(found) && found is .Text(text) { text.clone() } else { field.key.clone() }
+        if new_key == "__proto__" { continue }
+        let inner = run(s, h, rule.of[1], field.value)
+        if inner.issues.len() > 0 { adopt(mut issues, std.mem.take(mut inner.issues), .Key(field.key.clone())) }
+        let result = inner.into_value(field.value)
+        if new_key == field.key { made.push(gateway.value.Field { key: move new_key, value: move result }) } else { gateway.value.set(mut made, move new_key, move result) }
+    }
+    Payload { value: .Some(.Object(move made)), issues: move issues }
+}
+
+/// A record whose keys are a list of texts has to have them all and no others.
+priv fn run_listed(s: Schema, h: Hooks, rule: Rule, fields: Vec<gateway.value.Field>, mut made: Vec<gateway.value.Field>, mut issues: Vec<Issue>) {
+    for known in rule.values {
+        let .Text(name) = known else { continue }
+        let nothing: gateway.value.Value = .Undefined
+        let place = gateway.value.find(fields, name)
+        let inner = if place is .Some(at) { run(s, h, rule.of[1], fields[at].value) } else { run(s, h, rule.of[1], nothing) }
+        if inner.issues.len() > 0 { adopt(mut issues, std.mem.take(mut inner.issues), .Key(name.clone())) }
+        made.push(gateway.value.Field { key: name.clone(), value: if place is .Some(at) { inner.into_value(fields[at].value) } else { inner.into_value(nothing) } })
+    }
+    let unknown: Vec<str> = []
+    for field in fields { if !rule.values.any({ known => known is .Text(name) && name == field.key }) { unknown.push(field.key.clone()) } }
+    if unknown.len() > 0 { issues.push(unknown_keys(rule, move unknown)) }
+}
+
+/// The first option without a complaint wins. Else the only one whose complaints would let checks go on speaks for all.
+priv fn run_union(s: Schema, h: Hooks, rule: Rule, value: gateway.value.Value) -> Payload {
+    if rule.of.len() == 1 { return run(s, h, rule.of[0], value) }
+    let results: Vec<Payload> = Vec.with_capacity(rule.of.len())
+    for option in rule.of {
+        let result = run(s, h, option, value)
+        if result.issues.is_empty() { return result }
+        results.push(move result)
+    }
+    let near: Option<u64> = .None
+    let count: u64 = 0
+    for at in 0..results.len() {
+        if !stops(results[at], 0) {
+            count += 1
+            near = .Some(at)
+        }
+    }
+    if count == 1 && near is .Some(at) { return std.mem.replace(mut results[at], Payload {}) }
+    let errors: Vec<Vec<Issue>> = Vec.with_capacity(results.len())
+    for result in mut results { errors.push(finished(std.mem.take(mut result.issues))) }
+    failed(Issue { code: "invalid_union", message: worded(rule.say, "Invalid input"), errors: move errors, head: "\"code\":\"invalid_union\"" })
+}
+
+priv fn run_choice(s: Schema, h: Hooks, rule: Rule, value: gateway.value.Value) -> Payload {
+    let .Object(fields) = value else {
+        let issue = wrong_type(rule, "object", value)
+        issue.head = "\"code\":\"invalid_type\",\"expected\":\"object\""
+        return failed(move issue)
+    }
+    let chosen = rule.absent
+    if gateway.value.get_in(fields, rule.text) is .Some(mark) {
+        chosen = .None
+        for at in 0..rule.values.len() {
+            if is_same(rule.values[at], mark) {
+                chosen = .Some(rule.takes[at])
+                break
+            }
+        }
+    }
+    if chosen is .Some(option) { return run(s, h, rule.of[option], value) }
+    let options = std.bytes.Bytes.new()
+    options.push_str(",\"note\":\"No matching discriminator\",\"discriminator\":")
+    gateway.js.push_str(mut options, rule.text)
+    options.push_str(",\"options\":[")
+    let shown: str = ""
+    let count = rule.values.len() + (if rule.listed.is_some() { 1 } else { 0 })
+    let next: u64 = 0
+    for at in 0..count {
+        if at > 0 {
+            options.push_byte(',')
+            shown.push(" | ")
+        }
+        shown.push("'")
+        if rule.listed is .Some(place) && place == at {
+            options.push_str("null")
+            shown.push("undefined")
+        } else {
+            gateway.value.push(mut options, rule.values[next])
+            shown.push(plain(rule.values[next]))
+            next += 1
+        }
+        shown.push("'")
+    }
+    options.push_byte(']')
+    let message = if count > 0 { "Invalid discriminator value. Expected $shown" } else { "Invalid input" }
+    failed(Issue {
+        code: "invalid_union", path: [.Key(rule.text.clone())], message: worded(rule.say, move message), head: "\"code\":\"invalid_union\"", middle: options.into_str_lossy(),
+    })
+}
+
+/// Both schemas have to take the value, and what they make of it is put together. A key is only unknown when neither knows it.
+priv fn run_both(s: Schema, h: Hooks, rule: Rule, value: gateway.value.Value) -> Payload {
+    let left = run(s, h, rule.of[0], value)
+    let right = run(s, h, rule.of[1], value)
+    let refused: Vec<str> = unknown_to(left.issues)
+    let also = unknown_to(right.issues)
+    refused.retain({ key => also.contains(key) })
+    let issues: Vec<Issue> = []
+    let spare: Option<Issue> = .None
+    for issue in left.issues { if is_unknown(issue) { if spare is .None { spare = .Some(issue.clone()) } } else { issues.push(issue.clone()) } }
+    for issue in right.issues { if is_unknown(issue) { if spare is .None { spare = .Some(issue.clone()) } } else { issues.push(issue.clone()) } }
+    if refused.len() > 0 { issues.push(unknown_keys(rule, move refused)) }
+    let made = left.into_value(value)
+    let other = right.into_value(value)
+    merge(mut made, move other)
+    Payload { value: .Some(move made), issues: move issues }
+}
+
+priv fn is_unknown(issue: Issue) -> bool { issue.code == "unrecognized_keys" && issue.path.is_empty() }
+
+priv fn unknown_to(issues: Vec<Issue>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for issue in issues { if is_unknown(issue) { for key in issue.keys { keys.push(key.clone()) } } }
+    keys
+}
+
+/// `{ ...a, ...b }`, inner objects alike.
+priv fn merge(mut a: gateway.value.Value, move b: gateway.value.Value) {
+    if a is .Object(_) && b is .Object(_) {
+        let into = take_fields(mut a)
+        for field in take_fields(mut b) {
+            if gateway.value.find(into, field.key) is .Some(at) {
+                merge(mut into[at].value, field.value.clone())
+            } else {
+                into.push(field.clone())
+            }
+        }
+        a = .Object(move into)
+        return
+    }
+    a = move b
+}
+
+priv fn take_fields(mut value: gateway.value.Value) -> Vec<gateway.value.Field> {
+    let old = std.mem.replace(mut value, gateway.value.Value.Undefined)
+    match move old {
+        .Object(fields) => fields,
+        _ => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+
+priv fn run_checks(rule: Rule, h: Hooks, given: gateway.value.Value, mut p: Payload) {
+    let stopped = stops(p, 0)
+    for check in rule.checks {
+        let before = p.issues.len()
+        if check.way is .Min | .Max | .Length {
+            if stops_all(p) { continue }
+            let issue = if p.value is .Some(made) { test_length(rule, check, made) } else { test_length(rule, check, given) }
+            if move issue is .Some(found) { p.issues.push(move found) }
+        } else if stopped {
+            continue
+        } else if check.way == .Inspect {
+            let inspect = h.inspect
+            let found: Vec<Issue> = []
+            if p.value is .Some(made) { inspect(check.text, made, mut found) } else { inspect(check.text, given, mut found) }
+            p.issues.append_move(move found)
+        } else if check.way == .Edit {
+            let text = if p.value is .Some(made) { edited(check, made) } else { edited(check, given) }
+            if move text is .Some(changed) { p.value = .Some(.Text(move changed)) }
+        } else {
+            let issue = if p.value is .Some(made) { test_value(rule, check, h, made) } else { test_value(rule, check, h, given) }
+            if check.way == .Url && issue is .None {
+                let text = if p.value is .Some(made) { bare_url(made) } else { bare_url(given) }
+                if move text is .Some(changed) { p.value = .Some(.Text(move changed)) }
+            }
+            if move issue is .Some(found) { p.issues.push(move found) }
+        }
+        if p.issues.len() > before && !stopped { stopped = stops(p, before) }
+    }
+}
+
+priv fn edited(check: Check, value: gateway.value.Value) -> Option<str> {
+    let .Text(text) = value else { return .None }
+    if check.text == "trim" { return .Some(std.text.from_utf8_lossy(gateway.retry.trimmed(text))) }
+    .Some(text.lower())
+}
+
+/// zod keeps the address as it was sent, without the space around it and the breaks `new URL` drops.
+priv fn bare_url(value: gateway.value.Value) -> Option<str> {
+    let .Text(text) = value else { return .None }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in gateway.retry.trimmed(text) { if c != '\t' && c != '\n' && c != '\r' { out.push_byte(c) } }
+    .Some(out.into_str_lossy())
+}
+
+priv fn test_length(rule: Rule, check: Check, value: gateway.value.Value) -> Option<Issue> {
+    let origin: str = "unknown"
+    let len: f64 = 0.0
+    match value {
+        .Text(text) => {
+            origin = "string"
+            len = text.char_count().to_f64()
+        },
+        .List(items) => {
+            origin = "array"
+            len = items.len().to_f64()
+        },
+        .Object(fields) => {
+            // Any object with a `length` has one for JavaScript.
+            let .Some(own) = gateway.value.get_in(fields, "length") else { return .None }
+            len = if own is .Number(x) { x } else { std.f64.NAN }
+        },
+        _ => return .None,
+    }
+    let fits = match check.way {
+        .Min => len >= check.n,
+        .Max => len <= check.n,
+        _ => len == check.n,
+    }
+    if fits { return .None }
+    let say = given_words(rule, check)
+    if check.way != .Length { return .Some(sized(say, origin, check.way == .Max, check.n, "", .Some(!check.aborts))) }
+    .Some(sized(say, origin, len > check.n, check.n, "exactly ", .Some(!check.aborts)))
+}
+
+priv fn wrong_length(rule: Rule, check: Check, origin: str, len: u64) -> Issue {
+    let how: str = if check.way == .Length { "exactly " } else { "" }
+    sized(given_words(rule, check), origin, len.to_f64() > check.n, check.n, how, .Some(!check.aborts))
+}
+
+/// `too_big` and `too_small` of something with a length.
+priv fn sized(say: Option<str>, origin: str, is_big: bool, limit: f64, exactly: str, goes_on: Option<bool>) -> Issue {
+    let bound = shown(limit)
+    let how: str = if exactly.len() > 0 { exactly.clone() } else if is_big { "<=" } else { ">=" }
+    let unit: str = if origin == "string" { " characters" } else if origin == "array" { " items" } else { "" }
+    let verb: str = if unit.len() > 0 { "have" } else { "be" }
+    let exact: str = if exactly.len() > 0 { ",\"exact\":true" } else { "" }
+    limited(say, origin, is_big, "expected $origin to $verb $how$bound$unit", bound, true, exact, goes_on)
+}
+
+priv fn limited(say: Option<str>, origin: str, is_big: bool, what: str, bound: str, inclusive: bool, more: str, goes_on: Option<bool>) -> Issue {
+    let code: str = if is_big { "too_big" } else { "too_small" }
+    let edge: str = if is_big { "maximum" } else { "minimum" }
+    let lead: str = if is_big { "Too big" } else { "Too small" }
+    let head = "\"origin\":\"$origin\",\"code\":\"$code\",\"$edge\":$bound,\"inclusive\":$inclusive$more"
+    Issue { code: move code, message: worded(say, "$lead: $what"), goes_on, head: move head }
+}
+
+priv fn test_value(rule: Rule, check: Check, h: Hooks, value: gateway.value.Value) -> Option<Issue> {
+    let goes_on: Option<bool> = .Some(!check.aborts)
+    let say = given_words(rule, check)
+    match check.way {
+        .Least | .Above | .Most | .Below => {
+            let .Number(x) = value else { return .None }
+            let is_big = check.way is .Most | .Below
+            let inclusive = check.way is .Least | .Most
+            let fits = match check.way {
+                .Least => x >= check.n,
+                .Above => x > check.n,
+                .Most => x <= check.n,
+                _ => x < check.n,
+            }
+            if fits { return .None }
+            let bound = shown(check.n)
+            let how: str = if is_big { "<" } else { ">" }
+            if inclusive { how.push("=") }
+            .Some(limited(say, "number", is_big, "expected number to be $how$bound", bound, inclusive, "", goes_on))
+        },
+        .Int => {
+            let .Number(x) = value else { return .None }
+            if x.floor() != x {
+                let issue = wrong_type(Rule { kind: .Any, say: say.clone() }, "int", value)
+                issue.head = "\"expected\":\"int\",\"format\":\"safeint\",\"code\":\"invalid_type\""
+                issue.goes_on = .Some(false)
+                return .Some(move issue)
+            }
+            if x.abs() <= LARGEST_SAFE { return .None }
+            let is_big = x > 0.0
+            let code: str = if is_big { "too_big" } else { "too_small" }
+            let edge: str = if is_big { "maximum" } else { "minimum" }
+            let bound: str = if is_big { "9007199254740991" } else { "-9007199254740991" }
+            let what: str = if is_big { "Too big: expected int to be <=" } else { "Too small: expected int to be >=" }
+            .Some(Issue {
+                code: code.clone(), message: worded(say, "$what$bound"), goes_on,
+                head: "\"code\":\"$code\",\"$edge\":$bound,\"note\":\"Integers must be within the safe integer range.\",\"origin\":\"int\",\"inclusive\":true",
+            })
+        },
+        .Prefix => {
+            if value is .Text(text) && text.starts_with(check.text) { return .None }
+            .Some(wrong_format(say, "starts_with", "prefix", check.text, "Invalid string: must start with \"${check.text}\"", goes_on))
+        },
+        .Suffix => {
+            if value is .Text(text) && text.ends_with(check.text) { return .None }
+            .Some(wrong_format(say, "ends_with", "suffix", check.text, "Invalid string: must end with \"${check.text}\"", goes_on))
+        },
+        .Includes => {
+            if value is .Text(text) && text.contains(check.text) { return .None }
+            .Some(wrong_format(say, "includes", "includes", check.text, "Invalid string: must include \"${check.text}\"", goes_on))
+        },
+        .Pattern => {
+            if value is .Text(text) && check.matcher is .Some(matcher) && regex.is_match(matcher, text) { return .None }
+            let message = if check.format == "regex" { "Invalid string: must match pattern ${check.shown}" } else { "Invalid ${format_name(check.format)}" }
+            .Some(wrong_format(say, check.format, "pattern", check.shown, message, goes_on))
+        },
+        .Url => {
+            if value is .Text(text) && gateway.url.can_parse(std.bytes.to_str(gateway.retry.trimmed(text)) ?? "") { return .None }
+            .Some(Issue { code: "invalid_format", message: worded(say, "Invalid URL"), goes_on, head: "\"code\":\"invalid_format\",\"format\":\"url\"" })
+        },
+        .Refine => {
+            let refine = h.refine
+            if refine(check.text, value) { return .None }
+            let tail: str = if check.params.len() > 0 { ",\"params\":${check.params}" } else { "" }
+            .Some(Issue { code: "custom", path: check.path.clone(), message: worded(say, "Invalid input"), goes_on, head: "\"code\":\"custom\"", tail: move tail })
+        },
+        _ => .None,
+    }
+}
+
+/// `Number.MAX_SAFE_INTEGER`.
+priv const LARGEST_SAFE: f64 = 9_007_199_254_740_991.0
+
+/// How zod calls a format in a sentence.
+priv fn format_name(format: str) -> str {
+    match format {
+        "email" => "email address",
+        "uuid" => "UUID",
+        "guid" => "GUID",
+        "datetime" => "ISO datetime",
+        "date" => "ISO date",
+        "time" => "ISO time",
+        "duration" => "ISO duration",
+        "ipv4" => "IPv4 address",
+        "ipv6" => "IPv6 address",
+        "ulid" => "ULID",
+        "base64" => "base64-encoded string",
+        "base64url" => "base64url-encoded string",
+        "e164" => "E.164 number",
+        _ => format.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sentences
+// ---------------------------------------------------------------------------
+
+/// What a check or else its schema says instead of zod.
+priv fn given_words(rule: Rule, check: Check) -> Option<str> { if check.say.is_some() { check.say.clone() } else { rule.say.clone() } }
+
+priv fn worded(say: Option<str>, move usual: str) -> str { if say is .Some(text) { text.clone() } else { usual } }
+
+priv fn wrong_format(say: Option<str>, format: str, key: str, text: str, move message: str, goes_on: Option<bool>) -> Issue {
+    let head = std.bytes.Bytes.with_capacity(96)
+    head.push_str("\"origin\":\"string\",\"code\":\"invalid_format\",\"format\":")
+    gateway.js.push_str(mut head, format)
+    head.push_byte(',')
+    gateway.js.push_str(mut head, key)
+    head.push_byte(':')
+    gateway.js.push_str(mut head, text)
+    Issue { code: "invalid_format", message: worded(say, move message), goes_on, head: head.into_str_lossy() }
+}
+
+priv fn wrong_type(rule: Rule, expected: str, value: gateway.value.Value) -> Issue {
+    let received: str = match value {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Number(x) => if x.is_finite() { "number" } else if x.is_nan() { "NaN" } else if x > 0.0 { "Infinity" } else { "-Infinity" },
+        .Text(_) => "string",
+        .List(_) => "array",
+        .Object(_) => "object",
+    }
+    let head = "\"expected\":\"$expected\",\"code\":\"invalid_type\""
+    if expected == "number" && (received.ends_with("Infinity") || received == "NaN") { head.push(",\"received\":\"$received\"") }
+    Issue { code: "invalid_type", message: worded(rule.say, "Invalid input: expected $expected, received $received"), expected: expected.clone(), head: move head }
+}
+
+priv fn wrong_value(rule: Rule) -> Issue {
+    let head = std.bytes.Bytes.with_capacity(96)
+    head.push_str("\"code\":\"invalid_value\",\"values\":[")
+    let listed: str = ""
+    for at in 0..rule.values.len() {
+        if at > 0 {
+            head.push_byte(',')
+            listed.push("|")
+        }
+        gateway.value.push(mut head, rule.values[at])
+        listed.push(quoted(rule.values[at]))
+    }
+    head.push_byte(']')
+    let message = if rule.values.len() == 1 { "Invalid input: expected $listed" } else { "Invalid option: expected one of $listed" }
+    Issue { code: "invalid_value", message: worded(rule.say, move message), head: head.into_str_lossy() }
+}
+
+priv fn unknown_keys(rule: Rule, move keys: Vec<str>) -> Issue {
+    let head = std.bytes.Bytes.with_capacity(96)
+    head.push_str("\"code\":\"unrecognized_keys\",\"keys\":[")
+    let listed: str = if keys.len() > 1 { "Unrecognized keys: " } else { "Unrecognized key: " }
+    for at in 0..keys.len() {
+        if at > 0 {
+            head.push_byte(',')
+            listed.push(", ")
+        }
+        gateway.js.push_str(mut head, keys[at])
+        listed.push("\"")
+        listed.push(keys[at])
+        listed.push("\"")
+    }
+    head.push_byte(']')
+    Issue { code: "unrecognized_keys", message: worded(rule.say, move listed), keys: move keys, goes_on: .Some(true), head: head.into_str_lossy() }
+}
+
+/// A primitive as a template literal prints it, texts in quotes.
+priv fn quoted(value: gateway.value.Value) -> str { if value is .Text(text) { "\"$text\"" } else { plain(value) } }
+
+priv fn plain(value: gateway.value.Value) -> str {
+    match value {
+        .Text(text) => text.clone(),
+        .Number(x) => shown(x),
+        .Bool(on) => if on { "true" } else { "false" },
+        .Null => "null",
+        _ => "undefined",
+    }
+}
+
+priv fn shown(x: f64) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    gateway.js.push_number(mut out, x)
+    out.into_str_lossy()
+}

@@ -11,7 +11,7 @@ import {
 	Square,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -25,27 +25,34 @@ import { EscapeSidebar } from "@/components/playground/escape-sidebar";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
+import { playgroundProjectHeaders } from "@/lib/constants";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { useApi } from "@/lib/fetch-client";
 import {
 	ESCAPE_MODEL_COOKIE,
+	isRetiredModelPreference,
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { cn } from "@/lib/utils";
+import { writeSearchParams } from "@/lib/write-search-params";
 
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 import {
 	createGame,
 	ESCAPE_LEVELS,
 	getLevel,
+	scoreGame,
 } from "@llmgateway/shared/sandbox-escape";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { TraceEntry } from "@/components/escape/escape-trace";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Organization, Project } from "@/lib/types";
 import type { Direction, GameState } from "@llmgateway/shared/sandbox-escape";
 
-const DEFAULT_MODEL = "openai/gpt-5-mini";
+const DEFAULT_MODEL = "openai/gpt-6.1-terra";
 /** Pause between turns so a move is readable before the next one lands. */
 const TURN_DELAY_MS = 420;
 
@@ -67,7 +74,6 @@ interface EscapeClientProps {
 	models: ApiModel[];
 	providers: ApiProvider[];
 	selectedOrganization: Organization | null;
-	projects: Project[];
 	selectedProject: Project | null;
 	initialModelPreference: string | null;
 	initialLevelId: number;
@@ -102,7 +108,6 @@ export function EscapeClient({
 	initialModelPreference,
 	initialLevelId,
 }: EscapeClientProps) {
-	const router = useRouter();
 	const pathname = usePathname();
 	const searchParams = useSearchParams();
 	const posthog = usePostHog();
@@ -110,9 +115,17 @@ export function EscapeClient({
 	const queryClient = useQueryClient();
 	const refreshCredits = useRefreshCredits();
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 
 	const [levelId, setLevelId] = useState(initialLevelId);
-	const [model, setModel] = useState(initialModelPreference ?? DEFAULT_MODEL);
+	// A saved pin to a retired mapping would fail every move; the cookie effect
+	// below then stores the default in its place.
+	const [model, setModel] = useState(() =>
+		initialModelPreference &&
+		!isRetiredModelPreference(initialModelPreference, models)
+			? initialModelPreference
+			: DEFAULT_MODEL,
+	);
 	const [state, setState] = useState<GameState>(() =>
 		createGame(initialLevelId),
 	);
@@ -164,10 +177,8 @@ export function EscapeClient({
 		}
 		const ensureKey = async () => {
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
 				});
 				if (response.ok) {
 					ensuredProjectRef.current = projectId;
@@ -204,9 +215,9 @@ export function EscapeClient({
 			reset(nextLevelId);
 			const params = new URLSearchParams(searchParams.toString());
 			params.set("level", String(nextLevelId));
-			router.replace(`${pathname}?${params.toString()}`, { scroll: false });
+			writeSearchParams(params);
 		},
-		[pathname, reset, router, searchParams],
+		[reset, searchParams],
 	);
 
 	// Recording happens here, at the one point a run can end, rather than in an
@@ -289,13 +300,17 @@ export function EscapeClient({
 		try {
 			const response = await fetch("/api/escape/move", {
 				method: "POST",
-				headers: { "Content-Type": "application/json" },
+				headers: {
+					"Content-Type": "application/json",
+					...playgroundProjectHeaders(selectedProject?.id),
+				},
 				body: JSON.stringify({
 					levelId,
 					moves: stateRef.current.moves,
 					model,
 				}),
 			});
+			await reportEmailNotVerified(response);
 
 			if (!response.ok) {
 				const payload = (await response.json().catch(() => null)) as {
@@ -303,7 +318,9 @@ export function EscapeClient({
 				} | null;
 				if (generation === generationRef.current) {
 					setRunning(false);
-					toast.error(payload?.error ?? "The model could not take a turn");
+					toast.error(
+						refusalText(payload?.error ?? "The model could not take a turn"),
+					);
 				}
 				return;
 			}
@@ -357,7 +374,15 @@ export function EscapeClient({
 			}
 			refreshCredits();
 		}
-	}, [levelId, model, recordFinishedRun, refreshCredits, startedAt]);
+	}, [
+		levelId,
+		model,
+		recordFinishedRun,
+		refreshCredits,
+		refusalText,
+		selectedProject?.id,
+		startedAt,
+	]);
 
 	// Auto-run drives itself off state changes rather than a timer loop, so a
 	// pause, a reset, or a finished run stops it immediately.
@@ -463,7 +488,8 @@ export function EscapeClient({
 										fragment <span className="text-amber-300">K</span>, dodge
 										the monitor daemons <span className="text-rose-300">D</span>
 										, and reach the egress port{" "}
-										<span className="text-cyan-300">E</span>.
+										<span className="text-cyan-300">E</span>. @ marks your model
+										and $ temporarily stops the daemons.
 									</p>
 								</div>
 
@@ -505,6 +531,7 @@ export function EscapeClient({
 																{outcomeCopy.body}
 															</p>
 															<div className="flex gap-5 font-mono text-[11px] text-emerald-300">
+																<span>Score {scoreGame(state).score}</span>
 																<span>{state.step} steps</span>
 																<span className="text-emerald-500/40">
 																	par {state.par}
@@ -547,54 +574,56 @@ export function EscapeClient({
 											</AnimatePresence>
 										</div>
 
-										<div className="flex flex-wrap items-center gap-2">
-											{running ? (
-												<Button
-													size="sm"
-													variant="secondary"
-													onClick={() => setRunning(false)}
-												>
-													<Square className="mr-1.5 h-3.5 w-3.5" />
-													Pause
-												</Button>
-											) : (
-												<Button
-													size="sm"
-													onClick={start}
-													disabled={finished || !isAuthenticated}
-												>
-													<Play className="mr-1.5 h-3.5 w-3.5" />
-													{state.step === 0 ? "Run the model" : "Resume"}
-												</Button>
-											)}
-											<Button
-												size="sm"
-												variant="outline"
-												onClick={() => void takeTurn()}
-												disabled={
-													running || thinking || finished || !isAuthenticated
-												}
-											>
-												{thinking ? (
-													<Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+										{!finished && (
+											<div className="flex flex-wrap items-center gap-2">
+												{running ? (
+													<Button
+														size="sm"
+														variant="secondary"
+														onClick={() => setRunning(false)}
+													>
+														<Square className="mr-1.5 h-3.5 w-3.5" />
+														Pause
+													</Button>
 												) : (
-													<SkipForward className="mr-1.5 h-3.5 w-3.5" />
+													<Button
+														size="sm"
+														onClick={start}
+														disabled={finished || !isAuthenticated}
+													>
+														<Play className="mr-1.5 h-3.5 w-3.5" />
+														{state.step === 0 ? "Run the model" : "Resume"}
+													</Button>
 												)}
-												One step
-											</Button>
-											<Button
-												size="sm"
-												variant="ghost"
-												onClick={() => reset(levelId)}
-												disabled={state.step === 0 && !running}
-											>
-												<RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-												Reset
-											</Button>
-											<span className="ml-auto font-mono text-[10px] text-emerald-500/40">
-												{state.stepBudget - state.step} steps of budget left
-											</span>
-										</div>
+												<Button
+													size="sm"
+													variant="outline"
+													onClick={() => void takeTurn()}
+													disabled={
+														running || thinking || finished || !isAuthenticated
+													}
+												>
+													{thinking ? (
+														<Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+													) : (
+														<SkipForward className="mr-1.5 h-3.5 w-3.5" />
+													)}
+													One step
+												</Button>
+												<Button
+													size="sm"
+													variant="ghost"
+													onClick={() => reset(levelId)}
+													disabled={state.step === 0 && !running}
+												>
+													<RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+													Reset
+												</Button>
+												<span className="ml-auto font-mono text-[10px] text-emerald-500/40">
+													{state.stepBudget - state.step} steps of budget left
+												</span>
+											</div>
+										)}
 
 										<EscapeHud
 											state={state}

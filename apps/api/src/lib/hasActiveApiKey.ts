@@ -5,9 +5,12 @@ import { db, tables, eq, and } from "@llmgateway/db";
  * @param userId - The user ID to check
  * @returns Promise<boolean> - true if user has unlimited access
  */
-export async function hasActiveApiKey(userId: string): Promise<boolean> {
+export async function hasActiveApiKey(
+	userId: string,
+	database: Pick<typeof db, "select"> = db,
+): Promise<boolean> {
 	// Use direct join query to efficiently check for active API keys
-	const activeApiKeys = await db
+	const activeApiKeys = await database
 		.select({
 			apiKeyId: tables.apiKey.id,
 		})

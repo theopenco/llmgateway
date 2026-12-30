@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { redactedProviderErrorText } from "@/lib/stealth-provider-errors.js";
 
+import { ResponseTooLargeError } from "@llmgateway/shared/limit-response";
+
 import {
 	isUpstreamTermination,
 	normalizeStreamingError,
@@ -170,6 +172,23 @@ describe("normalizeStreamingError", () => {
 		expect(normalized.client.message).not.toContain("[object Object]");
 	});
 
+	it("redacts a trailing request error of a stealth provider on a platform key", () => {
+		const { client } = normalizeStreamingError({
+			error: new TypeError("terminated"),
+			provider: "invented-provider",
+			model: "invented-model",
+			bufferSnapshot: JSON.stringify({
+				error: { code: 400, message: "Invalid value at 'contents'" },
+			}),
+			phase: "upstream_read",
+			redact: true,
+			platformKey: true,
+		});
+
+		expect(client.message).toBe(redactedProviderErrorText(400));
+		expect(client.responseText).toBe(redactedProviderErrorText(400));
+	});
+
 	it("scrubs the client payload when redact is set but keeps the log raw", () => {
 		// A mid-stream read fault whose undici cause chain and buffered body both
 		// embed the secret stealth host / vendor identity.
@@ -332,6 +351,19 @@ describe("isUpstreamTermination", () => {
 		).toBe(true);
 	});
 
+	it("detects an answer cut off for its size and says so", () => {
+		const error = new ResponseTooLargeError(128 * 1024 * 1024);
+		expect(isUpstreamTermination(error)).toBe(true);
+		const { client } = normalizeStreamingError({
+			error,
+			provider: "custom",
+			model: "tenant-model",
+			phase: "upstream_read",
+		});
+		expect(client.message).toBe("Response body is larger than 128 MB");
+		expect(client.details.statusCode).toBe(502);
+	});
+
 	it("does not flag genuine gateway-side errors", () => {
 		expect(
 			isUpstreamTermination(new SyntaxError("Unexpected end of JSON input")),
@@ -339,4 +371,31 @@ describe("isUpstreamTermination", () => {
 		expect(isUpstreamTermination("terminated")).toBe(false);
 		expect(isUpstreamTermination(undefined)).toBe(false);
 	});
+
+	it.each([
+		[400, 400],
+		[401, 502],
+	])(
+		"keeps the logged status, which drives key health, for a long trailing %s",
+		(code, shown) => {
+			const fullBuffer = JSON.stringify({
+				error: { code, message: "x".repeat(6000) },
+			});
+
+			const result = normalizeStreamingError({
+				error: new TypeError("terminated", {
+					cause: new Error("other side closed"),
+				}),
+				provider: "openai",
+				model: "gpt-4o-mini",
+				phase: "upstream_read",
+				bufferSnapshot: fullBuffer.slice(0, 5000),
+				fullBuffer,
+				platformKey: true,
+			});
+
+			expect(result.client.details.statusCode).toBe(shown);
+			expect(result.log.details.statusCode).toBe(502);
+		},
+	);
 });

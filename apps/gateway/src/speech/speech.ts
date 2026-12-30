@@ -27,7 +27,11 @@ import {
 	startTieredContentFilter,
 	type TieredContentFilterOutcome,
 } from "@/chat/tools/run-tiered-content-filter.js";
-import { resolveTieredContentFilterPlan } from "@/chat/tools/tiered-content-filter.js";
+import {
+	getContentFilterEvaluationMessage,
+	isContentFilterBlocked,
+	resolveTieredContentFilterPlan,
+} from "@/chat/tools/tiered-content-filter.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
@@ -78,8 +82,15 @@ import {
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { parseBufferedResponse } from "@/lib/parse-buffered-response.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	platformEmbeddedErrorMessage,
+	providerAccountErrorResponse,
+} from "@/lib/provider-account-errors.js";
+import { markRequestLogged } from "@/lib/request-log-context.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
+import { clientFacingUpstreamFailureMessage } from "@/lib/stealth-provider-errors.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
 import { usageCost } from "@/lib/usage-cost.js";
 import { toHttpsDashScopeResultUrl } from "@/speech/dashscope-result-url.js";
@@ -89,6 +100,7 @@ import {
 	prepareSpeechStream,
 	isNonAudioSpeechResponse,
 	speechPayloadPrefix,
+	SpeechStreamError,
 } from "@/speech/speech-stream.js";
 
 import { RedirectError } from "@llmgateway/actions";
@@ -110,8 +122,8 @@ import {
 	models as modelDefinitions,
 	resolveVertexTokenType,
 } from "@llmgateway/models";
-import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+import { isOwnMessage } from "@llmgateway/shared/customer-log";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
 import type { ServerTypes } from "@/vars.js";
@@ -145,7 +157,7 @@ const speechRequestSchema = z.object({
 	...clientSafetyIdentifierFields,
 	model: z.string().openapi({
 		description: "ID of the speech generation (text-to-speech) model to use.",
-		example: "gemini-2.5-flash-preview-tts",
+		example: "gemini-3.8-flash-tts",
 	}),
 	input: z.string().min(1).openapi({
 		description: "The text to synthesize into speech.",
@@ -165,17 +177,22 @@ const speechRequestSchema = z.object({
 		.optional()
 		.openapi({
 			description:
-				"The audio format of the returned audio. OpenAI models support mp3 (default), opus, aac, flac, wav and pcm. Gemini models emit PCM, so only wav (default) and pcm are supported.",
+				"OpenAI speech supports mp3 (default), opus, aac, flac, wav and pcm. ElevenLabs supports mp3 (default), wav, pcm and opus. Gemini speech supports wav (default) and pcm. Mistral and DeepInfra support mp3 (default), wav, pcm, flac and opus. Qwen-Audio and Orpheus support wav only. Music returns mp3 on AI Studio and wav on Vertex.",
 			example: "wav",
 		}),
 	speed: z.number().min(0.25).max(4).optional().openapi({
 		description:
-			"Playback speed hint. Forwarded to OpenAI models; not applied by Gemini speech models.",
+			"Playback speed hint forwarded to OpenAI, Azure and ElevenLabs. Gemini, Mistral, DeepInfra, Qwen-Audio and Orpheus speech ignore it.",
 		example: 1,
+	}),
+	language: z.string().optional().openapi({
+		description:
+			"Language of `input` as an ISO 639-1 code. Used by Chatterbox Multilingual (default `en`); other models detect the language themselves and ignore it.",
+		example: "en",
 	}),
 	instructions: z.string().optional().openapi({
 		description:
-			"Optional style/delivery instructions prepended to the input as a natural-language directive (e.g. 'Say cheerfully').",
+			"Optional delivery style on supported models. Gemini 3.8 uses style metadata so the instruction is not spoken.",
 		example: "Say in a warm, friendly tone",
 	}),
 });
@@ -213,7 +230,9 @@ interface GeminiResponse {
 
 /**
  * Minimal shape of the Alibaba DashScope non-streaming TTS response. The
- * synthesized audio is returned as a short-lived (24h) download URL.
+ * synthesized audio is returned as a short-lived (24h) download URL. Usage
+ * carries `characters` for character-billed models and input/output token
+ * counts for token-billed ones (qwen-audio-3.1-tts-flash, -tts-next).
  */
 interface DashScopeTtsResponse {
 	output?: {
@@ -222,6 +241,18 @@ interface DashScopeTtsResponse {
 	};
 	message?: string;
 	code?: string;
+	usage?: {
+		characters?: number;
+		input_tokens?: number;
+		output_tokens?: number;
+	};
+}
+
+/** A DashScope usage count, or null when missing or malformed. */
+function usageCount(value: unknown): number | null {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0
+		? value
+		: null;
 }
 
 async function downloadDashScopeAudio(
@@ -238,6 +269,7 @@ async function downloadDashScopeAudio(
 			const audioResponse = await fetchProviderIssuedUrl(
 				toHttpsDashScopeResultUrl(audioUrl),
 				{ signal: createCombinedSignal(controller) },
+				"long",
 			);
 			if (audioResponse.ok) {
 				const bytes = Buffer.from(await audioResponse.arrayBuffer());
@@ -251,6 +283,7 @@ async function downloadDashScopeAudio(
 					out = bytes;
 				}
 			} else {
+				await audioResponse.body?.cancel();
 				downloadStatusCode = audioResponse.status;
 				downloadError = `Audio download failed with status ${audioResponse.status}`;
 			}
@@ -284,6 +317,19 @@ function extractUpstreamErrorMessage(value: unknown, fallback: string): string {
 		if (typeof message === "string" && message) {
 			return message;
 		}
+		// Mistral puts the message at the top level.
+		const topLevelMessage = (value as { message?: unknown }).message;
+		if (typeof topLevelMessage === "string" && topLevelMessage) {
+			return topLevelMessage;
+		}
+		// DeepInfra: a string, or a list of validation errors.
+		const { detail } = value as { detail?: unknown };
+		const detailMessage = Array.isArray(detail)
+			? (detail[0] as { msg?: unknown } | undefined)?.msg
+			: detail;
+		if (typeof detailMessage === "string" && detailMessage) {
+			return detailMessage;
+		}
 	}
 	return fallback;
 }
@@ -295,6 +341,9 @@ const PROVIDER_BASE_URL_DEFAULTS: Partial<Record<string, string>> = {
 	elevenlabs: "https://api.elevenlabs.io",
 	groq: "https://api.groq.com/openai",
 	alibaba: "https://dashscope-intl.aliyuncs.com",
+	"together-ai": "https://api.together.ai",
+	mistral: "https://api.mistral.ai",
+	deepinfra: "https://api.deepinfra.com/v1/openai",
 };
 
 const SUPPORTED_PROVIDERS = new Set([
@@ -305,6 +354,9 @@ const SUPPORTED_PROVIDERS = new Set([
 	"elevenlabs",
 	"alibaba",
 	"groq",
+	"together-ai",
+	"mistral",
+	"deepinfra",
 ]);
 
 // Response formats Gemini can satisfy. Gemini emits raw PCM, so the gateway can
@@ -353,6 +405,45 @@ const ALIBABA_RESPONSE_FORMATS = new Set(["wav"]);
 
 // Groq serves OpenAI's speech API, but its Orpheus models only emit WAV.
 const GROQ_RESPONSE_FORMATS = new Set(["wav"]);
+
+// Together serves OpenAI's speech API; its TTS models emit MP3, WAV and raw PCM.
+const TOGETHER_RESPONSE_FORMATS = new Set(["mp3", "wav", "pcm"]);
+
+// Mistral returns the audio base64-encoded in JSON, already in the requested format.
+const MISTRAL_RESPONSE_FORMATS = new Set(["mp3", "wav", "pcm", "flac", "opus"]);
+
+const DEEPINFRA_RESPONSE_FORMATS = new Set([
+	"mp3",
+	"wav",
+	"pcm",
+	"flac",
+	"opus",
+]);
+
+/** Audio returned base64-encoded in JSON by Mistral and DeepInfra's native API. */
+interface Base64SpeechResponse {
+	/** Mistral. */
+	audio_data?: unknown;
+	/** DeepInfra: a `data:audio/...;base64,` URL. */
+	audio?: unknown;
+}
+
+const WAV_HEADER_BYTES = 44;
+
+/**
+ * Convert little-endian 32-bit float PCM (Mistral's `pcm`) to the signed
+ * 16-bit little-endian samples `pcm` returns on every other speech model.
+ */
+function float32PcmToInt16(pcm: Buffer): Buffer {
+	const samples = Math.floor(pcm.length / 4);
+	const out = Buffer.alloc(samples * 2);
+	for (let i = 0; i < samples; i++) {
+		const sample = Math.max(-1, Math.min(1, pcm.readFloatLE(i * 4)));
+		const scale = sample < 0 ? 0x8000 : 0x7fff;
+		out.writeInt16LE(Math.round(sample * scale) || 0, i * 2);
+	}
+	return out;
+}
 
 /**
  * Wrap raw signed 16-bit little-endian PCM samples in a minimal WAV container
@@ -476,10 +567,10 @@ function findSpeechMapping(modelId: string): {
 	return null;
 }
 
-async function assertCreditsAvailable(
+export async function assertCreditsAvailable(
 	c: Context,
 	organization: InferSelectModel<typeof tables.organization>,
-	modelDef: ModelDefinition,
+	modelDef: Pick<ModelDefinition, "free">,
 	insufficientCreditsMessage: string,
 	devPlanCreditLimitMessage: (renewalDate: string) => string,
 	walletFunded: boolean = false,
@@ -654,11 +745,24 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	assertEuResidentCandidate(requestedModel, mapping);
 	const upstreamModel = mapping.externalId;
 	const providerId = mapping.providerId;
-	// Azure and Groq serve OpenAI's speech API.
+	// Azure, Groq, Together and DeepInfra serve OpenAI's speech API.
 	const isGroq = providerId === "groq";
-	const isOpenAI = providerId === "openai" || providerId === "azure" || isGroq;
+	const isTogether = providerId === "together-ai";
+	const isDeepInfra = providerId === "deepinfra";
+	// DeepInfra's OpenAI endpoint ignores the language, so models that need one
+	// go through its native inference API.
+	const isDeepInfraNative =
+		isDeepInfra && mapping.supportedSpeechLanguages !== undefined;
+	const isOpenAI =
+		providerId === "openai" ||
+		providerId === "azure" ||
+		isGroq ||
+		isTogether ||
+		(isDeepInfra && !isDeepInfraNative);
 	const isElevenLabs = providerId === "elevenlabs";
 	const isAlibaba = providerId === "alibaba";
+	const isMistral = providerId === "mistral";
+	const isBase64Json = isMistral || isDeepInfraNative;
 	const isGoogleVertex = providerId === "google-vertex";
 	// Lyria returns encoded audio: WAV from Vertex `:predict`, MP3 from the
 	// AI Studio Interactions API.
@@ -698,18 +802,24 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	const responseFormat =
 		request.response_format ??
 		musicFormat ??
-		(isEncodedPassthrough && !isGroq ? "mp3" : "wav");
+		((isEncodedPassthrough && !isGroq) || isBase64Json ? "mp3" : "wav");
 	const allowedFormats = musicFormat
 		? new Set([musicFormat])
 		: isGroq
 			? GROQ_RESPONSE_FORMATS
-			: isOpenAI
-				? OPENAI_RESPONSE_FORMATS
-				: isElevenLabs
-					? ELEVENLABS_RESPONSE_FORMATS
-					: isAlibaba
-						? ALIBABA_RESPONSE_FORMATS
-						: GOOGLE_RESPONSE_FORMATS;
+			: isTogether
+				? TOGETHER_RESPONSE_FORMATS
+				: isDeepInfra
+					? DEEPINFRA_RESPONSE_FORMATS
+					: isMistral
+						? MISTRAL_RESPONSE_FORMATS
+						: isOpenAI
+							? OPENAI_RESPONSE_FORMATS
+							: isElevenLabs
+								? ELEVENLABS_RESPONSE_FORMATS
+								: isAlibaba
+									? ALIBABA_RESPONSE_FORMATS
+									: GOOGLE_RESPONSE_FORMATS;
 	if (!allowedFormats.has(responseFormat)) {
 		return c.json(
 			{
@@ -718,16 +828,39 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						? `Unsupported response_format '${responseFormat}'. ${modelDefId} only supports '${musicFormat}'.`
 						: isGroq
 							? `Unsupported response_format '${responseFormat}'. Groq speech models only support 'wav'.`
-							: isOpenAI
-								? `Unsupported response_format '${responseFormat}'.`
-								: isElevenLabs
-									? `Unsupported response_format '${responseFormat}'. ElevenLabs supports 'mp3', 'wav', 'pcm' and 'opus'.`
-									: isAlibaba
-										? `Unsupported response_format '${responseFormat}'. Qwen TTS models only support 'wav'.`
-										: `Unsupported response_format '${responseFormat}'. Gemini speech models only support 'wav' and 'pcm'.`,
+							: isTogether
+								? `Unsupported response_format '${responseFormat}'. Together speech models support 'mp3', 'wav' and 'pcm'.`
+								: isMistral
+									? `Unsupported response_format '${responseFormat}'. Mistral speech models support 'mp3', 'wav', 'pcm', 'flac' and 'opus'.`
+									: isDeepInfra
+										? `Unsupported response_format '${responseFormat}'. DeepInfra speech models support 'mp3', 'wav', 'pcm', 'flac' and 'opus'.`
+										: isOpenAI
+											? `Unsupported response_format '${responseFormat}'.`
+											: isElevenLabs
+												? `Unsupported response_format '${responseFormat}'. ElevenLabs supports 'mp3', 'wav', 'pcm' and 'opus'.`
+												: isAlibaba
+													? `Unsupported response_format '${responseFormat}'. Qwen TTS models only support 'wav'.`
+													: `Unsupported response_format '${responseFormat}'. Gemini speech models only support 'wav' and 'pcm'.`,
 					type: "invalid_request_error",
 					param: "response_format",
 					code: "unsupported_response_format",
+				},
+			} satisfies SpeechErrorBody,
+			400,
+		);
+	}
+
+	// Prompt-driven models take no preset voice: the voice is described in
+	// `instructions`, which becomes part of the upstream prompt. An empty
+	// `voice` counts as omitted.
+	if (mapping.speechTextPrompt && request.voice) {
+		return c.json(
+			{
+				error: {
+					message: `Model ${modelDefId} has no preset voices. Describe the voice in 'instructions' instead.`,
+					type: "invalid_request_error",
+					param: "voice",
+					code: "unsupported_voice",
 				},
 			} satisfies SpeechErrorBody,
 			400,
@@ -741,10 +874,16 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		isElevenLabs &&
 		request.voice !== undefined &&
 		ELEVENLABS_VOICE_ID_PATTERN.test(request.voice);
+	// The same voice can be spelled differently per provider (`vivian` on
+	// Together, `Vivian` on DeepInfra): match any case, send the mapping's own.
+	const requestedVoice = request.voice?.toLowerCase();
+	const presetVoice = supportedVoices.find(
+		(name) => name.toLowerCase() === requestedVoice,
+	);
 	if (
 		request.voice !== undefined &&
 		supportedVoices.length > 0 &&
-		!supportedVoices.includes(request.voice) &&
+		presetVoice === undefined &&
 		!isRawElevenLabsVoiceId
 	) {
 		return c.json(
@@ -759,8 +898,29 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			400,
 		);
 	}
+	const speechLanguages = mapping.supportedSpeechLanguages;
+	if (
+		request.language !== undefined &&
+		speechLanguages &&
+		!speechLanguages.includes(request.language)
+	) {
+		return c.json(
+			{
+				error: {
+					message: `Unsupported language '${request.language}' for model ${modelDefId}. Supported languages: ${speechLanguages.join(", ")}.`,
+					type: "invalid_request_error",
+					param: "language",
+					code: "unsupported_language",
+				},
+			} satisfies SpeechErrorBody,
+			400,
+		);
+	}
 	const voice =
-		request.voice ?? supportedVoices[0] ?? (isOpenAI ? "alloy" : "Kore");
+		presetVoice ??
+		request.voice ??
+		supportedVoices[0] ??
+		(isOpenAI ? "alloy" : "Kore");
 
 	const requestStartedAt = Date.now();
 	const source = validateSource(
@@ -906,7 +1066,8 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				input: request.input,
 				voice,
 				response_format: responseFormat,
-				...(request.speed !== undefined && !isGroq
+				// DeepInfra accepts `speed` but ignores it.
+				...(request.speed !== undefined && !isGroq && !isDeepInfra
 					? { speed: request.speed }
 					: {}),
 				// `instructions` and SSE streaming only apply to gpt-4o-mini-tts;
@@ -916,49 +1077,81 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					: {}),
 				...(useSse ? { stream_format: "sse" } : {}),
 			}
-		: isElevenLabs
+		: isMistral
 			? {
-					// The voice id is encoded in the URL path; the output format is a
-					// query param. `speed` is forwarded via voice_settings when set.
-					text: request.input,
-					model_id: upstreamModel,
-					...(request.speed !== undefined
-						? { voice_settings: { speed: request.speed } }
-						: {}),
+					// Mistral takes the preset voice slug as `voice_id` and rejects
+					// `speed`; it has no `instructions` equivalent yet.
+					model: upstreamModel,
+					input: request.input,
+					voice_id: voice,
+					response_format: responseFormat,
 				}
-			: isAlibaba
+			: isDeepInfraNative
 				? {
-						// DashScope SpeechSynthesizer shape: format and sample rate live
-						// inside `input`. Language is auto-detected; `instructions` and
-						// `speed` have no upstream equivalent on Qwen-Audio-TTS, matching
-						// the tts-1 behavior of forwarding only what the model accepts.
-						model: upstreamModel,
-						input: {
-							text: request.input,
-							voice,
-							format: responseFormat,
-							sample_rate: 24000,
-						},
+						text: request.input,
+						language_id: request.language ?? speechLanguages?.[0],
+						response_format: responseFormat,
 					}
-				: musicFormat
-					? buildMusicRequestBody(
-							isGoogleVertex,
-							upstreamModel,
-							request.instructions
-								? `${request.instructions}: ${request.input}`
-								: request.input,
-						)
-					: {
-							contents: [{ role: "user", parts: [googleTextPart] }],
-							generationConfig: {
-								responseModalities: ["AUDIO"],
-								speechConfig: {
-									voiceConfig: {
-										prebuiltVoiceConfig: { voiceName: voice },
+				: isElevenLabs
+					? {
+							// The voice id is encoded in the URL path; the output format is a
+							// query param. `speed` is forwarded via voice_settings when set.
+							text: request.input,
+							model_id: upstreamModel,
+							...(request.speed !== undefined
+								? { voice_settings: { speed: request.speed } }
+								: {}),
+						}
+					: isAlibaba
+						? mapping.speechTextPrompt
+							? {
+									// DashScope audio generation (qwen-audio-3.1-tts-next): a single
+									// `text_prompt` describes the voice and carries the lines; it
+									// rejects `voice` and `text`. Without `instructions` the input is
+									// the whole prompt (plain text is read verbatim), so callers can
+									// also write scene or multi-speaker prompts.
+									model: upstreamModel,
+									input: {
+										text_prompt: request.instructions
+											? `Speaker: ${request.instructions}. Lines: "${request.input}"`
+											: request.input,
+										format: responseFormat,
+										sample_rate: 24000,
+										channels: 1,
 									},
-								},
-							},
-						};
+								}
+							: {
+									// DashScope SpeechSynthesizer shape: format and sample rate live
+									// inside `input`. Language is auto-detected; `instructions` and
+									// `speed` have no upstream equivalent on Qwen-Audio-TTS, matching
+									// the tts-1 behavior of forwarding only what the model accepts.
+									model: upstreamModel,
+									input: {
+										text: request.input,
+										voice,
+										format: responseFormat,
+										sample_rate: 24000,
+									},
+								}
+						: musicFormat
+							? buildMusicRequestBody(
+									isGoogleVertex,
+									upstreamModel,
+									request.instructions
+										? `${request.instructions}: ${request.input}`
+										: request.input,
+								)
+							: {
+									contents: [{ role: "user", parts: [googleTextPart] }],
+									generationConfig: {
+										responseModalities: ["AUDIO"],
+										speechConfig: {
+											voiceConfig: {
+												prebuiltVoiceConfig: { voiceName: voice },
+											},
+										},
+									},
+								};
 
 	interface SpeechAttempt {
 		providerKey: InferSelectModel<typeof tables.providerKey> | undefined;
@@ -1114,12 +1307,19 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 
 		let upstreamUrl: string;
 		let vertexTokenType: VertexTokenType | undefined;
-		if (isOpenAI) {
+		if (isDeepInfraNative) {
+			upstreamUrl = `${resolvedBaseUrl.replace(/\/v1\/openai$/, "")}/v1/inference/${upstreamModel}`;
+		} else if (isDeepInfra) {
+			// The base URL already ends in /v1/openai.
+			upstreamUrl = `${resolvedBaseUrl}/audio/speech`;
+		} else if (isOpenAI) {
 			upstreamUrl = `${resolvedBaseUrl}${getOpenAiV1Prefix(providerId)}/audio/speech`;
 		} else if (isElevenLabs) {
 			upstreamUrl = `${resolvedBaseUrl}/v1/text-to-speech/${encodeURIComponent(elevenLabsVoiceId)}?output_format=${elevenLabsOutputFormat}`;
 		} else if (isAlibaba) {
 			upstreamUrl = `${resolvedBaseUrl}/api/v1/services/audio/tts/SpeechSynthesizer`;
+		} else if (isMistral) {
+			upstreamUrl = `${resolvedBaseUrl}/v1/audio/speech`;
 		} else if (isGoogleVertex) {
 			const vertexProjectId =
 				providerKey?.options?.google_vertex_project_id ??
@@ -1327,6 +1527,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		}
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
+		markRequestLogged(logData.id);
 		void trackPendingWork(
 			pendingTieredContentFilter
 				.then((tiered) => publishLog(tiered, logData, options))
@@ -1339,7 +1540,14 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		);
 	};
 
-	if (tieredContentFilter?.evaluation.action === "blocked") {
+	if (
+		tieredContentFilter &&
+		isContentFilterBlocked(tieredContentFilter.evaluation)
+	) {
+		const blockMessage = getContentFilterEvaluationMessage(
+			tieredContentFilterPlan,
+			tieredContentFilter.evaluation,
+		);
 		const blocked = describeAttempt(attempt);
 		try {
 			await insertLog(
@@ -1354,7 +1562,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					duration: Date.now() - requestStartedAt,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
-					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
+					responseSize: blockMessage.length,
 					content: null,
 					reasoningContent: null,
 					finishReason: "llmgateway_content_filter",
@@ -1371,7 +1579,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					errorDetails: {
 						statusCode: 403,
 						statusText: "Forbidden",
-						responseText: GATEWAY_CONTENT_FILTER_MESSAGE,
+						responseText: blockMessage,
 					},
 					inputCost: 0,
 					outputCost: 0,
@@ -1398,7 +1606,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				error: toError(error),
 			});
 		}
-		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
+		throw new HTTPException(403, { message: blockMessage });
 	}
 
 	let streamingResponse = false;
@@ -1458,6 +1666,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						signal: fetchSignal,
 					},
 					attempt.tenantBaseUrl,
+					"long",
 				);
 				const unexpectedAudioType =
 					isEncodedPassthrough && isNonAudioSpeechResponse(upstreamResponse);
@@ -1656,9 +1865,14 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				return c.json(
 					{
 						error: {
-							message: isTimeout
-								? `Upstream provider timeout: ${fetchError.message}`
-								: `Failed to connect to provider: ${fetchError.message}`,
+							message: clientFacingUpstreamFailureMessage(
+								providerId,
+								isTimeout
+									? "Upstream provider timeout"
+									: "Failed to connect to provider",
+								fetchError.message,
+								credentialSource,
+							),
 							type: isTimeout ? "upstream_timeout" : "upstream_error",
 							param: null,
 							code: isTimeout ? "timeout" : "fetch_failed",
@@ -1679,11 +1893,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				const upstreamJson = parsedJson;
 				const status = upstreamResponse.status;
 				// A voice the key cannot use is a request error, not a bad key.
-				const reportsKeyHealth = !(
+				const voiceAccessDenied =
 					isElevenLabs &&
 					status === 403 &&
-					isElevenLabsVoiceAccessDenied(upstreamJson)
-				);
+					isElevenLabsVoiceAccessDenied(upstreamJson);
+				const reportsKeyHealth = !voiceAccessDenied;
 				if (reportsKeyHealth && attempt.envVarName !== undefined) {
 					reportKeyError(
 						attempt.envVarName,
@@ -1794,6 +2008,25 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					continue;
 				}
 
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
+					finishReason,
+					credentialSource,
+					// Our default voice or voice name mapping is ours to fix.
+					requestedResourceDenied: voiceAccessDenied && isRawElevenLabsVoiceId,
+				});
+				if (accountError) {
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
+				}
+
 				const errorType =
 					finishReason === "client_error"
 						? "invalid_request_error"
@@ -1834,13 +2067,15 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			// requested format. ElevenLabs bills by input characters, matching the
 			// binary (non-SSE) OpenAI path below.
 			if (isEncodedPassthrough) {
+				const upstreamType = upstreamResponse.headers.get("content-type");
+				const generic =
+					upstreamType?.split(";")[0].trim().toLowerCase() ===
+					"application/octet-stream";
 				const contentType = clientSse
 					? "text/event-stream"
-					: useSse
+					: useSse || generic || !upstreamType
 						? (OPENAI_CONTENT_TYPES[responseFormat] ?? "audio/mpeg")
-						: (upstreamResponse.headers.get("content-type") ??
-							OPENAI_CONTENT_TYPES[responseFormat] ??
-							"audio/mpeg");
+						: upstreamType;
 				streamingResponse = true;
 				const passthroughCosts = (
 					billable: boolean,
@@ -2048,10 +2283,25 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						"x-request-id": requestId,
 					});
 				} catch (error) {
+					const { message } = toError(error);
+					const providerError =
+						error instanceof SpeechStreamError
+							? error.providerError
+							: undefined;
 					return c.json(
 						{
 							error: {
-								message: toError(error).message,
+								message:
+									credentialSource === "byok" || isOwnMessage(502, message)
+										? message
+										: providerError
+											? (platformEmbeddedErrorMessage({
+													provider: providerId,
+													error: providerError,
+													responseText: JSON.stringify(providerError),
+													credentialSource,
+												}) ?? message)
+											: PLATFORM_PROVIDER_ERROR_MESSAGE,
 								type: "upstream_error",
 								param: null,
 								code: "no_audio",
@@ -2062,10 +2312,159 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				}
 			}
 
+			// Mistral and DeepInfra's native API return the encoded audio
+			// base64-encoded in JSON and bill per input character (Unicode code
+			// point).
+			if (isBase64Json) {
+				const speechJson = parsedJson as Base64SpeechResponse | undefined;
+				const audioData = isMistral
+					? speechJson?.audio_data
+					: speechJson?.audio;
+				const decoded = decodeBase64(
+					typeof audioData === "string"
+						? audioData.replace(/^data:[^,]*,/, "")
+						: undefined,
+				);
+				const audio =
+					decoded && speechPayloadPrefix(decoded, true) !== "invalid"
+						? isMistral && responseFormat === "pcm"
+							? float32PcmToInt16(decoded)
+							: decoded
+						: undefined;
+				// A WAV header alone (44 bytes) carries no samples.
+				const minAudioBytes = responseFormat === "wav" ? WAV_HEADER_BYTES : 0;
+				const billable = audio !== undefined && audio.length > minAudioBytes;
+				const characters = Array.from(request.input).length;
+				const inputCostDecimal = billable
+					? new Decimal(characters).mul(mapping.inputCharacterPrice ?? "0")
+					: new Decimal(0);
+				const requestCostDecimal = new Decimal(
+					billable ? (mapping.requestPrice ?? "0") : "0",
+				);
+				const inputCost = inputCostDecimal.toNumber();
+				const requestCost = requestCostDecimal.toNumber();
+				const cost = inputCostDecimal.plus(requestCostDecimal).toNumber();
+				const contentType =
+					OPENAI_CONTENT_TYPES[responseFormat] ?? "audio/mpeg";
+				if (!billable) {
+					logger.warn("Speech API - no audio in JSON response", {
+						requestId,
+						model: upstreamModel,
+					});
+				}
+
+				routingAttempts.push(
+					buildRoutingAttempt(
+						providerId,
+						modelDefId,
+						billable ? upstreamResponse.status : 502,
+						billable ? "none" : "upstream_error",
+						billable,
+						{
+							apiKeyHash: usedApiKeyHash,
+							credentialSource,
+							providerKeyId,
+							providerKeyLabel: keyLabel,
+							logId: finalLogId,
+						},
+					),
+				);
+
+				await insertLog(
+					{
+						...baseLogEntry,
+						id: finalLogId,
+						upstreamRequestId,
+						routingMetadata: buildSpeechRoutingMetadata(
+							usedApiKeyHash,
+							credentialSource,
+							usedProviderKey,
+						),
+						duration,
+						timeToFirstToken: null,
+						timeToFirstReasoningToken: null,
+						responseSize: billable ? audio.length : upstreamText.length,
+						content: billable
+							? `[audio: ${audio.length} bytes, ${contentType}]`
+							: null,
+						reasoningContent: null,
+						finishReason: billable ? "stop" : "upstream_error",
+						promptTokens: null,
+						completionTokens: null,
+						totalTokens: null,
+						reasoningTokens: null,
+						cachedTokens: null,
+						hasError: !billable,
+						streamed: false,
+						canceled: false,
+						errorDetails: billable
+							? null
+							: {
+									statusCode: 502,
+									statusText: "no_audio",
+									responseText: upstreamText.slice(0, 2000),
+								},
+						inputCost,
+						outputCost: 0,
+						cachedInputCost: 0,
+						requestCost,
+						webSearchCost: 0,
+						imageInputTokens: null,
+						imageOutputTokens: null,
+						imageInputCost: null,
+						imageOutputCost: null,
+						cost,
+						estimatedCost: false,
+						discount: null,
+						pricingTier: null,
+						dataStorageCost: calculateDataStorageCost(
+							null,
+							null,
+							null,
+							null,
+							retentionLevel,
+						),
+						cached: false,
+						toolResults: null,
+					},
+					{ retentionLevel },
+				);
+
+				if (!billable) {
+					return c.json(
+						{
+							error: {
+								message: "The model did not return any audio.",
+								type: "upstream_error",
+								param: null,
+								code: "no_audio",
+							},
+						} satisfies SpeechErrorBody,
+						502,
+					);
+				}
+				if (clientSse) {
+					return speechEventsResponse(c, audio, requestId, {
+						input_characters: characters,
+						...usageCost(cost, {
+							input_cost: inputCost,
+							request_cost: requestCost,
+						}),
+					});
+				}
+				return c.body(toArrayBuffer(audio), 200, {
+					"Content-Type": contentType,
+					"Content-Length": String(audio.length),
+					"x-request-id": requestId,
+				});
+			}
+
 			// Alibaba (DashScope): the non-streaming TTS response carries a
 			// short-lived URL to the synthesized WAV file, which the gateway
-			// downloads and returns as binary. Billed by input characters like the
-			// other character-priced TTS models.
+			// downloads and returns as binary. Character-priced models bill
+			// DashScope's reported character count (each CJK character counts as
+			// two, SSML tags are excluded); token-priced models bill its reported
+			// input and output tokens.
 			if (dashScope) {
 				const {
 					out,
@@ -2159,8 +2558,21 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 							error: {
 								message:
 									downloadError !== null
-										? `Failed to download synthesized audio: ${downloadError}`
-										: (dashScopeJson.message ??
+										? clientFacingUpstreamFailureMessage(
+												providerId,
+												"Failed to download synthesized audio",
+												downloadError,
+												credentialSource,
+											)
+										: ((dashScopeJson.message
+												? platformEmbeddedErrorMessage({
+														provider: providerId,
+														error: { ...dashScopeJson },
+														responseText: upstreamText,
+														credentialSource,
+													})
+												: null) ??
+											dashScopeJson.message ??
 											"The model did not return any audio. The content may have been filtered."),
 								type: redirectBlocked ? "client_error" : "upstream_error",
 								param: null,
@@ -2171,14 +2583,34 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					);
 				}
 
-				const characters = request.input.length;
-				const inputCostDecimal = new Decimal(characters).mul(
-					mapping.inputCharacterPrice ?? "0",
+				const billByTokens = mapping.inputCharacterPrice === undefined;
+				const usage = dashScopeJson.usage;
+				const characters =
+					usageCount(usage?.characters) ?? request.input.length;
+				const inputTokens = billByTokens
+					? usageCount(usage?.input_tokens)
+					: null;
+				const outputTokens = billByTokens
+					? usageCount(usage?.output_tokens)
+					: null;
+				const totalTokens =
+					inputTokens !== null || outputTokens !== null
+						? (inputTokens ?? 0) + (outputTokens ?? 0)
+						: null;
+				const inputCostDecimal = billByTokens
+					? new Decimal(inputTokens ?? 0).mul(mapping.inputPrice ?? "0")
+					: new Decimal(characters).mul(mapping.inputCharacterPrice ?? "0");
+				const outputCostDecimal = new Decimal(outputTokens ?? 0).mul(
+					mapping.outputAudioPrice ?? mapping.outputPrice ?? "0",
 				);
 				const requestCostDecimal = new Decimal(mapping.requestPrice ?? "0");
 				const inputCost = inputCostDecimal.toNumber();
+				const outputCost = outputCostDecimal.toNumber();
 				const requestCost = requestCostDecimal.toNumber();
-				const cost = inputCostDecimal.plus(requestCostDecimal).toNumber();
+				const cost = inputCostDecimal
+					.plus(outputCostDecimal)
+					.plus(requestCostDecimal)
+					.toNumber();
 
 				routingAttempts.push(
 					buildRoutingAttempt(
@@ -2214,9 +2646,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						content: `[audio: ${out.length} bytes, audio/wav]`,
 						reasoningContent: null,
 						finishReason: "stop",
-						promptTokens: null,
-						completionTokens: null,
-						totalTokens: null,
+						promptTokens: inputTokens?.toString() ?? null,
+						completionTokens: outputTokens?.toString() ?? null,
+						totalTokens: totalTokens?.toString() ?? null,
 						reasoningTokens: null,
 						cachedTokens: null,
 						hasError: false,
@@ -2224,7 +2656,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						canceled: false,
 						errorDetails: null,
 						inputCost,
-						outputCost: 0,
+						outputCost,
 						cachedInputCost: 0,
 						requestCost,
 						webSearchCost: 0,
@@ -2233,13 +2665,14 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						imageInputCost: null,
 						imageOutputCost: null,
 						cost,
-						estimatedCost: false,
+						estimatedCost:
+							billByTokens && (inputTokens === null || outputTokens === null),
 						discount: null,
 						pricingTier: null,
 						dataStorageCost: calculateDataStorageCost(
+							inputTokens,
 							null,
-							null,
-							null,
+							outputTokens,
 							null,
 							retentionLevel,
 						),
@@ -2250,13 +2683,29 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				);
 
 				if (clientSse) {
-					return speechEventsResponse(c, out, requestId, {
-						input_characters: characters,
-						...usageCost(cost, {
-							input_cost: inputCost,
-							request_cost: requestCost,
-						}),
-					});
+					return speechEventsResponse(
+						c,
+						out,
+						requestId,
+						billByTokens
+							? {
+									input_tokens: inputTokens,
+									output_tokens: outputTokens,
+									total_tokens: totalTokens,
+									...usageCost(cost, {
+										input_cost: inputCost,
+										output_cost: outputCost,
+										request_cost: requestCost,
+									}),
+								}
+							: {
+									input_characters: characters,
+									...usageCost(cost, {
+										input_cost: inputCost,
+										request_cost: requestCost,
+									}),
+								},
+					);
 				}
 				return c.body(toArrayBuffer(out), 200, {
 					"Content-Type": "audio/wav",

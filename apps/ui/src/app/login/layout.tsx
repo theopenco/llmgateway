@@ -1,12 +1,13 @@
 import { AuthBrandPanel } from "@/components/auth/auth-brand-panel";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 
 export const metadata: Metadata = {
 	title: "Log In",
-	description:
-		"Log in to your LLM Gateway account to manage API keys, monitor usage, and access 200+ AI models through one unified API.",
+	description: `Log in to your LLM Gateway account to manage API keys, monitor usage, and access ${MARKETING_STATS.models} AI models through one unified API.`,
 	robots: { index: false, follow: false },
 };
 

@@ -1,4 +1,13 @@
-import { and, db, eq, isNull, or, sql, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	isNull,
+	or,
+	REFUND_TRANSACTION_TYPES,
+	sql,
+	tables,
+} from "@llmgateway/db";
 
 import {
 	PAID_PLAN_TRANSACTION_TYPES,
@@ -7,6 +16,10 @@ import {
 
 const paidTypes = sql.join(
 	PAID_PLAN_TRANSACTION_TYPES.map((type) => sql`${type}`),
+	sql`, `,
+);
+const refundTypes = sql.join(
+	REFUND_TRANSACTION_TYPES.map((type) => sql`${type}`),
 	sql`, `,
 );
 
@@ -35,7 +48,7 @@ export async function loadDevPassMemberships(): Promise<DevPassMembership[]> {
 						select 1 from "transaction" refund
 						where refund.organization_id = paid.organization_id
 							and refund.related_transaction_id = paid.id
-							and refund.type = 'credit_refund'
+							and refund.type in (${refundTypes})
 					)
 			)`,
 		})

@@ -27,7 +27,11 @@ import {
 	startTieredContentFilter,
 	type TieredContentFilterOutcome,
 } from "@/chat/tools/run-tiered-content-filter.js";
-import { resolveTieredContentFilterPlan } from "@/chat/tools/tiered-content-filter.js";
+import {
+	getContentFilterEvaluationMessage,
+	isContentFilterBlocked,
+	resolveTieredContentFilterPlan,
+} from "@/chat/tools/tiered-content-filter.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
@@ -76,6 +80,11 @@ import {
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
+import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
+import { markRequestLogged } from "@/lib/request-log-context.js";
+import { resolveModelDeployment } from "@/lib/resolve-model-deployment.js";
+import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
@@ -101,11 +110,11 @@ import {
 import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
+	getProviderDefinition,
 	models as modelDefinitions,
 	resolveVertexTokenType,
 	type VertexTokenType,
 } from "@llmgateway/models";
-import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -144,8 +153,13 @@ const embeddingRequestSchema = z.object({
 	}),
 	dimensions: z.number().int().positive().optional().openapi({
 		description:
-			"Number of dimensions for the output embeddings. Only supported by models that allow shortening output (e.g. `text-embedding-3-*`, `gemini-embedding-*`, `qwen3-embedding-8b`).",
+			"Number of dimensions for the output embeddings. Only supported by models that allow shortening output (e.g. `text-embedding-3-*`, `gemini-embedding-*`, `qwen3-embedding-8b`, `titan-embed-text-v2`).",
 		example: 1536,
+	}),
+	input_type: z.enum(["query", "document"]).optional().openapi({
+		description:
+			"Whether the inputs are search queries or documents to index. Used by models that embed the two differently (Perplexity `pplx-embed-v2-*`, default `document`); ignored by other models.",
+		example: "document",
 	}),
 	user: z.string().optional().openapi({
 		description:
@@ -259,6 +273,21 @@ function getResponseContent(responseJson: unknown): string | null {
 	return JSON.stringify(summary);
 }
 
+/** Output sizes of Titan Text Embeddings V2 on Bedrock (default 1024). */
+const TITAN_EMBEDDING_DIMENSIONS = [256, 512, 1024];
+
+/** Decodes a base64 string of signed int8 values (one per dimension). */
+function decodeInt8Base64(value: unknown): number[] | null {
+	if (typeof value !== "string") {
+		return null;
+	}
+	const bytes = decodeBase64(value);
+	if (!bytes || bytes.length === 0) {
+		return null;
+	}
+	return Array.from(bytes, (_, i) => bytes.readInt8(i));
+}
+
 function packFloat32Base64(values: number[]): string {
 	const buffer = new ArrayBuffer(values.length * 4);
 	const view = new DataView(buffer);
@@ -294,9 +323,10 @@ function findEmbeddingMapping(modelId: string): {
 			if (requestedProvider && candidate.providerId !== requestedProvider) {
 				continue;
 			}
-			if (model.id === modelKey) {
+			const deployment = resolveModelDeployment(model, candidate, modelKey);
+			if (deployment) {
 				return {
-					mapping: candidate,
+					mapping: deployment,
 					modelDef: model,
 					modelDefId: model.id,
 					explicitProvider: requestedProvider !== undefined,
@@ -342,18 +372,13 @@ async function assertCreditsAvailableForEmbedding(
 	modelDef: ModelDefinition,
 	insufficientCreditsMessage: string,
 	devPlanCreditLimitMessage: (renewalDate: string) => string,
-	walletFunded = false,
 ) {
 	// Per-org daily/monthly USD spend caps, checked even when the org has
 	// credits (a funded org can still hit its cap). Free models are exempt; the
 	// kind/enterprise/enabled gates live inside the helper, which also sets
-	// Retry-After and the X-RateLimit-* reset headers on the 429. Wallet-funded
-	// end-user sessions bill the wallet, not org credits — their inference is
-	// exempt from the org cap (the credit checks below still gate the wallet's
-	// mirrored balance).
-	if (!walletFunded) {
-		await assertSpendLimit(c, organization, modelDef.free ?? false);
-	}
+	// Retry-After and the X-RateLimit-* reset headers on the 429. Wallets of
+	// end-user sessions only need a balance.
+	await assertSpendLimit(c, organization, modelDef.free ?? false);
 
 	const {
 		devPlanCreditsRemaining,
@@ -464,6 +489,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 		model: requestedModel,
 		encoding_format,
 		dimensions,
+		input_type,
 	} = validationResult.data;
 
 	// Authenticate before model resolution so unauthenticated callers get a
@@ -525,7 +551,10 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 
 	if (
 		isTokenIdInput &&
-		(providerId === "google-ai-studio" || providerId === "google-vertex")
+		(providerId === "google-ai-studio" ||
+			providerId === "google-vertex" ||
+			providerId === "perplexity" ||
+			providerId === "aws-bedrock")
 	) {
 		return c.json(
 			{
@@ -681,6 +710,13 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	const isGoogleAiStudio = providerId === "google-ai-studio";
 	const isGoogleVertex = providerId === "google-vertex";
 	const isDeepInfra = providerId === "deepinfra";
+	const isPerplexity = providerId === "perplexity";
+	const isBedrock = providerId === "aws-bedrock";
+	const regionBaseUrl = mapping.region
+		? getProviderDefinition(providerId)?.regionConfig?.endpointMap[
+				mapping.region
+			]
+		: undefined;
 	const googleInputs: string[] =
 		isGoogleAiStudio || isGoogleVertex
 			? Array.isArray(input)
@@ -751,7 +787,6 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				`Organization ${retryOrganization.id} has insufficient credits`,
 				(renewalDate) =>
 					`Dev Plan credit limit reached. Upgrade your plan or wait for renewal on ${renewalDate}.`,
-				Boolean(wallet),
 			);
 
 			const platformCredential = await resolvePlatformCredential(providerId, {
@@ -786,7 +821,6 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					"No API key set for provider and organization has insufficient credits",
 					(renewalDate) =>
 						`No API key set for provider. Dev Plan credit limit reached. Upgrade your plan or wait for renewal on ${renewalDate}.`,
-					Boolean(wallet),
 				);
 
 				const platformCredential = await resolvePlatformCredential(providerId, {
@@ -839,6 +873,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 							configIndex,
 							variant: envVariant,
 						}) ??
+						regionBaseUrl ??
 						getProviderDefaultBaseUrl(providerId)),
 		);
 		if (!resolvedBaseUrl) {
@@ -958,6 +993,59 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 			if (encoding_format !== undefined) {
 				requestBody.encoding_format = encoding_format;
 			}
+			if (dimensions !== undefined) {
+				requestBody.dimensions = dimensions;
+			}
+		} else if (isBedrock) {
+			// Titan embeds one text per InvokeModel call. As on Vertex, batches are
+			// rejected rather than silently fanned out.
+			const texts = Array.isArray(input) ? input : [input];
+			if (texts.length !== 1) {
+				return {
+					kind: "json_error",
+					status: 400,
+					body: {
+						error: {
+							message: `Model ${modelDefId} accepts only one input per request. Pass a single string and send one request per text.`,
+							type: "invalid_request_error",
+							param: "input",
+							code: "batch_not_supported",
+						},
+					},
+				};
+			}
+			if (
+				dimensions !== undefined &&
+				!TITAN_EMBEDDING_DIMENSIONS.includes(dimensions)
+			) {
+				return {
+					kind: "json_error",
+					status: 400,
+					body: {
+						error: {
+							message: `Model ${modelDefId} supports dimensions ${TITAN_EMBEDDING_DIMENSIONS.join(", ")}.`,
+							type: "invalid_request_error",
+							param: "dimensions",
+							code: "unsupported_dimensions",
+						},
+					},
+				};
+			}
+			upstreamUrl = `${resolvedBaseUrl}/model/${upstreamModel}/invoke`;
+			requestBody = {
+				inputText: texts[0],
+				...(dimensions !== undefined ? { dimensions } : {}),
+			};
+		} else if (isPerplexity) {
+			// Perplexity v2 embeddings require input_type and return only base64
+			// int8 (or binary); the response is decoded back to OpenAI's shape.
+			upstreamUrl = `${resolvedBaseUrl}/v1/embeddings`;
+			requestBody = {
+				input,
+				model: upstreamModel,
+				input_type: input_type ?? "document",
+				encoding_format: "base64_int8",
+			};
 			if (dimensions !== undefined) {
 				requestBody.dimensions = dimensions;
 			}
@@ -1161,6 +1249,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 		}
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
+		markRequestLogged(logData.id);
 		void trackPendingWork(
 			pendingTieredContentFilter
 				.then((tiered) => publishLog(tiered, logData, options))
@@ -1173,7 +1262,14 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 		);
 	};
 
-	if (tieredContentFilter?.evaluation.action === "blocked") {
+	if (
+		tieredContentFilter &&
+		isContentFilterBlocked(tieredContentFilter.evaluation)
+	) {
+		const blockMessage = getContentFilterEvaluationMessage(
+			tieredContentFilterPlan,
+			tieredContentFilter.evaluation,
+		);
 		const blocked = describeAttempt(attempt);
 		try {
 			await insertLog(
@@ -1188,7 +1284,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					duration: Date.now() - startedAt,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
-					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
+					responseSize: blockMessage.length,
 					content: null,
 					reasoningContent: null,
 					finishReason: "llmgateway_content_filter",
@@ -1205,7 +1301,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					errorDetails: {
 						statusCode: 403,
 						statusText: "Forbidden",
-						responseText: GATEWAY_CONTENT_FILTER_MESSAGE,
+						responseText: blockMessage,
 					},
 					inputCost: 0,
 					outputCost: 0,
@@ -1232,7 +1328,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				error: toError(error),
 			});
 		}
-		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
+		throw new HTTPException(403, { message: blockMessage });
 	}
 
 	const controller = new AbortController();
@@ -1297,10 +1393,26 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 							)
 						);
 					}
+					if (isBedrock) {
+						return validVector(body.embedding, dimensions);
+					}
 					const expected =
 						Array.isArray(input) && typeof input[0] !== "number"
 							? input.length
 							: 1;
+					if (isPerplexity) {
+						return (
+							Array.isArray(body.data) &&
+							body.data.length === expected &&
+							body.data.every((item) => {
+								const values = decodeInt8Base64(item?.embedding);
+								return (
+									values !== null &&
+									(dimensions === undefined || values.length === dimensions)
+								);
+							})
+						);
+					}
 					return (
 						expected > 0 &&
 						Array.isArray(body.data) &&
@@ -1452,6 +1564,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 									? "Upstream provider timeout"
 									: "Failed to connect to provider",
 								fetchError.message,
+								credentialSource,
 							),
 							type: isTimeout ? "upstream_timeout" : "upstream_error",
 							param: null,
@@ -1494,6 +1607,22 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				}
 
 				const finishReason = getFinishReasonFromError(status, upstreamText);
+				if (hasBlockedSafetyIdentifierError(upstreamText)) {
+					reportBlockedSafetyIdentifier({
+						organizationId: project.organizationId,
+						projectId: project.id,
+						apiKeyId: apiKey.id,
+						requestId,
+						usedProvider: providerId,
+						usedModel: upstreamModel,
+						sentSafetyIdentifier:
+							!attempt.providerKey &&
+							forwardedSafetyIdentifier(
+								attempt.managedKey,
+								safetyIdentifier,
+							) !== undefined,
+					});
+				}
 				const nextAttempt = shouldRetryAlternateKey(
 					finishReason,
 					status,
@@ -1581,6 +1710,23 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				if (willRetry && nextAttempt) {
 					attempt = nextAttempt;
 					continue;
+				}
+
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
+					finishReason,
+					credentialSource,
+				});
+				if (accountError) {
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
 				}
 
 				// Stealth providers: never pass the raw upstream error body through
@@ -1736,6 +1882,81 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					estimatedUsage = true;
 				} else {
 					promptTokens = upstreamTokenSum;
+				}
+				totalTokens = promptTokens;
+				normalizedResponse = {
+					object: "list",
+					data,
+					model: responseModel,
+					usage: {
+						prompt_tokens: promptTokens,
+						total_tokens: totalTokens,
+					},
+				};
+			} else if (isBedrock) {
+				const upstream = upstreamJson as {
+					embedding: number[];
+					inputTextTokenCount?: unknown;
+				};
+				if (typeof upstream.inputTextTokenCount === "number") {
+					promptTokens = upstream.inputTextTokenCount;
+				} else {
+					promptTokens = normalizedMessages.reduce(
+						(sum, message) =>
+							sum + Math.max(1, Math.ceil(message.content.length / 4)),
+						0,
+					);
+					estimatedUsage = true;
+				}
+				totalTokens = promptTokens;
+				normalizedResponse = {
+					object: "list",
+					data: [
+						{
+							object: "embedding" as const,
+							index: 0,
+							embedding:
+								encoding_format === "base64"
+									? packFloat32Base64(upstream.embedding)
+									: upstream.embedding,
+						},
+					],
+					model: responseModel,
+					usage: {
+						prompt_tokens: promptTokens,
+						total_tokens: totalTokens,
+					},
+				};
+			} else if (isPerplexity) {
+				const upstream =
+					upstreamJson && typeof upstreamJson === "object"
+						? (upstreamJson as Record<string, unknown>)
+						: {};
+				const items = Array.isArray(upstream.data)
+					? (upstream.data as Array<Record<string, unknown>>)
+					: [];
+				const wantsBase64 = encoding_format === "base64";
+				const data = items.map((item, index) => {
+					const values = decodeInt8Base64(item.embedding) ?? [];
+					return {
+						object: "embedding" as const,
+						index: typeof item.index === "number" ? item.index : index,
+						embedding: wantsBase64 ? packFloat32Base64(values) : values,
+					};
+				});
+				const usage =
+					upstream.usage && typeof upstream.usage === "object"
+						? (upstream.usage as Record<string, unknown>)
+						: undefined;
+				if (typeof usage?.prompt_tokens === "number") {
+					promptTokens = usage.prompt_tokens;
+				} else {
+					promptTokens = normalizedMessages.reduce(
+						(sum, message) =>
+							sum + Math.max(1, Math.ceil(message.content.length / 4)),
+						0,
+					);
+					estimatedUsage = true;
 				}
 				totalTokens = promptTokens;
 				normalizedResponse = {

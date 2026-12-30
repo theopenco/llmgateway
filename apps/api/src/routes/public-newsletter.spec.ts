@@ -197,7 +197,9 @@ afterEach(() => {
 
 describe("signing up", () => {
 	test("sends a confirmation link and adds nobody to the list", async () => {
-		const send = vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue();
+		const send = vi
+			.spyOn(email, "sendTransactionalEmail")
+			.mockResolvedValue(true);
 		const contacts = new Map<string, FakeContact>();
 		const upstream = fakeResend(contacts);
 		const address = newEmail();
@@ -227,7 +229,9 @@ describe("signing up", () => {
 	});
 
 	test("answers the same for an address that is already a contact", async () => {
-		const send = vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue();
+		const send = vi
+			.spyOn(email, "sendTransactionalEmail")
+			.mockResolvedValue(true);
 		const known = newEmail();
 		const upstream = fakeResend(
 			new Map([[known, contact({ unsubscribed: true })]]),
@@ -243,7 +247,9 @@ describe("signing up", () => {
 	});
 
 	test("mails one mailbox at most twice an hour, plus-addresses included", async () => {
-		const send = vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue();
+		const send = vi
+			.spyOn(email, "sendTransactionalEmail")
+			.mockResolvedValue(true);
 		const id = randomUUID();
 
 		const statuses = [];
@@ -260,7 +266,9 @@ describe("signing up", () => {
 	});
 
 	test("counts Gmail's dotted and googlemail spellings as one mailbox", async () => {
-		const send = vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue();
+		const send = vi
+			.spyOn(email, "sendTransactionalEmail")
+			.mockResolvedValue(true);
 		const name = `u${randomUUID().replaceAll("-", "")}`;
 		const dotted = `${name.slice(0, 4)}.${name.slice(4)}`;
 
@@ -282,7 +290,9 @@ describe("signing up", () => {
 	});
 
 	test("mails one mailbox at most three times a day", async () => {
-		const send = vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue();
+		const send = vi
+			.spyOn(email, "sendTransactionalEmail")
+			.mockResolvedValue(true);
 		const address = newEmail();
 
 		for (let hour = 0; hour < 4; hour++) {
@@ -298,7 +308,7 @@ describe("signing up", () => {
 			.spyOn(email, "sendTransactionalEmail")
 			.mockRejectedValueOnce(new Error("Resend API error: down"))
 			.mockRejectedValueOnce(new Error("Resend API error: down"))
-			.mockResolvedValue();
+			.mockResolvedValue(true);
 		const address = newEmail();
 
 		const statuses = [];
@@ -328,7 +338,9 @@ describe("signing up", () => {
 	});
 
 	test("mails nobody while the caps cannot be checked", async () => {
-		const send = vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue();
+		const send = vi
+			.spyOn(email, "sendTransactionalEmail")
+			.mockResolvedValue(true);
 		vi.spyOn(rateLimit, "tryConsumeRateLimit").mockResolvedValue("unavailable");
 
 		const response = await post("subscribe", { email: newEmail() });
@@ -353,7 +365,9 @@ describe("signing up", () => {
 
 	test("stops before sending when the topic is not configured", async () => {
 		vi.stubEnv("RESEND_NEWSLETTER_TOPIC_ID", "");
-		const send = vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue();
+		const send = vi
+			.spyOn(email, "sendTransactionalEmail")
+			.mockResolvedValue(true);
 
 		const response = await post("subscribe", { email: newEmail() });
 

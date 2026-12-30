@@ -37,7 +37,7 @@ Each batch is a `POST` with a JSON body of `{ stream, source, events }` and thes
 
 Respond with any `2xx` status to accept the batch.
 
-- Events are delivered in order, in batches of up to 500.
+- Events are delivered in order, in batches of up to 500. A batch with large events holds fewer.
 - A stream keeps a cursor and advances it only after your endpoint accepts a batch. A failed batch is retried, so delivery is at least once; deduplicate on the event `id`.
 - Events are usually sent within 30 seconds. Delivery waits for database writes still in progress, so late writes are never skipped; while a long write runs, events can arrive a few minutes later.
 - New streams start with events created after they were added. Use replay to backfill.

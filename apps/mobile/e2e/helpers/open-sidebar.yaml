@@ -1,22 +1,20 @@
 appId: io.llmgateway.lounge
 ---
-- runFlow: close-chat-options.yaml
-- retry:
-    maxRetries: 3
+- repeat:
+    times: 4
+    while:
+      visible:
+        id: "BackButton"
     commands:
-      - runFlow:
-          when:
-            visible:
-              id: "BackButton"
-          commands:
-            - tapOn:
-                id: "BackButton"
-      - extendedWaitUntil:
-          visible: "Open sidebar|Close sidebar"
-          timeout: 5000
+      - tapOn:
+          id: "BackButton"
+      - waitForAnimationToEnd:
+          timeout: 1500
 - runFlow:
     when:
       visible: "Open sidebar"
     commands:
       - tapOn: "Open sidebar"
-- assertVisible: "Close sidebar"
+- extendedWaitUntil:
+    visible: "Your settings"
+    timeout: 10000

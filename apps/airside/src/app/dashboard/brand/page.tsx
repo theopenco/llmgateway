@@ -3,6 +3,7 @@
 import {
 	BadgeCheck,
 	Building2,
+	FileCheck2,
 	Globe,
 	Hourglass,
 	ImageIcon,
@@ -15,11 +16,14 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useMemo, useState } from "react";
 import { toast } from "sonner";
 
+import { AuditReportField } from "@/components/brand/AuditReportField";
 import { BrandPreview } from "@/components/brand/BrandPreview";
 import {
 	changedProfileKeys,
 	countryName,
+	draftToPublicPolicy,
 	HEADQUARTERS_CODES,
+	joinList,
 	profileFieldError,
 	profilePatchBody,
 	profileToDraft,
@@ -42,14 +46,27 @@ import {
 import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
+import {
+	AUDIT_REPORT_LABELS,
+	AUDITED_CERTIFICATIONS,
+	type AuditedCertification,
+	type AuditReportKind,
+	MAX_AUDIT_REPORT_SIZE_LABEL,
+	requiredAuditReport,
+} from "@llmgateway/shared/airside-audit-reports";
+
+import type { MissingReport } from "@/components/brand/AuditReportField";
 import type {
 	CompanyClaim,
 	ProfileDraft,
 	ProfileKey,
+	ProfilePatchBody,
 	Soc2State,
 	TriState,
 } from "@/components/brand/carrier-profile";
 import type { ReactNode } from "react";
+
+type ReportFiles = Partial<Record<AuditReportKind, File>>;
 
 const NOT_STATED = "__none";
 
@@ -237,6 +254,30 @@ const SOC2_OPTIONS: { value: Soc2State; label: string }[] = [
 	{ value: "unknown", label: "Not stated" },
 ];
 
+function readBase64(file: File): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => {
+			const dataUrl = String(reader.result);
+			resolve(dataUrl.slice(dataUrl.indexOf(",") + 1));
+		};
+		reader.onerror = () =>
+			reject(new Error(`Could not read ${file.name}. Attach it again.`));
+		reader.readAsDataURL(file);
+	});
+}
+
+async function reportUploads(files: { kind: AuditReportKind; file: File }[]) {
+	const uploads: NonNullable<ProfilePatchBody["auditReports"]> = {};
+	for (const { kind, file } of files) {
+		uploads[kind] = {
+			fileName: file.name,
+			contentBase64: await readBase64(file),
+		};
+	}
+	return uploads;
+}
+
 function brandingBaseline(claim: CompanyClaim) {
 	const pending = claim.pendingBranding;
 	return {
@@ -269,7 +310,10 @@ function BrandEditor({
 	const [name, setName] = useState(baseline.name);
 	const [logoUrl, setLogoUrl] = useState<string | null>(baseline.logoUrl);
 	const [iconUrl, setIconUrl] = useState<string | null>(baseline.iconUrl);
-	const [profile, setProfile] = useState<ProfileDraft>(initialProfile);
+	// Only the edited fields: the rest follow what the crew saves elsewhere.
+	const [edits, setEdits] = useState<Partial<ProfileDraft>>({});
+	const profile = { ...initialProfile, ...edits };
+	const [reportFiles, setReportFiles] = useState<ReportFiles>({});
 	const [saving, setSaving] = useState(false);
 
 	const updateBranding = api.useMutation("patch", "/airside/claims/{id}");
@@ -285,7 +329,19 @@ function BrandEditor({
 	const brandingDirty = nameChanged || logoChanged || iconChanged;
 	const profileChanges = changedProfileKeys(profile, initialProfile);
 	const profileDirty = profileChanges.length > 0;
-	const dirty = brandingDirty || profileDirty;
+	const statedReports = AUDITED_CERTIFICATIONS.flatMap(
+		(certification) => statedReport(certification) ?? [],
+	);
+	const newReports = statedReports.flatMap(({ kind, file }) =>
+		file ? [{ kind, file }] : [],
+	);
+	const reportsToAttach = statedReports.flatMap(
+		({ kind, report, missing, file }) =>
+			missing === "required" && !report && !file
+				? [AUDIT_REPORT_LABELS[kind]]
+				: [],
+	);
+	const dirty = brandingDirty || profileDirty || newReports.length > 0;
 	const nameError =
 		trimmedName.length < 2 ? "Use at least 2 characters." : null;
 	const blockingProfileErrors = profileChanges.filter(
@@ -295,19 +351,80 @@ function BrandEditor({
 		dirty &&
 		!saving &&
 		!(nameChanged && nameError) &&
-		blockingProfileErrors.length === 0;
+		blockingProfileErrors.length === 0 &&
+		reportsToAttach.length === 0;
 	const isLive = claim.status === "active";
 	const policyLocked = claim.kind === "catalogue";
 
+	// Setting a field back to its saved value is no edit.
 	function setField(key: ProfileKey, value: string) {
-		setProfile((current) => ({ ...current, [key]: value }));
+		setEdits(({ [key]: _previous, ...others }) =>
+			value === initialProfile[key] ? others : { ...others, [key]: value },
+		);
+	}
+
+	/** The report behind the certification as drafted, or null without one. */
+	function statedReport(certification: AuditedCertification) {
+		const kind = requiredAuditReport(
+			certification,
+			draftToPublicPolicy(profile),
+		);
+		if (!kind) {
+			return null;
+		}
+		const missing: MissingReport = profileChanges.includes(certification)
+			? "required"
+			: claim.auditReportsMissing.includes(kind)
+				? "overdue"
+				: "reviewed";
+		return {
+			kind,
+			missing,
+			report: claim.auditReports.find((report) => report.kind === kind),
+			file: reportFiles[kind],
+		};
+	}
+
+	function reportField(certification: AuditedCertification) {
+		const stated = statedReport(certification);
+		if (stated) {
+			return (
+				<AuditReportField
+					id={`report-${certification}`}
+					kind={stated.kind}
+					claimId={claim.id}
+					report={stated.report}
+					missing={stated.missing}
+					file={stated.file}
+					disabled={saving}
+					onChange={(next) =>
+						setReportFiles((current) => ({ ...current, [stated.kind]: next }))
+					}
+				/>
+			);
+		}
+		const savedKind = requiredAuditReport(certification, claim.profile);
+		const withdrawn = claim.auditReports.find(
+			(report) => report.kind === savedKind,
+		);
+		return withdrawn ? (
+			<p
+				className="text-muted-foreground text-xs break-words"
+				data-testid={`report-${certification}-withdrawn`}
+			>
+				{policyLocked && profile[certification] === "unknown"
+					? `Saving goes back to the status we reviewed, and deletes ${withdrawn.fileName} unless it proves that one.`
+					: `Saving deletes ${withdrawn.fileName} from our records.`}
+			</p>
+		) : null;
 	}
 
 	function discard() {
 		setName(baseline.name);
 		setLogoUrl(baseline.logoUrl);
 		setIconUrl(baseline.iconUrl);
-		setProfile(initialProfile);
+		setEdits({});
+		setReportFiles({});
 	}
 
 	async function save() {
@@ -325,12 +442,24 @@ function BrandEditor({
 				});
 				done.push(isLive ? "Branding filed for review" : "Branding updated");
 			}
-			if (profileDirty) {
+			if (profileDirty || newReports.length > 0) {
 				await updateProfile.mutateAsync({
 					params: { path: { id: claim.id } },
-					body: profilePatchBody(profile, initialProfile),
+					body: {
+						...profilePatchBody(profile, initialProfile),
+						...(newReports.length > 0
+							? { auditReports: await reportUploads(newReports) }
+							: {}),
+					},
 				});
-				done.push("Public profile updated");
+				if (profileDirty) {
+					done.push("Public profile updated");
+				}
+				if (newReports.length > 0) {
+					done.push(
+						newReports.length > 1 ? "Reports attached" : "Report attached",
+					);
+				}
 			}
 			await invalidate();
 			toast.success(`${done.join(" · ")}.`);
@@ -562,6 +691,20 @@ function BrandEditor({
 							options={TRI_OPTIONS}
 							onChange={(value) => setField("promptLogging", value)}
 						/>
+						<Segmented
+							name="profile-gdpr"
+							label="GDPR compliant"
+							value={profile.gdpr}
+							options={TRI_OPTIONS}
+							onChange={(value) => setField("gdpr", value)}
+						/>
+						<Segmented
+							name="profile-hipaa"
+							label="HIPAA compliant"
+							value={profile.hipaa}
+							options={TRI_OPTIONS}
+							onChange={(value) => setField("hipaa", value)}
+						/>
 						<TextField
 							field="retentionPeriod"
 							label="Retention"
@@ -572,35 +715,42 @@ function BrandEditor({
 							maxLength={100}
 							hint="How long prompts and completions are kept, if at all."
 						/>
-						<Segmented
-							name="profile-gdpr"
-							label="GDPR compliant"
-							value={profile.gdpr}
-							options={TRI_OPTIONS}
-							onChange={(value) => setField("gdpr", value)}
-						/>
-						<Segmented
-							name="profile-iso27001"
-							label="ISO 27001 certified"
-							value={profile.iso27001}
-							options={TRI_OPTIONS}
-							onChange={(value) => setField("iso27001", value)}
-						/>
-						<Segmented
-							name="profile-hipaa"
-							label="HIPAA compliant"
-							value={profile.hipaa}
-							options={TRI_OPTIONS}
-							onChange={(value) => setField("hipaa", value)}
-						/>
-						<Segmented
-							name="profile-soc2"
-							label="SOC 2"
-							value={profile.soc2}
-							options={SOC2_OPTIONS}
-							onChange={(value) => setField("soc2", value)}
-							className="sm:col-span-2"
-						/>
+					</div>
+
+					<div className="border-border space-y-4 border-t pt-5">
+						<div className="space-y-1.5">
+							<p className="text-muted-foreground flex items-center gap-2 font-mono text-[0.65rem] tracking-[0.2em] uppercase">
+								<FileCheck2 className="size-3.5" aria-hidden /> Audited
+								certifications
+							</p>
+							<p className="text-muted-foreground text-xs leading-relaxed">
+								These need proof: attach the auditor&apos;s document as a PDF,
+								up to {MAX_AUDIT_REPORT_SIZE_LABEL}. Only your crew and LLM
+								Gateway can open it. Don&apos;t have it yet? Leave{" "}
+								<span className="text-foreground font-medium">Not stated</span>{" "}
+								and set it later.
+							</p>
+						</div>
+						<div className="space-y-2">
+							<Segmented
+								name="profile-soc2"
+								label="SOC 2"
+								value={profile.soc2}
+								options={SOC2_OPTIONS}
+								onChange={(value) => setField("soc2", value)}
+							/>
+							{reportField("soc2")}
+						</div>
+						<div className="space-y-2">
+							<Segmented
+								name="profile-iso27001"
+								label="ISO 27001 certified"
+								value={profile.iso27001}
+								options={TRI_OPTIONS}
+								onChange={(value) => setField("iso27001", value)}
+							/>
+							{reportField("iso27001")}
+						</div>
 					</div>
 				</Section>
 
@@ -613,16 +763,23 @@ function BrandEditor({
 						<div className="min-w-0 text-sm">
 							<p className="font-semibold">Unsaved changes</p>
 							<p className="text-muted-foreground text-xs">
-								{[
-									brandingDirty
-										? isLive
-											? "Branding goes to review"
-											: "Branding updates"
-										: null,
-									profileDirty ? "Profile applies immediately" : null,
-								]
-									.filter(Boolean)
-									.join(" · ")}
+								{reportsToAttach.length > 0
+									? `Attach your ${joinList(reportsToAttach)} to save, or set ${reportsToAttach.length > 1 ? "them" : "it"} later`
+									: [
+											brandingDirty
+												? isLive
+													? "Branding goes to review"
+													: "Branding updates"
+												: null,
+											profileDirty ? "Profile applies immediately" : null,
+											newReports.length > 1
+												? "Reports upload on save"
+												: newReports.length > 0
+													? "Report uploads on save"
+													: null,
+										]
+											.filter(Boolean)
+											.join(" · ")}
 								{blockingProfileErrors.length > 0
 									? " · fix the highlighted fields first"
 									: ""}
@@ -648,7 +805,11 @@ function BrandEditor({
 								{saving ? (
 									<Loader2 className="size-4 animate-spin" aria-hidden />
 								) : null}
-								{saving ? "Saving…" : "Save changes"}
+								{saving
+									? newReports.length > 0
+										? "Uploading…"
+										: "Saving…"
+									: "Save changes"}
 							</Button>
 						</div>
 					</div>

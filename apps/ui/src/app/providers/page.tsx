@@ -4,48 +4,25 @@ import { ProvidersGrid } from "@/components/providers/providers-grid";
 import { JsonLd } from "@/components/seo/json-ld";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import {
-	countApiModelsByProvider,
-	customCarrierGridProviders,
-	declaredComplianceByProvider,
-	listedProviders,
+	buildProviderDirectory,
 	uploadedMarksByProvider,
 } from "@/lib/providers-catalog";
+
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
 	title: "LLM Providers",
-	description:
-		"Browse 40+ LLM providers on LLM Gateway — OpenAI, Anthropic, Google, Groq, Mistral, DeepSeek, xAI, and more. One API for all of them.",
+	description: `Browse ${MARKETING_STATS.providers} providers on LLM Gateway. Compare supported models and pricing through one API.`,
 	alternates: { canonical: "/providers" },
 	openGraph: {
 		title: "LLM Providers | LLM Gateway",
-		description:
-			"Browse 40+ LLM providers on LLM Gateway — OpenAI, Anthropic, Google, Groq, Mistral, DeepSeek, xAI, and more.",
+		description: `Browse ${MARKETING_STATS.providers} providers on LLM Gateway. Compare supported models and pricing through one API.`,
 		url: "https://llmgateway.io/providers",
 		type: "website",
 	},
 };
-
-const collectionSchema = {
-	"@context": "https://schema.org",
-	"@type": "CollectionPage",
-	name: "LLM Providers",
-	description:
-		"Browse the LLM providers available through LLM Gateway — OpenAI, Anthropic, Google, Groq, Mistral, DeepSeek, xAI, and more. One API for all of them.",
-	url: "https://llmgateway.io/providers",
-	mainEntity: {
-		"@type": "ItemList",
-		numberOfItems: listedProviders.length,
-		itemListElement: listedProviders.map((provider, index) => ({
-			"@type": "ListItem",
-			position: index + 1,
-			url: `https://llmgateway.io/providers/${provider.id}`,
-			name: provider.name,
-		})),
-	},
-};
-
 const breadcrumbSchema = {
 	"@context": "https://schema.org",
 	"@type": "BreadcrumbList",
@@ -72,9 +49,27 @@ export default async function ProvidersPage() {
 		fetchModels(),
 	]);
 	const uploadedLogos = uploadedMarksByProvider(apiProviders);
-	const modelCounts = countApiModelsByProvider(apiModels);
-
-	const extraProviders = customCarrierGridProviders(apiProviders, modelCounts);
+	const { providers, modelCount } = buildProviderDirectory(
+		apiProviders,
+		apiModels,
+	);
+	const collectionSchema = {
+		"@context": "https://schema.org",
+		"@type": "CollectionPage",
+		name: "LLM Providers",
+		description: `Compare models and pricing across ${providers.length} providers on LLM Gateway.`,
+		url: "https://llmgateway.io/providers",
+		mainEntity: {
+			"@type": "ItemList",
+			numberOfItems: providers.length,
+			itemListElement: providers.map((provider, index) => ({
+				"@type": "ListItem",
+				position: index + 1,
+				url: `https://llmgateway.io/providers/${provider.id}`,
+				name: provider.name,
+			})),
+		},
+	};
 
 	return (
 		<div className="min-h-screen bg-white text-black dark:bg-black dark:text-white">
@@ -83,9 +78,8 @@ export default async function ProvidersPage() {
 				<HeroRSC />
 				<ProvidersGrid
 					uploadedLogos={uploadedLogos}
-					extraProviders={extraProviders}
-					modelCounts={modelCounts}
-					declaredCompliance={declaredComplianceByProvider(apiProviders)}
+					providers={providers}
+					modelCount={modelCount}
 				/>
 			</main>
 			<Footer />

@@ -12,6 +12,7 @@ import { BatchSpanProcessor } from "@opentelemetry/sdk-trace-base";
 
 import { createLogger } from "@llmgateway/logger";
 
+import { hasCredentialQuery, isCredentialUrl } from "./bot-urls.js";
 import { getSamplerConfig } from "./samplers/config.js";
 import { FinalStatusSpanProcessor } from "./samplers/final-status-processor.js";
 
@@ -60,6 +61,12 @@ export function initializeInstrumentation(
 		textMapPropagator: propagator,
 		instrumentations: [
 			getNodeAutoInstrumentations({
+				"@opentelemetry/instrumentation-http": {
+					ignoreIncomingRequestHook: (req) => hasCredentialQuery(req.url),
+				},
+				"@opentelemetry/instrumentation-undici": {
+					ignoreRequestHook: isCredentialUrl,
+				},
 				"@opentelemetry/instrumentation-fs": {
 					enabled: false,
 				},
@@ -151,6 +158,7 @@ export {
 export { createHonoRequestLogger } from "./logger.js";
 
 // Re-export metrics
+export { registerMemoryMetrics } from "./memory-metrics.js";
 export {
 	metricsRegistry,
 	chatCompletionsTotal,
@@ -160,7 +168,15 @@ export {
 	finishReasonTotal,
 	tokenUsage,
 	gatewayInflightRequests,
+	gatewayRequestBodyBytes,
+	gatewayRequestBodyInflightBytes,
+	gatewayRequestBodyUncollectedBytes,
 	gatewayRequestsShedTotal,
+	gatewayBloodForwardsTotal,
+	gatewaySpendHoldsTotal,
+	gatewaySpendHoldReleasesTotal,
+	gatewaySpendHoldsExpiredTotal,
+	gatewaySpendHoldsActive,
 	clientIpMissingTotal,
 	recordChatCompletionMetrics,
 	getMetrics,
@@ -174,4 +190,8 @@ export {
 	type DbPoolStats,
 	managedKeySelectionsTotal,
 	managedKeySelectionDegradedTotal,
+	imageHashImagesTotal,
+	imageHashRowsTotal,
+	imageHashQueueDepth,
+	videoHashVideosTotal,
 } from "./metrics.js";

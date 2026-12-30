@@ -3,6 +3,11 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	assertMembershipNotFrozen,
+	assertNotChildSafetyRestricted,
+	CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+} from "@/lib/child-safety-restriction.js";
+import {
 	assertEnterpriseForIpCidrRule,
 	createIamRuleSchema,
 	iamRuleStatusEnum,
@@ -23,7 +28,11 @@ import {
 	orgDefaultsFrom,
 	saveMemberBudget,
 } from "@/lib/member-budgets.js";
-import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
+import { recordMemberRemoval } from "@/lib/member-removals.js";
+import {
+	evictMemberAccess,
+	revokeMemberApiKeys,
+} from "@/lib/revoke-member-api-keys.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -34,7 +43,9 @@ import {
 	and,
 	cdb,
 	db,
+	drizzleCache,
 	eq,
+	getTableName,
 	tables,
 	type OrgDefaultDeveloperBudget,
 } from "@llmgateway/db";
@@ -677,6 +688,20 @@ team.openapi(addMember, async (c) => {
 		});
 	}
 
+	if (role === "owner" || role === "admin") {
+		const invitee = await db.query.user.findFirst({
+			where: { email: { eq: normalizedEmail } },
+			columns: { id: true },
+		});
+		if (invitee) {
+			await assertNotChildSafetyRestricted(invitee.id, "add_owner_or_admin", {
+				targetOrganizationId: organizationId,
+				actorEmail: authUser.email,
+				message: CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+			});
+		}
+	}
+
 	const [invite] = await db
 		.insert(tables.organizationInvite)
 		.values({
@@ -955,6 +980,26 @@ team.openapi(updateMember, async (c) => {
 		});
 	}
 
+	await assertMembershipNotFrozen(userOrganization.organization);
+
+	// Only a raise to admin or owner; demotions stay allowed.
+	const isRaise =
+		(role === "owner" && targetMember.role !== "owner") ||
+		(role === "admin" &&
+			targetMember.role !== "owner" &&
+			targetMember.role !== "admin");
+	if (isRaise) {
+		await assertNotChildSafetyRestricted(
+			targetMember.userId,
+			"promote_to_owner_or_admin",
+			{
+				targetOrganizationId: organizationId,
+				actorEmail: authUser.email,
+				message: CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+			},
+		);
+	}
+
 	if (targetMember.role === "owner") {
 		const ownerCount = await db.query.userOrganization.findMany({
 			where: {
@@ -974,7 +1019,7 @@ team.openapi(updateMember, async (c) => {
 		}
 	}
 
-	const updatedMember = await cdb.transaction(async (tx) => {
+	const updatedMember = await db.transaction(async (tx) => {
 		const [member] = await tx
 			.update(tables.userOrganization)
 			.set({
@@ -996,6 +1041,13 @@ team.openapi(updateMember, async (c) => {
 			tx,
 		);
 		return member;
+	});
+	// After the commit: until then the gateway can cache the old grants again.
+	await drizzleCache.onMutate({
+		tables: [
+			getTableName(tables.userOrganization),
+			getTableName(tables.userProject),
+		],
 	});
 
 	// A demoted member starts team-less; pick up the SCIM-mapped or default
@@ -1377,6 +1429,8 @@ team.openapi(removeMember, async (c) => {
 		});
 	}
 
+	await assertMembershipNotFrozen(userOrganization.organization);
+
 	if (targetMember.role === "owner") {
 		const ownerCount = await db.query.userOrganization.findMany({
 			where: {
@@ -1396,13 +1450,22 @@ team.openapi(removeMember, async (c) => {
 		}
 	}
 
-	await db
-		.delete(tables.userOrganization)
-		.where(eq(tables.userOrganization.id, memberId));
-
-	// Revoke the removed member's API keys so their access actually stops; the
-	// gateway does not re-check org membership on each request.
-	await revokeMemberApiKeys(targetMember.userId, organizationId);
+	await db.transaction(async (tx) => {
+		// Members who remove themselves leave; they may join again.
+		if (targetMember.userId !== authUser.id) {
+			await recordMemberRemoval(
+				tx,
+				organizationId,
+				targetMember.userId,
+				"team",
+			);
+		}
+		await tx
+			.delete(tables.userOrganization)
+			.where(eq(tables.userOrganization.id, memberId));
+		await revokeMemberApiKeys(tx, targetMember.userId, organizationId);
+	});
+	await evictMemberAccess();
 
 	await logAuditEvent({
 		organizationId,

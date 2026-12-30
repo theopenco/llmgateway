@@ -35,6 +35,26 @@ describe("chat history status", () => {
 	});
 	afterEach(deleteAll);
 
+	test("concurrent creates and forks cannot exceed the active conversation limit", async () => {
+		const headers = { "Content-Type": "application/json", Cookie: token };
+		const responses = await Promise.all([
+			app.request("/chats", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ title: "One", model: "auto" }),
+			}),
+			app.request("/chats/active-chat/fork", { method: "POST", headers }),
+			app.request("/chats/archived-chat", {
+				method: "PATCH",
+				headers,
+				body: JSON.stringify({ status: "active" }),
+			}),
+		]);
+		expect(responses.filter((response) => response.ok)).toHaveLength(2);
+		const limited = responses.find((response) => !response.ok)!;
+		expect(limited.status).toBe(400);
+		expect(await limited.text()).toContain("FREE_LIMIT_REACHED");
+	});
 	test("keeps active history as the default", async () => {
 		const response = await app.request("/chats", {
 			headers: { Cookie: token },

@@ -13,6 +13,10 @@ import {
 } from "@/chat/tools/extract-sse-event-data.js";
 import { extractTokenUsage } from "@/chat/tools/extract-token-usage.js";
 import { extractToolCalls } from "@/chat/tools/extract-tool-calls.js";
+import {
+	createToolCallNumbering,
+	numberToolCalls,
+} from "@/chat/tools/number-tool-calls.js";
 import { parseTrailingUpstreamError } from "@/chat/tools/parse-trailing-upstream-error.js";
 import { getAvailableCredits } from "@/chat/tools/resolve-provider-context.js";
 import { transformStreamingToOpenai } from "@/chat/tools/transform-streaming-to-openai.js";
@@ -51,6 +55,7 @@ import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
 	AIRSIDE_INFERENCE_LOG_SOURCE,
 	calculateCosts,
+	logRefusedUrl,
 	openAirsideInference,
 	redactToken,
 	getProviderApiTransport,
@@ -59,13 +64,17 @@ import {
 	extractAssistantText,
 	billedServerToolUseCount,
 	isEuResidentUpstreamRequest,
+	airsideProofWindow,
+	lockAirsideProofDeployment,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import { db, shortid } from "@llmgateway/db";
+import { db, shortid, and, eq, tables, gte, lt, sql } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { REQUEST_API_FORMATS } from "@llmgateway/models";
 import {
 	estimateTokensFromText,
 	estimateTokensFromTextLength,
+	isRefusedUrlError,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
@@ -96,9 +105,11 @@ const tierPeakSchema = z.object({
 const payloadSchema = z.object({
 	runId: z.string().min(1).max(200),
 	providerKeyId: z.string().min(1).optional(),
+	proofMappingId: z.string().min(1).optional(),
 	target: z
 		.object({
 			providerId: z.string().min(1),
+			credentialFingerprint: z.string().optional(),
 			modelName: z.string().min(1),
 			externalId: z.string().min(1),
 			// Catalogue mappings include Claude on Bedrock's Messages API.
@@ -149,7 +160,9 @@ const payloadSchema = z.object({
 			)
 			.optional(),
 	}),
-	responseFormat: z.literal("openai-chat-completions").optional(),
+	responseFormat: z
+		.enum(["openai-chat-completions", "airside-proof-token-ids"])
+		.optional(),
 	endpoint: z.string().url(),
 	headers: z.record(z.string(), z.string()),
 	body: z.string(),
@@ -160,12 +173,20 @@ function safeCount(value: unknown): number | null {
 		? value
 		: null;
 }
+function tokenCount(value: unknown) {
+	return Array.isArray(value) &&
+		value.length > 0 &&
+		value.every((id) => safeCount(id) !== null && id <= 0xffffffff)
+		? value.length
+		: null;
+}
 
 /** Native bodies stay unchanged; only accounting reads the response frames. */
 export function airsideInferenceUsage(
 	text: string,
 	provider: Provider,
 	contentType: string,
+	probePromptTokens: number | null = null,
 ) {
 	let input: number | null = null;
 	let output: number | null = null;
@@ -204,6 +225,7 @@ export function airsideInferenceUsage(
 			object.type === "response.failed" ||
 			parseTrailingUpstreamError(frame) !== null;
 		const usage = extractTokenUsage(object, provider);
+
 		const parts = completionTextParts(
 			object,
 			provider,
@@ -223,6 +245,12 @@ export function airsideInferenceUsage(
 			safeCount(usage.completionTokens) ??
 			safeCount(nativeUsage.output_tokens) ??
 			output;
+		if (probePromptTokens !== null && !providerError) {
+			input ??= probePromptTokens;
+			if (Array.isArray(object.choices) && object.choices.length === 1) {
+				output ??= tokenCount(objectRecord(object.choices[0]).token_ids);
+			}
+		}
 		cached = safeCount(usage.cachedTokens) ?? cached;
 		const details = objectRecord(
 			nativeUsage.prompt_tokens_details ?? nativeUsage.input_tokens_details,
@@ -342,20 +370,122 @@ function capLoggedOutput(text: string): string {
 }
 
 /** Names the provider endpoint as the failing side, not the gateway. */
-function upstreamFailureBody(signal: AbortSignal): string {
+function upstreamFailureBody(signal: AbortSignal, error?: unknown): string {
 	const timedOut =
 		signal.reason instanceof Error && signal.reason.name === "TimeoutError";
 	return JSON.stringify({
 		error: {
 			message: timedOut
 				? `The provider endpoint did not respond within ${UPSTREAM_TIMEOUT_MS / 1000} seconds.`
-				: "The request to the provider endpoint failed.",
+				: isRefusedUrlError(error)
+					? error.message
+					: "The request to the provider endpoint failed.",
 		},
 	});
 }
 
 export const airsideInference = new OpenAPIHono<ServerTypes>();
 
+export async function dispatchProofAttempt(
+	{
+		proofMappingId,
+		providerKeyId,
+		runId,
+		headers,
+		target,
+	}: Pick<
+		z.infer<typeof payloadSchema>,
+		"proofMappingId" | "providerKeyId" | "runId" | "headers" | "target"
+	>,
+	signal: AbortSignal,
+	start: () => Promise<Response>,
+): Promise<{ response: Response; recorded: boolean } | null> {
+	const rawIndex = headers["x-llmgateway-proof-index"];
+	const index = Number(rawIndex);
+	const { startsAt, endsAt, size } = airsideProofWindow(Date.now());
+	if (
+		!proofMappingId ||
+		!providerKeyId ||
+		!target.credentialFingerprint ||
+		!Number.isInteger(index) ||
+		String(index) !== rawIndex ||
+		index < 0 ||
+		index >= size
+	) {
+		return null;
+	}
+	const proof = tables.providerInferenceProof;
+	const closed = new Error("Probe window closed");
+	let pending: Promise<Response> | undefined;
+	let recorded = true;
+	try {
+		await db.transaction(async (tx) => {
+			const current = await lockAirsideProofDeployment(tx, {
+				proofMappingId,
+				providerKeyId,
+				target,
+			});
+			if (!current) {
+				return;
+			}
+			const [claim] = await tx
+				.update(proof)
+				.set({ probeCount: index + 1 })
+				.where(
+					and(
+						eq(proof.draftModelId, current.draftModelId),
+						eq(proof.id, runId),
+						eq(proof.status, "pending"),
+						eq(proof.probeCount, index),
+						gte(proof.createdAt, new Date(startsAt)),
+						lt(proof.createdAt, new Date(endsAt)),
+					),
+				)
+				.returning({ id: proof.id });
+
+			if (!claim) {
+				return;
+			}
+			const at = Date.now();
+			if (
+				signal.aborted ||
+				at < startsAt ||
+				at >= endsAt ||
+				(current.deactivatedAt && at >= current.deactivatedAt.getTime())
+			) {
+				throw closed;
+			}
+			// Start the attempt before committing the counter, but never hold the row lock waiting for the provider.
+			pending = start();
+			void pending.catch(() => undefined);
+		});
+	} catch (error) {
+		if (error === closed) {
+			return null;
+		}
+		if (!pending) {
+			throw error;
+		}
+		try {
+			const [entry] = await db
+				.update(proof)
+				.set({ probeCount: sql`greatest(${proof.probeCount}, ${index + 1})` })
+				.where(eq(proof.id, runId))
+				.returning({ id: proof.id });
+			recorded = !!entry;
+		} catch (recoveryError) {
+			recorded = false;
+			logger.error(
+				"Airside probe count recovery failed",
+				recoveryError instanceof Error
+					? recoveryError
+					: new Error("Database failure"),
+				{ runId, index },
+			);
+		}
+	}
+	return pending ? { response: await pending, recorded } : null;
+}
 async function handleAirsideInference(c: Context<ServerTypes>) {
 	const startedAt = Date.now();
 	const token = extractApiToken(c);
@@ -522,10 +652,20 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	};
 	const controller = new AbortController();
 	const signal = AbortSignal.any([
-		c.req.raw.signal,
+		...(payload.proofMappingId ? [] : [c.req.raw.signal]),
 		AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
 		controller.signal,
 	]);
+	// Stop an unsent probe at the slot boundary. Once headers arrive, drain usage under the normal upstream timeout.
+	const dispatchSignal = payload.proofMappingId
+		? AbortSignal.any([
+				signal,
+				c.req.raw.signal,
+				AbortSignal.timeout(
+					Math.max(0, airsideProofWindow(startedAt).endsAt - Date.now()),
+				),
+			])
+		: signal;
 	const usageProvider = getProviderApiTransport(
 		target.providerId as Provider,
 		opened.payload.target.apiFormat,
@@ -537,6 +677,8 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	let attempted = false;
 	let completed = false;
 	const nativeInput = nativeInputAccounting(payload.body);
+	let isProbe = false;
+	let probeRecorded = false;
 	let failed = false;
 	// The provider's own error, redacted, so the log shows why a probe failed.
 	let upstreamError: string | null = null;
@@ -667,11 +809,12 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	try {
 		await raceClientAbort(
 			assertSafeProviderUrl(payload.endpoint),
-			signal,
+			dispatchSignal,
 			controller,
 		);
-		signal.throwIfAborted();
+		dispatchSignal.throwIfAborted();
 		const headers = new Headers(payload.headers);
+
 		for (const name of [
 			"host",
 			"connection",
@@ -683,40 +826,71 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		]) {
 			headers.delete(name);
 		}
-		attempted = true;
-		response = await raceClientAbort(
-			fetchProvider(
-				payload.endpoint,
-				{
-					method: "POST",
-					headers,
-					body: payload.body,
-					redirect: "error",
-					signal,
-				},
-				payload.endpoint,
-			),
-			signal,
-			controller,
-		);
+		const send = () => {
+			attempted = true;
+			return raceClientAbort(
+				fetchProvider(
+					payload.endpoint,
+					{
+						method: "POST",
+						headers,
+						body: payload.body,
+						redirect: "error",
+						signal,
+					},
+					payload.endpoint,
+					"long",
+				),
+				dispatchSignal,
+				controller,
+			);
+		};
+		isProbe = headers.get("x-llmgateway-prove") === "1";
+		if (
+			isProbe ||
+			payload.proofMappingId ||
+			payload.responseFormat === "airside-proof-token-ids"
+		) {
+			const valid =
+				isProbe &&
+				payload.responseFormat === "airside-proof-token-ids" &&
+				/^[a-f0-9]{64}$/.test(headers.get("x-llmgateway-proof-seed") ?? "");
+			const result = valid
+				? await dispatchProofAttempt(payload, dispatchSignal, send)
+				: null;
+			if (!result) {
+				return Response.json(
+					{ error: { message: "Inactive proof target" } },
+					{ status: 409 },
+				);
+			}
+			response = result.response;
+			probeRecorded = result.recorded;
+		} else {
+			response = await send();
+		}
+
 		status = response.status;
 	} catch (error) {
 		status = signal.aborted ? 504 : 502;
 		failed = true;
+		logRefusedUrl(error);
 		noteUpstreamError(errorText(error));
 		await recordResult();
-		return new Response(upstreamFailureBody(signal), {
+		return new Response(upstreamFailureBody(signal, error), {
 			status,
-			headers: attempted
-				? {
-						"content-type": "application/json",
-						"x-request-id": requestId,
-						"x-airside-inference": signAirsideInferenceResponse(
-							opened.envelope,
-							status,
-						),
-					}
-				: { "content-type": "application/json" },
+			// A refused endpoint is the carrier's to fix, not a gateway outage.
+			headers:
+				attempted || isRefusedUrlError(error)
+					? {
+							"content-type": "application/json",
+							"x-request-id": requestId,
+							"x-airside-inference": signAirsideInferenceResponse(
+								opened.envelope,
+								status,
+							),
+						}
+					: { "content-type": "application/json" },
 		});
 	}
 	const contentType =
@@ -738,7 +912,12 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				payload.endpoint,
 				payload.headers,
 			);
-			usage = airsideInferenceUsage(text, usageProvider, contentType);
+			usage = airsideInferenceUsage(
+				text,
+				usageProvider,
+				contentType,
+				isProbe && response.ok ? nativeInput.promptTokens : null,
+			);
 			failed ||= usage.providerError;
 			if (!response.ok || usage.providerError) {
 				noteUpstreamError(text);
@@ -758,11 +937,20 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			}
 		}
 		await recordResult();
+		const proof =
+			response.ok && !failed && isProbe && probeRecorded
+				? Array.from(response.headers).find(
+						([name, id]) =>
+							/^x-[a-z0-9-]+-proof-id$/.test(name) &&
+							/^[A-Za-z0-9_-]{1,128}$/.test(id),
+					)?.[1]
+				: undefined;
 		return new Response(text, {
 			status,
 			headers: {
 				"content-type": contentType,
 				"x-request-id": requestId,
+				...(proof ? { "x-llmgateway-proof-id": proof } : {}),
 				...(!infrastructureFailure
 					? {
 							"x-airside-inference": signAirsideInferenceResponse(
@@ -782,6 +970,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		const toolIndices = new Set<number>();
 		const toolSearchState: AnthropicToolSearchState = new Map();
 		const toolCallIndices = new Set<number>();
+		const toolCallNumbering = createToolCallNumbering();
 		const googleToolCallIndices = new Map<number, number>();
 		const googleThoughtSignatureState = new Map<
 			number,
@@ -825,7 +1014,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			if (next.completionCharacters) {
 				firstTokenAt ??= Date.now();
 			}
-			if (!payload.responseFormat) {
+			if (payload.responseFormat !== "openai-chat-completions") {
 				await stream.write(`${safe}\n\n`);
 				return;
 			}
@@ -846,7 +1035,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				return;
 			}
 			let parsed: unknown;
-			let transformed: unknown;
+			let transformed: ReturnType<typeof transformStreamingToOpenai>;
 			try {
 				parsed = JSON.parse(data);
 				if (!parsed || typeof parsed !== "object") {
@@ -867,6 +1056,11 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 						googleThoughtSignatureState,
 						anthropicThinkingText,
 					},
+				);
+				numberToolCalls(
+					usageProvider,
+					transformed?.choices?.[0]?.delta?.tool_calls,
+					toolCallNumbering,
 				);
 			} catch {
 				throw new AirsideInferenceInfrastructureFailure();
@@ -907,7 +1101,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 					throw new AirsideInferenceInfrastructureFailure();
 				}
 			}
-			if (payload.responseFormat) {
+			if (payload.responseFormat === "openai-chat-completions") {
 				await stream.writeSSE({ data: "[DONE]" });
 			}
 		} catch (error) {
@@ -1146,5 +1340,9 @@ function nativeInputAccounting(body: string) {
 			pending.push(child);
 		}
 	}
-	return { imageCount, explicitCacheUsed };
+	return {
+		imageCount,
+		explicitCacheUsed,
+		promptTokens: tokenCount(root.prompt),
+	};
 }

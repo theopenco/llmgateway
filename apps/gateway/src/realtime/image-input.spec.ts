@@ -7,7 +7,10 @@ import { supportsRealtimeImageInput } from "./pricing.js";
 
 import type { ProviderModelMapping } from "@llmgateway/models";
 
-vi.mock("@llmgateway/actions", () => ({ processImageUrl: vi.fn() }));
+vi.mock("@llmgateway/actions", () => ({
+	logRefusedUrl: vi.fn(),
+	processImageUrl: vi.fn(),
+}));
 
 const mapping: ProviderModelMapping = {
 	providerId: "azure",

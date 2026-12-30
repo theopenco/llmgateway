@@ -554,13 +554,7 @@ export default async function OrganizationsPage({
 												<BlockOrgButton
 													orgId={org.id}
 													orgName={org.name}
-													disabled={
-														getOrgDeletionBlockedReason(org.credits) !== null
-													}
-													disabledReason={
-														getOrgDeletionBlockedReason(org.credits) ??
-														undefined
-													}
+													credits={org.credits}
 												/>
 											</div>
 										</TableCell>

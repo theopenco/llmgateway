@@ -8,7 +8,7 @@ import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 export const metadata = {
 	title: "Video Generation Models - AI Video Generation",
 	description:
-		"Browse and compare AI video generation models like Sora, Veo, and more. Generate videos from text prompts with multiple providers.",
+		"Compare video generation models, supported providers, and prices for turning prompts into video clips.",
 	openGraph: {
 		title: "Video Generation Models - AI Video Generation",
 		description:

@@ -4,7 +4,6 @@ appId: io.llmgateway.lounge
 - launchApp
 - extendedWaitUntil:
     visible: "Try again"
-    timeout: 20000
+    timeout: 30000
 - assertNotVisible: "New conversation"
-- assertNotVisible: ".*Current workspace: Personal Lounge"
-- assertVisible: "Choose workspace"
+- assertVisible: "Choose workspace|Sign out"

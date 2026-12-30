@@ -6,6 +6,7 @@ import {
 	getClientIpFromHeaders,
 	getClientIpFromNodeHeaders,
 	assertClientIpHeaderConfigured,
+	getIpRateLimitBucket,
 	isPublicIp,
 } from "./client-ip.js";
 
@@ -188,5 +189,26 @@ describe("isPublicIp", () => {
 		expect(isPublicIp("unknown")).toBe(false);
 		expect(isPublicIp(null)).toBe(false);
 		expect(isPublicIp(undefined)).toBe(false);
+	});
+});
+
+describe("getIpRateLimitBucket", () => {
+	test("keeps an IPv4 address whole", () => {
+		expect(getIpRateLimitBucket("5.6.7.8")).toBe("5.6.7.8");
+		expect(getIpRateLimitBucket(" 5.6.7.8 ")).toBe("5.6.7.8");
+		expect(getIpRateLimitBucket("::ffff:5.6.7.8")).toBe("5.6.7.8");
+	});
+
+	test("groups IPv6 addresses of one /64", () => {
+		const bucket = "2001:db8:abcd:12::/64";
+		expect(getIpRateLimitBucket("2001:db8:abcd:12::1")).toBe(bucket);
+		expect(
+			getIpRateLimitBucket("2001:0DB8:ABCD:0012:ffff:ffff:ffff:ffff"),
+		).toBe(bucket);
+		expect(getIpRateLimitBucket("2001:db8:abcd:13::1")).not.toBe(bucket);
+	});
+
+	test("passes through input that is not an address", () => {
+		expect(getIpRateLimitBucket(" Unknown ")).toBe("unknown");
 	});
 });

@@ -21,7 +21,7 @@ export default function PrivacyPage() {
 			<p>
 				<strong>Effective Date:</strong> August 27, 2026
 				<br />
-				<strong>Last Updated:</strong> August 27, 2026
+				<strong>Last Updated:</strong> December 29, 2026
 			</p>
 			<p>
 				This notice describes how <strong>LLM Gateway</strong>, a service of{" "}
@@ -82,6 +82,12 @@ export default function PrivacyPage() {
 				<li>
 					Logo and icon files you upload, which are stored with the claim and
 					displayed publicly.
+				</li>
+				<li>
+					The auditor&rsquo;s report or certificate you attach to state a
+					certification such as SOC 2 or ISO 27001, with its file name and size,
+					the account that attached it, and when. These documents can name
+					people, such as your auditor or a signatory.
 				</li>
 				<li>
 					Review metadata: which account filed the claim, who reviewed it, the
@@ -146,7 +152,9 @@ export default function PrivacyPage() {
 				<li>
 					<strong>To verify and review claims</strong> — matching your verified
 					email domain or DNS-verified website domain against the
-					provider&rsquo;s endpoint or website, and deciding whether to approve.
+					provider&rsquo;s endpoint or website, checking the certifications you
+					state against the documents you attach, and deciding whether to
+					approve.
 				</li>
 				<li>
 					<strong>To operate your listings</strong> — publishing approved models
@@ -179,9 +187,12 @@ export default function PrivacyPage() {
 			<p>
 				Once a claim is approved, the following appear on public LLM Gateway
 				pages: your provider name and description, the logo and icon you upload,
-				and your listed models with their approved prices and capabilities. Your
-				account email address, the matched domain, filing notes, and review
-				notes are <strong>not</strong> public.
+				your public profile with the certifications you state, and your listed
+				models with their approved prices and capabilities. Your account email
+				address, the matched domain, filing notes, review notes, and the audit
+				documents you attach are <strong>not</strong> public. Only the members
+				of your company account and authorized LLM Gateway staff can open those
+				documents.
 			</p>
 			<hr />
 
@@ -210,6 +221,11 @@ export default function PrivacyPage() {
 					carrier is active and afterwards for as long as needed as a billing
 					and pricing audit trail, because they evidence what developers were
 					charged.
+				</li>
+				<li>
+					<strong>Audit reports and certificates</strong> — until you replace
+					them or stop stating the certification, and otherwise for as long as
+					the claim they belong to.
 				</li>
 				<li>
 					<strong>Payment records</strong> — as required by tax and accounting

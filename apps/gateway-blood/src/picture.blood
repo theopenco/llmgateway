@@ -1,0 +1,176 @@
+/// Pictures as text: data URLs, their base64, and what kind of picture the first bytes show.
+namespace gateway.picture
+
+/// The parts of a data URL (`parseDataUrl`).
+pub struct DataUrl {
+    /// Empty when the URL names none.
+    pub mime: view str,
+    pub is_base64: bool,
+    pub data: view str,
+}
+
+/// `None` for a text that is no data URL or has no comma.
+pub fn parse_data_url(url: str) -> Option<DataUrl> from { url } {
+    // Of the bytes, because a cut through a character of the text would trap.
+    let bytes: [u8] = url
+    if bytes.len() < 5 || !same_letters(bytes[..5], b"data:") { return .None }
+    let comma = std.bytes.find_byte(bytes, 0, bytes.len(), ',')
+    if comma >= bytes.len() { return .None }
+    let suffix = b";base64"
+    let is_base64 = comma >= 5 + suffix.len() && same_letters(bytes[(comma - suffix.len())..comma], suffix)
+    let end = if is_base64 { comma - suffix.len() } else { comma }
+    let stop = std.bytes.find_byte(url, 5, end, ';')
+    let mime: view str = url[5..stop]
+    let data: view str = url[(comma + 1)..]
+    .Some(DataUrl { mime, is_base64, data })
+}
+
+/// Whether `text` is `lower`, whatever the case of its ASCII letters.
+pub fn same_letters(text: [u8], lower: [u8]) -> bool {
+    if text.len() != lower.len() { return false }
+    for at in 0..text.len() { if lower_of(text[at]) != lower[at] { return false } }
+    true
+}
+
+priv fn lower_of(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+// ---------------------------------------------------------------------------
+// Base64
+// ---------------------------------------------------------------------------
+
+/// `Buffer.from(text, "base64")`: both alphabets at once, anything else is passed over, and `=` ends it.
+pub fn decode_base64(text: [u8]) -> Vec<u8> {
+    std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => decode_loose(text) }
+}
+
+/// Bits that do not fill a byte yet.
+@derive(Copy)
+priv struct Rest {
+    word: u32 = 0,
+    held: u32 = 0,
+}
+
+priv fn decode_loose(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() / 4 * 3 + 3)
+    let rest = Rest {}
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        if c == '=' { break }
+        if c < 128 {
+            take(mut out, mut rest, c)
+            at += 1
+            continue
+        }
+        // Of a character past Latin-1 Node.js looks at the low byte of every UTF-16 unit.
+        let (point, width) = point_at(text[at..])
+        at += width
+        if point >= 0x10000 {
+            let high = ((point - 0x10000) >> 10) & 0xff
+            let low = (point - 0x10000) & 0xff
+            if high == '=' { break }
+            take(mut out, mut rest, high.to_u8())
+            if low == '=' { break }
+            take(mut out, mut rest, low.to_u8())
+            continue
+        }
+        let low = (point & 0xff).to_u8()
+        if low == '=' { break }
+        take(mut out, mut rest, low)
+    }
+    out
+}
+
+/// The character at the start of UTF-8 text and its length in bytes.
+priv fn point_at(text: [u8]) -> (u32, u64) {
+    let c = text[0].to_u32()
+    let width: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 }
+    if text.len() < width { return (0, text.len()) }
+    let point = if width == 4 { c & 7 } else if width == 3 { c & 15 } else { c & 31 }
+    for at in 1..width { point = (point << 6) | (text[at].to_u32() & 63) }
+    (point, width)
+}
+
+priv fn take(mut out: Vec<u8>, mut rest: Rest, c: u8) {
+    let bits: u32 = 0
+    if c >= 'A' && c <= 'Z' {
+        bits = (c - 'A').to_u32()
+    } else if c >= 'a' && c <= 'z' {
+        bits = (c - 'a').to_u32() + 26
+    } else if c >= '0' && c <= '9' {
+        bits = (c - '0').to_u32() + 52
+    } else if c == '+' || c == '-' {
+        bits = 62
+    } else if c == '/' || c == '_' {
+        bits = 63
+    } else {
+        return
+    }
+    rest.word = ((rest.word & 0xff) << 6) | bits
+    rest.held += 6
+    if rest.held >= 8 {
+        rest.held -= 8
+        out.push(((rest.word >> rest.held) & 0xff).to_u8())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kinds of pictures
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Format { Png, Jpeg, Webp, Svg, Gif }
+
+/// `imageMimeType`.
+pub fn mime_of(format: Format) -> str {
+    match format {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Webp => "image/webp",
+        .Svg => "image/svg+xml",
+        .Gif => "image/gif",
+    }
+}
+
+/// How much of a base64 text is searched for the start of an SVG.
+priv const SVG_PREFIX: u64 = 2_048
+
+/// `imageFormatFromBase64`.
+pub fn format_of_base64(text: str) -> Option<Format> {
+    let head = decode_base64(text[..text.floor_char_boundary(16)])
+    if format_of_bytes(head.view_of()) is .Some(format) { return .Some(format) }
+    let start = decode_base64(text[..text.floor_char_boundary(SVG_PREFIX)])
+    if is_svg(start.view_of()) { .Some(.Svg) } else { .None }
+}
+
+/// The kind of a picture made of pixels, by its first twelve bytes (`sniffRasterImageMimeType`).
+pub fn format_of_bytes(bytes: [u8]) -> Option<Format> {
+    if std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n") { return .Some(.Png) }
+    if std.bytes.starts_with(bytes, b"\xff\xd8\xff") { return .Some(.Jpeg) }
+    if bytes.len() >= 12 && std.bytes.starts_with(bytes, b"RIFF") && std.bytes.starts_with(bytes[8..], b"WEBP") { return .Some(.Webp) }
+    if std.bytes.starts_with(bytes, b"GIF87a") || std.bytes.starts_with(bytes, b"GIF89a") { return .Some(.Gif) }
+    .None
+}
+
+/// Whether the text opens an `<svg>` behind whitespace, an XML declaration, comments and a doctype.
+priv fn is_svg(text: [u8]) -> bool {
+    let rest = text
+    loop {
+        rest = gateway.completion.trimmed_start(rest)
+        let end: u64 = 0
+        if std.bytes.starts_with(rest, b"<!--") {
+            let close = std.bytes.find(rest, 4, rest.len(), b"-->")
+            if close < rest.len() { end = close + 3 }
+        } else if opens(rest, b"<?xml") || opens(rest, b"<!doctype") {
+            let close = std.bytes.find_byte(rest, 5, rest.len(), '>')
+            let is_whole = rest[1] == '!' || rest[close - 1] == '?'
+            if close < rest.len() && is_whole { end = close + 1 }
+        }
+        if end == 0 { break }
+        rest = rest[end..]
+    }
+    if !opens(rest, b"<svg") || rest.len() < 5 { return false }
+    rest[4] == '/' || rest[4] == '>' || gateway.completion.space_at(rest[4..]) > 0
+}
+
+priv fn opens(text: [u8], tag: [u8]) -> bool { text.len() >= tag.len() && same_letters(text[..tag.len()], tag) }

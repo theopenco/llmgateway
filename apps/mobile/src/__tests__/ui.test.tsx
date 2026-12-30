@@ -1,32 +1,34 @@
 import { render, screen, userEvent } from "@testing-library/react-native";
-import { StyleSheet, useColorScheme } from "react-native";
+import { useColorScheme } from "react-native";
 
 import { Button, ErrorNotice, Field, Icon, IconButton } from "@/components/ui";
 import { palettes } from "@/lib/colors";
+import LoungeSymbol from "@/native/LoungeSymbolNativeComponent";
 
-import type { ViewStyle } from "react-native";
+jest.mock("@/native/LoungeSymbolNativeComponent", () => ({
+	__esModule: true,
+	default: jest.fn(() => null),
+}));
 
 jest.useFakeTimers();
 afterEach(() => jest.mocked(useColorScheme).mockReturnValue("light"));
 
-test.each(["mic", "copy", "more"] as const)(
-	"resolves %s borders when the app appearance changes",
-	async (name) => {
-		await render(<Icon name={name} />);
-		for (const scheme of ["light", "dark"] as const) {
-			jest.mocked(useColorScheme).mockReturnValue(scheme);
-			await screen.rerender(<Icon name={name} />);
-			const borders = screen.container.queryAll(
-				(node) =>
-					!!StyleSheet.flatten<ViewStyle>(node.props.style)?.borderWidth,
-			);
-			expect(borders.length).toBeGreaterThan(0);
-			for (const border of borders) {
-				expect(border).toHaveStyle({ borderColor: palettes[scheme].text });
-			}
-		}
-	},
-);
+/** The properties the native symbol was last drawn with. */
+function symbol() {
+	return (LoungeSymbol as unknown as jest.Mock).mock.calls.at(-1)?.[0];
+}
+
+test("symbols follow the app appearance", async () => {
+	await render(<Icon name="mic" />);
+	for (const scheme of ["light", "dark"] as const) {
+		jest.mocked(useColorScheme).mockReturnValue(scheme);
+		await screen.rerender(<Icon name="mic" />);
+		expect(symbol()).toMatchObject({
+			name: "mic",
+			tint: palettes[scheme].text,
+		});
+	}
+});
 
 test("filled icon buttons resolve their contrasting dark-theme color", async () => {
 	jest.mocked(useColorScheme).mockReturnValue("dark");
@@ -38,15 +40,9 @@ test("filled icon buttons resolve their contrasting dark-theme color", async () 
 			onPress={jest.fn()}
 		/>,
 	);
-	const borders = screen
-		.getByRole("button", { name: "Stop recording" })
-		.queryAll(
-			(node) => !!StyleSheet.flatten<ViewStyle>(node.props.style)?.borderWidth,
-		);
-	expect(borders).toHaveLength(1);
-	expect(borders[0]).toHaveStyle({
-		borderColor: palettes.dark.ink,
-		backgroundColor: palettes.dark.ink,
+	expect(symbol()).toMatchObject({
+		name: "stop.fill",
+		tint: palettes.dark.ink,
 	});
 });
 

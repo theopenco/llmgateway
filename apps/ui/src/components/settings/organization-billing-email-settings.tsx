@@ -34,18 +34,24 @@ export function OrganizationBillingEmailSettings() {
 
 	const [emailError, setEmailError] = useState<string>("");
 
-	// Sync state when organization changes
+	// Sync from the fields this form owns. Depending on the whole org object
+	// would wipe unsaved edits whenever any other org field changes (e.g. a
+	// credit top-up invalidating /orgs).
 	React.useEffect(() => {
-		if (!selectedOrganization) {
-			return;
-		}
-		setBillingEmail(selectedOrganization.billingEmail ?? "");
-		setBillingCompany(selectedOrganization.billingCompany ?? "");
-		setBillingAddress(selectedOrganization.billingAddress ?? "");
-		setBillingTaxId(selectedOrganization.billingTaxId ?? "");
-		setBillingNotes(selectedOrganization.billingNotes ?? "");
+		setBillingEmail(selectedOrganization?.billingEmail ?? "");
+		setBillingCompany(selectedOrganization?.billingCompany ?? "");
+		setBillingAddress(selectedOrganization?.billingAddress ?? "");
+		setBillingTaxId(selectedOrganization?.billingTaxId ?? "");
+		setBillingNotes(selectedOrganization?.billingNotes ?? "");
 		setEmailError("");
-	}, [selectedOrganization]);
+	}, [
+		selectedOrganization?.id,
+		selectedOrganization?.billingEmail,
+		selectedOrganization?.billingCompany,
+		selectedOrganization?.billingAddress,
+		selectedOrganization?.billingTaxId,
+		selectedOrganization?.billingNotes,
+	]);
 
 	const validateEmail = (email: string): boolean => {
 		const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;

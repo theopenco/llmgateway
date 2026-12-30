@@ -21,6 +21,7 @@ describe("Tencent Singapore catalogue", () => {
 		["mimo-v2.6-pro", "0.435e-6", "0.87e-6", "0.0036e-6"],
 		["mimo-v2.6-flash", "0.14e-6", "0.28e-6", "0.0028e-6"],
 		["step-5-preview", "1e-6", "2.7e-6", "0.1e-6"],
+		["hy4.1-flash", "0.07e-6", "0.281e-6", "0.003e-6"],
 	])(
 		"uses Singapore token rates for %s",
 		(id, inputPrice, outputPrice, cachedInputPrice) => {
@@ -42,6 +43,70 @@ describe("Tencent Singapore catalogue", () => {
 		expect(tencentMapping("deepseek-v4-flash-0731")?.externalId).toBe(
 			"deepseek-v4-flash-202605",
 		);
+	});
+
+	it("serves deepseek/deepseek-flash as 1214 only", () => {
+		const live = catalogue
+			.filter((model) =>
+				model.providers.some(
+					(mapping) =>
+						mapping.providerId === "tencent" &&
+						mapping.externalId === "deepseek/deepseek-flash" &&
+						!mapping.deactivatedAt,
+				),
+			)
+			.map((model) => model.id);
+		expect(live).toEqual(["deepseek-v4.1-flash-1214"]);
+		expect(tencentMapping("deepseek-v4.1-flash-1017")?.deactivatedAt).toEqual(
+			new Date("2026-12-22"),
+		);
+	});
+
+	it("serves hy4-flash as Hy4.1 Flash only", () => {
+		const live = catalogue
+			.filter((model) =>
+				model.providers.some(
+					(mapping) =>
+						mapping.providerId === "tencent" &&
+						mapping.externalId === "hy4-flash" &&
+						!mapping.deactivatedAt,
+				),
+			)
+			.map((model) => model.id);
+		expect(live).toEqual(["hy4.1-flash"]);
+		expect(tencentMapping("hy4-flash")?.deactivatedAt).toEqual(
+			new Date("2026-12-24T06:00:00Z"),
+		);
+	});
+
+	it("names hy4.1-flash as the replacement of hy4-flash", () => {
+		expect(tencentMapping("hy4-flash")?.replacedBy).toBe("hy4.1-flash");
+	});
+
+	it("marks hy4.1-flash as open weights", () => {
+		expect(
+			catalogue.find((model) => model.id === "hy4.1-flash")?.openWeights,
+		).toBe(true);
+	});
+
+	it("offers hy4.1-flash on DeepInfra at its list prices and limits", () => {
+		const mapping = catalogue
+			.find((model) => model.id === "hy4.1-flash")
+			?.providers.find((provider) => provider.providerId === "deepinfra");
+		expect(mapping).toMatchObject({
+			externalId: "tencent/Hy4.1-flash",
+			inputPrice: "0.07e-6",
+			cachedInputPrice: "0.003e-6",
+			outputPrice: "0.281e-6",
+			contextSize: 1048576,
+			maxOutput: 131072,
+			maxChatInputImages: 30,
+			quantization: "fp4",
+			reasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
+			supportsDeveloperRole: false,
+			supportsAssistantPrefill: false,
+		});
+		expect(mapping).not.toHaveProperty("discount");
 	});
 
 	it("never duplicates a provider mapping within a model", () => {
@@ -83,6 +148,15 @@ describe("Tencent DeepSeek peak pricing", () => {
 		],
 		[
 			"deepseek-v4.1-flash-1017",
+			"0.15e-6",
+			"0.6e-6",
+			"0.003e-6",
+			"0.3e-6",
+			"1.2e-6",
+			"0.006e-6",
+		],
+		[
+			"deepseek-v4.1-flash-1214",
 			"0.15e-6",
 			"0.6e-6",
 			"0.003e-6",

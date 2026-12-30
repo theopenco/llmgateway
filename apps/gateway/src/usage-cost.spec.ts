@@ -231,7 +231,7 @@ describe("usage.cost on every reply", () => {
 		test("/v1/audio/transcriptions", async () => {
 			await seed("xai");
 			const form = new FormData();
-			form.append("model", "grok-stt-1-0");
+			form.append("model", "grok-stt-2-0");
 			form.append(
 				"file",
 				new File([Buffer.from("MOCK_AUDIO_BYTES")], "audio.mp3", {

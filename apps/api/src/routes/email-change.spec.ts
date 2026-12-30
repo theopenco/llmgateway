@@ -145,7 +145,7 @@ describe("email change confirmation", () => {
 	);
 
 	beforeEach(async () => {
-		sendEmail.mockReset().mockResolvedValue();
+		sendEmail.mockReset().mockResolvedValue(true);
 		checkIp.mockReset().mockResolvedValue(null);
 		cookie = await createTestUser();
 	});
@@ -249,6 +249,24 @@ describe("email change confirmation", () => {
 		expect((await confirm(token)).status).toBe(400);
 		expect((await signIn(newEmail)).status).toBe(200);
 		expect((await signIn("admin@example.com")).status).toBe(401);
+	});
+
+	it("voids a pending change when a sign-in account is linked or removed", async () => {
+		const linked = {
+			id: "linked-account",
+			providerId: "github",
+			accountId: "linked-account",
+			userId: "test-user-id",
+		};
+		await patch({ email: newEmail, currentPassword });
+		await db.insert(tables.account).values(linked);
+		expect((await confirm(confirmationToken())).status).toBe(400);
+
+		sendEmail.mockClear();
+		await patch({ email: newEmail, currentPassword });
+		await db.delete(tables.account).where(eq(tables.account.id, linked.id));
+		expect((await confirm(confirmationToken())).status).toBe(400);
+		expect((await storedUser())?.email).toBe("admin@example.com");
 	});
 
 	it("invalidates old-address reset links while preserving unrelated verifications", async () => {
@@ -614,10 +632,13 @@ describe("email change confirmation", () => {
 			if (environment === "production") {
 				vi.stubEnv("RESEND_API_KEY", "test");
 			}
+			// Production refuses reserved domains such as example.com.
+			const email =
+				environment === "production"
+					? `changed-${Date.now()}@llmgateway.io`
+					: newEmail;
 			try {
-				expect((await patch({ email: newEmail, currentPassword })).status).toBe(
-					200,
-				);
+				expect((await patch({ email, currentPassword })).status).toBe(200);
 				const files = await readdir(directory);
 				if (environment === "production") {
 					expect(files).toHaveLength(0);
@@ -627,7 +648,7 @@ describe("email change confirmation", () => {
 					expect((await stat(path)).mode & 0o777).toBe(0o600);
 					const url = new URL((await readFile(path, "utf8")).trim());
 					expect((await confirm(url.hash.slice(1))).status).toBe(200);
-					expect((await storedUser())?.email).toBe(newEmail);
+					expect((await storedUser())?.email).toBe(email);
 				}
 			} finally {
 				await rm(directory, { recursive: true, force: true });
@@ -704,6 +725,7 @@ describe("email change confirmation", () => {
 		sendEmail.mockImplementationOnce(async () => {
 			entered.resolve();
 			await release.promise;
+			return true;
 		});
 		const issuing = app.request("/auth/request-password-reset", {
 			method: "POST",
@@ -1309,11 +1331,11 @@ describe("email change confirmation", () => {
 		"removes the pending request when delivery to the %s address fails",
 		async (address) => {
 			if (address === "new") {
-				sendEmail.mockResolvedValueOnce();
+				sendEmail.mockResolvedValueOnce(true);
 			}
 			sendEmail.mockRejectedValueOnce(new Error("Email delivery unavailable"));
 			expect((await patch({ email: newEmail, currentPassword })).status).toBe(
-				500,
+				503,
 			);
 			expect(
 				await db.query.verification.findFirst({

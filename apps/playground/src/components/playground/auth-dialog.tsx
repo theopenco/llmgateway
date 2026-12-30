@@ -45,7 +45,7 @@ const FEATURES: Feature[] = [
 	{
 		icon: MessageSquare,
 		title: "Chat",
-		description: "GPT, Claude, Gemini & 200+ models — switch mid-conversation",
+		description: "Compare replies and switch models mid-conversation",
 	},
 	{
 		icon: ImagePlus,
@@ -87,8 +87,8 @@ const HIGHLIGHTS = [
 export function AuthDialog({
 	open,
 	returnUrl,
-	title = "Every model and studio — in one place",
-	description = "Chat, images, video, canvas and group chat across 200+ models. Free to start — no credit card required.",
+	title = "Chat and create in one place",
+	description = "Use chat, images, video, Canvas, and group chat in Lounge. Create a free account to get started.",
 }: AuthDialogProps) {
 	if (!open) {
 		return null;

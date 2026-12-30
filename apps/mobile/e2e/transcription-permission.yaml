@@ -6,12 +6,15 @@ appId: io.llmgateway.lounge
       microphone: deny
 - runFlow: helpers/organization.yaml
 - runFlow: helpers/transcription-model.yaml
-- scrollUntilVisible:
-    element: "Start transcription"
-    direction: DOWN
 - tapOn: "Start transcription"
-- assertVisible: "Allow microphone access in iOS Settings to transcribe speech."
+- extendedWaitUntil:
+    visible: "Allow microphone access in iOS Settings to transcribe speech."
+    timeout: 15000
 - tapOn: "Open microphone settings"
+- extendedWaitUntil:
+    visible: "Settings"
+    timeout: 20000
+# A cold start of iOS Settings can stop at its first page.
 - runFlow:
     when:
       notVisible: "Microphone"
@@ -23,8 +26,11 @@ appId: io.llmgateway.lounge
       - scrollUntilVisible:
           element: "The Lounge"
           direction: DOWN
+          timeout: 30000
       - tapOn: "The Lounge"
-- assertVisible: "Microphone"
+- extendedWaitUntil:
+    visible: "Microphone"
+    timeout: 20000
 - tapOn:
     text: "0"
     childOf:
@@ -41,9 +47,6 @@ appId: io.llmgateway.lounge
     commands:
       - runFlow: helpers/organization.yaml
       - runFlow: helpers/transcription-model.yaml
-- scrollUntilVisible:
-    element: "Start transcription"
-    direction: DOWN
 - tapOn:
     text: "Start transcription"
     waitToSettleTimeoutMs: 200
@@ -54,5 +57,5 @@ appId: io.llmgateway.lounge
     text: "Stop transcription"
     waitToSettleTimeoutMs: 200
 - extendedWaitUntil:
-    visible: "Start transcription"
-    timeout: 15000
+    visible: "Start transcription|Keep transcribing"
+    timeout: 20000

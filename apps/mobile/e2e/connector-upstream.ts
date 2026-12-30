@@ -102,6 +102,7 @@ export async function connectorUpstream(
 		stats.toolCalls++;
 		if (url.searchParams.get("q") === "NATIVE_CONNECTOR_STOP") {
 			await new Promise((resolve) => setTimeout(resolve, 12000));
+			return new Response("Unavailable", { status: 503 });
 		}
 		if (url.pathname.endsWith("/fixture-message")) {
 			return Response.json({

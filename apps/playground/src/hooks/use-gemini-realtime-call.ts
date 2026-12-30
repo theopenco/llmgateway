@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	computeRms,
 	floatToPcm16Base64,
@@ -11,6 +12,11 @@ import {
 	startMicrophoneCapture,
 	type MicrophoneCaptureHandles,
 } from "@/lib/realtime-audio";
+
+import {
+	reportEmailNotVerified,
+	reportRefusalMessage,
+} from "@llmgateway/shared/unverified-accounts-client";
 
 import type {
 	RealtimeCallStatus,
@@ -48,6 +54,8 @@ const SPEECH_OFF_HOLD_MS = 500;
 interface UseGeminiRealtimeCallOptions {
 	model: string | null;
 	voice: string | null;
+	/** The project the session bills. */
+	projectId?: string | null;
 	onCallError?: (message: string) => void;
 }
 
@@ -90,6 +98,7 @@ function sumModality(rawDetails: unknown, modality: string): number {
 export function useGeminiRealtimeCall({
 	model,
 	voice,
+	projectId,
 	onCallError,
 }: UseGeminiRealtimeCallOptions) {
 	const [status, setStatus] = useState<RealtimeCallStatus>("idle");
@@ -422,6 +431,7 @@ export function useGeminiRealtimeCall({
 			// with a real Gemini upstream error frame.
 			const gatewayError = asObject(message.llmgatewayError);
 			if (gatewayError) {
+				reportRefusalMessage(gatewayError.message);
 				onCallErrorRef.current?.(
 					typeof gatewayError.message === "string"
 						? gatewayError.message
@@ -583,9 +593,13 @@ export function useGeminiRealtimeCall({
 			try {
 				const response = await fetch("/api/realtime/session", {
 					method: "POST",
-					headers: { "Content-Type": "application/json" },
+					headers: {
+						"Content-Type": "application/json",
+						...playgroundProjectHeaders(projectId),
+					},
 					body: JSON.stringify({ model: currentModel }),
 				});
+				await reportEmailNotVerified(response);
 				if (!response.ok) {
 					const data = (await response.json().catch(() => null)) as {
 						error?: string;
@@ -756,7 +770,14 @@ export function useGeminiRealtimeCall({
 				}
 			}
 		},
-		[failCall, handleServerMessage, model, sendMessage, updateStatus],
+		[
+			failCall,
+			handleServerMessage,
+			model,
+			projectId,
+			sendMessage,
+			updateStatus,
+		],
 	);
 
 	const reset = useCallback(() => {

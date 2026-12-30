@@ -31,7 +31,6 @@ import { Input } from "@/lib/components/input";
 import { Switch } from "@/lib/components/switch";
 import { toast } from "@/lib/components/use-toast";
 import { useAppConfig } from "@/lib/config";
-import { useFetchClient } from "@/lib/fetch-client";
 import { usePostHog } from "@/lib/posthog";
 
 import type { Route } from "next";
@@ -69,7 +68,6 @@ export default function Signup() {
 	const [showPassword, setShowPassword] = useState(false);
 	const { signUp } = useAuth();
 	const config = useAppConfig();
-	const fetchClient = useFetchClient();
 
 	const formSchema = createFormSchema(config.hosted);
 
@@ -101,49 +99,43 @@ export default function Signup() {
 	async function onSubmit(values: z.infer<typeof formSchema>) {
 		setIsLoading(true);
 
-		const { error } = await signUp.email(
-			{
-				name: values.name?.trim() ?? "",
-				email: values.email,
-				password: values.password,
-				callbackURL: new URL(signupTarget, window.location.origin).toString(),
-			},
-			{
-				onSuccess: async (ctx) => {
-					queryClient.clear();
-					posthog.identify(ctx.data.user.id, {
-						email: ctx.data.user.email,
-						name: ctx.data.user.name,
-					});
-					posthog.capture("user_signed_up", {
-						email: values.email,
-						newsletter: values.newsletter,
-					});
+		const account = {
+			name: values.name?.trim() ?? "",
+			email: values.email,
+			password: values.password,
+			callbackURL: new URL(signupTarget, window.location.origin).toString(),
+			// Its own confirmation email follows once this address is confirmed.
+			newsletter: values.newsletter,
+		};
+		const { error } = await signUp.email(account, {
+			onSuccess: async (ctx) => {
+				queryClient.clear();
+				posthog.identify(ctx.data.user.id, {
+					email: ctx.data.user.email,
+					name: ctx.data.user.name,
+				});
+				posthog.capture("user_signed_up", {
+					email: values.email,
+					newsletter: values.newsletter,
+				});
+				posthog.capture("signup_completed", { method: "email" });
 
-					if (values.newsletter) {
-						fetchClient
-							.POST("/public/newsletter/subscribe", {
-								body: { email: values.email },
-							})
-							.catch(() => {});
-					}
-
-					toast({
-						title: "Account created",
-						description: values.newsletter
-							? "Please check your email to verify your account before signing in. The newsletter has its own confirmation email."
-							: "Please check your email to verify your account before signing in.",
-					});
-					router.push(signupTarget as Route);
-				},
-				onError: (ctx) => {
-					toast({
-						title: ctx?.error?.message ?? "Failed to sign up",
-						variant: "destructive",
-					});
-				},
+				toast({
+					title: "Account created",
+					// Self-hosted installs confirm no address.
+					description: config.hosted
+						? "Check your inbox for one email from us and open its link to confirm your account."
+						: undefined,
+				});
+				router.push(signupTarget as Route);
 			},
-		);
+			onError: (ctx) => {
+				toast({
+					title: ctx?.error?.message ?? "Failed to sign up",
+					variant: "destructive",
+				});
+			},
+		});
 
 		if (error) {
 			toast({
@@ -184,7 +176,11 @@ export default function Signup() {
 					dividerAfter
 				/>
 				<Form {...form}>
-					<form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+					<form
+						method="post"
+						onSubmit={form.handleSubmit(onSubmit)}
+						className="space-y-4"
+					>
 						<FormField
 							control={form.control}
 							name="name"

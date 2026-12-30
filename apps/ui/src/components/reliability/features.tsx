@@ -7,33 +7,35 @@ import {
 	Timer,
 } from "lucide-react";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 const features = [
 	{
 		icon: Activity,
-		title: "Real-time health checks",
+		title: "Provider health",
 		description:
-			"Every provider is continuously probed. Unhealthy endpoints are taken out of rotation within seconds.",
+			"Routing can use recent request outcomes to avoid unhealthy providers.",
 		accent: "text-emerald-500 bg-emerald-500/10",
 	},
 	{
 		icon: Timer,
 		title: "Smart routing by latency",
 		description:
-			"Requests go to the fastest responsive provider for your region. TTFT is tracked per provider, per model.",
+			"Use latency metrics such as time to first token to compare providers for a model.",
 		accent: "text-blue-500 bg-blue-500/10",
 	},
 	{
 		icon: Globe,
 		title: "Multi-region redundancy",
 		description:
-			"Route across providers spread across US, EU, and APAC so a regional outage never takes you down.",
+			"Choose a model with multiple regions and restrict routing to the locations your policy permits.",
 		accent: "text-purple-500 bg-purple-500/10",
 	},
 	{
 		icon: Shield,
 		title: "Rate-limit aware",
 		description:
-			"When a provider throttles you, traffic shifts automatically — you keep serving requests without manual intervention.",
+			"A provider rate limit can trigger a retry when another provider is available and fallback is enabled.",
 		accent: "text-amber-500 bg-amber-500/10",
 	},
 	{
@@ -45,9 +47,8 @@ const features = [
 	},
 	{
 		icon: BarChart3,
-		title: "SLA reporting",
-		description:
-			"Export uptime and performance reports for compliance. Enterprise plans include 99.9% SLAs with credits.",
+		title: "Enterprise Cloud SLA",
+		description: `Enterprise Cloud contracts include a ${MARKETING_STATS.uptimeSla} uptime SLA. Pay-as-you-go accounts have no contractual uptime guarantee.`,
 		accent: "text-pink-500 bg-pink-500/10",
 	},
 ];
@@ -67,8 +68,8 @@ export function ReliabilityFeatures() {
 							Built for production traffic.
 						</h2>
 						<p className="mx-auto max-w-3xl text-lg leading-relaxed text-muted-foreground text-balance">
-							Reliability is the default — not an add-on. Every account gets the
-							full routing engine.
+							Review provider health and choose a routing policy that fits your
+							latency and availability requirements.
 						</p>
 					</div>
 

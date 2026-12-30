@@ -1,0 +1,232 @@
+/// What a classifier gets to read of a conversation: the text builders of `openai-content-filter.ts`. They work on the messages
+/// as the log row keeps them.
+namespace gateway.safety_text
+
+/// The most the classifiers read of the latest turn, and what the internal one takes in a piece.
+pub const MOST_TURN_BYTES: u64 = 65_536
+/// OpenAI scores text past 4,096 tokens as harmless, so it gets pieces that are surely shorter.
+pub const OPENAI_CHUNK_BYTES: u64 = 4_096
+priv const OPENAI_MOST_CHUNKS: u64 = 64
+
+/// What JavaScript's `trim` takes away besides ASCII.
+priv const WIDE_SPACES: [str; 19] = [
+    "\u{a0}", "\u{feff}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}",
+    "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}",
+]
+
+priv fn space_at_start(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    let first = s.byte(0)
+    if first == ' ' || (first >= 9 && first <= 13) { return 1 }
+    if first < 128 { return 0 }
+    for space in WIDE_SPACES { if s.starts_with(space) { return space.len() } }
+    0
+}
+
+priv fn space_at_end(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    let last = s.byte(s.len() - 1)
+    if last == ' ' || (last >= 9 && last <= 13) { return 1 }
+    if last < 128 { return 0 }
+    for space in WIDE_SPACES { if s.ends_with(space) { return space.len() } }
+    0
+}
+
+/// `String.prototype.trimStart`.
+pub fn trim_start(s: str) -> view str {
+    let from: u64 = 0
+    loop {
+        let n = space_at_start(s[from..])
+        if n == 0 { break }
+        from += n
+    }
+    s[from..]
+}
+
+/// `String.prototype.trim`.
+pub fn trim(s: str) -> view str {
+    let from = s.len() - trim_start(s).len()
+    let to = s.len()
+    loop {
+        let n = space_at_end(s[from..to])
+        if n == 0 { break }
+        to -= n
+    }
+    s[from..to]
+}
+
+/// One line per thing a message says, after its role. Nothing for a message without any.
+priv fn push_message(mut out: std.bytes.Bytes, message: std.json.DocNode) {
+    let start = out.len()
+    let any = false
+    if start > 0 { out.push_str("\n\n") }
+    if message.get("role") is .Some(role) { out.push_str(role.as_str() ?? "") }
+    out.push_byte(':')
+    if message.get("content") is .Some(content) {
+        if content.is_str() {
+            push_line(mut out, mut any, "", trim(content.as_str() ?? ""))
+        } else if content.is_array() {
+            let parts = content.elems()
+            while parts.next(content) is .Some(part) { push_part(mut out, mut any, part) }
+        }
+    }
+    if message.get("tool_calls") is .Some(calls) && calls.is_array() && calls.len() > 0 {
+        begin_line(mut out, mut any)
+        out.push_str("tool_calls: ")
+        gateway.js.push_node(mut out, calls)
+    }
+    if message.get("tool_call_id") is .Some(id) { push_line(mut out, mut any, "tool_call_id: ", id.as_str() ?? "") }
+    if !any { out.truncate(start) }
+}
+
+priv fn begin_line(mut out: std.bytes.Bytes, mut any: bool) {
+    out.push_byte(if any { '\n' } else { ' ' })
+    any = true
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, mut any: bool, label: str, text: str) {
+    if text.is_empty() { return }
+    begin_line(mut out, mut any)
+    out.push_str(label)
+    out.push_str(text)
+}
+
+priv fn push_part(mut out: std.bytes.Bytes, mut any: bool, part: std.json.DocNode) {
+    let kind: str = if part.get("type") is .Some(found) { found.as_str() ?? "" } else { "" }
+    if kind == "text" {
+        if part.get("text") is .Some(text) { push_line(mut out, mut any, "", trim(text.as_str() ?? "")) }
+    } else if kind == "tool_use" {
+        begin_line(mut out, mut any)
+        out.push_str("tool_use ")
+        out.push_str(if part.get("name") is .Some(name) { name.as_str() ?? "undefined" } else { "undefined" })
+        out.push_str(": ")
+        if part.get("input") is .Some(input) && !input.is_null() { gateway.js.push_node(mut out, input) } else { out.push_str("{}") }
+    } else if kind == "tool_result" {
+        if part.get("content") is .Some(content) { push_line(mut out, mut any, "tool_result: ", trim(content.as_str() ?? "")) }
+    }
+}
+
+/// `buildOpenAIContentFilterTextInput`: the whole conversation.
+pub fn conversation(messages: std.json.DocNode) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let list = messages.elems()
+    while list.next(messages) is .Some(message) { push_message(mut out, message) }
+    out
+}
+
+priv fn role_is(message: std.json.DocNode, wanted: str) -> bool { if message.get("role") is .Some(role) { (role.as_str() ?? "") == wanted } else { false } }
+
+/// Where a character begins at or before, or at or after, a place in UTF-8 text.
+priv fn back_to_character(text: [u8], from: u64, at: u64) -> u64 {
+    let to = std.num.min(at, text.len())
+    if to == text.len() { return to }
+    while to > from && (text[to] & 0xc0) == 0x80 { to -= 1 }
+    to
+}
+
+priv fn on_to_character(text: [u8], at: u64) -> u64 {
+    let from = at
+    while from < text.len() && (text[from] & 0xc0) == 0x80 { from += 1 }
+    from
+}
+
+/// `truncateMiddle`: the start and the end of a text that is too long, because an instruction can sit on either side of
+/// something that was pasted.
+priv fn push_shortened(mut out: std.bytes.Bytes, text: [u8], most: u64) {
+    if text.len() <= most {
+        out.push_bytes(text)
+        return
+    }
+    if most == 0 { return }
+    let head = most / 4
+    let tail = most - head - 1
+    out.push_bytes(text[0..back_to_character(text, 0, head)])
+    out.push_byte('\n')
+    out.push_bytes(text[on_to_character(text, text.len() - tail)..])
+}
+
+/// `buildLatestTurnModerationText`: the system prompt and what came after the last answer, which gets the room first.
+pub fn latest_turn(messages: std.json.DocNode, most: u64) -> std.bytes.Bytes {
+    let after: u64 = 0
+    let at: u64 = 0
+    let list = messages.elems()
+    while list.next(messages) is .Some(message) {
+        at += 1
+        if role_is(message, "assistant") { after = at }
+    }
+    let system = std.bytes.Bytes.new()
+    let latest = std.bytes.Bytes.new()
+    at = 0
+    let again = messages.elems()
+    while again.next(messages) is .Some(message) {
+        if role_is(message, "system") { push_message(mut system, message) } else if at >= after { push_message(mut latest, message) }
+        at += 1
+    }
+    let turn = std.bytes.Bytes.new()
+    push_shortened(mut turn, latest, most)
+    let used = turn.len() + 2
+    let out = std.bytes.Bytes.new()
+    push_shortened(mut out, system, if used < most { most - used } else { 0 })
+    if out.len() > 0 && turn.len() > 0 { out.push_str("\n\n") }
+    out.push_bytes(turn)
+    out
+}
+
+/// `chunkModerationText`: pieces of at most `most` bytes that cut through no character.
+pub fn chunks(text: [u8], most: u64) -> Vec<str> {
+    let list: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = back_to_character(text, from, from + most)
+        if to == from { break }
+        list.push(std.text.from_utf8_lossy(text[from..to]))
+        from = to
+    }
+    list
+}
+
+/// What the internal classifier is asked about, the newest piece first: when time runs out the oldest goes unread.
+pub fn internal_prompts(messages: std.json.DocNode, reads: gateway.safety_plan.Scope) -> Vec<str> {
+    if reads is .LatestTurn {
+        let text = latest_turn(messages, MOST_TURN_BYTES)
+        return if text.len() == 0 { [] } else { [std.text.from_utf8_lossy(text)] }
+    }
+    let list = chunks(conversation(messages), MOST_TURN_BYTES)
+    list.reverse()
+    list
+}
+
+/// `buildOpenAIContentFilterTextChunks`: of a whole conversation the newest pieces.
+pub fn openai_chunks(messages: std.json.DocNode, reads: gateway.safety_plan.Scope) -> Vec<str> {
+    if reads is .LatestTurn { return chunks(latest_turn(messages, MOST_TURN_BYTES), OPENAI_CHUNK_BYTES) }
+    let text = conversation(messages)
+    let bytes: [u8] = text
+    let most = OPENAI_CHUNK_BYTES * OPENAI_MOST_CHUNKS
+    let from = if bytes.len() > most { on_to_character(bytes, bytes.len() - most) } else { 0 }
+    let list = chunks(bytes[from..], OPENAI_CHUNK_BYTES)
+    // A piece that stops before a wide character can make one more.
+    let extra = if list.len() > OPENAI_MOST_CHUNKS { list.len() - OPENAI_MOST_CHUNKS } else { 0 }
+    if extra > 0 { list.view_of()[extra..].to_vec() } else { list }
+}
+
+/// `buildOpenAIContentFilterImageInputs`: the pictures as URLs.
+pub fn images(messages: std.json.DocNode) -> Vec<str> {
+    let list: Vec<str> = []
+    let all = messages.elems()
+    while all.next(messages) is .Some(message) {
+        let .Some(content) = message.get("content") else { continue }
+        if !content.is_array() { continue }
+        let parts = content.elems()
+        while parts.next(content) is .Some(part) {
+            let kind: str = if part.get("type") is .Some(found) { found.as_str() ?? "" } else { "" }
+            if kind == "image_url" {
+                if part.get("image_url") is .Some(image) && image.get("url") is .Some(url) { list.push(url.as_str() ?? "") }
+            } else if kind == "image" {
+                if part.get("source") is .Some(source) { list.push("data:${field(source, "media_type")};base64,${field(source, "data")}") }
+            }
+        }
+    }
+    list
+}
+
+priv fn field(node: std.json.DocNode, name: str) -> str { if node.get(name) is .Some(found) { found.as_str() ?? "undefined" } else { "undefined" } }

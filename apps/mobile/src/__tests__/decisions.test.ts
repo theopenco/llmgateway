@@ -6,7 +6,7 @@ import {
 } from "@/api/decisions";
 import { gatewayClient } from "@/api/gateway";
 
-import type { CatalogModel } from "@/components/ProviderOptions";
+import type { CatalogModel } from "@/lib/models";
 
 jest.mock("@/api/gateway", () => ({ gatewayClient: jest.fn() }));
 

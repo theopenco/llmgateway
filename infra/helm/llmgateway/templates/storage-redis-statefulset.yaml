@@ -28,29 +28,20 @@ spec:
           # AOF persistence: this instance holds Responses API state (30-day
           # retention), not just cache, so it must survive restarts.
           command:
-            - redis-server
-            - --appendonly
-            - "yes"
-            {{- if .Values.storageRedis.password }}
-            - --requirepass
-            - $(STORAGE_REDIS_PASSWORD)
-            {{- end }}
-          {{- if .Values.storageRedis.password }}
+            - sh
+            - -c
+            - exec redis-server --appendonly yes --requirepass "${REDISCLI_AUTH:?is empty, set STORAGE_REDIS_PASSWORD}"
           env:
-            - name: STORAGE_REDIS_PASSWORD
+            # The probes' redis-cli reads the password from this name.
+            - name: REDISCLI_AUTH
               valueFrom:
                 secretKeyRef:
                   name: {{ include "llmgateway.secretName" . }}
                   key: STORAGE_REDIS_PASSWORD
-          {{- end }}
           readinessProbe:
             exec:
               command:
                 - redis-cli
-                {{- if .Values.storageRedis.password }}
-                - -a
-                - $(STORAGE_REDIS_PASSWORD)
-                {{- end }}
                 - ping
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -59,10 +50,6 @@ spec:
             exec:
               command:
                 - redis-cli
-                {{- if .Values.storageRedis.password }}
-                - -a
-                - $(STORAGE_REDIS_PASSWORD)
-                {{- end }}
                 - ping
             initialDelaySeconds: 15
             periodSeconds: 30

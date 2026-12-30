@@ -13,6 +13,10 @@ describe("getFinishReasonFromError", () => {
 		expect(getFinishReasonFromError(429)).toBe("upstream_error");
 	});
 
+	it("returns upstream_error for a 409 conflict", () => {
+		expect(getFinishReasonFromError(409, "Conflict")).toBe("upstream_error");
+	});
+
 	it("returns upstream_error for 404 not found", () => {
 		expect(getFinishReasonFromError(404)).toBe("upstream_error");
 	});
@@ -35,6 +39,7 @@ describe("getFinishReasonFromError", () => {
 			"No such model: foo-bar",
 			"Invalid value for 'model'. Please select a valid text model.",
 			"Unable to access non-serverless model zai-org/GLM-4.7. Please visit https://api.together.ai/models/zai-org/GLM-4.7 to create and start a new dedicated endpoint for the model.",
+			"The provided model identifier is invalid.",
 		]) {
 			expect(
 				getFinishReasonFromError(
@@ -62,6 +67,7 @@ describe("getFinishReasonFromError", () => {
 			"The image for this model was not found",
 			"The file referenced for model foo-bar does not exist",
 			"Invalid request: the tool passed to model foo-bar does not exist",
+			"Invalid value for 'user': The provided model identifier is invalid.",
 			"There is no such model parameter: top_k",
 		]) {
 			expect(
@@ -113,6 +119,15 @@ describe("getFinishReasonFromError", () => {
 		},
 	);
 
+	it("returns upstream_error for Bedrock account access restrictions on 400", () => {
+		expect(
+			getFinishReasonFromError(
+				400,
+				'{"type":"error","error":{"type":"invalid_request_error","message":"Error 002: Access to Bedrock models is not allowed for this account"}}',
+			),
+		).toBe("upstream_error");
+	});
+
 	it.each([
 		"This content type is not allowed for this model",
 		"The requested parameter is not supported for Anthropic models",
@@ -133,6 +148,31 @@ describe("getFinishReasonFromError", () => {
 		expect(getFinishReasonFromError(400, "Insufficient Balance")).toBe(
 			"gateway_error",
 		);
+	});
+
+	it.each([
+		[408, "Reading the request body timed out"],
+		[424, "Failed Dependency"],
+	])("returns upstream_error for %i", (status, text) => {
+		expect(getFinishReasonFromError(status, text)).toBe("upstream_error");
+	});
+
+	it.each([
+		[400, "Invalid request body"],
+		[400, "Your prompt mentions a quota and a timeout"],
+		[413, "Request body too large"],
+		[422, "Unprocessable Entity"],
+	])("keeps client_error for %i %s", (status, text) => {
+		expect(getFinishReasonFromError(status, text)).toBe("client_error");
+	});
+
+	it("returns gateway_error for an Azure deployment without quota on 400", () => {
+		expect(
+			getFinishReasonFromError(
+				400,
+				'{"error":{"message":"Insufficient quota available for instant inference."}}',
+			),
+		).toBe("gateway_error");
 	});
 
 	it("returns gateway_error for Fireworks monthly spending limit", () => {

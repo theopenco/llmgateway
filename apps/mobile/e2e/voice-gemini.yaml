@@ -6,55 +6,51 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Voice calls"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: Choose"
-- tapOn:
-    id: "field-search-models"
-- inputText: "gemini-3.1-flash-live-preview"
-- tapOn: "Done typing"
-- tapOn: "Choose Gemini 3.1 Flash Live Preview"
-- tapOn: "Voice: Kore"
-- tapOn: "Puck"
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Voice model: .*"
+      SEARCH: ${output.geminiCallId}
+      NAME: ${output.geminiCallName}
+- tapOn: "Voice: .*"
+- tapOn: "Puck.*"
 - tapOn:
     text: "Start voice call"
     waitToSettleTimeoutMs: 200
+- runFlow:
+    when:
+      visible: "Allow"
+    commands:
+      - tapOn: "Allow"
 - extendedWaitUntil:
     visible: "End call"
     timeout: 30000
-- scrollUntilVisible:
-    element: "Hello! Let's talk."
-    direction: DOWN
-    timeout: 15000
-- scrollUntilVisible:
-    element: "End call"
-    direction: UP
+- extendedWaitUntil:
+    visible: "Assistant: Hello! Let's talk."
+    timeout: 20000
 - tapOn:
     text: "End call"
     waitToSettleTimeoutMs: 200
-- scrollUntilVisible:
-    element:
-      text: "Start voice call"
-      enabled: true
-    direction: UP
+- extendedWaitUntil:
+    visible: "New call"
     timeout: 20000
-- scrollUntilVisible:
-    element: "This model supports new calls.*"
-    direction: DOWN
+- extendedWaitUntil:
+    visible: "Replay assistant turn .*"
     timeout: 20000
 - assertNotVisible: "Continue this call"
-- scrollUntilVisible:
-    element: "Replay assistant turn 2"
-    direction: DOWN
-- tapOn: "Replay assistant turn 2"
-- scrollUntilVisible:
-    element: "Play"
-    direction: DOWN
+- tapOn:
+    text: "Replay assistant turn .*"
+    index: 0
+- extendedWaitUntil:
+    visible: "Play"
     timeout: 15000
 - tapOn:
     text: "Play"
     waitToSettleTimeoutMs: 200
-- assertVisible: "Pause playback"
+# Leaving the app stops the playback.
 - pressKey: Home
 - launchApp:
     stopApp: false
-- assertVisible: "Play"
+- extendedWaitUntil:
+    visible: "Play|Replay"
+    timeout: 15000

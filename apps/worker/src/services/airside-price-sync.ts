@@ -6,6 +6,7 @@ import {
 	autoApprovedFilingFields,
 	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
+	logRefusedUrl,
 	readProviderKey,
 	updateAirsideMappingPrices,
 } from "@llmgateway/actions";
@@ -186,7 +187,9 @@ function environmentToken(providerId: string): string | undefined {
 function managedKey(providerId: string, id?: string) {
 	return db.query.providerKey.findFirst({
 		where: {
-			...(id ? { id: { eq: id } } : {}),
+			// Without an id this is the platform's credential: never one kept for
+			// our own internal checks.
+			...(id ? { id: { eq: id } } : { trafficScope: { ne: "internal" } }),
 			provider: { eq: providerId },
 			managed: { eq: true },
 			organizationId: { isNull: true },
@@ -392,6 +395,7 @@ export async function syncAirsideCarrierPrices(
 			}
 		} catch (error) {
 			// One carrier's endpoint must not stall the rest.
+			logRefusedUrl(error, { route: "airside price sync" });
 			logger.warn("Airside price sync failed for a carrier", {
 				providerId: claim.providerId,
 				error: error instanceof Error ? error.message : String(error),

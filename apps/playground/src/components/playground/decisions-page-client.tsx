@@ -2,7 +2,14 @@
 
 import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+	useCallback,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+	useTransition,
+} from "react";
 import { toast } from "sonner";
 
 import { AuthDialog } from "@/components/playground/auth-dialog";
@@ -13,12 +20,15 @@ import { DecisionsSidebar } from "@/components/playground/decisions-sidebar";
 import { ChatPlanUpsell } from "@/components/pricing/chat-plan-upsell";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
+import { useLiveOrganization } from "@/hooks/useOrganization";
 import {
 	useDecisionHistory,
 	useDecisionHistoryItem,
 	useSaveDecisionHistory,
 } from "@/hooks/usePlaygroundHistory";
 import { useUser } from "@/hooks/useUser";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
@@ -34,7 +44,7 @@ import {
 	normalizeDecisionQuestions,
 	toQuestionDrafts,
 } from "@/lib/decisions";
-import { useApi } from "@/lib/fetch-client";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { mapModels } from "@/lib/mapmodels";
 import {
 	DECISIONS_MODEL_COOKIE,
@@ -42,9 +52,11 @@ import {
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
+import { writeSearchParams } from "@/lib/write-search-params";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type {
 	DecisionAnswer,
@@ -68,26 +80,6 @@ const TopUpCreditsDialog = dynamic(
 	{ ssr: false },
 );
 
-// id/model/compare are view state, written through the History API so a
-// write never cancels a router navigation that is still committing and
-// `window.location` is current for the next effect. Next keeps
-// useSearchParams in sync with native pushState/replaceState.
-function writeSearchParams(
-	params: URLSearchParams,
-	mode: "push" | "replace" = "replace",
-) {
-	const qs = params.toString();
-	const url = `${window.location.pathname}${qs ? `?${qs}` : ""}`;
-	if (url === `${window.location.pathname}${window.location.search}`) {
-		return;
-	}
-	if (mode === "push") {
-		window.history.pushState(window.history.state, "", url);
-	} else {
-		window.history.replaceState(window.history.state, "", url);
-	}
-}
-
 interface DecisionsPageClientProps {
 	models: ApiModel[];
 	providers: ApiProvider[];
@@ -106,7 +98,7 @@ export default function DecisionsPageClient({
 	initialModelPreference,
 }: DecisionsPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
-	const api = useApi();
+
 	const posthog = usePostHog();
 	const pathname = usePathname();
 	const router = useRouter();
@@ -136,19 +128,20 @@ export default function DecisionsPageClient({
 	);
 	const [availableModels] = useState<ComboboxModel[]>(mapped);
 
-	const [selectedModels, setSelectedModels] = useState<string[]>(() =>
-		initialDecisionModels(
+	const [comparisonMode, setComparisonMode] = useState(
+		() => searchParams.get("compare") === "1",
+	);
+	const [selectedModels, setSelectedModels] = useState(() => {
+		const ids = initialDecisionModels(
 			[
 				searchParams.get("model"),
 				getModelPreferenceCookie(DECISIONS_MODEL_COOKIE) ??
 					initialModelPreference,
 			],
 			availableModels,
-		),
-	);
-	const [comparisonMode, setComparisonMode] = useState(
-		() => searchParams.get("compare") === "1",
-	);
+		);
+		return comparisonMode ? ids : ids.slice(0, 1);
+	});
 	const [input, setInput] = useState("");
 	const [inputImages, setInputImages] = useState<DecisionInputImage[]>([]);
 	const [questions, setQuestions] = useState<DecisionQuestionDraft[]>([]);
@@ -159,6 +152,9 @@ export default function DecisionsPageClient({
 	);
 	const [isGenerating, setIsGenerating] = useState(false);
 	const [showTopUp, setShowTopUp] = useState(false);
+	// Mounted on first open and kept mounted, so the Stripe chunk is only
+	// fetched when the dialog is actually used (see credits-display.tsx).
+	const [topUpMounted, setTopUpMounted] = useState(false);
 	// Bumped whenever the editor is filled from outside (a preset, a history
 	// item) so the question panel unfolds to show what was loaded.
 	const [editorRevision, setEditorRevision] = useState(0);
@@ -179,11 +175,10 @@ export default function DecisionsPageClient({
 	// the selection moves to a different run, and only then, so history
 	// refetches never clobber edits made while viewing a run.
 	const [restoredItemId, setRestoredItemId] = useState<string | null>(null);
-	// Mirrors for callbacks that resolve after the user may have moved on.
-	const selectedItemIdRef = useRef<string | null>(selectedItemId);
-	selectedItemIdRef.current = selectedItemId;
-	const activeItemsRef = useRef<DecisionGalleryItem[]>(activeItems);
-	activeItemsRef.current = activeItems;
+	const followRunIdRef = useRef<string | null>(null);
+	const organizationSwitchPendingRef = useRef(false);
+	const [isOrganizationSwitchPending, startOrganizationSwitch] =
+		useTransition();
 	// Saved runs: local placeholder id → database id. Entries are kept so a
 	// saved run keeps its gallery key and is not remounted (re-animating its
 	// bars) when its history row replaces the local placeholder.
@@ -206,10 +201,25 @@ export default function DecisionsPageClient({
 	const visibleActiveItems = useMemo(() => {
 		const historyIds = new Set(historyData?.items.map((item) => item.id));
 		return activeItems.filter((item) => {
+			if (item.organizationId !== selectedOrganization?.id) {
+				return false;
+			}
 			const dbId = savedRuns.get(item.id);
-			return dbId === undefined || !historyIds.has(dbId);
+			return (
+				(selectedItemId === null &&
+					followRunIdRef.current === item.id &&
+					item.organizationId === selectedOrganization?.id) ||
+				dbId === undefined ||
+				!historyIds.has(dbId)
+			);
 		});
-	}, [activeItems, historyData, savedRuns]);
+	}, [
+		activeItems,
+		historyData,
+		savedRuns,
+		selectedItemId,
+		selectedOrganization?.id,
+	]);
 	const galleryItemKeys = useMemo(() => {
 		const keys = new Map<string, string>();
 		savedRuns.forEach((dbId, localId) => keys.set(dbId, localId));
@@ -233,8 +243,14 @@ export default function DecisionsPageClient({
 				models: item.models.map((m) => ({ ...m, isLoading: false })),
 			}),
 		);
-		return [...visibleActiveItems, ...historical];
-	}, [visibleActiveItems, historyData, selectedDetail]);
+		const visibleSavedIds = new Set(
+			visibleActiveItems.map((item) => savedRuns.get(item.id)),
+		);
+		return [
+			...visibleActiveItems,
+			...historical.filter((item) => !visibleSavedIds.has(item.id)),
+		];
+	}, [visibleActiveItems, historyData, savedRuns, selectedDetail]);
 
 	const displayItems = useMemo<DecisionGalleryItem[]>(() => {
 		if (visibleActiveItems.length > 0) {
@@ -284,23 +300,7 @@ export default function DecisionsPageClient({
 				},
 			})
 				.then((data) => {
-					const newId = data.item.id;
-					setSavedRuns((prev) => new Map(prev).set(item.id, newId));
-					// Only follow the saved run if the user is still looking at it
-					// and has not started a newer run since.
-					const stillOnScreen =
-						selectedItemIdRef.current === null &&
-						activeItemsRef.current[0]?.id === item.id;
-					if (!stillOnScreen) {
-						return;
-					}
-					// The editor already holds this run; restoring it again would
-					// undo edits made after the run.
-					setRestoredItemId(newId);
-					setSelectedItemId(newId);
-					const params = new URLSearchParams(window.location.search);
-					params.set("id", newId);
-					writeSearchParams(params);
+					setSavedRuns((prev) => new Map(prev).set(item.id, data.item.id));
 				})
 				.catch(() => {
 					toast.error(
@@ -309,6 +309,36 @@ export default function DecisionsPageClient({
 				});
 		}
 	}, [activeItems, saveDecisionHistory]);
+
+	useEffect(() => {
+		const localId = followRunIdRef.current;
+		if (isOrganizationSwitchPending || !localId) {
+			return;
+		}
+		const run = activeItems.find((item) => item.id === localId);
+		if (!run || run.organizationId !== selectedOrganization?.id) {
+			followRunIdRef.current = null;
+			return;
+		}
+		const savedId = savedRuns.get(localId);
+		if (!savedId) {
+			return;
+		}
+		const params = new URLSearchParams(window.location.search);
+		followRunIdRef.current = null;
+		if (params.has("id")) {
+			return;
+		}
+		setRestoredItemId(savedId);
+		setSelectedItemId(savedId);
+		params.set("id", savedId);
+		writeSearchParams(params);
+	}, [
+		activeItems,
+		isOrganizationSwitchPending,
+		savedRuns,
+		selectedOrganization?.id,
+	]);
 
 	// Drop handed-over runs from local state; they are already hidden.
 	useEffect(() => {
@@ -348,10 +378,8 @@ export default function DecisionsPageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
 				});
 				if (response.ok && !cancelled) {
 					ensuredProjectRef.current = projectId;
@@ -368,9 +396,9 @@ export default function DecisionsPageClient({
 
 	// Keep URL in sync with selected model(s)
 	useEffect(() => {
-		// Read current URL params directly to avoid stale searchParams closure
-		// and to prevent an infinite loop where router.replace produces a new
-		// searchParams reference that re-triggers this effect.
+		if (isOrganizationSwitchPending) {
+			return;
+		}
 		const currentParams = new URLSearchParams(window.location.search);
 		if (comparisonMode) {
 			currentParams.set("model", selectedModels.join(","));
@@ -385,7 +413,7 @@ export default function DecisionsPageClient({
 			currentParams.delete("compare");
 		}
 		writeSearchParams(currentParams);
-	}, [comparisonMode, selectedModels]);
+	}, [comparisonMode, isOrganizationSwitchPending, selectedModels]);
 
 	useEffect(() => {
 		if (selectedModels.length > 0) {
@@ -419,14 +447,15 @@ export default function DecisionsPageClient({
 					"Some models from this run are no longer available and were replaced.",
 				);
 			}
-			setComparisonMode(modelIds.length > 1);
-			setSelectedModels(modelIds);
+			const compare = comparisonMode && modelIds.length > 1;
+			setComparisonMode(compare);
+			setSelectedModels(compare ? modelIds : modelIds.slice(0, 1));
 			setInput(item.prompt);
 			setInputImages(item.inputImages ?? []);
 			setQuestions(toQuestionDrafts(item.questions));
 			setEditorRevision((revision) => revision + 1);
 		},
-		[availableModels],
+		[availableModels, comparisonMode],
 	);
 
 	// Whether the opened run is still waiting for its image payloads.
@@ -441,7 +470,12 @@ export default function DecisionsPageClient({
 	// Restore whenever the selection moves to a run that is not in the editor
 	// yet: sidebar clicks, the URL on load, and back/forward navigation.
 	useEffect(() => {
-		if (!selectedItemId || isGenerating || selectedItemId === restoredItemId) {
+		if (
+			isOrganizationSwitchPending ||
+			!selectedItemId ||
+			isGenerating ||
+			selectedItemId === restoredItemId
+		) {
 			return;
 		}
 		const item = galleryItems.find((i) => i.id === selectedItemId);
@@ -457,12 +491,14 @@ export default function DecisionsPageClient({
 			toast.error("The images of this run could not be loaded.");
 		}
 		// Opening a run replaces whatever unsaved results were on screen.
+		followRunIdRef.current = null;
 		setActiveItems([]);
 		restoreItem(item);
 	}, [
 		selectedItemId,
 		restoredItemId,
 		isGenerating,
+		isOrganizationSwitchPending,
 		galleryItems,
 		restoreItem,
 		isSelectedDetailError,
@@ -495,11 +531,8 @@ export default function DecisionsPageClient({
 	// In the Chat plan context the plan status endpoint is the source of truth
 	// for remaining credits; the org row passed from the server can be stale.
 	const isChatPlanContext = Boolean(selectedOrganization?.kind === "chat");
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: isChatPlanContext && !!user, staleTime: 30_000 },
+	const { data: chatPlanStatus } = useChatPlanStatus(
+		isChatPlanContext && !!user,
 	);
 	const chatPlanSubscribed = Boolean(
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
@@ -511,6 +544,7 @@ export default function DecisionsPageClient({
 			fromQuestionDrafts(questions),
 		);
 		if (
+			organizationSwitchPendingRef.current ||
 			(!text && inputImages.length === 0) ||
 			normalizedQuestions.length === 0 ||
 			selectedModels.length === 0 ||
@@ -550,6 +584,7 @@ export default function DecisionsPageClient({
 			})),
 		};
 
+		followRunIdRef.current = itemId;
 		setActiveItems((prev) => [placeholderItem, ...prev]);
 		setSelectedItemId(null);
 		// The editor now holds this run, not the one it was loaded from.
@@ -558,6 +593,9 @@ export default function DecisionsPageClient({
 		params.delete("id");
 		writeSearchParams(params);
 		requestAnimationFrame(() => {
+			if (followRunIdRef.current !== itemId) {
+				return;
+			}
 			document
 				.getElementById(`gallery-${itemId}`)
 				?.scrollIntoView({ block: "start", behavior: "smooth" });
@@ -575,6 +613,7 @@ export default function DecisionsPageClient({
 						method: "POST",
 						headers: {
 							"Content-Type": "application/json",
+							...playgroundProjectHeaders(selectedProject?.id),
 							...(noFallback ? { "x-no-fallback": "true" } : {}),
 						},
 						body: JSON.stringify({
@@ -583,6 +622,7 @@ export default function DecisionsPageClient({
 							questions: normalizedQuestions,
 						}),
 					});
+					await reportEmailNotVerified(response);
 
 					if (!response.ok) {
 						const errorData = await response.json().catch(() => null);
@@ -668,12 +708,16 @@ export default function DecisionsPageClient({
 		comparisonMode,
 		posthog,
 		selectedOrganization,
+		selectedProject?.id,
 		getModelName,
 		isChatPlanContext,
 		chatPlanSubscribed,
 	]);
 
 	const handleModelChange = useCallback((index: number, model: string) => {
+		if (organizationSwitchPendingRef.current) {
+			return;
+		}
 		setSelectedModels((prev) => {
 			const updated = [...prev];
 			updated[index] = model;
@@ -682,7 +726,7 @@ export default function DecisionsPageClient({
 	}, []);
 
 	const handleAddModel = useCallback(() => {
-		if (selectedModels.length >= 3) {
+		if (organizationSwitchPendingRef.current || selectedModels.length >= 3) {
 			return;
 		}
 		const next =
@@ -692,11 +736,17 @@ export default function DecisionsPageClient({
 	}, [selectedModels, decisionModels]);
 
 	const handleRemoveModel = useCallback((index: number) => {
+		if (organizationSwitchPendingRef.current) {
+			return;
+		}
 		setSelectedModels((prev) => prev.filter((_, i) => i !== index));
 	}, []);
 
 	const handleComparisonModeChange = useCallback(
 		(enabled: boolean) => {
+			if (organizationSwitchPendingRef.current) {
+				return;
+			}
 			setComparisonMode(enabled);
 			if (enabled && selectedModels.length < 2) {
 				const second =
@@ -720,6 +770,10 @@ export default function DecisionsPageClient({
 	}, []);
 
 	const handleNewRun = useCallback(() => {
+		if (organizationSwitchPendingRef.current) {
+			return;
+		}
+		followRunIdRef.current = null;
 		setActiveItems([]);
 		setSelectedItemId(null);
 		setRestoredItemId(null);
@@ -730,6 +784,7 @@ export default function DecisionsPageClient({
 		setEditorRevision((revision) => revision + 1);
 		setIsGenerating(false);
 		setComparisonMode(false);
+		setSelectedModels((prev) => prev.slice(0, 1));
 		generationIdRef.current++;
 		pendingRef.current = 0;
 		const params = new URLSearchParams(window.location.search);
@@ -739,7 +794,7 @@ export default function DecisionsPageClient({
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
-			if (isGenerating) {
+			if (organizationSwitchPendingRef.current || isGenerating) {
 				return;
 			}
 			// A run that is still on screen (saving, or failed and never saved)
@@ -750,21 +805,17 @@ export default function DecisionsPageClient({
 					?.scrollIntoView({ block: "start", behavior: "smooth" });
 				return;
 			}
-			const item = galleryItems.find((i) => i.id === itemId);
-			if (!item) {
+			if (!galleryItems.some((i) => i.id === itemId)) {
 				return;
 			}
 			// Opening a run replaces whatever unsaved results were on screen;
 			// the restore effect fills the editor once any images have loaded.
+			followRunIdRef.current = null;
 			setActiveItems([]);
 			setSelectedItemId(itemId);
 			const params = new URLSearchParams(window.location.search);
 			params.set("id", itemId);
-			if (item.models.length > 1) {
-				params.set("compare", "1");
-			} else {
-				params.delete("compare");
-			}
+
 			writeSearchParams(params, "push");
 		},
 		[isGenerating, activeItems, galleryItems],
@@ -774,31 +825,50 @@ export default function DecisionsPageClient({
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none"
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
-	const isLowCredits = selectedOrganization
-		? isChatPlanContext
-			? chatPlanStatus !== undefined &&
-				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(selectedOrganization.credits) < 1
-		: false;
-	// In the Chat plan context an out-of-credits state upsells the plans inline
-	// instead of a top-up banner.
-	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	const billingOrganization = useLiveOrganization(selectedOrganization);
+	const isLowCredits =
+		!!billingOrganization && Number(billingOrganization.credits) < 1;
+	const planExhausted =
+		isChatPlanContext &&
+		!!chatPlanStatus &&
+		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const showPlanUpsell = planExhausted && displayItems.length === 0;
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "decisions"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
-			const params = new URLSearchParams(Array.from(searchParams.entries()));
+			const params = new URLSearchParams(window.location.search);
+			const currentSearch = params.toString();
 			if (org?.id) {
 				params.set("orgId", org.id);
 			} else {
 				params.delete("orgId");
 			}
 			params.delete("projectId");
-			router.push(
-				params.toString() ? `/decisions?${params.toString()}` : "/decisions",
-			);
+			const nextSearch = params.toString();
+			if (
+				nextSearch === currentSearch &&
+				!organizationSwitchPendingRef.current
+			) {
+				return;
+			}
+
+			// A native history write can interrupt this navigation before it commits.
+			organizationSwitchPendingRef.current = true;
+			startOrganizationSwitch(() => {
+				router.push(nextSearch ? `/decisions?${nextSearch}` : "/decisions");
+			});
 		},
-		[router, searchParams],
+		[router, startOrganizationSwitch],
 	);
+
+	useEffect(() => {
+		if (!isOrganizationSwitchPending) {
+			organizationSwitchPendingRef.current = false;
+		}
+	}, [isOrganizationSwitchPending]);
 
 	return (
 		<SidebarProvider>
@@ -823,7 +893,7 @@ export default function DecisionsPageClient({
 						onRemoveModel={handleRemoveModel}
 						comparisonMode={comparisonMode}
 						onComparisonModeChange={handleComparisonModeChange}
-						hideCompare={displayItems.length > 0}
+						comparisonDisabled={isGenerating}
 					/>
 					{isLowCredits &&
 						!isChatPlanContext &&
@@ -835,7 +905,12 @@ export default function DecisionsPageClient({
 								<Button
 									variant="outline"
 									size="sm"
-									onClick={() => setShowTopUp(true)}
+									onClick={() => {
+										setTopUpMounted(true);
+										setShowTopUp(true);
+									}}
+									onMouseEnter={() => setTopUpMounted(true)}
+									onFocus={() => setTopUpMounted(true)}
 								>
 									Top Up
 								</Button>
@@ -854,7 +929,7 @@ export default function DecisionsPageClient({
 							selectedModels={selectedModels}
 							isGenerating={isGenerating}
 							isRestoring={isRestoring}
-							onGenerate={runDecision}
+							onGenerate={planExhausted ? explainPlanRequired : runDecision}
 							onLoadScenario={handleLoadScenario}
 						/>
 						<div className="p-4">
@@ -869,7 +944,6 @@ export default function DecisionsPageClient({
 									<DecisionsGallery
 										items={displayItems}
 										itemKeys={galleryItemKeys}
-										comparisonMode={comparisonMode}
 										onScenarioClick={handleLoadScenario}
 									/>
 								</div>
@@ -879,11 +953,13 @@ export default function DecisionsPageClient({
 				</div>
 			</div>
 			<AuthDialog open={showAuthDialog} returnUrl={returnUrl} />
-			<TopUpCreditsDialog
-				open={showTopUp}
-				onOpenChange={setShowTopUp}
-				organizationId={selectedOrganization?.id}
-			/>
+			{topUpMounted && (
+				<TopUpCreditsDialog
+					open={showTopUp}
+					onOpenChange={setShowTopUp}
+					organizationId={selectedOrganization?.id}
+				/>
+			)}
 		</SidebarProvider>
 	);
 }

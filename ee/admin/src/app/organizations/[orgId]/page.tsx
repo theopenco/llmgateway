@@ -4,6 +4,7 @@ import {
 	ChevronDown,
 	ChevronLeft,
 	ChevronRight,
+	Droplet,
 	ExternalLink,
 	FolderOpen,
 	Key,
@@ -16,6 +17,7 @@ import {
 	Settings,
 	Shield,
 	ShieldBan,
+	StickyNote,
 	Users,
 } from "lucide-react";
 import Link from "next/link";
@@ -23,6 +25,8 @@ import { notFound } from "next/navigation";
 
 import { AccountRiskAlert } from "@/components/account-risk-alert";
 import { BlockOrgButton } from "@/components/block-org-button";
+import { BloodGatewayOptInField } from "@/components/blood-gateway-controls";
+import { ChildSafetyTiers } from "@/components/child-safety-tiers";
 import { EnterpriseDealDialog } from "@/components/enterprise-deal-dialog";
 import { GiftCreditsDialog } from "@/components/gift-credits-dialog";
 import { LogsSection } from "@/components/logs-section";
@@ -46,6 +50,7 @@ import {
 	TableRow,
 } from "@/components/ui/table";
 import { TabsContent, TabsList } from "@/components/ui/tabs";
+import { UnblockOrgButton } from "@/components/unblock-org-button";
 import { canRefund, canWrite } from "@/lib/admin-role";
 import { transactionPaymentMethodLabel } from "@/lib/enterprise-deals";
 import { getSessionAdminRole } from "@/lib/get-admin-role";
@@ -54,7 +59,6 @@ import {
 	buildLogModelOptions,
 	buildLogProviderOptions,
 } from "@/lib/log-filter-options";
-import { getOrgDeletionBlockedReason } from "@/lib/org-deletion";
 import { requireSession } from "@/lib/require-session";
 import { createServerApiClient } from "@/lib/server-api";
 import { stripeSearchUrl, stripeTransactionUrl } from "@/lib/stripe-dashboard";
@@ -63,9 +67,11 @@ import { ApiKeysTable } from "./api-keys-table";
 import { AuditLogsTab } from "./audit-logs-tab";
 import { DataStreamsDialog } from "./data-streams-dialog";
 import { GuardrailsTab } from "./guardrails-tab";
+import { LegalHoldDialog } from "./legal-hold-dialog";
 import { LinkedAccountsTab } from "./linked-accounts-tab";
 import { ManageOrgDialog } from "./manage-org-dialog";
 import { MemberAccessTab } from "./member-access-tab";
+import { NotesTab } from "./notes-tab";
 import { OrgContentFilterActivity } from "./org-content-filter-activity";
 import { OrgCostByModel } from "./org-cost-by-model";
 import { OrgCostByModelTimeseries } from "./org-cost-by-model-timeseries";
@@ -316,6 +322,8 @@ export default async function OrganizationPage({
 	}
 
 	const org = transactionsData.organization;
+	const onLegalHold =
+		!!org.legalHoldUntil && new Date(org.legalHoldUntil) > new Date();
 	const actionsContentId = `organization-actions-${orgId}`;
 	const transactions = transactionsData.transactions;
 	const txTotal = transactionsData.total;
@@ -407,6 +415,9 @@ export default async function OrganizationPage({
 									contentFilterLogOnly={
 										settingsData?.organization.contentFilterLogOnly
 									}
+									contentFilterExempt={
+										settingsData?.organization.contentFilterExempt
+									}
 									planExpiresAt={org.planExpiresAt ?? null}
 									planStartedAt={org.planStartedAt ?? null}
 									isTrialActive={org.isTrialActive ?? false}
@@ -492,6 +503,19 @@ export default async function OrganizationPage({
 									<Link href="/flagged-accounts">
 										<Badge variant="destructive">High risk — review</Badge>
 									</Link>
+								) : null}
+								{org.bloodGatewayEnabled ? (
+									<Badge variant="outline" asChild>
+										<Link href="/blood-gateway">
+											<Droplet />
+											Blood gateway
+										</Link>
+									</Badge>
+								) : null}
+								{onLegalHold && org.legalHoldUntil ? (
+									<Badge variant="destructive">
+										Legal hold until {formatDate(org.legalHoldUntil)}
+									</Badge>
 								) : null}
 							</div>
 						</div>
@@ -628,6 +652,7 @@ export default async function OrganizationPage({
 											orgName={org.name}
 											enabled={org.referralBonusEnabled ?? false}
 											percent={org.referralBonusPercent ?? 50}
+											unlocked={org.referralUnlocked ?? false}
 										/>
 										<DataStreamsDialog
 											orgId={orgId}
@@ -636,6 +661,10 @@ export default async function OrganizationPage({
 											requestLogExportEnabled={
 												org.requestLogExportEnabled ?? false
 											}
+										/>
+										<BloodGatewayOptInField
+											orgId={orgId}
+											enabled={org.bloodGatewayEnabled ?? false}
 										/>
 									</div>
 								</div>
@@ -667,15 +696,29 @@ export default async function OrganizationPage({
 									<p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-destructive">
 										Account safety
 									</p>
-									<BlockOrgButton
-										orgId={orgId}
-										orgName={org.name}
-										variant="full"
-										disabled={getOrgDeletionBlockedReason(org.credits) !== null}
-										disabledReason={
-											getOrgDeletionBlockedReason(org.credits) ?? undefined
-										}
-									/>
+									<div className="flex flex-wrap gap-2">
+										{(org.status ?? "active") === "active" ? (
+											<BlockOrgButton
+												orgId={orgId}
+												orgName={org.name}
+												variant="full"
+												credits={org.credits}
+											/>
+										) : (
+											<UnblockOrgButton
+												orgId={orgId}
+												orgName={org.name}
+												variant="full"
+											/>
+										)}
+										<LegalHoldDialog
+											orgId={orgId}
+											orgName={org.name}
+											legalHoldUntil={
+												onLegalHold ? (org.legalHoldUntil ?? null) : null
+											}
+										/>
+									</div>
 								</div>
 							) : null}
 						</div>
@@ -690,6 +733,9 @@ export default async function OrganizationPage({
 			<OrgCostByModelTimeseries orgId={orgId} />
 
 			<OrgContentFilterActivity orgId={orgId} />
+
+			{/* The stats route serves full-access admins only. */}
+			{isAdmin ? <ChildSafetyTiers orgId={orgId} /> : null}
 
 			{projects.length > 0 && (
 				<section className="space-y-4">
@@ -763,6 +809,12 @@ export default async function OrganizationPage({
 						<Link2 className="mr-1.5 h-4 w-4" />
 						Linked Accounts
 					</OrganizationTabTrigger>
+					{isAdmin ? (
+						<OrganizationTabTrigger value="notes">
+							<StickyNote className="mr-1.5 h-4 w-4" />
+							Notes
+						</OrganizationTabTrigger>
+					) : null}
 					<OrganizationTabTrigger value="logs">
 						<List className="mr-1.5 h-4 w-4" />
 						Request Logs
@@ -1055,6 +1107,12 @@ export default async function OrganizationPage({
 						</p>
 					)}
 				</TabsContent>
+
+				{isAdmin ? (
+					<TabsContent value="notes">
+						<NotesTab orgId={orgId} orgName={org.name} />
+					</TabsContent>
+				) : null}
 
 				<TabsContent value="logs">
 					<LogsSection

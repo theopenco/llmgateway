@@ -2,6 +2,7 @@
 
 import { CodeIcon, EyeIcon, ScrollTextIcon, TrashIcon } from "lucide-react";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
@@ -255,7 +256,8 @@ function SkillsPanel({
 					<div>
 						<ScrollTextIcon className="mx-auto mb-4 h-10 w-10 text-muted-foreground/40" />
 						<p className="text-muted-foreground text-sm">
-							Select a skill to view details
+							Skills are reusable instructions for the AI. Select a skill to
+							view it or start a chat.
 						</p>
 					</div>
 				</div>
@@ -347,6 +349,18 @@ function SkillsPanel({
 							)}
 						</div>
 						<div className="ml-4 flex shrink-0 items-center gap-2">
+							{selectedSkill.enabled && (
+								<Button asChild size="sm">
+									<Link
+										href={{
+											pathname: "/",
+											query: { skillId: selectedSkill.id },
+										}}
+									>
+										Use in chat
+									</Link>
+								</Button>
+							)}
 							<Button variant="ghost" size="sm" onClick={startEdit}>
 								Edit
 							</Button>

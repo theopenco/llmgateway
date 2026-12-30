@@ -1,0 +1,276 @@
+/// Goldens written by golden/data/*.mjs from the compiled TypeScript. The five data-layer test
+/// files share this namespace and the helpers below.
+namespace gateway.data_tests
+
+priv struct Broken {
+    what: str,
+}
+
+priv fn golden(name: str) -> std.json.Doc
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text("testdata/data-$name.json")?)?
+    doc
+}
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn string(node: std.json.DocNode, key: str) -> str fails { Broken } {
+    let .Some(found) = field(node, key)?.as_str() else { fail Broken { what: "$key is not text" } }
+    found
+}
+
+priv fn integer(node: std.json.DocNode, key: str) -> i64 fails { Broken } {
+    let .Some(found) = field(node, key)?.as_i64() else { fail Broken { what: "$key is not an integer" } }
+    found
+}
+
+priv fn number(node: std.json.DocNode, key: str) -> f64 fails { Broken } {
+    let .Some(found) = field(node, key)?.as_f64() else { fail Broken { what: "$key is not a number" } }
+    found
+}
+
+priv fn boolean(node: std.json.DocNode, key: str) -> bool fails { Broken } {
+    let .Some(found) = field(node, key)?.as_bool() else { fail Broken { what: "$key is not a boolean" } }
+    found
+}
+
+priv fn push_list(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// A command as the goldens write one.
+priv fn command_json(args: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_list(mut out, args)
+    out.into_str_lossy()
+}
+
+priv fn commands_json(commands: [Vec<str>]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..commands.len() {
+        if i > 0 { out.push_byte(',') }
+        push_list(mut out, commands[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn json(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_node(mut out, node)
+    out.into_str_lossy()
+}
+
+priv fn param_json(params: [gateway.queries.Param]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..params.len() {
+        if i > 0 { out.push_byte(',') }
+        match params[i] {
+            .Text(s) => gateway.js.push_str(mut out, s),
+            .Int(n) => out.push_i64(n),
+            .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            .Null => out.push_str("null"),
+        }
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// The query a golden case names, built from the case's own ids.
+priv fn build(case: std.json.DocNode) -> gateway.queries.Query fails { Broken } {
+    let set = field(case, "set")?
+    let org = string(set, "org")?
+    let user = string(set, "user")?
+    let project = string(set, "project")?
+    let provider = string(set, "provider")?
+    let model = string(set, "model")?
+    let spend_ttl = if case.get("spendTtl") is .Some(ttl) { ttl.as_u64() ?? 0 } else { 900 }
+    let name = string(case, "name")?
+    match name {
+        "api_key" => {
+            let secrets = if case.get("secrets") is .Some(value) { value.as_str() ?? "" } else { "llmgateway-dev-api-key-hash-secret" }
+            let hashes: Vec<str> = []
+            for secret in gateway.auth.hash_secrets(secrets) {
+                hashes.push(gateway.auth.fingerprint(string(set, "token")?, secret))
+            }
+            gateway.queries.api_key(hashes)
+        },
+        "project" => gateway.queries.project(project),
+        "organization" => gateway.queries.organization(org),
+        "credits_spent" => gateway.queries.credits_spent(org, spend_ttl),
+        "credits_refunded" => gateway.queries.credits_refunded(org, spend_ttl),
+        "airside_listings" => gateway.queries.airside_listings(model),
+        "member_access" => gateway.queries.member_access(user, org, project),
+        "member_budget" => gateway.queries.member_budget(user, org),
+        "managed_key_scopes" => gateway.queries.managed_key_scopes(),
+        "active_provider_keys" => gateway.queries.active_provider_keys(org),
+        "member_iam_rules" => gateway.queries.member_iam_rules(user, org),
+        "api_key_iam_rules" => gateway.queries.api_key_iam_rules(string(set, "key")?),
+        "team_iam_rules" => gateway.queries.team_iam_rules(user, org),
+        "rate_limits" => gateway.queries.rate_limits(org, provider, model),
+        "provider_draft" => gateway.queries.provider_draft(org, provider, model),
+        "provider_keys" => gateway.queries.provider_keys(org, provider),
+        "discounts" => gateway.queries.discounts(org, provider, model),
+        "carrier_discounts" => gateway.queries.carrier_discounts(org, provider, model),
+        "carrier_margins" => gateway.queries.carrier_margins(provider, model),
+        "score_multipliers" => gateway.queries.score_multipliers(provider, model),
+        "managed_provider_keys" => gateway.queries.managed_provider_keys(provider),
+        "provider_key_caps" => gateway.queries.provider_key_caps(string(set, "key")?),
+        "content_filter_setting" => gateway.queries.content_filter_setting(),
+        "caching_settings" => gateway.queries.caching_settings(project),
+        "provider_metrics" => gateway.queries.provider_metrics(model, integer(case, "now")?),
+        _ => fail Broken { what: "no constructor for $name" },
+    }
+}
+
+/// Raw Postgres cells the way `pkg/pg` returns them.
+priv fn cells(rows: std.json.DocNode) -> Vec<Vec<Option<Vec<u8>>>> {
+    let out: Vec<Vec<Option<Vec<u8>>>> = []
+    let each = rows.elems()
+    while each.next(rows) is .Some(row) {
+        let line: Vec<Option<Vec<u8>>> = []
+        let columns = row.elems()
+        while columns.next(row) is .Some(cell) {
+            if cell.as_str() is .Some(text) { line.push(.Some(std.bytes.of_str(text))) } else { line.push(.None) }
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn oids(node: std.json.DocNode) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let each = node.elems()
+    while each.next(node) is .Some(oid) { out.push((oid.as_u64() ?? 0).to_u32()) }
+    out
+}
+
+test "every statement, param, key and cache command equals drizzle's" {
+    provide { std.sys.Host } {
+        let doc = golden("queries")?
+        let version = string(doc.root(), "version")?
+        let cases = field(doc.root(), "queries")?
+        let each = cases.elems()
+        let checked: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let q = build(case)?
+            assert q.sql == string(case, "sql")?
+            assert param_json(q.sent()) == json(field(case, "params")?)
+            assert q.coalesce == string(case, "coalesce")?
+            assert command_json(gateway.queries.read_command(q, version)) == json(field(case, "read")?)
+            let rows = string(case, "rowsJson")?
+            let writes = gateway.queries.write_commands(q, version, rows, integer(case, "now")?)
+            assert commands_json(writes) == json(field(case, "put")?)
+            assert gateway.queries.rows_json(oids(field(case, "oids")?), cells(field(case, "rows")?))? == rows
+            checked += 1
+        }
+        assert checked == 63
+    }
+}
+
+test "every column type prints like node-postgres" {
+    provide { std.sys.Host } {
+        let doc = golden("queries")?
+        let cases = field(doc.root(), "typed")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let got = gateway.queries.rows_json(oids(field(case, "oids")?), cells(field(case, "rows")?))?
+            assert got == string(case, "rowsJson")?
+        }
+    }
+}
+
+priv fn refuses(oid: u32, cell: str) -> bool {
+    let rows: Vec<Vec<Option<Vec<u8>>>> = [[.Some(std.bytes.of_str(cell))]]
+    let _ = gateway.queries.rows_json([oid], rows) catch { gateway.queries.Unsupported { type_oid } => return type_oid == oid }
+    false
+}
+
+test "values node-postgres would turn into something else are refused" {
+    assert refuses(pg.BYTEA, "\\x00")
+    assert refuses(pg.INT4_ARRAY, "{1,2}")
+    assert refuses(pg.JSON, "{\"a\":")
+    assert refuses(pg.TEXT_ARRAY, "{a")
+}
+
+test "cache entries are judged like RedisCache.get" {
+    provide { std.sys.Host } {
+        let doc = golden("queries")?
+        let found = std.json.Doc.new()
+        let cases = field(doc.root(), "lookups")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            // The caller reads a missing entry as a miss without asking.
+            let .Some(entry) = field(case, "entry")?.as_str() else { continue }
+            let newest: i64 = 0
+            if boolean(case, "checks")? {
+                let stamps = field(case, "stamps")?
+                let all = stamps.elems()
+                while all.next(stamps) is .Some(stamp) {
+                    if stamp.as_str() is .Some(text) { newest = std.num.max(newest, gateway.queries.write_time(text)) }
+                }
+            }
+            let outcome = match gateway.queries.read_entry(mut found, entry, newest) {
+                .Hit => {
+                    assert json(gateway.queries.rows(found.root())) == string(case, "data")?
+                    "hit"
+                },
+                .Miss => "miss",
+                .Stale => "stale",
+            }
+            assert outcome == string(case, "outcome")?
+        }
+    }
+}
+
+/// The cache lookups of one warm request, built the way the event loop builds them.
+pub fn bench_warm_lookups(mut b: std.perf.Bencher) -> u64 {
+    let hash = gateway.auth.fingerprint("test-token", "llmgateway-dev-api-key-hash-secret")
+    let hashes: Vec<str> = [hash]
+    let total: u64 = 0
+    while b.step() {
+        let queries: Vec<gateway.queries.Query> = [
+            gateway.queries.api_key(hashes),
+            gateway.queries.project("test-project-id"),
+            gateway.queries.organization("test-org-id"),
+            gateway.queries.airside_listings("gpt-4o-mini"),
+            gateway.queries.member_access("test-user-id", "test-org-id", "test-project-id"),
+            gateway.queries.member_budget("test-user-id", "test-org-id"),
+            gateway.queries.managed_key_scopes(),
+            gateway.queries.active_provider_keys("test-org-id"),
+            gateway.queries.member_iam_rules("test-user-id", "test-org-id"),
+            gateway.queries.api_key_iam_rules("test-api-key-id"),
+            gateway.queries.team_iam_rules("test-user-id", "test-org-id"),
+            gateway.queries.rate_limits("test-org-id", "openai", "gpt-4o-mini"),
+            gateway.queries.provider_draft("test-org-id", "openai", "gpt-4o-mini"),
+            gateway.queries.provider_metrics("gpt-4o-mini", 1_798_065_577_243),
+            gateway.queries.provider_keys("test-org-id", "openai"),
+            gateway.queries.discounts("test-org-id", "openai", "gpt-4o-mini"),
+            gateway.queries.carrier_discounts("test-org-id", "openai", "gpt-4o-mini"),
+            gateway.queries.carrier_margins("openai", "gpt-4o-mini"),
+            gateway.queries.score_multipliers("openai", "gpt-4o-mini"),
+            gateway.queries.managed_provider_keys("openai"),
+            gateway.queries.caching_settings("test-project-id"),
+        ]
+        for q in queries { total += gateway.queries.read_command(q, "ca35d9358e278234").len() }
+    }
+    total
+}
+
+test "fresh rows read like cached ones" {
+    let doc = std.json.Doc.parse("[[1,\"a\"]]")?
+    assert gateway.queries.rows(doc.root()).len() == 1
+}

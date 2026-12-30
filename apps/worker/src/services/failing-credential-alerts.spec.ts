@@ -175,6 +175,16 @@ describe("failing credential alerts", () => {
 		expect(String(init.body).includes("fca-token-")).toBe(false);
 	});
 
+	it("links to the list with dedicated credentials shown", async () => {
+		const payload = buildFailingCredentialsPayload(
+			await findFailingCredentials(),
+			"https://admin.test/",
+		);
+		expect(payload.embeds?.[0]?.url).toBe(
+			"https://admin.test/provider-credentials?errors=4h&dedicated=1",
+		);
+	});
+
 	it("caps the Discord field name at 256 characters", async () => {
 		await db
 			.update(tables.providerKey)

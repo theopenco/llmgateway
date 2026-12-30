@@ -2,21 +2,21 @@ import { HTTPException } from "hono/http-exception";
 
 import { UNREPLAYABLE_ITEM_TYPES } from "@/responses/schemas.js";
 
-import { isGoogleReasoningDetail } from "@llmgateway/actions";
+import {
+	imageFormatFromBase64,
+	imageMimeType,
+	isGoogleReasoningDetail,
+} from "@llmgateway/actions";
 
 import { GATEWAY_COMPACTION_ID_PREFIX } from "./convert-chat-to-compaction.js";
-import { flattenToolName } from "./tool-registry.js";
+import { additionalToolNames, flattenToolName } from "./tool-registry.js";
 
 import type { ResponsesRequest } from "@/responses/schemas.js";
 import type { GoogleExtraContent } from "@llmgateway/models";
 
-// Unreplayable items, plus tool declarations already lifted into `tools`. They
-// have no chat completions equivalent, so they are skipped rather than turned
-// into stray messages.
-const SKIPPED_ITEM_TYPES = new Set<string>([
-	...UNREPLAYABLE_ITEM_TYPES,
-	"additional_tools",
-]);
+// They have no chat completions equivalent, so they are skipped rather than
+// turned into stray messages.
+const SKIPPED_ITEM_TYPES = new Set<string>(UNREPLAYABLE_ITEM_TYPES);
 
 function isToolCallItem(item: unknown): item is {
 	type: "function_call" | "custom_tool_call";
@@ -49,6 +49,7 @@ interface ChatMessage {
 	reasoning_details?: Array<Record<string, unknown>>;
 	phase?: "commentary" | "final_answer";
 	content_before_tool_calls?: boolean;
+	loads_tools?: string[];
 }
 
 interface PendingReasoning {
@@ -116,12 +117,48 @@ function takePendingReasoning(pending: PendingReasoning): {
 /**
  * Converts Responses API input items to chat completions messages.
  * This is the inverse of transformMessagesForResponsesApi in prepare-request-body.ts
+ *
+ * @param declaredToolNames - Tools available from the start of the conversation.
+ *   An `additional_tools` item names every other tool it adds on the message it
+ *   follows (`loads_tools`).
  */
 export function convertResponsesInputToMessages(
 	requestInput: ResponsesRequest["input"],
 	instructions?: string,
+	declaredToolNames: ReadonlySet<string> = new Set(),
 ): ChatMessage[] {
 	const messages: ChatMessage[] = [];
+	const availableTools = new Set(declaredToolNames);
+	let pendingLoads: string[] = [];
+
+	const flushLoads = () => {
+		// Tools added before the conversation starts are ordinary tools.
+		if (
+			pendingLoads.length > 0 &&
+			messages.some((message) => message.role !== "system")
+		) {
+			messages[messages.length - 1]!.loads_tools = pendingLoads;
+		}
+		pendingLoads = [];
+	};
+	// Tool results stay next to their calls, so tools added among them count
+	// from the last result on.
+	const pushMessage = (message: ChatMessage) => {
+		if (message.role !== "tool") {
+			flushLoads();
+		}
+		messages.push(message);
+	};
+	const collectLoads = (item: unknown) => {
+		for (const name of additionalToolNames(item)) {
+			if (!availableTools.has(name)) {
+				availableTools.add(name);
+				pendingLoads.push(name);
+			}
+		}
+	};
+	const isAdditionalTools = (item: unknown) =>
+		(item as { type?: unknown } | undefined)?.type === "additional_tools";
 
 	if (instructions) {
 		messages.push({ role: "system", content: instructions });
@@ -159,9 +196,15 @@ export function convertResponsesInputToMessages(
 		// tool messages".
 		if (isToolCallItem(item)) {
 			const toolCalls: ChatMessage["tool_calls"] = [];
+			const toolsAddedInTurn: unknown[] = [];
 
 			while (i < input.length) {
 				const current = input[i]!;
+				if (isAdditionalTools(current)) {
+					toolsAddedInTurn.push(current);
+					i++;
+					continue;
+				}
 				if (!isToolCallItem(current)) {
 					break;
 				}
@@ -193,6 +236,11 @@ export function convertResponsesInputToMessages(
 			pendingToolMessage = undefined;
 			while (i < input.length) {
 				const next = input[i] as Record<string, unknown> | undefined;
+				if (isAdditionalTools(next)) {
+					toolsAddedInTurn.push(next);
+					i++;
+					continue;
+				}
 				if (
 					next &&
 					next.type === "message" &&
@@ -216,7 +264,7 @@ export function convertResponsesInputToMessages(
 				break;
 			}
 
-			messages.push({
+			pushMessage({
 				role: "assistant",
 				content: foldedContent,
 				tool_calls: toolCalls,
@@ -224,6 +272,13 @@ export function convertResponsesInputToMessages(
 				...(contentBeforeToolCalls ? { content_before_tool_calls: true } : {}),
 				...takePendingReasoning(pendingReasoning),
 			});
+			toolsAddedInTurn.forEach(collectLoads);
+			continue;
+		}
+
+		if (isAdditionalTools(item)) {
+			collectLoads(item);
+			i++;
 			continue;
 		}
 
@@ -245,7 +300,7 @@ export function convertResponsesInputToMessages(
 			(item.type === "function_call_output" ||
 				item.type === "custom_tool_call_output")
 		) {
-			messages.push({
+			pushMessage({
 				role: "tool",
 				content: serializeFunctionCallOutput(item.output),
 				tool_call_id: item.call_id,
@@ -263,7 +318,7 @@ export function convertResponsesInputToMessages(
 			pendingGeneratedImages.push({
 				type: "image_url",
 				image_url: {
-					url: `data:image/webp;base64,${item.result}`,
+					url: `data:${imageMimeType(imageFormatFromBase64(item.result) ?? "webp")};base64,${item.result}`,
 				},
 			});
 			i++;
@@ -272,7 +327,7 @@ export function convertResponsesInputToMessages(
 
 		const compactionSummary = decodeGatewayCompaction(item);
 		if (compactionSummary !== undefined) {
-			messages.push({
+			pushMessage({
 				role: "user",
 				content: `Summary of the earlier conversation:\n${compactionSummary}`,
 			});
@@ -314,7 +369,7 @@ export function convertResponsesInputToMessages(
 		// upstream; reasoning text alone has no replayable value and is dropped.
 		if (role !== "assistant") {
 			if (pendingReasoning.details.length > 0) {
-				messages.push({
+				pushMessage({
 					role: "assistant",
 					content: null,
 					...takePendingReasoning(pendingReasoning),
@@ -370,13 +425,15 @@ export function convertResponsesInputToMessages(
 			chatMsg.tool_call_id = msg.tool_call_id;
 		}
 
-		messages.push(chatMsg);
+		pushMessage(chatMsg);
 		i++;
 	}
 
 	if (pendingGeneratedImages.length > 0) {
-		messages.push({ role: "user", content: pendingGeneratedImages });
+		pushMessage({ role: "user", content: pendingGeneratedImages });
 	}
+
+	flushLoads();
 
 	return messages;
 }
@@ -408,12 +465,29 @@ function decodeGatewayCompaction(item: unknown): string | undefined {
 
 function serializeFunctionCallOutput(
 	output: string | Array<Record<string, unknown>>,
-): string {
+): string | Array<Record<string, unknown>> {
 	if (typeof output === "string") {
 		return output;
 	}
 
-	return JSON.stringify(output);
+	// A screenshot has to stay an image part, otherwise the model gets its
+	// base64 as text. Other arrays keep the stringified form, and so do parts a
+	// tool message cannot carry (files, file_id-only images), as text parts.
+	if (!output.some(hasImageUrl)) {
+		return JSON.stringify(output);
+	}
+	return output.map((part) =>
+		part.type === "input_text" || hasImageUrl(part)
+			? convertContentPart(part)
+			: { type: "text", text: JSON.stringify(part) },
+	);
+}
+
+function hasImageUrl(part: Record<string, unknown>): boolean {
+	const url = part.image_url ?? part.url;
+	return (
+		part.type === "input_image" && typeof url === "string" && url.length > 0
+	);
 }
 
 /**
@@ -434,12 +508,12 @@ function extractTextFromContent(content: unknown): string {
 	}
 	const parts: string[] = [];
 	for (const part of content) {
-		if (
-			part &&
-			typeof part === "object" &&
-			typeof (part as { text?: unknown }).text === "string"
-		) {
-			parts.push((part as { text: string }).text);
+		if (part && typeof part === "object") {
+			const { text, refusal } = part as { text?: unknown; refusal?: unknown };
+			const value = text ?? refusal;
+			if (typeof value === "string") {
+				parts.push(value);
+			}
 		}
 	}
 	return parts.join("");
@@ -460,72 +534,81 @@ function convertContent(
 		return content;
 	}
 
-	return content.map((item) => {
-		// Carry OpenAI explicit prompt cache breakpoints (GPT-5.6+) through the
-		// content-type rewrite; the chat pipeline strips them for unsupported
-		// provider/model pairs.
-		const breakpoint =
-			item.prompt_cache_breakpoint !== undefined
-				? { prompt_cache_breakpoint: item.prompt_cache_breakpoint }
+	return content.map(convertContentPart);
+}
+
+function convertContentPart(
+	item: Record<string, unknown>,
+): Record<string, unknown> {
+	// Carry OpenAI explicit prompt cache breakpoints (GPT-5.6+) through the
+	// content-type rewrite; the chat pipeline strips them for unsupported
+	// provider/model pairs.
+	const breakpoint =
+		item.prompt_cache_breakpoint !== undefined
+			? { prompt_cache_breakpoint: item.prompt_cache_breakpoint }
+			: undefined;
+	if (
+		item.type === "input_text" ||
+		item.type === "output_text" ||
+		item.type === "text"
+	) {
+		return {
+			type: "text",
+			text: item.text,
+			...(item.extra_content ? { extra_content: item.extra_content } : {}),
+			...breakpoint,
+		};
+	}
+	// Chat completions messages have no refusal content part; replay the refusal
+	// as the assistant's text so the turn stays in the conversation.
+	if (item.type === "refusal") {
+		return { type: "text", text: item.refusal, ...breakpoint };
+	}
+	if (item.type === "input_image") {
+		const url = item.image_url ?? item.url;
+		if (typeof url !== "string" || url.length === 0) {
+			throw new HTTPException(400, {
+				message:
+					"input_image.file_id is not supported; send input_image.image_url",
+			});
+		}
+		const detail = item.detail === "original" ? "high" : item.detail;
+		return {
+			type: "image_url",
+			image_url: {
+				url,
+				...(detail ? { detail } : {}),
+			},
+			...breakpoint,
+		};
+	}
+	if (item.type === "input_file") {
+		const fileData =
+			typeof item.file_data === "string" && item.file_data.length > 0
+				? item.file_data
 				: undefined;
-		if (
-			item.type === "input_text" ||
-			item.type === "output_text" ||
-			item.type === "text"
-		) {
-			return {
-				type: "text",
-				text: item.text,
-				...(item.extra_content ? { extra_content: item.extra_content } : {}),
-				...breakpoint,
-			};
+		const fileId =
+			typeof item.file_id === "string" && item.file_id.length > 0
+				? item.file_id
+				: undefined;
+		if (!fileData && !fileId) {
+			throw new HTTPException(400, {
+				message:
+					"input_file requires file_data or file_id; file_url is not supported",
+			});
 		}
-		if (item.type === "input_image") {
-			const url = item.image_url ?? item.url;
-			if (typeof url !== "string" || url.length === 0) {
-				throw new HTTPException(400, {
-					message:
-						"input_image.file_id is not supported; send input_image.image_url",
-				});
-			}
-			const detail = item.detail === "original" ? "high" : item.detail;
-			return {
-				type: "image_url",
-				image_url: {
-					url,
-					...(detail ? { detail } : {}),
-				},
-				...breakpoint,
-			};
-		}
-		if (item.type === "input_file") {
-			const fileData =
-				typeof item.file_data === "string" && item.file_data.length > 0
-					? item.file_data
-					: undefined;
-			const fileId =
-				typeof item.file_id === "string" && item.file_id.length > 0
-					? item.file_id
-					: undefined;
-			if (!fileData && !fileId) {
-				throw new HTTPException(400, {
-					message:
-						"input_file requires file_data or file_id; file_url is not supported",
-				});
-			}
-			return {
-				type: "file",
-				file: {
-					...(typeof item.filename === "string"
-						? { filename: item.filename }
-						: {}),
-					...(fileData ? { file_data: fileData } : {}),
-					...(fileId ? { file_id: fileId } : {}),
-				},
-				...breakpoint,
-			};
-		}
-		// Pass through unknown types
-		return item;
-	});
+		return {
+			type: "file",
+			file: {
+				...(typeof item.filename === "string"
+					? { filename: item.filename }
+					: {}),
+				...(fileData ? { file_data: fileData } : {}),
+				...(fileId ? { file_id: fileId } : {}),
+			},
+			...breakpoint,
+		};
+	}
+	// Pass through unknown types
+	return item;
 }

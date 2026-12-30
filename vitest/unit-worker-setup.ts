@@ -24,3 +24,7 @@ process.env.DATABASE_POOL_MIN ??= "1";
 process.env.RESEND_API_KEY = "";
 process.env.RESEND_NEWSLETTER_TOPIC_ID = "";
 process.env.RESEND_NEWSLETTER_SEGMENT_ID = "";
+// Sign-in protection counts across specs in one worker (and a developer .env
+// could enforce it), so pin it; sign-in-protection specs stub their own modes.
+process.env.SIGN_IN_BRAKE = "off";
+process.env.SIGN_IN_ACCOUNT_LIMIT = "off";

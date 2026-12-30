@@ -29,6 +29,9 @@ const authErrorMessages: Record<string, string> = {
 	no_callback_url:
 		"Sign-in failed due to a misconfiguration. Please try again.",
 	invalid_callback_request: "Sign-in failed. Please try again.",
+	// The API's per-IP cap on new accounts, raised while creating the user.
+	signup_ip_limit:
+		"Too many accounts have been created from your network recently. Please try again later or contact support.",
 };
 
 export function getAuthErrorMessage(code: string | null | undefined): string {
@@ -65,6 +68,7 @@ export function useAuthErrorToast(ignoredCodes: string[] = []): void {
 			},
 		});
 		params.delete("error");
+		params.delete("error_description");
 		const query = params.toString();
 		router.replace(window.location.pathname + (query ? `?${query}` : ""));
 		// eslint-disable-next-line react-hooks/exhaustive-deps

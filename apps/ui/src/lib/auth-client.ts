@@ -4,6 +4,8 @@ import { deviceAuthorizationClient } from "better-auth/client/plugins";
 import { createAuthClient } from "better-auth/react";
 import { useMemo } from "react";
 
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
+
 import { useAppConfig } from "./config";
 
 // React hook to get the auth client
@@ -14,6 +16,12 @@ export function useAuthClient() {
 		return createAuthClient({
 			baseURL: config.apiUrl + "/auth",
 			plugins: [passkeyClient(), ssoClient(), deviceAuthorizationClient()],
+			// Adding a passkey needs a verified email too.
+			fetchOptions: {
+				onResponse: async ({ response }) => {
+					await reportEmailNotVerified(response);
+				},
+			},
 		});
 	}, [config.apiUrl]);
 }

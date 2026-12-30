@@ -7,6 +7,7 @@ import {
 	type ProviderModelMapping,
 	getVirtualModelTarget,
 } from "@llmgateway/models";
+import { pickMediaMappingFields } from "@llmgateway/shared/media-pricing";
 
 import { fetchModels } from "./fetch-models";
 
@@ -40,6 +41,7 @@ function apiMappingToDefinition(
 ): ProviderModelMapping {
 	return {
 		...staticMapping,
+		...pickMediaMappingFields(mapping),
 		providerId: mapping.providerId as ProviderModelMapping["providerId"],
 		externalId: mapping.externalId,
 		region: optional(mapping.region),

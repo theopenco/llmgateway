@@ -121,6 +121,14 @@ describe("flagUserIfAbusiveIp", () => {
 			where: { id: { eq: "risk-org" } },
 		});
 		expect(organization?.riskFlagged).toBe(true);
+		const [note] = await db
+			.select()
+			.from(tables.organizationNote)
+			.where(eq(tables.organizationNote.organizationId, "risk-org"));
+		expect(note).toMatchObject({ category: "fraud", authorUserId: null });
+		expect(note?.body).toContain("Automatic high-risk flag at signup");
+		// The address has its own retention; a note has none.
+		expect(note?.body).not.toContain(abusiveIp);
 		expect(await isUserHighRisk("risk-user")).toBe(true);
 		await expect(assertOrganizationNotHighRisk("risk-org")).rejects.toThrow();
 	});

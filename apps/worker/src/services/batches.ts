@@ -12,6 +12,7 @@ import {
 	lte,
 	ne,
 	or,
+	organizationNotOnLegalHold,
 	sql,
 	deleteBatchRequests,
 	tables,
@@ -34,6 +35,12 @@ import {
 import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
 import { decryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 import { randomFloat } from "@llmgateway/shared/random";
+import { EMAIL_NOT_VERIFIED_CODE } from "@llmgateway/shared/unverified-accounts";
+
+import {
+	excludeLegalHoldOrganizations,
+	getLegalHoldOrganizationIds,
+} from "./legal-hold.js";
 
 const INSERT_CHUNK_SIZE = 1000;
 const OUTPUT_PAGE_SIZE = 1000;
@@ -45,7 +52,7 @@ const REQUEST_LEASE_MS = REQUEST_TIMEOUT_MS + REQUEST_LEASE_GRACE_MS;
 const MAX_DELIVERY_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 30_000;
 const THROTTLE_DELAY_MS = 60_000;
-const USAGE_LIMIT_DELAY_MS = 5 * 60 * 1000;
+const KEY_ON_HOLD_DELAY_MS = 5 * 60 * 1000;
 const MAX_RETRY_DELAY_MS = 15 * 60 * 1000;
 const RETRY_JITTER = 0.2;
 // Batches considered per organization in one claim round, oldest first.
@@ -60,9 +67,15 @@ const STUCK_BATCH_AFTER_MS = 30 * 60 * 1000;
 // retry cannot charge twice. Any other 500 may follow a billed call.
 const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 const RETRYABLE_500_CODE = "upstream_error";
+// A 502 with Retry-After is a provider rate limit or a provider account out of
+// funds: throttled, not failed.
+const PROVIDER_THROTTLED_STATUS = 502;
 // Rejected before any work: rate limits, overloaded pods and empty balances.
 const THROTTLED_STATUSES = new Set([402, 429, 529]);
-const USAGE_LIMIT_ERROR_CODES = new Set([
+// Refusals of a valid key that end once a limit resets or its creator verifies
+// their email.
+const KEY_ON_HOLD_ERROR_CODES = new Set<string>([
+	EMAIL_NOT_VERIFIED_CODE,
 	API_KEY_USAGE_LIMIT_ERROR_CODE,
 	MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
 	PROJECT_USAGE_LIMIT_ERROR_CODE,
@@ -777,20 +790,25 @@ export async function executeBatchRequest(
 	}
 
 	const code = status >= 400 ? errorCode(text) : null;
-	const usageLimited =
+	const keyOnHold =
 		(status === 401 || status === 403) &&
 		code !== null &&
-		USAGE_LIMIT_ERROR_CODES.has(code);
-	if (THROTTLED_STATUSES.has(status) || usageLimited) {
+		KEY_ON_HOLD_ERROR_CODES.has(code);
+	const providerThrottled =
+		status === PROVIDER_THROTTLED_STATUS && response.headers.has("retry-after");
+	if (THROTTLED_STATUSES.has(status) || keyOnHold || providerThrottled) {
 		// Rejected before any work, so not billed and not counted as an attempt.
-		// The request waits until the limit resets or credits are added, within
-		// the completion window.
+		// The request waits until the limit resets, credits are added or the email
+		// is verified, within the completion window.
+		let delayMs = keyOnHold ? KEY_ON_HOLD_DELAY_MS : retryAfterMs(response);
+		if (providerThrottled) {
+			// The header is tuned for interactive clients; a batch can wait longer.
+			delayMs = Math.max(delayMs, THROTTLE_DELAY_MS);
+		}
 		await settleRequest(request, {
 			status: "pending",
 			attempts: Math.max(request.attempts - 1, 0),
-			nextAttemptAt: withJitter(
-				usageLimited ? USAGE_LIMIT_DELAY_MS : retryAfterMs(response),
-			),
+			nextAttemptAt: withJitter(delayMs),
 		});
 		return;
 	}
@@ -1231,7 +1249,8 @@ export async function finalizeBatches(now = new Date()): Promise<number> {
 
 /**
  * Deletes expired files and batches finished more than 30 days ago, in chunks
- * until none are left or the time budget runs out.
+ * until none are left or the time budget runs out. Skips organizations on
+ * legal hold.
  */
 export async function cleanupExpiredBatchData(
 	now = new Date(),
@@ -1242,6 +1261,7 @@ export async function cleanupExpiredBatchData(
 	let batches = 0;
 	let drained = false;
 	const cutoff = new Date(now.getTime() - BATCH_FILE_TTL_MS);
+	const heldOrganizationIds = await getLegalHoldOrganizationIds(now);
 	while (Date.now() < deadline && !isStopRequested()) {
 		const deletedFiles = await db
 			.delete(tables.batchFile)
@@ -1251,7 +1271,19 @@ export async function cleanupExpiredBatchData(
 					db
 						.select({ id: tables.batchFile.id })
 						.from(tables.batchFile)
-						.where(lt(tables.batchFile.expiresAt, now))
+						.where(
+							and(
+								lt(tables.batchFile.expiresAt, now),
+								excludeLegalHoldOrganizations(
+									tables.batchFile.organizationId,
+									heldOrganizationIds,
+								),
+								organizationNotOnLegalHold(
+									tables.batchFile.organizationId,
+									now,
+								),
+							),
+						)
 						.limit(CLEANUP_LIMIT),
 				),
 			)
@@ -1269,10 +1301,28 @@ export async function cleanupExpiredBatchData(
 						"cancelled",
 					]),
 					lt(tables.batch.updatedAt, cutoff),
+					excludeLegalHoldOrganizations(
+						tables.batch.organizationId,
+						heldOrganizationIds,
+					),
+					organizationNotOnLegalHold(tables.batch.organizationId, now),
 				),
 			)
 			.limit(CLEANUP_BATCH_LIMIT);
 		for (const { id } of old) {
+			// Re-check right before the delete for a hold placed since the select.
+			const [stillUnheld] = await db
+				.select({ id: tables.batch.id })
+				.from(tables.batch)
+				.where(
+					and(
+						eq(tables.batch.id, id),
+						organizationNotOnLegalHold(tables.batch.organizationId, now),
+					),
+				);
+			if (!stillUnheld) {
+				continue;
+			}
 			await deleteBatchRequests(id);
 			await db.delete(tables.batch).where(eq(tables.batch.id, id));
 		}

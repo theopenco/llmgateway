@@ -1,0 +1,162 @@
+/// Pictures in what a client of a realtime session sends: the port of apps/gateway/src/realtime/image-input.ts. A provider
+/// gets them inside the event and never as an address, so that it fetches nothing on a caller's behalf.
+namespace gateway.realtime_images
+
+/// All pictures of one event together.
+priv const MOST_BYTES: u64 = 10_485_760
+
+pub const CODE: str = "invalid_image_url"
+
+/// Why a picture is refused, in words for the client.
+pub struct Refused { pub message: str }
+
+priv fn refused(message: str) -> Refused { Refused { message: message.clone() } }
+
+priv fn is_picture(part: gateway.value.Value) -> bool { gateway.value.says(part, "type", "input_image") }
+
+/// The addresses of the pictures in a list of conversation items, in order. `None` for one that has no text there.
+pub fn addresses_in(input: gateway.value.Value) -> Vec<Option<str>> {
+    let found: Vec<Option<str>> = []
+    let .List(items) = input else { return found }
+    for item in items {
+        let .Some(content) = gateway.value.get(item, "content") else { continue }
+        let .List(parts) = content else { continue }
+        for part in parts {
+            if !is_picture(part) { continue }
+            found.push(if gateway.value.text_at(part, "image_url") is .Some(url) { .Some(gateway.halves.joined(url)) } else { .None })
+        }
+    }
+    found
+}
+
+/// Puts `pictures` in the place of the addresses [[addresses_in]] found.
+pub fn put_into(mut input: gateway.value.Value, pictures: Vec<str>) {
+    if !(input is .List(_)) { return }
+    let next: u64 = 0
+    let .List(items) = std.mem.replace(mut input, .Null) else { return }
+    let done: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+    for item in move items { done.push(with_pictures(move item, pictures, mut next)) }
+    input = .List(move done)
+}
+
+/// One item of a conversation with its pictures, from the one at `next` on.
+priv fn with_pictures(move item: gateway.value.Value, pictures: Vec<str>, mut next: u64) -> gateway.value.Value {
+    let whole = move item
+    if !(whole is .Object(_)) { return whole }
+    let .Object(fields) = std.mem.replace(mut whole, .Null) else { return .Null }
+    if gateway.value.find(fields, "content") is .Some(at) {
+        let content = std.mem.replace(mut fields[at].value, .Null)
+        if content is .List(_) {
+            let .List(parts) = std.mem.replace(mut content, .Null) else { return .Null }
+            let done: Vec<gateway.value.Value> = Vec.with_capacity(parts.len())
+            for part in move parts {
+                let one = move part
+                if is_picture(one) {
+                    let .Object(inner) = std.mem.replace(mut one, .Null) else { return .Null }
+                    if pictures.get_view(next) is .Some(picture) { gateway.value.set(mut inner, "image_url", .Text(picture.to_owned())) }
+                    next += 1
+                    one = .Object(move inner)
+                }
+                done.push(move one)
+            }
+            content = .List(move done)
+        }
+        fields[at].value = move content
+    }
+    .Object(move fields)
+}
+
+/// Whether an address may be looked at: a public one over HTTPS, or one of the four formats inline.
+pub fn is_usable(address: Option<str>) -> bool {
+    let .Some(url) = address else { return false }
+    if url.len() >= 8 && std.bytes.eq_ignore_ascii_case(url, 0, 8, "https://") { return true }
+    for start in ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,", "data:image/gif;base64,"] {
+        if url.len() <= start.len() || !std.bytes.eq_ignore_ascii_case(url, 0, start.len(), start) { continue }
+        let all: [u8] = url
+        let data = all[start.len()..]
+        let end = data.len()
+        while end > 0 && data.len() - end < 2 && data[end - 1] == '=' { end -= 1 }
+        return end > 0 && data[..end].all({ c => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' })
+    }
+    false
+}
+
+/// What is wrong with an address of another scheme than https, which is refused in the words for all URLs.
+pub fn why_refused(address: Option<str>) -> Option<gateway.refused_url.Why> {
+    if address is .Some(url) && gateway.refused_url.has_other_scheme(url) { gateway.refused_url.of_text(url) } else { .None }
+}
+
+/// What a client hears of an address nobody looks at.
+pub fn check(address: Option<str>) fails { Refused } {
+    if why_refused(address).is_some() { fail refused(gateway.refused_url.MESSAGE) }
+    if !is_usable(address) { fail not_usable() }
+}
+
+pub fn not_usable() -> Refused { refused("Realtime images require a public HTTPS URL or inline base64 PNG, JPEG, WebP or GIF.") }
+
+pub fn not_fetched() -> Refused { refused("Realtime image download failed, exceeded its size limit or timed out.") }
+
+/// What the pictures of one event may still weigh.
+pub struct Allowance { priv left: u64 = MOST_BYTES }
+
+pub fn Allowance.new() -> Allowance { Allowance {} }
+
+/// The limit for the next picture.
+pub fn Allowance.limits(a: Allowance) -> gateway.contents.Limits { gateway.contents.Limits { max_mb: a.left.to_f64() / 1_048_576.0, plan: "pro" } }
+
+/// Takes in a picture as `processImageUrl` gives it, and writes it as a data URL.
+pub fn Allowance.take(mut a: Allowance, mime: str, base64: str) -> str fails { Refused } {
+    let end = mime.find(";") ?? mime.len()
+    let named: [u8] = mime[..end]
+    let kind = gateway.contents.lowered(gateway.completion.trimmed(named))
+    match kind {
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" => {},
+        _ => fail refused("Realtime images must be PNG, JPEG, WebP or GIF."),
+    }
+    let weight = weight_of(base64)
+    if weight > a.left { fail refused("Realtime image inputs exceed the 10 MB event limit.") }
+    a.left -= weight
+    "data:$kind;base64,$base64"
+}
+
+/// `Buffer.byteLength(data, "base64")`.
+priv fn weight_of(data: str) -> u64 {
+    let n = data.len()
+    if n > 0 && data.byte(n - 1) == '=' { n -= 1 }
+    if n > 1 && data.byte(n - 1) == '=' { n -= 1 }
+    n * 3 / 4
+}
+
+/// Loads the pictures one after the other, all within `timeout_ms` (`IMAGE_FETCH_TIMEOUT_MS`). [[gateway.realtime.Job.Images]].
+pub fn run(mut d: gateway.desk.Desk, urls: Vec<Option<str>>, timeout_ms: u64) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    let until = gateway.desk.now_ns(d) + timeout_ms * 1_000_000
+    let done: Vec<str> = []
+    let allowance = Allowance.new()
+    for url in urls {
+        let picture = load(mut d, url, mut allowance, until) catch { Refused { message } => return .Refused { code: CODE, message } }
+        done.push(picture)
+    }
+    .Images(move done)
+}
+
+priv fn load(mut d: gateway.desk.Desk, address: Option<str>, mut allowance: Allowance, until_ns: u64) -> str needs { gateway.desk.Host } fails { Refused } {
+    if why_refused(address) is .Some(why) { gateway.desk.tell_refusal(d, why) }
+    check(address)?
+    let url = address ?? ""
+    if gateway.contents.is_data_url(url) { return inline(url, mut allowance)? }
+    let now = gateway.desk.now_ns(d)
+    if now >= until_ns { fail not_fetched() }
+    let guard: gateway.desk.Guard = if d.cfg.pictures.guards { .Content } else { .Provider }
+    let picture = gateway.contents_fetch.fetch(mut d, url, allowance.limits(), (until_ns - now) / 1_000_000 + 1, guard) catch {
+        gateway.contents.Refused { message, .. } => fail if message == gateway.refused_url.MESSAGE { refused(message) } else { not_fetched() },
+        gateway.desk.Left {} => fail not_fetched(),
+    }
+    allowance.take(picture.mime, std.enc.base64_str(picture.bytes, .Standard))?
+}
+
+/// A picture that came with the event.
+pub fn inline(url: str, mut allowance: Allowance) -> str fails { Refused } {
+    let image = gateway.contents.read_image(url, allowance.limits()) catch { gateway.contents.Refused { .. } => fail not_fetched() }
+    let base64: view str = url[image.from..image.to]
+    allowance.take(image.mime, base64)?
+}

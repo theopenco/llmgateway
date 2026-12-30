@@ -94,7 +94,7 @@ REA registers with the agent, not with the model, so the swap is a base URL and 
 export ANTHROPIC_BASE_URL=https://api.llmgateway.io
 export ANTHROPIC_AUTH_TOKEN=$LLM_GATEWAY_API_KEY
 export ANTHROPIC_MODEL=deepseek-v4-pro
-export ANTHROPIC_SMALL_FAST_MODEL=deepseek-v4.1-flash
+export ANTHROPIC_SMALL_FAST_MODEL=deepseek-v4.1-flash-latest
 claude
 ```
 

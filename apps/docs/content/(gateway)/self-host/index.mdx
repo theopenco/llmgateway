@@ -102,10 +102,87 @@ incident neither restarts healthy pods nor removes them from the load balancer.
 For external monitoring, `/health/deep` checks Postgres and Redis and returns
 503 when either is unreachable.
 
+## Gateway memory and body size metrics
+
+The gateway's `METRICS_PORT` also reports its memory and the request bodies it
+handles. Everything is per process.
+
+| Metric                                               | Labels               | Meaning                                                                                         |
+| ---------------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------- |
+| `process_resident_memory_bytes`                      |                      | Memory the process occupies                                                                     |
+| `nodejs_heap_size_used_bytes`, `…_total_bytes`       |                      | V8 heap in use (garbage included) and reserved                                                  |
+| `nodejs_heap_size_limit_bytes`                       |                      | Size the V8 heap may grow to                                                                    |
+| `nodejs_heap_space_size_used_bytes`, `…_total_bytes` | `space`              | The same per V8 heap space; long strings are in `large_object`                                  |
+| `nodejs_array_buffers_bytes`                         |                      | Buffers outside the heap                                                                        |
+| `nodejs_external_memory_bytes`                       |                      | Buffers and long strings outside the heap; a freed buffer leaves it only at the next collection |
+| `nodejs_gc_duration_seconds`                         | `kind`               | Garbage collections and their duration                                                          |
+| `nodejs_heap_size_used_after_major_gc_bytes`         |                      | Heap in use after the last major collection                                                     |
+| `gateway_request_body_bytes`                         | `endpoint`, `result` | Histogram of body sizes, one entry per body                                                     |
+| `gateway_request_body_inflight_bytes`                |                      | Bytes of the bodies being worked on                                                             |
+| `gateway_request_body_uncollected_bytes`             |                      | Bytes of handled bodies of 1 MiB and more whose request object is still in the heap             |
+
+`result` is `answered` (errors included), `canceled` (the connection closed
+before the whole answer was sent) or `refused` (too large, or not valid in its
+content encoding). `endpoint` is a fixed name such as `chat_completions`, or
+`other`. A body counts with its size after decompression, because that is what
+the gateway holds; a refused one with the size declared or received. Requests
+turned away before their body is read, such as rate-limited ones, are not
+counted.
+
+A body is in flight from its headers on, with the size they declare (a chunked
+one as it arrives), until its connection closed and its handler returned. Work
+after that, such as logging a canceled stream or running a background response,
+is not included.
+
+These queries tell which part of the memory grows, whether it follows the bytes
+served, and whether it comes back:
+
+```text
+# Heap, buffers, and the rest: native code, worker threads, and freed memory
+# the allocator has not returned
+nodejs_heap_size_total_bytes
+nodejs_array_buffers_bytes
+process_resident_memory_bytes - nodejs_heap_size_total_bytes - nodejs_external_memory_bytes
+
+# Bytes served, next to the change in memory
+sum by (instance) (increase(gateway_request_body_bytes_sum{result!="refused"}[1h]))
+delta(process_resident_memory_bytes[1h])
+
+# Memory of processes that worked on no body for 30 minutes
+process_resident_memory_bytes
+  and max_over_time(gateway_request_body_inflight_bytes[30m]) == 0
+  unless on (instance) increase(gateway_request_body_bytes_count[30m]) > 0
+
+# Major collections in that time
+increase(nodejs_gc_duration_seconds_count{kind="major"}[30m])
+```
+
+For a process that stays large with nothing in flight:
+
+- `gateway_request_body_uncollected_bytes` stays high although major collections
+  ran: something in the gateway still refers to handled requests.
+- It is high and no major collection ran: the memory is garbage that V8 has not
+  collected yet.
+- It is near 0 while `nodejs_heap_size_used_after_major_gc_bytes` is high:
+  something other than the request object is kept, for example a copy of a body.
+- Heap and buffers are small: the memory is outside both, in the allocator or in
+  native code. These metrics cannot separate the two.
+
 ## Admin dashboard access
 
 Grant admin dashboard access with comma-separated email lists on the API service.
-Only verified email addresses count.
+Only verified email addresses count. Self-hosted sign-ups are verified
+automatically, except for addresses on these lists; a password reset does not
+verify those either. Sign up with the address yourself, note your user `id`
+from `GET /user/me` on the API, then mark that exact account verified, for
+example
+`UPDATE "user" SET email_verified = true WHERE id = '<id>' AND lower(email) = lower('<address>');`.
+If it updates no row, the account changed: check it before retrying.
+If the address already had an account, ask the owner of the address whether they
+created it themselves. If so, verify it; otherwise delete it first, even if they
+have reset its password since. Installs upgraded from an
+earlier version should check that every verified account on these lists belongs
+to its intended owner.
 
 | Variable                   | Role    | Access                                         |
 | -------------------------- | ------- | ---------------------------------------------- |
@@ -121,11 +198,24 @@ every response. A subscriber's plan margin stays visible, since it is the plan
 price minus usage support already sees. Request payloads in logs are shown
 unmodified.
 
+## Abuse reports
+
+The UI's public `/report-abuse` page stores each report and lists it under
+**Abuse Reports** in the admin dashboard (which needs an
+[Enterprise license](/self-host/enterprise-license)), child safety reports
+first. Only
+full-access admins can open the queue, and every list, view, and status or notes
+change is written to the platform audit log. Set `ABUSE_REPORT_EMAIL` on the API
+service to the inbox that is emailed about every new report; without it, reports
+are still stored and the API logs an error.
+
 ## Gateway during database outages
 
-The gateway keeps a stale copy of the API keys, projects, organizations, and
-provider settings it reads from Postgres in Redis (`SWR_STALE_TTL_SECONDS`,
-default 4 hours) and serves it when a database read fails. After
+The gateway keeps a stale copy of the API keys, projects, organizations, project
+access, and provider settings it reads from Postgres in Redis
+(`SWR_STALE_TTL_SECONDS`, default 4 hours) and serves it when a database read
+fails. Revoking a key or a member's project access removes the copy, and a key
+whose creator's access can no longer be confirmed is refused with a `503`. After
 `DB_CIRCUIT_FAILURE_THRESHOLD` (default `5`) consecutive connection, lock, or
 timeout errors, it stops querying Postgres for `DB_CIRCUIT_OPEN_MS` (default
 `5000`): requests with a stale copy are served from it, and the rest fail
@@ -190,6 +280,54 @@ reload the page to update them. The Tokens view does not auto-refresh. These fix
 provider's rolling rate-limit or quota accounting. Organization, project, and
 API-key filters apply only to the **Requests** view.
 
+## Key checking limits
+
+Requests that tell a working API key from a broken one without writing a log
+row (`/v1/key`, `/v1/credits`, `/v*/ai/credits` and every `/v1` request
+but inference, such as `/v1/models`, `/v1/batches` and `/v1/files`) have two
+limits, switched by `GATEWAY_KEY_CHECK_LIMITS`:
+
+- 30 keys per minute per client IP address (per /64 for IPv6) that do not
+  resolve to an active API key. Past that, the address gets `429` for further
+  invalid keys until the oldest leaves the window. A valid key never counts and
+  always passes, so users behind one office address are unaffected.
+- 300 requests per minute per API key on the status endpoints and
+  `/v1/models`. Batch and file routes are left out, since their own
+  integrations can burst.
+
+`off` (the default) disables both; `monitor` logs `Key check limit exceeded`
+for what `enforce` would refuse. `GATEWAY_KEY_STATUS_FAILED_PER_IP` and
+`GATEWAY_KEY_STATUS_RPM_PER_KEY` change the numbers; `0` disables one.
+
+## Gateway access log
+
+Inference requests write a log row. Requests rejected for their API key (`401`
+or `403`) on any `/v1` route, and every key status request (`/v1/key`,
+`/v1/credits`, `/v*/ai/credits`), write one `Gateway API request` line to
+the gateway's standard log instead: method, path, status, duration, `apiKeyId`,
+`projectId`, client IP and user agent. An unknown key is logged as
+`keyFingerprint`, a short prefix of its keyed hash, never the key itself, so
+repeated attempts with one key can be correlated. Set
+`GATEWAY_API_ACCESS_LOG=false` to turn the line off.
+
+## Blood gateway (experimental)
+
+`apps/gateway-blood` is a port of the gateway to another language. To try it
+with some organizations, run it next to the gateway and set
+`BLOOD_GATEWAY_URL` on the gateway to its origin, such as
+`http://gateway-blood:4001`. Then pick the organizations in **Admin → Blood
+gateway**. The gateway forwards their requests, WebSockets included, and marks
+the answers with `x-llmgateway-gateway: blood`; everybody else is served as
+before. A change applies within about 20 seconds.
+
+The master switch on the same page stops all forwarding. When the Blood gateway
+cannot be reached within 2 seconds, the gateway serves the request itself.
+`gateway_blood_forwards_total` counts what happened. Without
+`BLOOD_GATEWAY_URL`, nothing is forwarded.
+
+`BLOOD_GATEWAY_URL` has to point at a trusted network: requests carry their API
+keys and the client address in `CLIENT_IP_HEADER`.
+
 ## Support chat diagnostics
 
 Support chat errors can arrive inside an HTTP `200` event stream. In the API
@@ -214,6 +352,118 @@ The custom list starts empty and has no built-in entries. Clearing and saving it
 removes custom domain blocks. The separate disposable-email and plus-address
 checks remain active in hosted mode.
 
+## Sign-up limit per IP address
+
+The API creates at most 5 accounts per client IP address in 24 hours, counting
+email and social sign-ups together; IPv6 addresses count per /64 network. The
+window starts at the first counted sign-up and rejected attempts do not extend
+it. Until it ends, further sign-ups from that address are rejected: the email form
+gets a `429` response, and a social sign-up redirects back to the page that
+started it (sign-up or login) with `?error=signup_ip_limit`. Users provisioned
+through SSO or SCIM are not counted, and requests without a client IP are not
+limited.
+
+| Variable                              | Default | Effect                                           |
+| ------------------------------------- | ------- | ------------------------------------------------ |
+| `SIGNUP_ACCOUNTS_PER_IP_LIMIT`        | `5`     | Accounts per IP per window; `0` disables the cap |
+| `SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS` | `24`    | Window length in hours                           |
+
+Raise or disable the limit when many users sign up from one shared address, such
+as an office network. The client IP comes from the header named by
+[`CLIENT_IP_HEADER`](/self-host/split-deployment#client-ip-trust).
+
+## Sign-in protection
+
+Defences against credential stuffing on email and password sign-in. A device or
+address that has signed in to an account before is never slowed or blocked by
+them: the browser keeps a signed `llmgw_known_device` cookie (HttpOnly, 180
+days, on `COOKIE_DOMAIN`), and an address counts as known for 90 days after a
+sign-in or while it owns a live session created since the password was last
+set. The cookie and this bookkeeping start only while the account limit, the
+brake or alerts are on (`monitor` included), so known clients build up from the
+day one is turned on.
+Each measure is switched in **Admin → Settings → Sign-in protection**; the
+variables below override the admin setting.
+
+| Variable                     | Default | Values and effect                                                                                                                                                                                                                                                                           |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SIGN_IN_BRAKE`              | `off`   | `auto` asks unknown clients for a proof of work while failed sign-ins across all accounts reach `SIGN_IN_BRAKE_THRESHOLD` (default `20`) in 10 minutes, counting every challenge that is issued and never solved; `always` asks every unknown client; `off`                                 |
+| `SIGN_IN_ACCOUNT_LIMIT`      | `off`   | `enforce` backs off unknown clients after 5 attempts on one email in 24 hours (1 minute, doubling to 1 hour); `monitor` only logs it; `off`                                                                                                                                                 |
+| `SIGN_IN_EMAIL_VERIFICATION` | `off`   | Hosted only. `new` or `all`: password sign-in to an unverified account (`new`: created after the switch, or after `SIGN_IN_EMAIL_VERIFICATION_SINCE` when set by env; without it `new` covers every account) mails a verification link instead of a session, and sign-up no longer signs in |
+| `SIGN_IN_NEW_DEVICE_ALERTS`  | `false` | `true` mails the owner of a verified account on a sign-in from an unknown device and network, once per network per day                                                                                                                                                                      |
+
+The proof of work is built in and needs no third-party service; the dashboard,
+admin, DevPass, Playground, Airside and Lounge apps solve it automatically.
+`SIGN_IN_CHALLENGE_DIFFICULTY` (default `18` leading zero bits) sets its cost.
+A solution answers one attempt, for the email and address it was issued for. It
+stops tools that cannot solve it; an attacker with a native solver pays CPU time
+per guess and is slowed, not stopped. A password change or reset lifts the
+per-account backoff, and every device and address known under the old password
+stops counting, since one may be an intruder's; only sessions created after it vouch for their address. Only the
+browser that completed the change or reset is known again. Users can sign out of every session
+in **Settings → Security**.
+
+### Unverified accounts
+
+Two measures in the same admin setting cover what sign-in verification does
+not: accounts that already have a session or an API key. Both are off by
+default, need `HOSTED=true`, and can only be switched on while
+`RESEND_API_KEY` is set, since nobody could verify without mail. Switch them
+off before removing it, and update the API, gateway and worker before switching
+them on: an older worker fails batch requests that should wait.
+
+- **Dashboard and Lounge actions**: until its email is verified, an account can
+  read but not create, change or buy anything, chat in the Lounge, or write
+  through its management keys. Covers accounts created after the switch, or
+  every unverified account. Monitoring refuses nothing and logs
+  `Action of an unverified account` with the user ID, organization ID, method
+  and route.
+- **Requests on their existing API keys and in the Lounge**: refuses model
+  requests on keys an unverified account created, and its requests in the Lounge,
+  or only logs them with the key's organization ID, once per realtime session.
+  This measure lets both through when an owner of the organization is verified.
+  The gateway picks up a changed setting within a minute. From then on an open
+  realtime session ends at its next response, a GPT-Live one within about five
+  seconds.
+  Platform secret keys count too: they create no end-user sessions and credit no
+  wallets while refused.
+
+Neither measure covers an account whose only sign-in method is the
+[SSO connection](/features/sso) of an organization it belongs to, whatever its
+email domain; a passkey or another login ends that. Management keys follow the
+first measure, but also keep working when an owner is verified.
+
+A refused request gets a 403 with the code `email_not_verified` (in `error.details.error_code` on `/v1/messages`).
+The web apps then open a dialog that resends the link or changes the address. A
+verified account whose key somebody else created sees the reason instead. An unverified
+account can still verify or change its email address, request a new link, reset
+its password, which also verifies the address, change its password, sign out and
+delete the account. It can also stop a charge or a
+leak: cancel a plan, remove a card, switch off automatic top-ups, delete or
+deactivate keys, disconnect connectors, stop sharing chats and coding sessions,
+and withdraw invites. Verifying takes effect at once and also accepts any pending team
+invites. Google and GitHub sign-ups count as verified when the provider says the
+address is.
+
+A new address counts only once the link sent to it is opened, which signs the
+account out everywhere. The change needs the current password; an unverified
+account without one signs in again with its provider within the last 15 minutes
+instead. A verification link the mail provider refused is logged as
+`Verification email not sent`.
+
+### Reserved sign-up domains
+
+Off by default; switch it on in the admin settings, or set
+`SIGNUP_RESERVED_EMAIL_DOMAINS` to a comma-separated list of email domains
+(`none` switches it off). When on, email sign-up at those domains and their
+subdomains, or at the `COOKIE_DOMAIN` without a list, is refused unless the
+address is on an admin allowlist or, with `HOSTED=true`, holds a pending team
+invite. With `HOSTED=true`, a refused address gets the same answer as an
+allowed one, and an unverified account at a reserved domain gets a verification
+link instead of a session at sign-up and sign-in, whatever
+`SIGN_IN_EMAIL_VERIFICATION` says. Social sign-up is unaffected. No account can
+change its email address to one at these domains.
+
 ## Provider base URL overrides
 
 A [provider key](/learn/provider-keys) may carry a base URL that replaces the
@@ -223,6 +473,12 @@ key's own settings (such as an Azure resource) applied. Set
 `ALLOW_PROVIDER_BASE_URL_OVERRIDE` to `true` or `false` to override either
 default. [Custom providers](/features/custom-providers) are unaffected — their
 base URL defines them.
+
+The gateway refuses an answer from such a base URL, or from a custom provider,
+past `MAX_STREAMING_BUFFER_MB` (default `50`), which in a stream is the limit for
+one event. Raise it for a server of your own that returns more, such as large
+embedding batches. A stream, audio or the status of a video job can hold 128 MB
+in total, whatever the setting. Video downloads have no limit.
 
 Where the override is disallowed, a key that already stores one is skipped by
 routing rather than redirected to the published endpoint, whose host the key's

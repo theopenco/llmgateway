@@ -324,7 +324,9 @@ export const SPEND_TIER_DEFAULTS: readonly SpendTierDefaults[] = [
 		spendUsd: 10,
 		minAgeDays: 1,
 		rpmMultiplier: 2,
-		inflightLimit: 25,
+		// Tier 1 is reachable on day one with $10 of usage, so it stays close
+		// to tier 0; concurrency scales up from tier 2.
+		inflightLimit: 10,
 		imageInflightLimit: 2,
 		videoInflightLimit: 1,
 		dailyCapUsd: 100,
@@ -337,7 +339,9 @@ export const SPEND_TIER_DEFAULTS: readonly SpendTierDefaults[] = [
 		spendUsd: 100,
 		minAgeDays: 3,
 		rpmMultiplier: 4,
-		inflightLimit: 100,
+		// Reachable on day 3 with $100 of usage, so still kept well below the
+		// established tiers.
+		inflightLimit: 50,
 		imageInflightLimit: 5,
 		videoInflightLimit: 2,
 		dailyCapUsd: 500,
@@ -749,7 +753,8 @@ export type OrgLimitType =
 	| "spend_cap_daily"
 	| "spend_cap_monthly"
 	| "topup_velocity"
-	| "concurrency";
+	| "concurrency"
+	| "inflight_spend";
 
 /**
  * `PATH_RATE_LIMITS` keys whose requests are inference work: they can hold a
@@ -993,4 +998,14 @@ export function spendDailyKey(organizationId: string, now: number): string {
 
 export function spendMonthlyKey(organizationId: string, now: number): string {
 	return `spend_cap:monthly:${organizationId}:${spendUtcMonthKey(now)}`;
+}
+
+/** What the running requests of an organization may still cost it. */
+export function spendHoldKey(organizationId: string): string {
+	return `spend_hold:${organizationId}`;
+}
+
+/** The same for an end-user wallet, plus what the worker has not debited. */
+export function walletHoldKey(walletId: string): string {
+	return `spend_hold:wallet:${walletId}`;
 }

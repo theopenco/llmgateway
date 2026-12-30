@@ -41,7 +41,7 @@ let resolveBrowser: (value: string) => void;
 const request = (): BrowserSignInRequest => ({
 	deviceCode: fixture.device_code,
 	userCode: fixture.user_code,
-	verificationUrl: fixture.verification_uri_complete,
+	verificationUrl: `${config.accountUrl}/sso?redirect=${encodeURIComponent("/connect/device?user_code=DEMO1234")}`,
 	expiresAt: Date.now() + 600000,
 	intervalMs: 5000,
 });

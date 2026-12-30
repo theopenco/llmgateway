@@ -337,6 +337,25 @@ describe("EU gateway mode", () => {
 		);
 	});
 
+	test("does not call a live model without an EU deployment deactivated", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		await addBedrockKey({ aws_bedrock_region: "eu" });
+		await db
+			.update(tables.project)
+			.set({
+				smartRoutingConfig: {
+					classifier: "none",
+					models: [NON_EU_CODING_MODEL],
+				},
+			})
+			.where(eq(tables.project.id, "project-id"));
+		const res = await chat("smart");
+		expect(res.status).toBe(400);
+		const { error } = (await res.json()) as ErrorBody;
+		expect(error.message).not.toContain("deactivated");
+		expect(upstreamUrls).toHaveLength(0);
+	});
+
 	test.each(["hetzner/glm-5.3", "glm-5.3"])(
 		"serves %s with a customer's Hetzner key",
 		async (model) => {

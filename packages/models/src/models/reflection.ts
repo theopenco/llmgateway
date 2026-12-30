@@ -13,6 +13,8 @@ export const reflectionModels = [
 			{
 				providerId: "together-ai",
 				externalId: "reflection/Beam-1.0-501B-A23B",
+				deprecatedAt: new Date("2026-12-18"),
+				deactivatedAt: new Date("2026-12-18"),
 				inputPrice: "0.4e-6",
 				cachedInputPrice: "0.04e-6",
 				outputPrice: "1.2e-6",

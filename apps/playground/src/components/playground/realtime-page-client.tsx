@@ -55,8 +55,10 @@ import {
 	useUpdateRealtimeHistory,
 } from "@/hooks/usePlaygroundHistory";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
 import { deriveCallTitle, formatCallDuration } from "@/lib/call-history";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import {
 	getModelPreferenceCookie,
 	REALTIME_CALL_TRANSCRIPTION_MODEL_COOKIE,
@@ -91,7 +93,6 @@ interface RealtimePageClientProps {
 	providers: ApiProvider[];
 	organizations: Organization[];
 	selectedOrganization: Organization | null;
-	projects: Project[];
 	selectedProject: Project | null;
 	initialModelPreference?: string | null;
 	initialTranscriptionModelPreference?: string | null;
@@ -140,7 +141,7 @@ const TURN_DETECTION_OPTIONS: {
 		value: "manual",
 		label: "Manual",
 		description:
-			"Audio streams uncommitted; press Commit turn to finalize. Anything not committed before you stop is never transcribed.",
+			"Use Commit turn to finish a segment while recording. Stop tries to submit pending audio and waits up to five seconds for text.",
 	},
 ];
 
@@ -196,7 +197,6 @@ export default function RealtimePageClient({
 	providers,
 	organizations,
 	selectedOrganization,
-	projects: _projects,
 	selectedProject,
 	initialModelPreference,
 	initialTranscriptionModelPreference,
@@ -204,6 +204,7 @@ export default function RealtimePageClient({
 	callTranscriptionDefaults,
 }: RealtimePageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 	const posthog = usePostHog();
 	const pathname = usePathname();
 	const router = useRouter();
@@ -211,7 +212,11 @@ export default function RealtimePageClient({
 
 	const realtimeModels = useMemo(
 		() =>
-			restrictToSessionModels(models, (mapping) => mapping.realtime === true),
+			restrictToSessionModels(
+				models,
+				(mapping) =>
+					mapping.realtime === true && mapping.realtimeProtocol !== "live",
+			),
 		[models],
 	);
 	const transcriptionModels = useMemo(
@@ -334,9 +339,12 @@ export default function RealtimePageClient({
 		setModelPreferenceCookie(REALTIME_CALL_TRANSCRIPTION_MODEL_COOKIE, value);
 	}, []);
 
-	const onCallError = useCallback((message: string) => {
-		toast.error(message);
-	}, []);
+	const onCallError = useCallback(
+		(message: string) => {
+			toast.error(refusalText(message));
+		},
+		[refusalText],
+	);
 
 	const {
 		status,
@@ -360,6 +368,7 @@ export default function RealtimePageClient({
 		// mapping is the provider the gateway will pin the session to.
 		provider: selectedMapping?.providerId ?? null,
 		transcriptionModel: callTranscriptionModel,
+		projectId: selectedProject?.id,
 		onCallError,
 	});
 	const {
@@ -378,6 +387,7 @@ export default function RealtimePageClient({
 	} = useTranscriptionSession({
 		model: transcriptionModel || null,
 		turnDetection: effectiveTurnDetection,
+		projectId: selectedProject?.id,
 		onError: onCallError,
 	});
 
@@ -720,11 +730,9 @@ export default function RealtimePageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
+				const response = await requestEnsuredKey(projectId, {
 					signal: controller.signal,
+					background: true,
 				});
 				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;
@@ -1146,7 +1154,7 @@ export default function RealtimePageClient({
 														? "Loading transcript…"
 														: inCall
 															? "Say something — the transcript appears here."
-															: "Start a call to have a live voice conversation."}
+															: "Talk to an AI model using organization credits. This won’t call a phone number."}
 												</p>
 											</div>
 										) : (

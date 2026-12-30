@@ -1,12 +1,16 @@
 appId: io.llmgateway.lounge
 ---
-- assertVisible: "Keep this appearance draft"
+# Run right after appearance-chat-light.yaml, with the simulator switched to dark.
+- assertVisible:
+    id: "field-message"
+    text: ".*Keep this appearance draft.*"
 - takeScreenshot: artifacts/appearance-keyboard-dark
-- hideKeyboard
-- assertVisible: ".*This is a mock response from the test server.*"
+- runFlow: helpers/hide-keyboard.yaml
 - takeScreenshot: artifacts/appearance-chat-dark
 - tapOn: "Send message"
 - extendedWaitUntil:
-    notVisible: "Stop response"
+    visible: "Keep this appearance draft"
+    timeout: 15000
+- extendedWaitUntil:
+    visible: "Retry last response"
     timeout: 30000
-- assertVisible: ".*Keep this appearance draft.*"

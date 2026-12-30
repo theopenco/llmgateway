@@ -149,7 +149,7 @@ describe("api", () => {
 	test.each([
 		["openai/gpt-4o-transcribe", "/v1/realtime"],
 		["elevenlabs/scribe-v3-live", "/v1/realtime"],
-		["xai/grok-stt-1-0", "/v1/audio/transcriptions"],
+		["xai/grok-stt-2-0", "/v1/audio/transcriptions"],
 	])(
 		"/v1/chat/completions rejects transcription model %s with a pointer to %s",
 		async (model, endpoint) => {
@@ -6564,6 +6564,7 @@ describe("api", () => {
 	});
 
 	test("/v1/images/edits logs oversized image input client errors", async () => {
+		await harness.setProjectMode("credits");
 		await db.insert(tables.apiKey).values({
 			id: "token-id-image-edit-oversized",
 			...hashApiKeyForStorage("real-token-image-edit-oversized"),
@@ -6618,6 +6619,7 @@ describe("api", () => {
 	});
 
 	test("/v1/images/edits client-error log omits payload when retention is disabled", async () => {
+		await harness.setProjectMode("credits");
 		await db
 			.update(tables.organization)
 			.set({ retentionLevel: "none" })
@@ -6649,6 +6651,7 @@ describe("api", () => {
 		});
 
 		expect(res.status).toBe(400);
+		expect(await res.text()).toContain("Image size");
 
 		const log = await waitForLogByRequestId(requestId);
 		// The client-error log is still recorded...
@@ -6744,6 +6747,7 @@ describe("api", () => {
 	});
 
 	test("/v1/images/edits forwards X-No-Fallback to chat completions", async () => {
+		await harness.setProjectMode("credits");
 		await db.insert(tables.apiKey).values({
 			id: "token-id-image-edits-no-fallback",
 			...hashApiKeyForStorage("real-token-image-edits-no-fallback"),

@@ -14,7 +14,7 @@ import {
 import type * as PaymentsModule from "@/routes/payments.js";
 
 const stripeMock = vi.hoisted(() => ({
-	refunds: { create: vi.fn() },
+	refunds: { create: vi.fn(), list: vi.fn() },
 	invoices: { retrieve: vi.fn() },
 	invoicePayments: { list: vi.fn() },
 }));
@@ -159,6 +159,7 @@ describe("admin refund execution", () => {
 		stripeMock.refunds.create.mockReset();
 		stripeMock.invoices.retrieve.mockReset();
 		stripeMock.refunds.create.mockResolvedValue({ id: "re_test_1" });
+		stripeMock.refunds.list.mockResolvedValue({ data: [] });
 	});
 
 	afterEach(async () => {
@@ -212,6 +213,33 @@ describe("admin refund execution", () => {
 			}),
 			expect.objectContaining({ idempotencyKey: expect.any(String) }),
 		);
+	});
+
+	test("a retry after a failed refund gets a new idempotency key", async () => {
+		const payment = await seedTransaction();
+		const organization = (await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		}))!;
+		const refund = async () =>
+			await executeAdminRefund({
+				organization,
+				transaction: payment,
+				adminUserId: "test-user-id",
+				refundedAmount: new Decimal(0),
+				reason: "requested_by_customer",
+			});
+
+		await refund();
+		// Stripe reports the first refund failed, even if no row was booked.
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [{ id: "re_test_1", status: "failed" }],
+		});
+		await refund();
+
+		const [first, retry] = stripeMock.refunds.create.mock.calls.map(
+			(call) => (call[1] as { idempotencyKey: string }).idempotencyKey,
+		);
+		expect(retry).not.toBe(first);
 	});
 
 	test("rejects an amount above what is left to refund", async () => {

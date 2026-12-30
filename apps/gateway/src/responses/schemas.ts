@@ -88,6 +88,11 @@ const messageItemSchema = z.object({
 			z.array(
 				z.union([
 					responseInputContentSchema,
+					// Assistant turns replayed from an earlier response.
+					z.object({
+						type: z.literal("refusal"),
+						refusal: z.string(),
+					}),
 					z.object({
 						type: z.literal("output_text"),
 						text: z.string(),

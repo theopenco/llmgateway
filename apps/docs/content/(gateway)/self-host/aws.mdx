@@ -68,7 +68,7 @@ externalRedis:
   host: "your-elasticache-endpoint"
 ```
 
-`existingSecret` names the Kubernetes Secret synced from Secrets Manager. The chart then skips creating its own Secret, so this one must hold `DATABASE_URL` (`postgres://user:password@host:5432/llmgateway`), `AUTH_SECRET`, `GATEWAY_API_KEY_HASH_SECRET`, your `LLM_*` provider keys, and `REDIS_PASSWORD` if your Redis requires one.
+`existingSecret` names the Kubernetes Secret synced from Secrets Manager. The chart then skips creating its own Secret, so this one must hold `DATABASE_URL` (`postgres://user:password@host:5432/llmgateway`), `AUTH_SECRET`, `GATEWAY_API_KEY_HASH_SECRET`, your `LLM_*` provider keys, a generated `STORAGE_REDIS_PASSWORD` for the chart's own storage Redis, and `REDIS_PASSWORD` if your Redis requires one.
 
 See the [Kubernetes guide](/self-host/kubernetes) for the full set of configurable values and how to scale the gateway.
 

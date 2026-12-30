@@ -705,6 +705,32 @@ describe("AtlasCloud video models", () => {
 				true,
 			],
 			[
+				"kling-v4-5-preview",
+				"kwaivgi/kling-v4.5-preview",
+				{
+					default_audio: "0.22386",
+					"480p_audio": "0.06006",
+					"1080p_audio": "0.22386",
+				},
+				Array.from({ length: 43 }, (_, index) => index + 3),
+				[
+					"848x480",
+					"854x480",
+					"480x854",
+					"752x560",
+					"640x640",
+					"560x752",
+					"992x432",
+					"1920x1080",
+					"1080x1920",
+					"1664x1248",
+					"1440x1440",
+					"1248x1664",
+					"2206x946",
+				],
+				false,
+			],
+			[
 				"kling-v3-0-turbo",
 				"kwaivgi/kling-v3.0-turbo",
 				{

@@ -45,6 +45,15 @@ function extractFromMarkdown(content: string): string | null {
 	return null;
 }
 
+function isValidJson(value: string): boolean {
+	try {
+		JSON.parse(value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Attempts to extract JSON from mixed content (text before/after JSON)
  * Uses proper bracket matching that respects string boundaries
@@ -160,6 +169,132 @@ function findStringEnd(content: string, start: number, quote: string): number {
 	return -1;
 }
 
+function scanBareKey(content: string, start: number) {
+	let end = start;
+	while (end < content.length && WORD_CHAR.test(content[end])) {
+		end++;
+	}
+	let after = end;
+	while (after < content.length && WHITESPACE.test(content[after])) {
+		after++;
+	}
+	return { end, after };
+}
+
+// Return zero for prose, the exclusive end for a leading container, or EOF
+// for a plausible truncated root. Stop at the root boundary; never parse prose.
+function leadingJsonEnd(content: string): number {
+	const first = content.search(/\S/);
+	if (content[first] !== "{" && content[first] !== "[") {
+		return 0;
+	}
+	const trimmedEnd = content.trimEnd().length;
+	const closers: string[] = [];
+	let nextToken: "key" | "colon" | "value" | "delimiter" = "value";
+	for (let i = first; i < content.length; i++) {
+		const char = content[i];
+		if (WHITESPACE.test(char)) {
+			continue;
+		}
+		const closer = closers.at(-1);
+		if (char === closer) {
+			// Also protect damaged objects closed immediately after a missing value.
+			closers.pop();
+			if (!closers.length) {
+				return i + 1;
+			}
+			nextToken = "delimiter";
+			continue;
+		}
+		if (nextToken === "delimiter") {
+			if (char === "," && closer) {
+				nextToken = closer === "}" ? "key" : "value";
+				continue;
+			}
+			// Recognize a missing comma without inserting one.
+			if (closer === "}") {
+				nextToken = "key";
+			} else if (closer === "]" && (char === "{" || char === "[")) {
+				nextToken = "value";
+			} else {
+				return 0;
+			}
+		}
+		if (nextToken === "colon") {
+			if (char !== ":") {
+				return 0;
+			}
+			nextToken = "value";
+		} else if (char === '"' || char === "'") {
+			const end = findStringEnd(content, i, char);
+			// A leading unmatched apostrophe can introduce prose even when
+			// the outer bracket or brace is missing.
+			if (char === "'" && end === -1 && !content.slice(first + 1, i).trim()) {
+				return 0;
+			}
+			// An apostrophe can start prose inside brackets. If no array element
+			// precedes it and the apparent string consumes the closing brackets,
+			// use the normal mixed-content scan instead of inventing an array.
+			if (
+				char === "'" &&
+				(end === -1 || end === trimmedEnd) &&
+				/^[\s[]+$/.test(content.slice(first, i)) &&
+				extractBalancedJson(content, first)
+			) {
+				return 0;
+			}
+			if (end === -1) {
+				return content.length;
+			}
+			i = end - 1;
+			nextToken = nextToken === "key" ? "colon" : "delimiter";
+		} else if (nextToken === "key") {
+			// fixJsonSyntax only quotes a bare key once its colon arrives.
+			if (!WORD_CHAR.test(char)) {
+				return 0;
+			}
+			const { after } = scanBareKey(content, i);
+			// A closed label like {Note} is prose, not a cut-off key.
+			if (after === content.length) {
+				return content.length;
+			}
+			if (content[after] !== ":") {
+				return 0;
+			}
+			i = after;
+			nextToken = "value";
+		} else if (char === "{" || char === "[") {
+			closers.push(char === "{" ? "}" : "]");
+			nextToken = char === "{" ? "key" : "value";
+		} else {
+			const start = i;
+			while (i < content.length && /[a-zA-Z0-9+.-]/.test(content[i])) {
+				i++;
+			}
+			if (start === i) {
+				return 0;
+			}
+			// Recognize mis-cased literals without rewriting them.
+			const token = content.slice(start, i).toLowerCase();
+			if (
+				!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(
+					token,
+				)
+			) {
+				// At EOF a literal or number may end midway through a token.
+				const partial =
+					i === trimmedEnd &&
+					(["true", "false", "null"].some((word) => word.startsWith(token)) ||
+						isValidJson(token + "0"));
+				return partial ? content.length : 0;
+			}
+			i--;
+			nextToken = "delimiter";
+		}
+	}
+	return content.length;
+}
+
 function toDoubleQuoted(singleQuotedBody: string): string {
 	const body = singleQuotedBody.replace(/\\.|"/g, (match) => {
 		if (match === '"') {
@@ -212,14 +347,7 @@ function fixJsonSyntax(content: string): string {
 			WORD_CHAR.test(char) &&
 			(lastSignificant === "{" || lastSignificant === ",")
 		) {
-			let end = i;
-			while (end < content.length && WORD_CHAR.test(content[end])) {
-				end++;
-			}
-			let after = end;
-			while (after < content.length && WHITESPACE.test(content[after])) {
-				after++;
-			}
+			const { end, after } = scanBareKey(content, i);
 			const word = content.slice(i, end);
 			fixed += content[after] === ":" ? `"${word}"` : word;
 			lastSignificant = content[end - 1];
@@ -240,7 +368,7 @@ function fixJsonSyntax(content: string): string {
 /**
  * Attempts to complete truncated JSON by adding missing closing brackets
  */
-function completeTruncatedJson(content: string): string | null {
+function completeTruncatedJson(content: string): string {
 	let completed = content.trim();
 
 	// Track unclosed structures with a string-aware scan. A naive bracket count
@@ -284,6 +412,9 @@ function completeTruncatedJson(content: string): string | null {
 	// If we're in an unclosed string, close it
 	if (inString) {
 		completed += '"';
+	} else if (stack.length && completed.endsWith(",")) {
+		// The cut followed a complete element, before the next one started.
+		completed = completed.slice(0, -1);
 	}
 
 	// Close any remaining brackets in reverse order
@@ -332,23 +463,32 @@ export function healJsonResponse(content: string): HealingResult {
 		}
 	}
 
-	// Strategy 2: Extract JSON from mixed content
-	const mixedExtracted = extractJsonFromMixedContent(workingContent);
-	if (mixedExtracted && mixedExtracted !== workingContent) {
-		try {
-			JSON.parse(mixedExtracted);
-			return {
-				healed: true,
-				content: mixedExtracted,
-				originalContent,
-				healingMethod: "mixed_content_extraction",
-			};
-		} catch {
-			// Continue with the extracted content
-			workingContent = mixedExtracted;
+	// A plausible leading container owns its children. Only search prose
+	// outside it; never replace an unrecoverable root with a nested fragment.
+	const rootEnd = leadingJsonEnd(workingContent);
+	let mixedExtracted: string | null = null;
+	if (rootEnd) {
+		const remainder = workingContent.slice(rootEnd);
+		const root = workingContent.slice(0, rootEnd).trim();
+		// A valid first value wins. Before repairing a malformed prefix,
+		// look for a complete independent answer after it.
+		if (root !== workingContent && isValidJson(root)) {
+			mixedExtracted = root;
+		} else if (remainder) {
+			mixedExtracted = extractJsonFromMixedContent(remainder);
 		}
+		workingContent = root;
+	} else {
+		mixedExtracted = extractJsonFromMixedContent(workingContent);
 	}
-
+	if (mixedExtracted) {
+		return {
+			healed: true,
+			content: mixedExtracted,
+			originalContent,
+			healingMethod: "mixed_content_extraction",
+		};
+	}
 	// Strategy 3: Fix common syntax issues
 	const syntaxFixed = fixJsonSyntax(workingContent);
 	if (syntaxFixed !== workingContent) {
@@ -382,35 +522,12 @@ export function healJsonResponse(content: string): HealingResult {
 		}
 	}
 
-	// Strategy 5: Combine all strategies
-	// Start fresh from original, extract, fix syntax, then complete
-	let combined = originalContent;
-
-	const reExtracted = extractFromMarkdown(combined) ?? combined;
-	combined =
-		extractJsonFromMixedContent(reExtracted) ?? reExtracted ?? combined;
-	combined = fixJsonSyntax(combined);
-	combined = completeTruncatedJson(combined) ?? combined;
-
-	try {
-		JSON.parse(combined);
-		return {
-			healed: true,
-			content: combined,
-			originalContent,
-			healingMethod: "combined_strategies",
-		};
-	} catch {
-		// All strategies failed
-		logger.warn("Response healing failed - all strategies exhausted", {
-			originalContent:
-				originalContent.length > 500
-					? originalContent.substring(0, 500) + "..."
-					: originalContent,
-		});
-	}
-
-	// Return original content if healing failed
+	logger.warn("Response healing failed - all strategies exhausted", {
+		originalContent:
+			originalContent.length > 500
+				? originalContent.substring(0, 500) + "..."
+				: originalContent,
+	});
 	return {
 		healed: false,
 		content: originalContent,

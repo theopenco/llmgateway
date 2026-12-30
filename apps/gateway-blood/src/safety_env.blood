@@ -1,0 +1,112 @@
+/// The content filter the operator switches on for everybody (`check-content-filter.ts`): `LLM_CONTENT_FILTER_MODE` with its
+/// methods, models and keywords. It looks at a request before a provider is chosen, so that one it matches can go to a
+/// provider that does not filter by itself. The state of a chat is in [[gateway.safety_chat]].
+namespace gateway.safety_env
+
+/// What a request is told that no other provider can take.
+pub const MESSAGE: str = "This request was blocked by LLM Gateway's content filter. This is the gateway's own filter, not the model provider's. Please contact LLM Gateway support at contact@llmgateway.io to make sure your requests do not violate the Terms of Use; support can review your use case and help you get unblocked."
+
+pub struct Rules {
+    /// `enabled`: a match goes elsewhere or is blocked. Otherwise it is only noted.
+    pub blocks: bool,
+    /// Who judges the request. Without anybody the keywords do.
+    pub classifier: Option<gateway.safety_plan.Classifier> = .None,
+    /// The models it is for, all when there are none.
+    pub models: Vec<str> = [],
+    pub keywords: Vec<str> = [],
+}
+
+/// Nothing when the mode is `disabled`.
+pub fn rules(get: str -> Option<str>) -> Option<Rules> {
+    let mode = get("LLM_CONTENT_FILTER_MODE") ?? ""
+    if !(mode == "monitor" || mode == "enabled" || mode == "openai") { return .None }
+    let classifier: Option<gateway.safety_plan.Classifier> = match get("LLM_CONTENT_FILTER_METHOD") ?? "" {
+        "jev" => .Some(.Jev),
+        "internal" => .Some(.Internal),
+        "openai" => .Some(.OpenAi),
+        _ => if mode == "openai" { .Some(.OpenAi) } else { .None },
+    }
+    .Some(Rules {
+        blocks: mode != "monitor",
+        classifier,
+        models: listed(get("LLM_CONTENT_FILTER_MODELS") ?? ""),
+        keywords: listed(get("LLM_CONTENT_FILTER_KEYWORDS") ?? ""),
+    })
+}
+
+/// `toLowerCase`, which knows two letters more than a table of single ones: the capital I with a dot becomes two characters,
+/// and a sigma has another form at the end of a word.
+pub fn lower(text: str) -> str {
+    let plain = std.text.lower(text)
+    if !text.contains("\u{130}") && !text.contains("\u{3a3}") { return plain }
+    let letters: Vec<std.text.Char> = []
+    for c in text.chars() { letters.push(c) }
+    let out = ""
+    for i in 0..letters.len() {
+        let code: u32 = letters[i]
+        match code {
+            0x130 => out.push("i\u{307}"),
+            0x3a3 => out.push(if ends_word(letters, i) { "\u{3c2}" } else { "\u{3c3}" }),
+            _ => out.push_char(std.text.lower_char(letters[i])),
+        }
+    }
+    out
+}
+
+/// `Final_Sigma` of Unicode: a letter comes before it and none after, whatever marks are in between.
+priv fn ends_word(letters: Vec<std.text.Char>, at: u64) -> bool {
+    let before = at
+    while before > 0 && is_mark(letters[before - 1]) { before -= 1 }
+    if before == 0 || !is_letter(letters[before - 1]) { return false }
+    let after = at + 1
+    while after < letters.len() && is_mark(letters[after]) { after += 1 }
+    after >= letters.len() || !is_letter(letters[after])
+}
+
+priv fn is_letter(c: std.text.Char) -> bool { std.text.lower_char(c) != c || std.text.upper_char(c) != c }
+
+/// Marks and signs that do not end a word.
+priv fn is_mark(c: std.text.Char) -> bool {
+    let n: u32 = c
+    n >= 0x300 && n <= 0x36f || n == 0x27 || n == 0x2e || n == 0x3a || n == 0x5e || n == 0x60 || n == 0xa8 || n == 0xad || n == 0xaf || n == 0xb4 || n == 0xb7 || n == 0xb8 || n >= 0x200b && n <= 0x200f || n == 0x2018 || n == 0x2019 || n == 0x2024 || n == 0x2027
+}
+
+priv fn listed(text: str) -> Vec<str> {
+    let list: Vec<str> = []
+    for part in text.split(",") {
+        let word = lower(gateway.safety_text.trim(part))
+        if !word.is_empty() { list.push(word) }
+    }
+    list
+}
+
+/// `shouldApplyContentFilterToModel`.
+pub fn Rules.covers(r: Rules, model: str) -> bool { r.models.is_empty() || r.models.contains(lower(gateway.safety_text.trim(model))) }
+
+/// `checkContentFilter`: whether a message has one of the keywords.
+pub fn Rules.finds_in(r: Rules, messages_json: str) -> bool {
+    if r.keywords.is_empty() { return false }
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    r.finds(doc.root())
+}
+
+/// The same in messages that have been read.
+pub fn Rules.finds(r: Rules, messages: std.json.DocNode) -> bool {
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        let text = lower(text_of(message))
+        if r.keywords.any({ word => text.contains(word) }) { return true }
+    }
+    false
+}
+
+/// The text of a message: that of its parts with a space between any two of them, even those without any.
+priv fn text_of(message: std.json.DocNode) -> str {
+    let .Some(content) = message.get("content") else { return "" }
+    if content.as_str() is .Some(text) { return text }
+    let out: Vec<str> = []
+    if !content.is_array() { return "" }
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) { out.push(if part.get("text") is .Some(text) { text.as_str() ?? "" } else { "" }) }
+    std.text.join(out, " ")
+}

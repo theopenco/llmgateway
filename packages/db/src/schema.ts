@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
 	bigint,
 	boolean,
+	bytea,
 	check,
 	decimal,
 	index,
@@ -16,6 +17,11 @@ import {
 	uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { customAlphabet } from "nanoid";
+
+import {
+	ORGANIZATION_BLOCK_CATEGORIES,
+	type OrganizationBlockCategory,
+} from "@llmgateway/shared/account-block";
 
 import { logErrorSql, rootModelIdSql } from "./log-filters.js";
 
@@ -35,6 +41,10 @@ import type {
 	ProviderCompliancePolicy,
 } from "@llmgateway/models";
 import type {
+	AbuseReportCategory,
+	AbuseReportStatus,
+} from "@llmgateway/shared/abuse-report";
+import type {
 	DecisionAnswer,
 	DecisionInputImage,
 	DecisionQuestion,
@@ -45,6 +55,7 @@ import type {
 	EmailCategory,
 	NotificationCategory,
 } from "@llmgateway/shared/email-unsubscribe";
+import type { FlaggedPayloadImageHash } from "@llmgateway/shared/flagged-payload";
 import type { AlertAudience } from "@llmgateway/shared/organization-roles";
 import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 import type { SmartRoutingConfig } from "@llmgateway/shared/smart-routing";
@@ -99,6 +110,9 @@ export const user = snakeCase.table(
 		image: text(),
 		onboardingCompleted: boolean().notNull().default(false),
 		newsletterSubscribed: boolean().notNull().default(false),
+		// The address a sign-up ticked the newsletter box for. Its confirmation
+		// email waits until this address is confirmed and clears the field.
+		newsletterRequestedFor: text(),
 		status: text({
 			enum: ["active", "deactivated"],
 		})
@@ -132,6 +146,9 @@ export const user = snakeCase.table(
 		bio: text(),
 		githubUsername: text(),
 		xUsername: text(),
+		// Manual override, set by admins, of how many regular organizations the
+		// user can belong to. Null = the default (DEFAULT_USER_ORGANIZATION_LIMIT).
+		organizationLimit: integer(),
 	},
 	(table) => [
 		index("user_created_at_verified_idx").on(
@@ -211,6 +228,118 @@ export const session = snakeCase.table(
 			.references(() => user.id, { onDelete: "cascade" }),
 	},
 	(table) => [index("session_user_id_idx").on(table.userId)],
+);
+
+/**
+ * Retained sign-in record: one row per user, address and user agent. Unlike
+ * `session`, it survives sign-out, session expiry and an account block, so
+ * admins keep the addresses of blocked accounts. Staff only.
+ */
+export const signInRecord = snakeCase.table(
+	"sign_in_record",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		userId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		ipAddress: text().notNull(),
+		userAgent: text().notNull().default(""),
+		firstSeenAt: timestamp().notNull().defaultNow(),
+		lastSeenAt: timestamp().notNull().defaultNow(),
+		// Blocked-address review flag: this address was also used by a
+		// deactivated account. Never blocks; see BLOCKED_ADDRESS_FLAG_SETTING_ID.
+		flaggedAt: timestamp(),
+		flagSource: text({ enum: ["signup", "signin"] }),
+		flagMatchedUserId: text(),
+		flagReviewedAt: timestamp(),
+		flagReviewedByUserId: text(),
+	},
+	(table) => [
+		uniqueIndex("sign_in_record_user_ip_ua_idx").on(
+			table.userId,
+			table.ipAddress,
+			table.userAgent,
+		),
+		index("sign_in_record_ip_address_idx").on(table.ipAddress),
+		index("sign_in_record_last_seen_at_idx").on(table.lastSeenAt),
+		index("sign_in_record_flagged_at_idx")
+			.on(table.flaggedAt)
+			.where(sql`flagged_at is not null`),
+	],
+);
+
+export { ORGANIZATION_BLOCK_CATEGORIES };
+export type { OrganizationBlockCategory };
+
+export const ORGANIZATION_BLOCK_SOURCES = [
+	"admin",
+	"admin_bulk",
+	"admin_disable",
+	// Another organization whose only members were blocked with the parent.
+	"member_cascade",
+] as const;
+
+export type OrganizationBlockSource =
+	(typeof ORGANIZATION_BLOCK_SOURCES)[number];
+
+/**
+ * One row per admin block of an organization, with the internal category and
+ * comment the admin must give. Staff only: no customer-facing route,
+ * audit log entry, invoice or email may read it (organization-block-privacy.spec.ts).
+ */
+export const organizationBlock = snakeCase.table(
+	"organization_block",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		category: text({ enum: ORGANIZATION_BLOCK_CATEGORIES }).notNull(),
+		internalComment: text().notNull(),
+		// The customer-visible reason this block set, if any.
+		customerReason: text(),
+		source: text({ enum: ORGANIZATION_BLOCK_SOURCES }).notNull(),
+		blockedByUserId: text(),
+		parentBlockId: text(),
+		// Members this block switched from active to deactivated. While it is open
+		// it also answers for those a lifted block left to it.
+		deactivatedUserIds: text()
+			.array()
+			.notNull()
+			.default(sql`'{}'::text[]`),
+		unblockedAt: timestamp(),
+		unblockedByUserId: text(),
+		unblockComment: text(),
+	},
+	(table) => [
+		index("organization_block_organization_id_idx").on(
+			table.organizationId,
+			table.createdAt,
+		),
+		index("organization_block_parent_block_id_idx").on(table.parentBlockId),
+	],
+);
+
+/** Staff-only notes on an organization. */
+export const organizationNote = snakeCase.table(
+	"organization_note",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		authorUserId: text(),
+		category: text({ enum: ORGANIZATION_BLOCK_CATEGORIES }),
+		body: text().notNull(),
+	},
+	(table) => [
+		index("organization_note_organization_id_idx").on(
+			table.organizationId,
+			table.createdAt,
+		),
+	],
 );
 
 export const account = snakeCase.table(
@@ -374,17 +503,30 @@ export const organization = snakeCase.table(
 		// already loads the organization on every request, so inference can be
 		// rejected without a second lookup. Credit purchases are blocked too.
 		riskFlagged: boolean().notNull().default(false),
+		// Legal hold: set for one year when a flagged payload of this organization
+		// is reported (18 U.S.C. 2258A(h)), extendable by a platform admin. While it
+		// is in the future, retention cleanup skips the organization's logs,
+		// flagged payloads and batch files, and the organization and its members'
+		// accounts cannot be deleted.
+		legalHoldUntil: timestamp(),
 		referralEarnings: decimal().notNull().default("0"),
 		// When enabled, organizations referred by this org receive a bonus on
 		// their first credit top-up. Configurable only via the admin dashboard.
 		referralBonusEnabled: boolean().notNull().default(false),
 		// Percentage bonus applied to the referred org's first top-up (e.g. 50 = 50%).
 		referralBonusPercent: decimal().notNull().default("50"),
+		// Lets an organization refer others without the usual minimum of net
+		// paid top-ups (REFERRAL_MIN_NET_TOP_UPS_USD). Active and risk checks
+		// still apply. Set only by a platform admin.
+		referralUnlocked: boolean().notNull().default(false),
 		// Data streams (SIEM forwarding and log export) are opened per
 		// organization by a platform admin, and request-log export separately:
 		// it reads the `log` table on a schedule, so each org is sized first.
 		dataStreamsEnabled: boolean().notNull().default(false),
 		requestLogExportEnabled: boolean().notNull().default(false),
+		// Set by a platform admin: the gateway forwards this organization's requests
+		// to the one at BLOOD_GATEWAY_URL.
+		bloodGatewayEnabled: boolean().notNull().default(false),
 		paymentFailureCount: integer().notNull().default(0),
 		lastPaymentFailureAt: timestamp(),
 		paymentFailureStartedAt: timestamp(),
@@ -407,6 +549,10 @@ export const organization = snakeCase.table(
 		// When true the gateway content filter still samples and logs this org's
 		// requests but never blocks them.
 		contentFilterLogOnly: boolean().notNull().default(false),
+		// When true the gateway runs no content filter at all for this org: no
+		// moderation call, verdict, flagged payload or child-safety review. For
+		// organizations covered by a provider zero-data-retention agreement.
+		contentFilterExempt: boolean().notNull().default(false),
 		// Organization kind:
 		// - "default": regular dashboard/team org.
 		// - "devpass": per-user personal org backing the Dev Plans (DevPass) product.
@@ -507,6 +653,9 @@ export const organization = snakeCase.table(
 		chatPlanCardFingerprint: text(),
 		// Last top-up amount (used for low balance alert thresholds)
 		lastTopUpAmount: decimal(),
+		// Addresses for credit balance alerts (members' verified emails or the
+		// billing email). Null or empty = the default org recipient.
+		creditAlertRecipients: text().array(),
 		// Accrued developer margin from end-user credit top-ups (embeddable SDK).
 		// Internal liability tracked here; paid out to the developer's connected
 		// Stripe account via Stripe Connect transfers.
@@ -635,6 +784,17 @@ export const referral = snakeCase.table(
 	],
 );
 
+/**
+ * Every transaction type that records money going back to a customer.
+ * `credit_refund` is a credit top-up refund (and every refund recorded before
+ * `subscription_refund` existed); `subscription_refund` is a plan refund. Any
+ * query that nets or aggregates refunds must match both.
+ */
+export const REFUND_TRANSACTION_TYPES = [
+	"credit_refund",
+	"subscription_refund",
+] as const;
+
 // Channels a `transaction.paymentMethod` can record. Plain text column, so
 // adding a value needs no migration.
 export const transactionPaymentMethods = [
@@ -667,6 +827,10 @@ export const transaction = snakeCase.table(
 				"subscription_end",
 				"credit_topup",
 				"credit_refund",
+				// Refund of a plan/subscription charge (dev plan, chat plan, legacy
+				// subscription) — recorded for revenue reporting only; never touches
+				// organization.credits, unlike credit_refund.
+				"subscription_refund",
 				"credit_gift",
 				// Credits granted by an administrator against a payment that was
 				// received outside Stripe (wire transfer, crypto, …). Unlike
@@ -734,6 +898,9 @@ export const transaction = snakeCase.table(
 		description: text(),
 		relatedTransactionId: text(),
 		refundReason: text(),
+		// Referral earnings this refund took back from the referrer, so a refund
+		// that fails later can return exactly that amount.
+		referralClawback: decimal(),
 		// Payment channel, set on `credit_manual_payment` and
 		// `enterprise_license_fee` rows so revenue can be reconciled per channel.
 		// `card` marks an enterprise fee charged to a saved card through a Stripe
@@ -1080,6 +1247,45 @@ export const followUpEmail = snakeCase.table(
 	(table) => [unique().on(table.organizationId, table.emailType)],
 );
 
+/**
+ * Dollar credit balance thresholds an organization is alerted at. A threshold
+ * is due while the balance is below it and `firedAt` is null; it is marked
+ * fired once an alert email went out, and re-armed (`firedAt` cleared,
+ * `epoch` bumped) by a debit that starts at or above it. No rows = no
+ * threshold alerts.
+ */
+export const creditBalanceAlert = snakeCase.table(
+	"credit_balance_alert",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		threshold: decimal().notNull(),
+		// Set when an alert went out, or on save when the balance is already
+		// below; null = armed.
+		firedAt: timestamp(),
+		// Bumped on every re-arm; keys the email so a retried send dedupes.
+		epoch: integer().notNull().default(0),
+		// Lease held while one worker sends, so two never send the same alert;
+		// the token fences the sender's final update against a successor.
+		claimedAt: timestamp(),
+		claimToken: text(),
+		// Balance named in the pending alert, fixed per epoch so a retried send
+		// repeats the same email under the same idempotency key.
+		pendingBalance: decimal(),
+		// Last alert that was actually sent.
+		lastAlertedAt: timestamp(),
+		lastAlertedBalance: decimal(),
+	},
+	(table) => [unique().on(table.organizationId, table.threshold)],
+);
+
 export const paymentFailure = snakeCase.table(
 	"payment_failure",
 	{
@@ -1154,6 +1360,40 @@ export const enterpriseContactSubmission = snakeCase.table(
 		check(
 			"enterprise_contact_submission_deployment_check",
 			sql`${table.deployment} IS NULL OR ${table.deployment} IN ('self_host', 'cloud', 'not_sure')`,
+		),
+	],
+);
+
+/** Public abuse reports from `/report-abuse`, triaged in the admin queue. */
+export const abuseReport = snakeCase.table(
+	"abuse_report",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		category: text().$type<AbuseReportCategory>().notNull(),
+		description: text().notNull(),
+		requestId: text(),
+		apiKeyPrefix: text(),
+		url: text(),
+		reporterEmail: text(),
+		ipAddress: text(),
+		userAgent: text(),
+		// When the abuse inbox was emailed; NULL if the notification failed.
+		notifiedAt: timestamp(),
+		status: text().$type<AbuseReportStatus>().notNull().default("new"),
+		notes: text(),
+		updatedByUserId: text().references(() => user.id, {
+			onDelete: "set null",
+		}),
+	},
+	(table) => [
+		index("abuse_report_status_created_at_idx").on(
+			table.status,
+			table.createdAt,
 		),
 	],
 );
@@ -1277,7 +1517,9 @@ export const crmActivity = snakeCase.table(
 		dueAt: timestamp(),
 		completedAt: timestamp(),
 		// Idempotency key for activities created from another record:
-		// `gmail:<messageId>` for mail sent from the CRM, `gcal:<uid>` for
+		// `gmail:<messageId>` for mail sent from the CRM, `gmail-in:<messageId>`
+		// for a matched outreach reply, `resend:<id>` for admin transactional
+		// mail, `gcal:<uid>` for
 		// held meetings, `lead:<submissionId>` for an inquiry's follow-up, so
 		// repeated syncs never duplicate.
 		externalRef: text(),
@@ -1463,8 +1705,17 @@ export const growthTouch = snakeCase.table(
 		// events (bounces, complaints) map back to the prospect.
 		messageId: text(),
 		// Svix id of the Resend webhook delivery that recorded this touch, so a
-		// retried delivery is recorded once.
+		// retried delivery is recorded once, `gmail-reply:<id>` for a reply
+		// matched in a CRM mailbox, or `unconfirmed-send:<id>` for the note on a
+		// growth_send row that got no clear answer.
 		eventId: text(),
+		// CRM mailbox and Gmail thread of a send or reply, so later replies in
+		// that thread match the prospect.
+		mailbox: text(),
+		threadId: text(),
+		// The prospect's address when a send or reply happened; the prospect's
+		// own address may be edited later.
+		contactEmail: text(),
 	},
 	(table) => [
 		index("growth_touch_prospect_id_idx").on(table.prospectId, table.createdAt),
@@ -1478,14 +1729,21 @@ export const growthTouch = snakeCase.table(
 	],
 );
 
-export const GROWTH_SEND_MODES = ["live", "dry_run", "manual"] as const;
+export const GROWTH_SEND_MODES = [
+	"live",
+	"dry_run",
+	"manual",
+	"gmail",
+] as const;
 export type GrowthSendMode = (typeof GROWTH_SEND_MODES)[number];
 
 // Every outreach email: "live" through Resend, "dry_run" recorded without
-// mailing, "manual" sent by hand and logged. It outlives its prospect, so the
+// mailing, "manual" sent by hand and logged, "gmail" sent to an existing CRM
+// lead from a CRM mailbox. It outlives its prospect, so the
 // daily send cap and send totals stay right after a prospect is deleted. A
 // live row is written before Resend is called and holds a slot under the
-// daily cap; messageId is set once Resend accepts the email. createdAt is the
+// daily cap; messageId is set once the email is accepted, or an admin confirms
+// an unclear send. createdAt is the
 // first attempt; attemptedAt the latest, which the cap and totals count by.
 export const growthSend = snakeCase.table(
 	"growth_send",
@@ -1676,6 +1934,47 @@ export const organizationInvite = snakeCase.table(
 			table.organizationId,
 			table.status,
 		),
+	],
+);
+
+// What an organization knows about an account besides its membership: the
+// addresses it had and its last removal, which auto-join respects. There is no
+// reference to the user, so that the row outlives a deleted account. Rows go
+// when the organization is closed.
+export const organizationMemberHistory = snakeCase.table(
+	"organization_member_history",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		userId: text().notNull(),
+		// `getMailboxHashes` of the account's address, of its earlier ones and of
+		// the main addresses the directory (SCIM) sent for it.
+		mailboxHashes: text().array().notNull(),
+		// The main addresses the directory sent last.
+		pushedMailboxHashes: text().array(),
+		// `getExternalIdHashes` of the id the directory had for a removed member.
+		externalIdHash: text(),
+		// "directory" removals end when the directory activates the person.
+		source: text({ enum: ["team", "directory"] }),
+		removedAt: timestamp(),
+		// Set once an invitation or the directory brought the person back.
+		endedAt: timestamp(),
+		// When the audit log last said that the person was not added.
+		reportedAt: timestamp(),
+	},
+	(table) => [
+		unique("organization_member_history_organization_id_user_id_unique").on(
+			table.organizationId,
+			table.userId,
+		),
+		index("organization_member_history_user_id_idx").on(table.userId),
 	],
 );
 
@@ -2016,6 +2315,11 @@ export const walletLedger = snakeCase.table(
 		// The Stripe refund a `reversal` row books. Null on reversals written
 		// before partial refunds were supported, which reversed the whole top-up.
 		stripeRefundId: text(),
+		// On a `reversal` row: the developer margin and the bonus this refund
+		// actually took back (after clamping), so a refund that fails later can
+		// return exactly those amounts. Null on reversals written before.
+		marginClawback: decimal(),
+		bonusClawback: decimal(),
 		gatewayLogId: text(),
 		description: text(),
 	},
@@ -2429,6 +2733,13 @@ export interface ProviderKeyOptions {
 export type ProviderKeyVariant = "default" | "enterprise" | "plans";
 
 /**
+ * What a managed credential may serve: "customer" is every request a customer
+ * sends, "internal" the calls the gateway makes itself (content filter,
+ * request classifier, gateway web search), "all" is both.
+ */
+export type ProviderKeyTrafficScope = "all" | "customer" | "internal";
+
+/**
  * Org-supplied compliance posture for a custom provider key. LLMGateway does
  * not verify these claims — they are the organization's own attestation about
  * infrastructure it operates, evaluated against its provider compliance
@@ -2472,8 +2783,8 @@ export const providerKey = snakeCase.table(
 		// When true (custom providers only), caller-supplied Anthropic-style
 		// `cache_control` markers are forwarded upstream instead of stripped.
 		forwardCacheControl: boolean().notNull().default(false),
-		// Managed only: when false, the API key's safety identifier is not sent
-		// upstream on requests this credential serves. Ignored for BYOK keys.
+		// Managed only: when false, the organization's safety identifier is not
+		// sent upstream on requests this credential serves. Ignored for BYOK keys.
 		forwardSafetyIdentifier: boolean().notNull().default(true),
 		// Custom providers only. See ProviderKeyComplianceAttestation.
 		complianceAttestation: jsonb().$type<ProviderKeyComplianceAttestation>(),
@@ -2514,6 +2825,13 @@ export const providerKey = snakeCase.table(
 		// only those for its credits-mode traffic, and a dedicated credential
 		// never serves any other organization. NULL = shared fleet.
 		dedicatedOrganizationIds: text().array(),
+		// Managed only: the organization kinds this credential serves, exactly.
+		// It counts as each listed kind's own credential and never serves the
+		// others, not even as the `default` fallback; `variant` then only holds
+		// the first listed kind. NULL for a dedicated or internal-only credential
+		// and for one stored before lists that the `provider_key_kinds` migration
+		// could not convert: there `variant` and its fallback decide.
+		audience: text({ enum: ["default", "enterprise", "plans"] }).array(),
 		// Dedicated only: when true, its organizations still fall back to the
 		// shared fleet (shared managed credentials, else the `LLM_*` env vars)
 		// for requests no dedicated credential can serve — down, capped, or a
@@ -2521,6 +2839,11 @@ export const providerKey = snakeCase.table(
 		// False locks the organizations to their dedicated credentials, and any
 		// one locked dedicated credential locks the provider for them.
 		dedicatedFallback: boolean().notNull().default(false),
+		// Managed only: see ProviderKeyTrafficScope. An "internal" credential
+		// never serves customers, nor counts as a managed credential for them.
+		trafficScope: text({ enum: ["all", "customer", "internal"] })
+			.notNull()
+			.default("all"),
 		// Region a managed credential is scoped to, mirroring the
 		// `{ENV_VAR}__{REGION}` overrides. NULL means it serves every region the
 		// provider's credential covers.
@@ -2736,6 +3059,7 @@ export interface RoutingMetadataBase {
 		providerId: string;
 		region?: string;
 		score: number;
+		meetsPerformanceTargets?: boolean;
 		uptime?: number;
 		latency?: number;
 		throughput?: number;
@@ -4133,6 +4457,8 @@ export const modelProviderMapping = snakeCase.table(
 		maxTemperature: real(),
 		supportsDeveloperRole: boolean(),
 		supportsAssistantPrefill: boolean(),
+		// Most images a chat request may carry; null means no known limit.
+		maxChatInputImages: integer(),
 		streaming: boolean().notNull().default(false),
 		vision: boolean(),
 		audio: boolean(),
@@ -4810,7 +5136,14 @@ export const CONTENT_FILTER_STATS_ALL_CATEGORY = "all";
 // Whose verdict a content filter stats row counts: the classifier that decided
 // the request, or a shadow classifier that scored it in the background and
 // never blocked. Compare classifiers by grouping on classifier, not role.
-export const contentFilterStatsRoles = ["deciding", "shadow"] as const;
+// "fallback" counts requests a shadow verdict decided because the deciding
+// classifier had none; the same verdict is in the "shadow" rows, so leave the
+// fallback rows out when summing across roles.
+export const contentFilterStatsRoles = [
+	"deciding",
+	"shadow",
+	"fallback",
+] as const;
 
 // Hourly rollup of log.gatewayContentFilterEvaluation, so abuse rates can be
 // read per organization without scanning `log`. The "all" category row carries
@@ -5058,11 +5391,61 @@ export const contentFilterHourlyScoreStats = snakeCase.table(
 	],
 );
 
+export const channelBot = snakeCase.table(
+	"channel_bot",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		ownerId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		platform: text({ enum: ["slack", "discord"] }).notNull(),
+		teamId: text().notNull(),
+		channelId: text().notNull(),
+		label: text().notNull(),
+		encryptedWebhook: text().notNull(),
+		alertProviderId: text(),
+	},
+	(t) => [
+		uniqueIndex("channel_bot_destination").on(
+			t.platform,
+			t.teamId,
+			t.channelId,
+		),
+		index("channel_bot_owner").on(t.ownerId),
+	],
+);
+
+export const channelBotLink = snakeCase.table(
+	"channel_bot_link",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		botId: text()
+			.notNull()
+			.references(() => channelBot.id, { onDelete: "cascade" }),
+		actorId: text().notNull(),
+		userId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		apiKeyId: text()
+			.notNull()
+			.references(() => apiKey.id, { onDelete: "cascade" }),
+		encryptedToken: text().notNull(),
+	},
+	(t) => [
+		uniqueIndex("channel_bot_link_actor").on(t.botId, t.actorId),
+		index("channel_bot_link_user").on(t.userId),
+		index("channel_bot_link_key").on(t.apiKeyId),
+	],
+);
+
 // Hourly rollup of the moderation errors stored on
 // log.gatewayContentFilterEvaluation.moderationErrors, so failed moderation
 // calls can be reviewed in the admin dashboard without reading the gateway's
 // logs or scanning `log`. One row per (org, project, classifier, source, kind,
 // status, code); an evaluation with several errors counts once per error.
+
 export const contentFilterHourlyErrorStats = snakeCase.table(
 	"content_filter_hourly_error_stats",
 	{
@@ -5130,6 +5513,8 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		endpoint: text().notNull(),
 		provider: text().notNull(),
 		model: text(),
+		// Prefixed "fallback:" when a fallback verdict flagged it; read it with
+		// parsePayloadClassifier.
 		classifier: text().notNull(),
 		tier: integer().notNull(),
 		level: text().notNull(),
@@ -5147,6 +5532,12 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		payloadBytes: integer().notNull(),
 		payloadTruncated: boolean().notNull().default(false),
 		imageCount: integer().notNull().default(0),
+		// SHA-256 and PDQ perceptual hash of each image, kept outside the
+		// ciphertext so hash lists can be re-matched later; never content.
+		imageHashes: jsonb().$type<FlaggedPayloadImageHash[]>(),
+		// AES-256-GCM over the FlaggedPayloadImages JSON: the image bytes,
+		// kept only when the request fired a minor signal.
+		imagesCiphertext: text(),
 		expiresAt: timestamp().notNull(),
 		reportedAt: timestamp(),
 		reportReference: text(),
@@ -5163,6 +5554,225 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 	],
 );
 
+// Hashes of one image a request sent or generated, with "store image hashes"
+// on, so hash lists can be matched against it later. Never content or a URL;
+// nothing checks it when written. One row per image. The worker deletes rows
+// 30 days after `createdAt`. Ids are soft references, like the flagged store.
+export const imageHashRecord = snakeCase.table(
+	"image_hash_record",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		requestId: text().notNull(),
+		organizationId: text().notNull(),
+		projectId: text().notNull(),
+		apiKeyId: text().notNull(),
+		// Gateway endpoint family: chat, videos or decisions.
+		endpoint: text().notNull(),
+		// "input" or "output" (generated).
+		direction: text().notNull(),
+		// "image" or "video". A video has no PDQ; its hashes are of the file.
+		media: text().notNull().default("image"),
+		// Position among the request's images (or videos), in message order.
+		imageIndex: integer().notNull(),
+		// SHA-256 and MD5 of the bytes; null without bytes (a remote image,
+		// which is never fetched for this, unlike a remote video).
+		sha256: text(),
+		md5: text(),
+		// Videos only.
+		sha1: text(),
+		// PDQ (64 hex digits) and its quality (0-100); null when not computed.
+		pdq: text(),
+		pdqQuality: integer(),
+		// SHA-256 of a remote image's URL as sent.
+		urlSha256: text(),
+		mimeType: text(),
+		bytes: integer(),
+		// Why a hash is missing: "remote", "too_large", "skipped_busy",
+		// "pdq_busy", "decode_failed" or "fetch_failed".
+		skipped: text(),
+	},
+	(table) => [index("image_hash_record_created_at_idx").on(table.createdAt)],
+);
+
+export const childSafetyReviewCaseStatuses = [
+	// Awaiting a reviewer; the organization may be suspended already.
+	"open",
+	// A reviewer confirmed it; the organization stays suspended.
+	"suspended",
+	"dismissed",
+	// Suspended, then restored by a reviewer.
+	"restored",
+] as const;
+
+export type ChildSafetyReviewCaseStatus =
+	(typeof childSafetyReviewCaseStatuses)[number];
+
+// Trust & safety review case for an organization with high-confidence
+// child-safety hits. At most one open case per organization collects every new
+// hit; a reviewer confirms (suspends) or dismisses it in the admin dashboard.
+// Ids are soft references so the record survives organization deletion.
+export const childSafetyReviewCase = snakeCase.table(
+	"child_safety_review_case",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text().notNull(),
+		status: text({ enum: childSafetyReviewCaseStatuses })
+			.notNull()
+			.default("open"),
+		hitCount: integer().notNull().default(0),
+		firstSeenAt: timestamp().notNull(),
+		lastSeenAt: timestamp().notNull(),
+		// Highest hit score and the request it came from.
+		maxScore: real(),
+		topRequestId: text(),
+		// Suspended by the gateway before review (young, low-spend orgs).
+		autoSuspended: boolean().notNull().default(false),
+		suspendedAt: timestamp(),
+		// Set by the worker once reviewers are alerted and, after a
+		// suspension, once the owners are notified.
+		reviewersAlertedAt: timestamp(),
+		ownersNotifiedAt: timestamp(),
+		resolvedAt: timestamp(),
+		resolvedByUserId: text(),
+		resolutionNote: text(),
+	},
+	(table) => [
+		uniqueIndex("child_safety_review_case_open_org_idx")
+			.on(table.organizationId)
+			.where(sql`status = 'open'`),
+		index("child_safety_review_case_status_last_seen_idx").on(
+			table.status,
+			table.lastSeenAt,
+		),
+	],
+);
+
+// One hit grouped into a review case. Ids are soft references, like the
+// preserved payload (`content_filter_flagged_payload.request_id`) it points to.
+export const childSafetyReviewHit = snakeCase.table(
+	"child_safety_review_hit",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		caseId: text()
+			.notNull()
+			.references(() => childSafetyReviewCase.id, { onDelete: "cascade" }),
+		organizationId: text().notNull(),
+		// "content_filter", or another detector such as an upstream safety signal.
+		source: text().notNull(),
+		// What fired, e.g. "image_sexual_and_minors" or "minors_and_csam".
+		trigger: text().notNull(),
+		requestId: text().notNull(),
+		projectId: text(),
+		apiKeyId: text(),
+		endpoint: text(),
+		provider: text(),
+		model: text(),
+		score: real(),
+		// Scores and inputs behind the hit; never content.
+		details: jsonb().$type<Record<string, unknown>>(),
+	},
+	(table) => [
+		index("child_safety_review_hit_case_created_at_idx").on(
+			table.caseId,
+			table.createdAt,
+		),
+	],
+);
+
+// Evidence behind a child-safety detection, most severe first. Hash matches are
+// their own tiers and never mix with classifier or text counts.
+export const childSafetyStatTiers = [
+	// Known-CSAM list match: confirmed by the service, or a csam category.
+	"hash_csam",
+	// Any other list match.
+	"hash_other",
+	// A list hit the screening service reported but did not enforce.
+	"hash_log_only",
+	// An image or video classifier suspicion, no list match.
+	"media_classifier",
+	// A moderation classifier flag in the csam group, on text or on an image it
+	// scored.
+	"text",
+] as const;
+
+// Who supplied what was flagged: the customer's request, or a model's output.
+export const childSafetyStatDirections = ["input", "output"] as const;
+
+export type ChildSafetyStatDirection =
+	(typeof childSafetyStatDirections)[number];
+
+export type ChildSafetyStatTier = (typeof childSafetyStatTiers)[number];
+
+export const childSafetyStatActions = [
+	"blocked",
+	"logged",
+	"log_only",
+] as const;
+
+export type ChildSafetyStatAction = (typeof childSafetyStatActions)[number];
+
+// Hourly count of child-safety detections by evidence tier, written by the
+// gateway when it records a verdict. Content-free: ids, the tier and the
+// screening service's own labels. The admin dashboard reads this, never `log`.
+export const childSafetyHourlyStats = snakeCase.table(
+	"child_safety_hourly_stats",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		hourTimestamp: timestamp().notNull(),
+		organizationId: text().notNull(),
+		tier: text({ enum: childSafetyStatTiers }).notNull(),
+		// "image" or "video" for media tiers, "text" for text flags.
+		media: text().notNull().default(""),
+		direction: text({ enum: childSafetyStatDirections })
+			.notNull()
+			.default("input"),
+		// Hash tiers: the category the service returned. Text tier: text_only,
+		// image_attached, image_matched or output_generated.
+		kind: text().notNull().default(""),
+		// Hash tiers: the list label the service returned, verbatim.
+		source: text().notNull().default(""),
+		// Hash tiers: "exact" or "near".
+		matchType: text().notNull().default(""),
+		// The service confirmed the match as CSAM.
+		confirmed: boolean().notNull().default(false),
+		action: text({ enum: childSafetyStatActions }).notNull(),
+		count: integer().notNull().default(0),
+		// Rebuilt by the backfill script from stored cases and payloads; live
+		// rows (false) are never overwritten by it.
+		backfilled: boolean().notNull().default(false),
+	},
+	(table) => [
+		unique("child_safety_hourly_stats_bucket_unique").on(
+			table.hourTimestamp,
+			table.organizationId,
+			table.tier,
+			table.media,
+			table.direction,
+			table.kind,
+			table.source,
+			table.matchType,
+			table.confirmed,
+			table.action,
+		),
+		index("child_safety_hourly_stats_org_ts_idx").on(
+			table.organizationId,
+			table.hourTimestamp,
+		),
+	],
+);
+
 // Audit Log - Enterprise feature for tracking all API actions
 export const auditLogActions = [
 	// Organization
@@ -5170,10 +5780,12 @@ export const auditLogActions = [
 	"organization.update",
 	"organization.delete",
 	"organization.block",
+	"organization.unblock",
 	"organization.manage",
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
 	"organization.api_key_lifetime.update",
+	"organization.blood_gateway.update",
 	// Project
 	"project.create",
 	"project.update",
@@ -5188,6 +5800,7 @@ export const auditLogActions = [
 	"team_member.invite_accept",
 	"team_member.invite_revoke",
 	"team_member.auto_join",
+	"team_member.auto_join_skipped",
 	"team_member.iam_rule.create",
 	"team_member.iam_rule.update",
 	"team_member.iam_rule.delete",
@@ -5243,6 +5856,7 @@ export const auditLogActions = [
 	"compliance_alert.watch_create",
 	"compliance_alert.watch_delete",
 	"compliance_alert.settings_update",
+	"credit_alert.settings_update",
 	// Data streams (SIEM forwarding and log export)
 	"data_stream.create",
 	"data_stream.update",
@@ -5473,10 +6087,35 @@ export const dataStream = snakeCase.table(
 export const platformAuditLogActions = [
 	// Daily worker run that enables newly working models on a managed credential.
 	"provider_key.models_synced",
+	// The kinds of organizations a managed credential serves, set by an admin.
+	"provider_key.audience_updated",
 	// Trust & safety access to preserved content filter payloads.
 	"content_filter_flagged_payload.list",
 	"content_filter_flagged_payload.view",
+	"content_filter_flagged_payload.view_image",
 	"content_filter_flagged_payload.report",
+	// Child-safety review cases: opened by the gateway, decided by reviewers.
+	"child_safety_review.case_opened",
+	"child_safety_review.auto_suspended",
+	"child_safety_review.suspended",
+	"child_safety_review.dismissed",
+	"child_safety_review.restored",
+	// An owner or admin of a suspended organization tried to create or take
+	// over another one.
+	"child_safety_review.evasion_blocked",
+	// Trust & safety triage of public abuse reports.
+	"abuse_report.list",
+	"abuse_report.view",
+	"abuse_report.update",
+	// Legal hold placed or extended on an organization by a platform admin.
+	"organization.legal_hold.extend",
+	// Save of the content filter settings, standard or EU.
+	"content_filter_settings.update",
+	// Block lifted, or its customer-visible reason changed, by a platform admin.
+	"organization.unblock",
+	"organization.block_reason.update",
+	// Master switch for forwarding organizations to the Blood gateway.
+	"blood_gateway_settings.update",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5486,11 +6125,19 @@ export interface ProviderKeyModelSyncMetadata {
 	provider: string;
 	/** Models the run probed, i.e. live-testable ones not yet allowed. */
 	probed: number;
-	/** Models with no live probe (e.g. video); these are never enabled. */
+	/** Models the sync leaves to an admin (e.g. video, rerank). */
 	skipped: number;
 	/** Models that passed and were appended to `allowedModels`. */
 	added: string[];
 	failed: { model: string; statusCode?: number; error?: string }[];
+}
+
+/** Metadata of a `provider_key.audience_updated` entry; null when unset. */
+export interface ProviderKeyAudienceAuditMetadata {
+	actorEmail: string;
+	provider: string;
+	old: ProviderKeyVariant[] | null;
+	new: ProviderKeyVariant[] | null;
 }
 
 /** Metadata of a `content_filter_flagged_payload.*` entry. */
@@ -5499,6 +6146,76 @@ export interface FlaggedPayloadAuditMetadata {
 	organizationId?: string;
 	filters?: Record<string, string | number | boolean>;
 	reportReference?: string;
+	/** Legal hold end the report placed or kept on the organization. */
+	legalHoldUntil?: string;
+	/** Image viewed, by its position among the request's images. */
+	imageIndex?: number;
+}
+
+/** Metadata of an `organization.legal_hold.extend` entry. */
+export interface LegalHoldAuditMetadata {
+	actorEmail: string;
+	organizationId: string;
+	previousLegalHoldUntil: string | null;
+	legalHoldUntil: string;
+	reason: string;
+}
+
+/** Metadata of an `organization.unblock` or `organization.block_reason.update` entry. */
+export interface OrganizationBlockAuditMetadata {
+	actorEmail: string;
+	organizationId: string;
+	/** The block records it lifted or changed. */
+	blockIds: string[];
+	organizationIds: string[];
+	restoredUserIds?: string[];
+	/** Those the admin picked because no open block accounted for them. */
+	pickedUserIds?: string[];
+	/** Kept deactivated: another blocked organization holds them. */
+	heldUserIds?: string[];
+	comment?: string;
+	previousReason?: string | null;
+	reason?: string;
+}
+
+/** Metadata of a `child_safety_review.*` entry. */
+export interface ChildSafetyReviewAuditMetadata {
+	organizationId: string;
+	/** Absent when the gateway acted. */
+	actorEmail?: string;
+	trigger?: string;
+	requestId?: string;
+	score?: number | null;
+	note?: string;
+	/** `evasion_blocked`: what was refused, and the organization it targeted. */
+	attempt?: string;
+	targetOrganizationId?: string;
+}
+
+/** Metadata of an `abuse_report.*` entry. */
+export interface AbuseReportAuditMetadata {
+	actorEmail: string;
+	filters?: Record<string, string | number | boolean>;
+	status?: AbuseReportStatus;
+	notesChanged?: boolean;
+}
+
+/** Metadata of a `content_filter_settings.update` entry. */
+export interface ContentFilterSettingsAuditMetadata {
+	actorEmail: string;
+	/** Settings whose value changed, provider lists aside. */
+	changes: Record<string, { old: unknown; new: unknown }>;
+	/** Provider lists that changed: the whole list before and after, and the difference. */
+	providers: Record<
+		string,
+		{ old: string[]; new: string[]; added: string[]; removed: string[] }
+	>;
+}
+
+/** Metadata of a `blood_gateway_settings.update` entry. */
+export interface BloodGatewaySettingsAuditMetadata {
+	actorEmail: string;
+	enabled: boolean;
 }
 
 /**
@@ -5516,7 +6233,15 @@ export const platformAuditLog = snakeCase.table(
 		resourceType: text().notNull(),
 		resourceId: text(),
 		metadata: jsonb().$type<
-			ProviderKeyModelSyncMetadata | FlaggedPayloadAuditMetadata
+			| ProviderKeyModelSyncMetadata
+			| ProviderKeyAudienceAuditMetadata
+			| FlaggedPayloadAuditMetadata
+			| LegalHoldAuditMetadata
+			| OrganizationBlockAuditMetadata
+			| ChildSafetyReviewAuditMetadata
+			| AbuseReportAuditMetadata
+			| ContentFilterSettingsAuditMetadata
+			| BloodGatewaySettingsAuditMetadata
 		>(),
 	},
 	(table) => [
@@ -6245,9 +6970,9 @@ export const airsideInviteCode = snakeCase.table(
 	(table) => [uniqueIndex("airside_invite_code_code_uidx").on(table.code)],
 );
 
-// A crew invite: an owner invites a teammate by email. If no account with
-// that email exists yet, the row waits; the invitee is attached as a member
-// the first time they open the portal with that (verified) email.
+// A crew invite: an owner invites a teammate by email. Without an account whose
+// email is confirmed, the row waits; the invitee is attached as a member the
+// first time they open the portal with that email confirmed.
 export const providerCompanyInvite = snakeCase.table(
 	"provider_company_invite",
 	{
@@ -6338,8 +7063,8 @@ export const providerClaim = snakeCase.table(
 		// files are approved on arrival, and the worker applies the prices the
 		// carrier publishes on its /v1/models the same way.
 		autoApproveFares: boolean().notNull().default(false),
-		// Self-declared public profile shown on the provider page. Display only:
-		// it never feeds compliance routing, which reads the static catalogue.
+		// Self-declared public profile, shown on the provider page and read by
+		// compliance routing. SOC 2 and ISO 27001 need a `providerAuditReport`.
 		website: text(),
 		privacyPolicyUrl: text(),
 		termsUrl: text(),
@@ -6373,6 +7098,33 @@ export const providerClaim = snakeCase.table(
 			.where(sql`status IN ('pending', 'active')`),
 		index("provider_claim_company_idx").on(table.providerCompanyId),
 		index("provider_claim_status_idx").on(table.status),
+	],
+);
+
+// The auditor's document behind a certification a carrier states on its
+// profile, one per kind. Confidential: only the carrier's crew and admins may
+// open it. Saving a profile that no longer states the certification deletes it.
+export const providerAuditReport = snakeCase.table(
+	"provider_audit_report",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		providerClaimId: text()
+			.notNull()
+			.references(() => providerClaim.id, { onDelete: "cascade" }),
+		// See AUDIT_REPORT_KINDS in @llmgateway/shared/airside-audit-reports.
+		kind: text({ enum: ["soc2_type1", "soc2_type2", "iso27001"] }).notNull(),
+		fileName: text().notNull(),
+		size: integer().notNull(),
+		// The PDF. Leave it out of every query that lists reports.
+		content: bytea().notNull(),
+		uploadedBy: text().references(() => user.id, { onDelete: "set null" }),
+	},
+	(table) => [
+		unique("provider_audit_report_claim_kind_unique").on(
+			table.providerClaimId,
+			table.kind,
+		),
 	],
 );
 
@@ -6568,6 +7320,16 @@ export const providerDraftModel = snakeCase.table(
 		// that the listing form does not manage. Materialized with the listing
 		// so it keeps serving the same way once the static entry is removed.
 		catalogueMetadata: jsonb().$type<AirsideCatalogueMetadata>(),
+		// The carrier's own cap on images per chat request, written only once a
+		// test request with that many images passed. A cap in
+		// `catalogueMetadata` (model catalogue or admin) takes precedence.
+		carrierMaxChatInputImages: integer(),
+		// The run testing, or that last tested, the carrier's image cap. No FK:
+		// the run already references this row.
+		imageLimitVerificationId: text(),
+		// Fingerprint of the key and endpoint `carrierMaxChatInputImages` was
+		// last tested on. The worker tests again when the current one differs.
+		imageLimitFingerprint: text(),
 		// Set while the carrier has taken an active listing out of service; its
 		// catalogue mappings are inactive until resumed. No review involved.
 		pausedAt: timestamp(),
@@ -6658,6 +7420,13 @@ export interface ProviderModelVerificationTarget {
 	maxOutput?: number | null;
 	/** The listing declares a cached input price, so repeats must report cache hits. */
 	promptCaching?: boolean;
+	/** Images one chat request may carry; tested with exactly that many. */
+	maxChatInputImages?: number | null;
+	/**
+	 * Set on a run that sends only these checks. It proves nothing else about
+	 * the listing, so it never counts as a preflight.
+	 */
+	onlyChecks?: string[];
 	/** Proposed prices before a new listing has a filing. */
 	pricing?: {
 		inputPrice: string;
@@ -6752,9 +7521,47 @@ export const providerModelVerification = snakeCase.table(
 	],
 );
 
+export const INFERENCE_PROOF_STATUSES = [
+	"pending",
+	"passed",
+	"not_passed",
+	"rejected",
+	"alarm",
+	"inconclusive",
+	"unavailable",
+	"expired",
+] as const;
+
+export const providerInferenceProof = snakeCase.table(
+	"provider_inference_proof",
+	{
+		id: text().primaryKey(),
+		draftModelId: text()
+			.notNull()
+			.references(() => providerDraftModel.id, { onDelete: "cascade" }),
+		createdAt: timestamp().notNull().defaultNow(),
+		completedAt: timestamp(),
+		checkpoint: text().notNull(),
+		commitment: text().notNull(),
+		probeCount: integer().notNull(),
+		status: text({ enum: INFERENCE_PROOF_STATUSES })
+			.notNull()
+			.default("pending"),
+		proofLatencyMs: integer(),
+		verdict: text(),
+	},
+	(table) => [
+		index("provider_inference_proof_draft_idx").on(
+			table.draftModelId,
+			table.createdAt,
+		),
+	],
+);
+
 export interface AirsideCatalogueMetadata {
 	supportsDeveloperRole?: boolean;
 	supportsAssistantPrefill?: boolean;
+	maxChatInputImages?: number;
 	maxTemperature?: number;
 	minCacheableTokens?: number;
 	supportedParameters?: string[];
@@ -7561,6 +8368,39 @@ export const providerKeyHourlyStats = snakeCase.table(
 	],
 );
 
+// Calls the gateway makes for itself (content filter, request classifier, web
+// search) per credential, hour and model. They write no `log` row with a
+// providerKeyId, so providerKeyHourlyStats never includes them. Counted in Redis
+// and added here by the worker (`flushInternalCredentialCalls`). Cost is
+// not attributed to the credential here.
+export const providerKeyInternalHourlyStats = snakeCase.table(
+	"provider_key_internal_hourly_stats",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerKeyId: text().notNull(),
+		hourTimestamp: timestamp().notNull(),
+		// Upstream model without the provider, which is the credential's.
+		model: text().notNull(),
+		requestCount: integer().notNull().default(0),
+		clientErrorCount: integer().notNull().default(0),
+		gatewayErrorCount: integer().notNull().default(0),
+		upstreamErrorCount: integer().notNull().default(0),
+	},
+	(table) => [
+		// Also serves the per-credential window reads.
+		unique("provider_key_internal_hourly_stats_key_hour_model_unique").on(
+			table.providerKeyId,
+			table.hourTimestamp,
+			table.model,
+		),
+	],
+);
+
 // API key hourly model statistics aggregation - model breakdown per API key per hour
 export const apiKeyHourlyModelStats = snakeCase.table(
 	"api_key_hourly_model_stats",
@@ -8079,6 +8919,7 @@ export const orgLimitHitDaily = snakeCase.table(
 				"spend_cap_monthly",
 				"topup_velocity",
 				"concurrency",
+				"inflight_spend",
 			],
 		}).notNull(),
 		// PATH_RATE_LIMITS key for rpm hits; "" for the other limit types
@@ -8205,6 +9046,8 @@ export const playgroundAudioHistory = snakeCase.table(
 				modelId: string;
 				modelName: string;
 				audio: { base64: string; mediaType: string } | null;
+				cost?: number;
+				voice?: string;
 				error?: string;
 			}[]
 		>(),

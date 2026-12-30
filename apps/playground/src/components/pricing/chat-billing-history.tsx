@@ -24,6 +24,7 @@ import {
 	TooltipProvider,
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
 
 import {
@@ -48,6 +49,7 @@ const TYPE_LABELS: Partial<Record<Transaction["type"], string>> = {
 	chat_plan_end: "Chat plan ended",
 	credit_topup: "Credit top-up",
 	credit_refund: "Credit refund",
+	subscription_refund: "Subscription refund",
 	credit_gift: "Credit gift",
 	credit_manual_payment: "Credits added",
 	end_user_topup: "Credit top-up",
@@ -70,7 +72,11 @@ function isInvoiceable(transaction: Transaction): boolean {
 }
 
 function isRefund(type: Transaction["type"]): boolean {
-	return type === "credit_refund" || type === "end_user_refund";
+	return (
+		type === "credit_refund" ||
+		type === "subscription_refund" ||
+		type === "end_user_refund"
+	);
 }
 
 function formatAmount(amount: string | null, currency: string): string {
@@ -322,10 +328,7 @@ function RefundButton({
 export function ChatBillingHistory() {
 	const api = useApi();
 
-	const statusQuery = useQuery({
-		...api.queryOptions("get", "/chat-plans/status"),
-		staleTime: 30_000,
-	});
+	const statusQuery = useChatPlanStatus(true);
 	const orgId = statusQuery.data?.organizationId ?? null;
 
 	const transactionsQuery = useQuery({

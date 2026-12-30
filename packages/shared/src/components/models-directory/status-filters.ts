@@ -4,6 +4,8 @@ import {
 	type ModelMappingStatus,
 } from "@/deactivation";
 
+import { providers, isStealthProvider } from "@llmgateway/models";
+
 export type StatusFilter = ModelMappingStatus | null;
 
 interface StatusVisibilityMapping {
@@ -49,4 +51,14 @@ export function isVisibleMapping(
 		return false;
 	}
 	return true;
+}
+
+const internalProviderIds = new Set<string>([
+	"llmgateway",
+	"custom",
+	...providers.filter(isStealthProvider).map((provider) => provider.id),
+]);
+
+export function isPublicDirectoryProvider(providerId: string): boolean {
+	return !internalProviderIds.has(providerId);
 }

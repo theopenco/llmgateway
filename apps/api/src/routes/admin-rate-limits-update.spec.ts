@@ -48,6 +48,24 @@ describe("admin rate limit updates", () => {
 		});
 	}
 
+	it("offers the moderation model for rate limits only", async () => {
+		const option = expect.objectContaining({
+			providerId: "openai",
+			modelId: "openai-moderation",
+		});
+		const rateLimits = await request("/admin/rate-limits/options", "GET");
+		expect((await rateLimits.json()).mappings).toContainEqual(option);
+		const discounts = await request("/admin/discounts/options", "GET");
+		expect((await discounts.json()).mappings).not.toContainEqual(option);
+
+		const discount = await request("/admin/discounts", "POST", {
+			provider: "openai",
+			model: "openai-moderation",
+			discountPercent: 10,
+		});
+		expect(discount.status).toBe(400);
+	});
+
 	for (const scope of ["global", "organization"] as const) {
 		const base =
 			scope === "global"
@@ -109,6 +127,39 @@ describe("admin rate limit updates", () => {
 					}),
 				);
 			}
+		});
+
+		it.each(["openai", null])(
+			`accepts the moderation model as a ${scope} target for provider %s`,
+			async (provider) => {
+				const target = {
+					...original,
+					provider,
+					model: "openai-moderation",
+				};
+				const created = await request(base, "POST", target);
+				expect(created.status).toBe(201);
+				const { id } = await created.json();
+				const updated = await request(`${base}/${id}`, "PUT", {
+					...target,
+					maxRequests: 20,
+				});
+				expect(updated.status).toBe(200);
+				expect(await updated.json()).toMatchObject({
+					provider,
+					model: "openai-moderation",
+					maxRequests: 20,
+				});
+			},
+		);
+
+		it(`rejects the moderation model on another provider for ${scope} limits`, async () => {
+			const response = await request(base, "POST", {
+				...original,
+				provider: "anthropic",
+				model: "openai-moderation",
+			});
+			expect(response.status).toBe(400);
 		});
 
 		it.each(["strict", "soft", "lax"])(

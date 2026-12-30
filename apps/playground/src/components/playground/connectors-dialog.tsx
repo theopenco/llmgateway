@@ -122,7 +122,10 @@ export function ConnectorsDialog() {
 				<Button
 					variant="ghost"
 					size="sm"
-					aria-label="Connectors"
+					aria-label={
+						enabledCount ? `Connectors, ${enabledCount} enabled` : "Connectors"
+					}
+					title={`${enabledCount} connectors enabled in chats`}
 					className="gap-2"
 				>
 					<Plug className="size-4" />
@@ -213,10 +216,13 @@ export function ConnectorsDialog() {
 										<h3 className="text-sm font-medium">{connector.name}</h3>
 										<p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
 											{connector.description}
+											{!connector.available &&
+												" An administrator needs to configure this app before it can connect."}
 										</p>
 									</div>
 									{connector.connected ? (
 										<Switch
+											title={`Use ${connector.name} in chats`}
 											className="ml-13 sm:ml-0"
 											aria-label={`Use ${connector.name} in chats`}
 											checked={connector.available && connector.enabled}

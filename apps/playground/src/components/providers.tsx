@@ -3,12 +3,17 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
 import { ThemeProvider } from "next-themes";
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 
+import { SignupMethodTracker } from "@/components/signup-method-tracker";
 import { Toaster } from "@/components/ui/sonner";
-import { AppConfigProvider } from "@/lib/config";
+import { useAuthClient } from "@/lib/auth-client";
+import { AppConfigProvider, useAppConfig } from "@/lib/config";
 
-import { ProviderMarksProvider } from "@llmgateway/shared/components";
+import {
+	EmailVerificationDialog,
+	ProviderMarksProvider,
+} from "@llmgateway/shared/components";
 import { disablePostHog, initPostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { AppConfig } from "@/lib/config-server";
@@ -17,6 +22,13 @@ import type { ReactNode } from "react";
 interface ProvidersProps {
 	children: ReactNode;
 	config: AppConfig;
+}
+
+function VerifyEmailDialog() {
+	const { apiUrl } = useAppConfig();
+	return (
+		<EmailVerificationDialog authClient={useAuthClient()} apiUrl={apiUrl} />
+	);
 }
 
 export function Providers({ children, config }: ProvidersProps) {
@@ -82,10 +94,14 @@ export function Providers({ children, config }: ProvidersProps) {
 					<ProviderMarksProvider apiUrl={config.apiUrl}>
 						{children}
 					</ProviderMarksProvider>
+					<Suspense>
+						<SignupMethodTracker />
+					</Suspense>
 					{process.env.NODE_ENV === "development" && (
 						<ReactQueryDevtools buttonPosition="top-right" />
 					)}
 				</QueryClientProvider>
+				<VerifyEmailDialog />
 				<Toaster />
 			</ThemeProvider>
 		</AppConfigProvider>

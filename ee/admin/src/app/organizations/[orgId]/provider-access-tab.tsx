@@ -40,6 +40,12 @@ import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
+import {
+	type AccessOption,
+	mappingAccessOptions,
+	offeredOptions,
+	providerAccessOptions,
+} from "@/lib/provider-access-options";
 
 import type { paths } from "@/lib/api/v1";
 
@@ -50,12 +56,6 @@ type Restriction = NonNullable<ProviderAccessResponse["restriction"]>;
 
 type Mode = Restriction["mode"] | "none";
 
-interface Option {
-	value: string;
-	label: string;
-	hint?: string;
-}
-
 const MAX_VISIBLE_OPTIONS = 100;
 
 const MODE_DESCRIPTIONS: Record<Mode, string> = {
@@ -64,6 +64,14 @@ const MODE_DESCRIPTIONS: Record<Mode, string> = {
 	allow:
 		"Only listed providers, models and mappings are served; everything else is rejected. Entries are combined, so a provider allows all of its models. The organization's own custom providers count as the custom provider.",
 };
+
+function RetiredBadge() {
+	return (
+		<Badge variant="outline" className="ml-1 shrink-0">
+			Retired
+		</Badge>
+	);
+}
 
 function MultiSelect({
 	label,
@@ -75,31 +83,32 @@ function MultiSelect({
 }: {
 	label: string;
 	placeholder: string;
-	options: Option[];
+	options: AccessOption[];
 	selected: string[];
 	onChange: (next: string[]) => void;
 	disabled: boolean;
 }) {
 	const [open, setOpen] = useState(false);
 	const [search, setSearch] = useState("");
-	const labels = useMemo(
-		() => new Map(options.map((option) => [option.value, option.label])),
+	const byValue = useMemo(
+		() => new Map(options.map((option) => [option.value, option])),
 		[options],
 	);
 	const filtered = useMemo(() => {
 		const query = search.trim().toLowerCase();
+		const offered = offeredOptions(options, selected);
 		const matches = query
-			? options.filter(
+			? offered.filter(
 					(option) =>
 						option.value.toLowerCase().includes(query) ||
 						option.label.toLowerCase().includes(query),
 				)
-			: options;
+			: offered;
 		return {
 			visible: matches.slice(0, MAX_VISIBLE_OPTIONS),
 			hidden: Math.max(0, matches.length - MAX_VISIBLE_OPTIONS),
 		};
-	}, [options, search]);
+	}, [options, search, selected]);
 
 	const toggle = (value: string) => {
 		onChange(
@@ -153,6 +162,7 @@ function MultiSelect({
 											}
 										/>
 										<span className="truncate">{option.label}</span>
+										{option.retired && <RetiredBadge />}
 										{option.hint && (
 											<span className="ml-auto truncate pl-2 font-mono text-xs text-muted-foreground">
 												{option.hint}
@@ -172,26 +182,28 @@ function MultiSelect({
 			</Popover>
 			{selected.length > 0 && (
 				<div className="flex flex-wrap gap-1.5">
-					{selected.map((value) => (
-						<Badge key={value} variant="secondary" className="gap-1">
-							<span className="font-mono text-xs">{value}</span>
-							{labels.get(value) && labels.get(value) !== value && (
-								<span className="text-muted-foreground">
-									{labels.get(value)}
-								</span>
-							)}
-							{!disabled && (
-								<button
-									type="button"
-									aria-label={`Remove ${value}`}
-									onClick={() => toggle(value)}
-									className="rounded-sm hover:text-destructive"
-								>
-									<X className="h-3 w-3" />
-								</button>
-							)}
-						</Badge>
-					))}
+					{selected.map((value) => {
+						const option = byValue.get(value);
+						return (
+							<Badge key={value} variant="secondary" className="gap-1">
+								<span className="font-mono text-xs">{value}</span>
+								{option && option.label !== value && (
+									<span className="text-muted-foreground">{option.label}</span>
+								)}
+								{option?.retired && <RetiredBadge />}
+								{!disabled && (
+									<button
+										type="button"
+										aria-label={`Remove ${value}`}
+										onClick={() => toggle(value)}
+										className="rounded-sm hover:text-destructive"
+									>
+										<X className="h-3 w-3" />
+									</button>
+								)}
+							</Badge>
+						);
+					})}
 				</div>
 			)}
 		</div>
@@ -216,16 +228,11 @@ function ProviderAccessForm({
 	const [mappings, setMappings] = useState(initial?.mappings ?? []);
 	const [note, setNote] = useState(initial?.note ?? "");
 
-	const providerOptions = useMemo<Option[]>(
-		() =>
-			data.options.providers.map((provider) => ({
-				value: provider.id,
-				label: provider.name,
-				hint: provider.id,
-			})),
+	const providerOptions = useMemo(
+		() => providerAccessOptions(data.options.providers),
 		[data.options.providers],
 	);
-	const modelOptions = useMemo<Option[]>(
+	const modelOptions = useMemo<AccessOption[]>(
 		() =>
 			data.options.models.map((model) => ({
 				value: model.id,
@@ -234,13 +241,9 @@ function ProviderAccessForm({
 			})),
 		[data.options.models],
 	);
-	const mappingOptions = useMemo<Option[]>(
-		() =>
-			data.options.mappings.map((mapping) => {
-				const ref = `${mapping.providerId}/${mapping.modelId}`;
-				return { value: ref, label: ref };
-			}),
-		[data.options.mappings],
+	const mappingOptions = useMemo(
+		() => mappingAccessOptions(data.options.mappings, data.options.providers),
+		[data.options.mappings, data.options.providers],
 	);
 
 	const saveMutation = $api.useMutation(

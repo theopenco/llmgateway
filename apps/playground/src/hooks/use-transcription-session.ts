@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	computeRms,
 	floatToPcm16Base64,
@@ -10,6 +11,11 @@ import {
 	startMicrophoneCapture,
 	type MicrophoneCaptureHandles,
 } from "@/lib/realtime-audio";
+
+import {
+	reportEmailNotVerified,
+	reportRefusalMessage,
+} from "@llmgateway/shared/unverified-accounts-client";
 
 import type { RealtimeCallStatus } from "@/hooks/use-realtime-call";
 
@@ -71,6 +77,8 @@ const STOP_DRAIN_TIMEOUT_MS = 5000;
 interface UseTranscriptionSessionOptions {
 	model: string | null;
 	turnDetection: TranscriptionTurnDetection;
+	/** The project the session bills. */
+	projectId?: string | null;
 	onError?: (message: string) => void;
 }
 
@@ -97,6 +105,7 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
 export function useTranscriptionSession({
 	model,
 	turnDetection,
+	projectId,
 	onError,
 }: UseTranscriptionSessionOptions) {
 	const [status, setStatus] = useState<RealtimeCallStatus>("idle");
@@ -400,6 +409,7 @@ export function useTranscriptionSession({
 				}
 				case "error": {
 					const message = asObject(event.error)?.message;
+					reportRefusalMessage(message);
 					onErrorRef.current?.(
 						typeof message === "string"
 							? message
@@ -464,9 +474,13 @@ export function useTranscriptionSession({
 			try {
 				const response = await fetch("/api/realtime/session", {
 					method: "POST",
-					headers: { "Content-Type": "application/json" },
+					headers: {
+						"Content-Type": "application/json",
+						...playgroundProjectHeaders(projectId),
+					},
 					body: JSON.stringify({ model: currentModel, type: "transcription" }),
 				});
+				await reportEmailNotVerified(response);
 				if (!response.ok) {
 					const data = (await response.json().catch(() => null)) as {
 						error?: string;
@@ -590,7 +604,7 @@ export function useTranscriptionSession({
 				}
 			}
 		},
-		[cleanup, fail, handleServerEvent, model, updateStatus],
+		[cleanup, fail, handleServerEvent, model, projectId, updateStatus],
 	);
 
 	/** Clear the finished session from view. No-op while one is in progress. */

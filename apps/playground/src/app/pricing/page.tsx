@@ -3,12 +3,14 @@ import { cookies } from "next/headers";
 import { BackToChatLink } from "@/components/back-to-chat-link";
 import { ChatBillingHistory } from "@/components/pricing/chat-billing-history";
 import { ChatPricingPlans } from "@/components/pricing/chat-pricing-plans";
+import { getConfig } from "@/lib/config-server";
 import { getUser } from "@/lib/getUser";
 
 import {
 	getChatPlanCreditsMultipliers,
 	SELF_REFUND_USAGE_PERCENT,
 	SELF_REFUND_WINDOW_DAYS,
+	CHAT_PLAN_PRICES,
 } from "@llmgateway/shared";
 
 import type { Metadata } from "next";
@@ -16,14 +18,14 @@ import type { Metadata } from "next";
 export const metadata: Metadata = {
 	title: "Membership Pricing",
 	description:
-		"Every frontier model in one membership — Claude Opus, GPT-5, Gemini and Grok from $19/mo, fast models from $9/mo. Replaces ChatGPT Plus, Claude Pro and Gemini Advanced.",
+		"Compare Starter, Plus, and Pro monthly credits for chat, image, video, and audio generation. Realtime voice and transcription require pay-as-you-go.",
 	alternates: {
 		canonical: "/pricing",
 	},
 	openGraph: {
-		title: "Lounge Membership Pricing — Every Frontier Model, One Plan",
+		title: "Lounge Membership Pricing | Starter, Plus and Pro",
 		description:
-			"Claude Opus, GPT-5, Gemini and Grok from $19/mo, fast models from $9/mo. Replaces ChatGPT Plus, Claude Pro and Gemini Advanced.",
+			"Compare monthly credits and model access for Lounge memberships.",
 		type: "website",
 		url: "https://lounge.llmgateway.io/pricing",
 	},
@@ -32,6 +34,7 @@ export const metadata: Metadata = {
 export default async function PricingPage() {
 	// Without a session cookie /user/me is a guaranteed 401, so signed-out
 	// visitors and crawlers skip that round trip before this static page.
+	const { uiUrl, docsUrl } = getConfig();
 	const cookieStore = await cookies();
 	const hasSessionCookie =
 		cookieStore.has("better-auth.session_token") ||
@@ -49,15 +52,14 @@ export default async function PricingPage() {
 					<span aria-hidden className="h-px w-8 bg-lounge-gold/50" />
 				</p>
 				<h1 className="font-display text-4xl font-semibold tracking-tight sm:text-6xl">
-					Every frontier model.
-					<br />
-					One membership.
+					Lounge memberships
 				</h1>
 				<p className="mx-auto mt-5 max-w-2xl text-base text-muted-foreground sm:text-lg">
-					Claude Opus, GPT-5, Gemini and Grok — all waiting in one place, for
-					less than a single ChatGPT Plus subscription. Take a seat with fast
-					models from $9, or unlock every frontier flagship from $19. Every
-					membership gives you <strong>more usage than you pay for</strong>.
+					Starter includes everyday chat models and the media studios for $
+					{CHAT_PLAN_PRICES.starter} a month. Plus adds frontier chat models for
+					${CHAT_PLAN_PRICES.plus}. Pro covers the same models as Plus with a
+					larger allowance. You can also use your organization’s pay-as-you-go
+					credits without a membership.
 				</p>
 			</header>
 
@@ -89,14 +91,30 @@ export default async function PricingPage() {
 						until the end of the period you already paid for.
 					</li>
 					<li>
-						<strong>Starter covers the fast models</strong> (Claude Sonnet,
-						Haiku, Gemini Flash and more). Plus and Pro add the frontier
-						flagships — Opus, GPT-5, Gemini Pro and Grok 4.
+						<strong>Realtime sessions are separate.</strong> Voice calls and
+						live transcription require a pay-as-you-go organization. Membership
+						credits cover generated speech, not live calls.
 					</li>
 				</ul>
 			</section>
 
 			{user && <ChatBillingHistory />}
+			<section className="mx-auto mt-10 max-w-3xl rounded-xl border p-5 text-sm">
+				<h2 className="text-lg font-semibold">Using Lounge with a team?</h2>
+				<p className="mt-2 text-muted-foreground">
+					Memberships are individual. Pay-as-you-go top-ups don’t expire.
+					Organization credits are shared with API usage. Depending on your
+					organization’s log settings, members with activity log access may see
+					prompts and replies.
+				</p>
+				<div className="mt-3 flex flex-wrap gap-4 underline underline-offset-4">
+					<a href={`${uiUrl}/dashboard`}>Manage your organization</a>
+					<a href={`${uiUrl}/enterprise`}>Enterprise and SSO</a>
+					<a href={`${uiUrl}/legal/privacy`}>Privacy</a>
+					<a href={`${uiUrl}/legal/terms`}>Terms</a>
+					<a href={`${docsUrl}/lounge`}>Help</a>
+				</div>
+			</section>
 		</main>
 	);
 }

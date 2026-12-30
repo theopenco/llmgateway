@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 
 import { Decimal } from "decimal.js";
@@ -11,12 +12,20 @@ import {
 	beforeEach,
 	afterEach,
 } from "vitest";
-import { processPendingVideoJobs } from "worker";
+import { batchProcessLogs, processPendingVideoJobs } from "worker";
 
 import { app } from "@/app.js";
+import { settleVideoHashStore } from "@/chat/tools/video-hash-store.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "@/lib/provider-account-errors.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
-import { readFixtureImageDataUrl } from "@/test-utils/image-fixture.js";
+import {
+	readFixtureImageDataUrl,
+	readLargeFixtureImageDataUrl,
+} from "@/test-utils/image-fixture.js";
 import {
 	getMockVideo,
 	setMockVideoStatus,
@@ -24,19 +33,28 @@ import {
 	setMockVideoStatusResponse,
 	getMockVideos,
 } from "@/test-utils/mock-openai-server.js";
-import { clearCache } from "@/test-utils/test-helpers.js";
+import { clearCache, waitForLogs } from "@/test-utils/test-helpers.js";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { cdb, db, eq, tables } from "@llmgateway/db";
+import {
+	encryptProviderKeyForStorage,
+	recordVideoJobSpend,
+} from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
+import { cdb, db, eq, tables, pool } from "@llmgateway/db";
 import { models } from "@llmgateway/models";
 import {
 	buildGatewayVideoLogContentUrl,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
+	REFUSED_URL_MESSAGE,
+	spendDailyKey,
+	spendMonthlyKey,
 } from "@llmgateway/shared";
 import {
 	hashApiKeyForStorage,
 	getApiKeyHashSecret,
 } from "@llmgateway/shared/api-key-hash";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
 import {
 	buildSignedGatewayVideoJobContentUrl,
 	createVideoJobContentAccessToken,
@@ -196,8 +214,65 @@ describe("videos", () => {
 		});
 
 		expect(res.status).toBe(400);
-		const json = await res.json();
-		expect(JSON.stringify(json)).toContain("reference_videos");
+		expect((await res.json()).error.message).toBe(REFUSED_URL_MESSAGE);
+	});
+
+	test("/v1/videos limits the length of the callback fields", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-callback-length",
+			...encryptProviderKeyForStorage(
+				"sk-bytedance-key",
+				"provider-key-callback-length",
+				"org-id",
+			),
+			provider: "bytedance",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+		const base = "https://example.com/";
+		const submit = async (urlLength: number, secretLength: number) =>
+			await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "seedance-2-0",
+					prompt: "A neon city at night",
+					size: "1280x720",
+					seconds: 5,
+					callback_url: base.padEnd(urlLength, "a"),
+					callback_secret: "s".repeat(secretLength),
+				}),
+			});
+
+		for (const [field, res] of [
+			["callback_url", await submit(8193, 8192)],
+			["callback_secret", await submit(8192, 8193)],
+		] as const) {
+			expect(res.status).toBe(400);
+			const json = await res.json();
+			expect(JSON.parse(json.error.message)).toEqual([
+				expect.objectContaining({
+					path: [field],
+					message: "Must be at most 8192 characters",
+				}),
+			]);
+		}
+		expect(await db.query.videoJob.findMany()).toHaveLength(0);
+
+		expect((await submit(8192, 8192)).status).toBe(200);
+		const [job] = await db.query.videoJob.findMany();
+		expect(job.callbackUrl).toHaveLength(8192);
+		expect(job.callbackSecret).toHaveLength(8192);
 	});
 
 	test("/v1/videos rejects combining frames with reference videos", async () => {
@@ -319,8 +394,1091 @@ describe("videos", () => {
 		});
 
 		expect(res.status).toBe(400);
-		const json = await res.json();
-		expect(JSON.stringify(json)).toContain("reference_audios");
+		expect((await res.json()).error.message).toBe(REFUSED_URL_MESSAGE);
+	});
+
+	describe("AtlasCloud Kling 4.5 Preview", () => {
+		const model = "atlascloud/kling-v4-5-preview";
+		const base = "kwaivgi/kling-v4.5-preview";
+		const prompt = "A paper sailboat drifts across a pond";
+		const frame = readLargeFixtureImageDataUrl();
+
+		beforeEach(async () => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-atlascloud",
+				...encryptProviderKeyForStorage(
+					"atlascloud-test-token",
+					"provider-key-atlascloud",
+					"org-id",
+				),
+				provider: "atlascloud",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+		});
+
+		function request(body: Record<string, unknown>) {
+			return app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({ model, ...body }),
+			});
+		}
+
+		async function submit(body: Record<string, unknown>) {
+			const response = await request(body);
+			expect(response.status).toBe(200);
+			const { id } = await response.json();
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: id } },
+			});
+			expect(job?.usedProvider).toBe("atlascloud");
+			return job!;
+		}
+
+		test("submits the checked bytes of both remote Kling frames, not their source URLs", async () => {
+			const originalFetch = globalThis.fetch;
+			const urls = [
+				"https://frames.test/first.jpg",
+				"https://frames.test/last.jpg",
+			];
+			const bytes = Buffer.from(frame.split(",")[1], "base64");
+			const reads: string[] = [];
+			const uploaded: boolean[] = [];
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (urls.includes(url)) {
+						reads.push(url);
+						return new Response(bytes, {
+							headers: { "content-type": "image/jpeg" },
+						});
+					}
+					if (url.endsWith("/uploadMedia") && init?.body instanceof FormData) {
+						const file = init.body.get("file");
+						uploaded.push(
+							file instanceof Blob &&
+								bytes.equals(Buffer.from(await file.arrayBuffer())),
+						);
+					}
+					return await originalFetch(input, init);
+				});
+			try {
+				const job = await submit({ image: urls[0], last_frame: urls[1] });
+				expect(reads).toEqual(urls);
+				expect(getMockVideo(job.upstreamId)?.requestBody).toMatchObject({
+					image: expect.stringContaining("/uploads/"),
+					last_image: expect.stringContaining("/uploads/"),
+				});
+				expect(uploaded).toEqual([true, true]);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
+		test.each(["neither", "key", "endpoint"])(
+			"keeps polling the original environment sources when only %s was overridden",
+			async (override) => {
+				await harness.setProjectMode("credits");
+				await harness.setOrganizationPlan("enterprise");
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "base-fixture");
+				vi.stubEnv(
+					"LLM_ATLASCLOUD_BASE_URL",
+					override === "endpoint" ? mockServerUrl + "/base" : mockServerUrl,
+				);
+				vi.stubEnv(
+					"LLM_ATLASCLOUD_API_KEY__ENTERPRISE",
+					override === "key" ? "original-override" : undefined,
+				);
+				vi.stubEnv(
+					"LLM_ATLASCLOUD_BASE_URL__ENTERPRISE",
+					override === "endpoint" ? mockServerUrl : undefined,
+				);
+				try {
+					const draft = await submit({ prompt, draft: true });
+					setMockVideoStatus(draft.upstreamId, "completed");
+					if (override !== "key") {
+						vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", "new-override");
+					}
+					if (override !== "endpoint") {
+						vi.stubEnv(
+							"LLM_ATLASCLOUD_BASE_URL__ENTERPRISE",
+							mockServerUrl + "/new",
+						);
+					}
+					const polling = vi.spyOn(globalThis, "fetch");
+					try {
+						await processPendingVideoJobs();
+						const poll = polling.mock.calls.find(([url]) =>
+							String(url).includes(draft.upstreamId),
+						);
+						const expected =
+							override === "key" ? "original-override" : "base-fixture";
+						expect(
+							new Headers(poll?.[1]?.headers).get("authorization") ===
+								"Bearer " + expected,
+						).toBe(true);
+					} finally {
+						polling.mockRestore();
+					}
+					const job = await db.query.videoJob.findFirst({
+						where: { id: { eq: draft.id } },
+					});
+					expect(job?.status).toBe("completed");
+					expect((await request({ draft_id: draft.id })).status).toBe(400);
+					expect(getMockVideos()).toHaveLength(1);
+				} finally {
+					vi.unstubAllEnvs();
+				}
+			},
+		);
+
+		test("does not charge for a text draft when a required recheck is unavailable", async () => {
+			const draft = await submit({ prompt, draft: true });
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			vi.stubEnv("LLM_OPENAI_API_KEY", undefined);
+			try {
+				await harness.setContentFilterSettings({
+					providerIds: ["atlascloud"],
+					enforce: true,
+					sampleRatePercent: 100,
+				});
+				expect((await request({ draft_id: draft.id })).status).toBe(503);
+				expect(getMockVideos()).toHaveLength(1);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("accepts enterprise-only video credentials without a base token", async () => {
+			await harness.setProjectMode("credits");
+			await harness.setOrganizationPlan("enterprise");
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "");
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", "enterprise-fixture");
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL__ENTERPRISE", mockServerUrl);
+			try {
+				const job = await submit({ prompt });
+				expect(job.providerConfigIndex).toBe(0);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("preserves the original polling variant but checks current access for a paid completion", async () => {
+			await harness.setProjectMode("credits");
+			await harness.setOrganizationPlan("enterprise");
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "base-fixture");
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", "enterprise-fixture");
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL__ENTERPRISE", mockServerUrl);
+			try {
+				const job = await submit({ prompt, draft: true });
+				setMockVideoStatus(job.upstreamId, "completed");
+				await harness.setOrganizationPlan("pro");
+				await clearCache();
+				await processPendingVideoJobs();
+				const polled = await db.query.videoJob.findFirst({
+					where: { id: { eq: job.id } },
+				});
+				expect(polled?.status).toBe("completed");
+				expect((await request({ draft_id: job.id })).status).toBe(400);
+				expect(getMockVideos()).toHaveLength(1);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("keeps a default managed draft pinned after adding an enterprise credential", async () => {
+			await harness.setProjectMode("credits");
+			await harness.setOrganizationPlan("enterprise");
+			await cdb
+				.insert(tables.providerKey)
+				.values(managedAtlasKey("atlas-default", 1));
+			const draft = await submit({ prompt, draft: true });
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			await cdb.insert(tables.providerKey).values({
+				...managedAtlasKey("atlas-enterprise", 0),
+				variant: "enterprise",
+			});
+			expect((await submit({ prompt })).managedProviderKeyId).toBe(
+				"atlas-enterprise",
+			);
+			expect((await submit({ draft_id: draft.id })).managedProviderKeyId).toBe(
+				"atlas-default",
+			);
+		});
+
+		test("keeps an enterprise organization off a credential that excludes it", async () => {
+			await harness.setProjectMode("credits");
+			await harness.setOrganizationPlan("enterprise");
+			await cdb
+				.insert(tables.providerKey)
+				.values(managedAtlasKey("atlas-default", 0));
+			const draft = await submit({ prompt, draft: true });
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			await cdb
+				.update(tables.providerKey)
+				.set({ audience: ["default", "plans"] })
+				.where(eq(tables.providerKey.id, "atlas-default"));
+
+			for (const body of [{ prompt }, { draft_id: draft.id }]) {
+				const { status } = await request(body);
+				expect(status).toBeGreaterThanOrEqual(400);
+				expect(status).not.toBe(429);
+			}
+			expect(getMockVideos()).toHaveLength(1);
+
+			await harness.setOrganizationPlan("pro");
+			await clearCache();
+			expect((await submit({ prompt })).managedProviderKeyId).toBe(
+				"atlas-default",
+			);
+		});
+
+		test.each([false, true])(
+			"requires a successful check under the current blocking policy to reuse a Kling frame draft (logged=%s)",
+			async (logged) => {
+				const originalFetch = globalThis.fetch;
+				vi.stubEnv("LLM_OPENAI_API_KEY", "moderation-fixture");
+				const spy = vi
+					.spyOn(globalThis, "fetch")
+					.mockImplementation(async (input, init) => {
+						const url = input instanceof Request ? input.url : String(input);
+						if (url === "https://api.openai.com/v1/moderations") {
+							return Response.json({
+								id: "modr-video",
+								model: "omni-moderation-latest",
+								results: [
+									{
+										flagged: logged,
+										category_scores: { violence: logged ? 0.97 : 0.001 },
+									},
+								],
+							});
+						}
+						return await originalFetch(input, init);
+					});
+				const makeDraft = async () => {
+					const job = await submit({ image: frame, draft: true });
+					setMockVideoStatus(job.upstreamId, "completed");
+					await processPendingVideoJobs();
+					return job.id;
+				};
+				try {
+					const unverified = await makeDraft();
+					const settings = {
+						providerIds: ["atlascloud"],
+						enforce: true,
+						sampleRatePercent: 100,
+						blockGroups: ["csam" as const],
+					};
+					await harness.setContentFilterSettings(settings);
+					expect((await request({ draft_id: unverified })).status).toBe(403);
+					const approved = await makeDraft();
+					await harness.setContentFilterSettings({
+						...settings,
+						shadowClassifiers: ["internal"],
+					});
+					await submit({ draft_id: approved });
+					await harness.setContentFilterSettings({
+						...settings,
+						additionalBlockGroups: ["violence"],
+					});
+					expect((await request({ draft_id: approved })).status).toBe(403);
+					await harness.setContentFilterSettings({
+						...settings,
+						csamScoreThreshold: 0.005,
+					});
+					expect((await request({ draft_id: approved })).status).toBe(403);
+					expect(getMockVideos()).toHaveLength(3);
+				} finally {
+					spy.mockRestore();
+					vi.unstubAllEnvs();
+				}
+			},
+		);
+
+		test.each([true, false])(
+			"settles a durable Kling job once if gateway spend recording ran: %s",
+			async (recorded) => {
+				await harness.setProjectMode("credits");
+				await cdb
+					.insert(tables.providerKey)
+					.values(managedAtlasKey("atlas-spend", 0));
+				vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", String(recorded));
+				try {
+					const draft = await submit({ prompt, draft: true, seconds: 10 });
+					const daily = spendDailyKey("org-id", draft.createdAt.getTime());
+					const monthly = spendMonthlyKey("org-id", draft.createdAt.getTime());
+					expect(Number(await redisClient.get(daily))).toBeCloseTo(
+						recorded ? 0.6006 : 0,
+						6,
+					);
+					vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+					setMockVideoStatus(draft.upstreamId, "completed");
+					await processPendingVideoJobs();
+					expect(Number(await redisClient.get(daily))).toBeCloseTo(0.6006, 6);
+					await recordVideoJobSpend(draft, 0.6006);
+					expect(Number(await redisClient.get(daily))).toBeCloseTo(0.6006, 6);
+					expect(Number(await redisClient.get(monthly))).toBeCloseTo(0.6006, 6);
+				} finally {
+					vi.unstubAllEnvs();
+				}
+			},
+		);
+
+		test("settling a rejected Kling render refunds only its own spend reservation", async () => {
+			await harness.setProjectMode("credits");
+			await cdb
+				.insert(tables.providerKey)
+				.values(managedAtlasKey("atlas-spend", 0));
+			vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+			try {
+				const draft = await submit({ prompt, draft: true, seconds: 10 });
+				const daily = spendDailyKey("org-id", draft.createdAt.getTime());
+				await redisClient.incrbyfloat(daily, 0.25);
+				setMockVideoStatus(draft.upstreamId, "failed");
+				await processPendingVideoJobs();
+				expect(Number(await redisClient.get(daily))).toBeCloseTo(0.25, 6);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("accounts for accepted Kling work even when both job writes fail", async () => {
+			await cdb
+				.update(tables.providerKey)
+				.set({
+					maxRpd: 2,
+					modelRateLimits: { [canonicalModel]: { maxRpm: 1 } },
+				})
+				.where(eq(tables.providerKey.id, byokId));
+			const query = pool.query.bind(pool);
+			const spy = vi.spyOn(pool, "query").mockImplementation(((
+				...args: Parameters<typeof query>
+			) => {
+				const statement: unknown = args[0];
+				const text =
+					typeof statement === "string"
+						? statement
+						: (statement as { text?: string }).text;
+				if (text?.startsWith('insert into "video_job"')) {
+					throw new Error("Unavailable job store");
+				}
+				return query(...args);
+			}) as typeof pool.query);
+			try {
+				expect((await request({ prompt })).status).toBe(500);
+			} finally {
+				spy.mockRestore();
+			}
+			expectMinuteLimit(await request({ prompt }));
+			expect(getMockVideos()).toHaveLength(1);
+			expect(
+				await redisClient.zcard("rate_limit:provider_key:rpd:" + byokId),
+			).toBe(1);
+			expect(
+				await redisClient.zcard(
+					"rate_limit:provider_key_model:rpm:" + byokId + ":" + canonicalModel,
+				),
+			).toBe(1);
+		});
+
+		test("reserves the shared managed slot before a second Kling submission can start", async () => {
+			await limitAtlasKey("credits", "strict");
+			let started!: () => void;
+			let release!: () => void;
+			const first = new Promise<void>((resolve) => {
+				started = resolve;
+			});
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const original = globalThis.fetch;
+			let calls = 0;
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					if (String(input).endsWith("/generateVideo") && ++calls === 1) {
+						started();
+						await gate;
+					}
+					return await original(input, init);
+				});
+			const pending = request({ prompt });
+			try {
+				await Promise.race([first, pending]);
+				expectMinuteLimit(await request({ prompt }));
+				expect(calls).toBe(1);
+			} finally {
+				release();
+				await pending;
+				spy.mockRestore();
+			}
+			expect((await pending).status).toBe(200);
+			expect(getMockVideos()).toHaveLength(1);
+		});
+
+		test("never repeats an ambiguous paid Kling POST on another key", async () => {
+			await harness.setProjectMode("credits");
+			await cdb
+				.insert(tables.providerKey)
+				.values([
+					{ ...managedAtlasKey("first", 0), maxRpm: 1 },
+					managedAtlasKey("other", 1),
+				]);
+			const original = globalThis.fetch;
+			let calls = 0;
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					if (String(input).endsWith("/generateVideo") && ++calls === 1) {
+						await original(input, init);
+						throw new TypeError("Lost response");
+					}
+					return await original(input, init);
+				});
+			try {
+				const result = await request({ prompt });
+				expect(result.status).toBeGreaterThanOrEqual(500);
+				expect(calls).toBe(1);
+				expect(getMockVideos()).toHaveLength(1);
+				expect(
+					await redisClient.zcard("rate_limit:provider_key:rpm:first"),
+				).toBe(1);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
+		test.each(["before", "after"])(
+			"recovers a lost job write %s commit without submitting the paid render twice",
+			async (failure) => {
+				const draft = await submit({ prompt, draft: true });
+				setMockVideoStatus(draft.upstreamId, "completed");
+				await processPendingVideoJobs();
+				const query = pool.query.bind(pool);
+				let interrupted = false;
+				const spy = vi.spyOn(pool, "query").mockImplementation(((
+					...args: Parameters<typeof query>
+				) => {
+					const statement: unknown = args[0];
+					const text =
+						typeof statement === "string"
+							? statement
+							: (statement as { text?: string }).text;
+					if (interrupted || !text?.startsWith('insert into "video_job"')) {
+						return query(...args);
+					}
+					interrupted = true;
+					const disconnect = () => {
+						throw new Error("Lost database connection");
+					};
+					if (failure === "before") {
+						return disconnect();
+					}
+					return Promise.resolve(query(...args)).then(disconnect);
+				}) as typeof pool.query);
+				try {
+					const job = await submit({ draft_id: draft.id });
+					expect(interrupted).toBe(true);
+					expect(getMockVideos()).toHaveLength(2);
+					expect(getMockVideo(job.upstreamId)?.requestBody).toMatchObject({
+						draft_id: draft.upstreamId,
+					});
+					expect(
+						await db.query.videoJob.findMany({
+							where: { projectId: { eq: draft.projectId } },
+						}),
+					).toHaveLength(2);
+				} finally {
+					spy.mockRestore();
+				}
+			},
+		);
+
+		test("defaults to ten seconds of 1080p with audio and accepts all six text ratios", async () => {
+			for (const [size, ratio] of [
+				[undefined, "16:9"],
+				["1080x1920", "9:16"],
+				["1440x1440", "1:1"],
+				["1664x1248", "4:3"],
+				["1248x1664", "3:4"],
+				["2206x946", "21:9"],
+			]) {
+				const job = await submit({ model: "kling-v4-5-preview", prompt, size });
+				expect(job.usedModel).toBe(`${base}/text-to-video`);
+				expect(getMockVideo(job.upstreamId)?.requestBody).toEqual({
+					model: job.usedModel,
+					prompt,
+					resolution: "1080p",
+					duration: 10,
+					aspect_ratio: ratio,
+				});
+			}
+		});
+
+		test("routes either frame or both without overriding the image ratio or audio", async () => {
+			for (const inputs of [
+				{ image: frame },
+				{ last_frame: frame },
+				{ image: frame, last_frame: frame, prompt },
+			]) {
+				const job = await submit({ ...inputs, seconds: 45, size: "848x480" });
+				expect(job.usedModel).toBe(`${base}/image-to-video`);
+				expect(getMockVideo(job.upstreamId)?.requestBody).toEqual({
+					model: job.usedModel,
+					resolution: "480p",
+					duration: 45,
+					...(inputs.image
+						? { image: expect.stringContaining("/uploads/") }
+						: {}),
+					...(inputs.last_frame
+						? { last_image: expect.stringContaining("/uploads/") }
+						: {}),
+					...(inputs.prompt ? { prompt } : {}),
+				});
+				expect(job.upstreamCreateResponse).toMatchObject({
+					llmgateway_video_draft: true,
+				});
+			}
+		});
+
+		test("charges the original duration separately for a draft and its pinned 1080p completion", async () => {
+			const draft = await submit({ prompt, seconds: 10, draft: true });
+			expect(getMockVideo(draft.upstreamId)?.requestBody).toEqual({
+				model: `${base}/text-to-video`,
+				prompt,
+				duration: 10,
+				resolution: "480p",
+				aspect_ratio: "16:9",
+			});
+			expect((await request({ draft_id: draft.id })).status).toBe(400);
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			for (const overrides of [
+				{ size: "3840x2160" },
+				{ size: "854x480" },
+				{ image: frame },
+				{ seconds: 3 },
+				{ prompt },
+				{ model: "seedance-2-5", size: "1920x1080" },
+			]) {
+				expect(
+					(await request({ draft_id: draft.id, ...overrides })).status,
+				).toBe(400);
+			}
+			const final = await submit({ draft_id: draft.id });
+			expect(final.providerKeyId).toBe(draft.providerKeyId);
+			expect(final.usedModel).toBe(`${base}/draft-complete`);
+			expect(getMockVideo(final.upstreamId)?.requestBody).toEqual({
+				model: final.usedModel,
+				draft_id: draft.upstreamId,
+				resolution: "1080p",
+			});
+			expect(final.upstreamCreateResponse).toMatchObject({
+				llmgateway_draft_id: draft.id,
+				llmgateway_requested_duration_seconds: 10,
+				llmgateway_requested_resolution: "1080p",
+			});
+			setMockVideoStatus(final.upstreamId, "completed");
+			await processPendingVideoJobs();
+			const logs = await db.query.log.findMany({
+				where: { usedModel: { eq: model } },
+			});
+			expect(logs.map((log) => log.videoOutputCost).sort()).toEqual([
+				0.6006, 2.2386,
+			]);
+			expect((await request({ draft_id: final.id })).status).toBe(400);
+			await db
+				.update(tables.videoJob)
+				.set({ createdAt: new Date(0) })
+				.where(eq(tables.videoJob.id, draft.id));
+			expect((await request({ draft_id: draft.id })).status).toBe(400);
+		});
+
+		test("completes a three-second image draft using its prediction id and original framing", async () => {
+			const draft = await submit({
+				last_frame: frame,
+				seconds: 3,
+				size: "854x480",
+			});
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			const final = await submit({ draft_id: draft.id, size: "1920x1080" });
+			expect(getMockVideo(final.upstreamId)?.requestBody).toEqual({
+				model: `${base}/draft-complete`,
+				draft_id: draft.upstreamId,
+				resolution: "1080p",
+			});
+			expect(final.upstreamCreateResponse).toMatchObject({
+				llmgateway_requested_duration_seconds: 3,
+				llmgateway_requested_size: "1440x1440",
+			});
+		});
+
+		test("accepts a JPEG with metadata before the frame header larger than 256 KiB", async () => {
+			const jpeg = Buffer.from(frame.split(",")[1], "base64");
+			const comment = Buffer.alloc(65537, 0x20);
+			comment.set([0xff, 0xfe, 0xff, 0xff]);
+			const withComments = Buffer.concat([
+				jpeg.subarray(0, 2),
+				...Array<Buffer>(5).fill(comment),
+				jpeg.subarray(2),
+			]);
+			const job = await submit({
+				last_frame: "data:image/jpeg;base64," + withComments.toString("base64"),
+			});
+			expect(job.usedModel).toBe(base + "/image-to-video");
+			expect(job.upstreamCreateResponse).toMatchObject({
+				llmgateway_requested_size: "1440x1440",
+			});
+		});
+
+		function managedAtlasKey(
+			id: string,
+			sortOrder: number,
+			baseUrl = mockServerUrl,
+		) {
+			return {
+				id,
+				sortOrder,
+				provider: "atlascloud",
+				managed: true,
+				organizationId: null,
+				...encryptProviderKeyForStorage("test-" + id, id, null),
+				config: { baseUrl },
+			};
+		}
+
+		const canonicalModel = "kling-v4-5-preview";
+		const byokId = "provider-key-atlascloud";
+
+		async function limitAtlasKey(
+			mode: "api-keys" | "credits",
+			rateLimitMode: "strict" | "soft" | "lax",
+		) {
+			await harness.setProjectMode(mode);
+			const limits = {
+				rateLimitMode,
+				modelRateLimits: { [canonicalModel]: { maxRpm: 1 } },
+			};
+			if (mode === "credits") {
+				await cdb
+					.insert(tables.providerKey)
+					.values({ ...managedAtlasKey("atlas-limited", 0), ...limits });
+			} else {
+				await cdb
+					.update(tables.providerKey)
+					.set(limits)
+					.where(eq(tables.providerKey.id, byokId));
+			}
+		}
+
+		function expectMinuteLimit(response: Response) {
+			expect(response.status).toBe(429);
+			const seconds = Number(response.headers.get("Retry-After"));
+			expect(seconds).toBeGreaterThan(0);
+			expect(seconds).toBeLessThanOrEqual(60);
+		}
+
+		describe.each(["api-keys", "credits"] as const)(
+			"%s video key limits",
+			(mode) => {
+				test("returns a retryable 429 when the only eligible key reaches its model cap", async () => {
+					await limitAtlasKey(mode, "strict");
+					await submit({ prompt });
+					expectMinuteLimit(await request({ prompt }));
+					expectMinuteLimit(await request({ model: canonicalModel, prompt }));
+					expect(getMockVideos()).toHaveLength(1);
+				});
+
+				test("returns a retryable 429 for a capped draft even with a free alternate key", async () => {
+					await limitAtlasKey(mode, "soft");
+					if (mode === "api-keys") {
+						await harness.setProjectMode("hybrid");
+					}
+					const draft = await submit({ prompt, draft: true });
+					setMockVideoStatus(draft.upstreamId, "completed");
+					await processPendingVideoJobs();
+					await cdb
+						.insert(tables.providerKey)
+						.values(managedAtlasKey("atlas-spare", 1));
+					expectMinuteLimit(await request({ draft_id: draft.id }));
+					const keyId = draft.providerKeyId ?? draft.managedProviderKeyId!;
+					await cdb
+						.update(tables.providerKey)
+						.set({ status: "inactive" })
+						.where(eq(tables.providerKey.id, keyId));
+					expect((await request({ draft_id: draft.id })).status).toBe(400);
+					expect(getMockVideos()).toHaveLength(1);
+				});
+
+				test("exempts only explicit video requests from lax caps, including draft completion", async () => {
+					await limitAtlasKey(mode, "lax");
+					const draft = await submit({ prompt, draft: true });
+					setMockVideoStatus(draft.upstreamId, "completed");
+					await processPendingVideoJobs();
+					expectMinuteLimit(await request({ model: canonicalModel, prompt }));
+					expectMinuteLimit(
+						await request({ model: canonicalModel, draft_id: draft.id }),
+					);
+					const next = await submit({ prompt });
+					const final = await submit({ draft_id: draft.id });
+					for (const job of [next, final]) {
+						expect(job.usedMode).toBe(mode);
+						expect(job.providerKeyId).toBe(draft.providerKeyId);
+						expect(job.managedProviderKeyId).toBe(draft.managedProviderKeyId);
+					}
+					const id = draft.providerKeyId ?? draft.managedProviderKeyId;
+					expect(
+						await redisClient.zcard(
+							"rate_limit:provider_key_model:rpm:" + id + ":" + canonicalModel,
+						),
+					).toBe(3);
+				});
+			},
+		);
+
+		test("hybrid video key limits keep explicit lax BYOK requests off credits and return the earliest retry", async () => {
+			await limitAtlasKey("api-keys", "lax");
+			await harness.setProjectMode("hybrid");
+			await cdb
+				.insert(tables.providerKey)
+				.values({ ...managedAtlasKey("atlas-platform", 0), maxRpd: 1 });
+			expect((await submit({ prompt })).providerKeyId).toBe(byokId);
+			expect((await submit({ prompt })).providerKeyId).toBe(byokId);
+			expect(
+				(await submit({ model: canonicalModel, prompt })).managedProviderKeyId,
+			).toBe("atlas-platform");
+			expectMinuteLimit(await request({ model: canonicalModel, prompt }));
+			expect(getMockVideos()).toHaveLength(3);
+		});
+
+		test("checks model restrictions again when retrying a rejected managed key", async () => {
+			const revoked = createServer((req, res) => {
+				req.resume();
+				res.writeHead(401, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
+			});
+			await new Promise<void>((resolve) =>
+				revoked.listen(0, "127.0.0.1", resolve),
+			);
+			try {
+				await harness.setProjectMode("credits");
+				const url =
+					"http://127.0.0.1:" + (revoked.address() as AddressInfo).port;
+				await cdb.insert(tables.providerKey).values([
+					{ ...managedAtlasKey("atlas-revoked", 0, url), maxRpm: 1 },
+					{
+						...managedAtlasKey("atlas-excluded", 1),
+						allowedModels: ["kling-v3-0"],
+					},
+					{
+						...managedAtlasKey("atlas-fallback", 2),
+						maxRpd: 1,
+						rateLimitMode: "lax",
+					},
+				]);
+				await redisClient.zadd(
+					"rate_limit:provider_key:rpd:atlas-fallback",
+					Date.now(),
+					"seed",
+				);
+				const job = await submit({ prompt, draft: true });
+				expect(job.managedProviderKeyId).toBe("atlas-fallback");
+				expect(
+					await redisClient.zcard("rate_limit:provider_key:rpm:atlas-revoked"),
+				).toBe(0);
+				expect(
+					job.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+				).toEqual([401, 200]);
+				expect(getMockVideos()).toHaveLength(1);
+			} finally {
+				await new Promise<void>((resolve) => revoked.close(() => resolve()));
+			}
+		});
+
+		test("skips disallowed and model-capped managed keys on submission", async () => {
+			await harness.setProjectMode("credits");
+			const modelId = "kling-v4-5-preview";
+			const capped = "atlas-model-capped";
+			await cdb.insert(tables.providerKey).values([
+				{
+					...managedAtlasKey("atlas-restricted", 0),
+					allowedModels: ["kling-v3-0"],
+				},
+				{
+					...managedAtlasKey(capped, 1),
+					modelRateLimits: { [modelId]: { maxRpm: 1 } },
+				},
+				{
+					...managedAtlasKey("atlas-eligible", 2),
+					allowedModels: [modelId],
+					modelRateLimits: { [modelId]: { maxRpm: 1 } },
+				},
+				managedAtlasKey("atlas-alternate", 3),
+			]);
+			await redisClient.zadd(
+				"rate_limit:provider_key_model:rpm:" + capped + ":" + modelId,
+				Date.now(),
+				"seed",
+			);
+			const job = await submit({ prompt, draft: true });
+			expect(job.managedProviderKeyId).toBe("atlas-eligible");
+			const next = await submit({ prompt, seconds: 5 });
+			expect(next.managedProviderKeyId).toBe("atlas-alternate");
+		});
+
+		test("does not submit a render when no managed credential allows Kling", async () => {
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values({
+				...managedAtlasKey("atlas-restricted", 0),
+				allowedModels: ["kling-v3-0"],
+			});
+			expect((await request({ prompt, draft: true })).status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+		});
+
+		test("binds environment drafts to the creating account and endpoint across key rotation", async () => {
+			await harness.setProjectMode("credits");
+			const first = "atlas-first-fixture";
+			const second = "atlas-second-fixture";
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", first);
+			try {
+				const draft = await submit({ prompt, draft: true });
+				expect(draft.providerConfigIndex).toBe(0);
+				expect(
+					JSON.stringify(draft.upstreamCreateResponse).includes(first),
+				).toBe(false);
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", [second, first].join(","));
+				setMockVideoStatus(draft.upstreamId, "completed");
+				await processPendingVideoJobs();
+				const final = await submit({ draft_id: draft.id });
+				expect(final.providerConfigIndex).toBe(1);
+				expect(getMockVideo(final.upstreamId)?.requestBody).toMatchObject({
+					draft_id: draft.upstreamId,
+				});
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", second);
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", first);
+				vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl + "/other");
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", second);
+				vi.stubEnv("LLM_ATLASCLOUD_BASE_URL__ENTERPRISE", mockServerUrl);
+				await harness.setOrganizationPlan("enterprise");
+				await clearCache();
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				expect(getMockVideos()).toHaveLength(2);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test.each(["managed", "byok"] as const)(
+			"blocks a replaced %s account on the same credential row",
+			async (source) => {
+				const managed = source === "managed";
+				const id = managed ? "managed-atlas-pinned" : "provider-key-atlascloud";
+				if (managed) {
+					await harness.setProjectMode("credits");
+					await cdb.insert(tables.providerKey).values(managedAtlasKey(id, 0));
+				}
+				const draft = await submit({ prompt, draft: true });
+				await db
+					.update(tables.videoJob)
+					.set({ status: "completed" })
+					.where(eq(tables.videoJob.id, draft.id));
+				const polling = await submit({ prompt });
+				setMockVideoStatus(polling.upstreamId, "completed");
+				const replacement = mockServerUrl + "/replacement";
+				await cdb
+					.update(tables.providerKey)
+					.set(
+						managed
+							? { config: { baseUrl: replacement } }
+							: { baseUrl: replacement },
+					)
+					.where(eq(tables.providerKey.id, id));
+				await clearCache();
+				const changedEndpoint = await request({ draft_id: draft.id });
+				expect(changedEndpoint.status).toBe(400);
+				expect(await changedEndpoint.text()).toContain(
+					"credential that created this draft is unavailable",
+				);
+				await cdb
+					.update(tables.providerKey)
+					.set({
+						...(managed
+							? { config: { baseUrl: mockServerUrl } }
+							: { baseUrl: mockServerUrl }),
+						...encryptProviderKeyForStorage(
+							"replacement-fixture",
+							id,
+							managed ? null : "org-id",
+						),
+					})
+					.where(eq(tables.providerKey.id, id));
+				await clearCache();
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				expect(getMockVideos()).toHaveLength(2);
+				const fetchSpy = vi.spyOn(globalThis, "fetch");
+				try {
+					await processPendingVideoJobs();
+					expect(
+						fetchSpy.mock.calls.some(([input]) =>
+							String(input).includes(polling.upstreamId),
+						),
+					).toBe(false);
+				} finally {
+					fetchSpy.mockRestore();
+				}
+				const pending = await db.query.videoJob.findFirst({
+					where: { id: { eq: polling.id } },
+				});
+				expect(pending?.upstreamStatusResponse).toMatchObject({
+					llmgateway_poll_error_count: 1,
+				});
+			},
+		);
+
+		test("never polls another BYOK account when the creating key is unavailable", async () => {
+			const job = await submit({ prompt });
+			setMockVideoStatus(job.upstreamId, "completed");
+			const id = "atlas-poll-other";
+			await cdb.insert(tables.providerKey).values({
+				id,
+				provider: "atlascloud",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				...encryptProviderKeyForStorage("other-fixture", id, "org-id"),
+			});
+			await cdb
+				.update(tables.providerKey)
+				.set({ status: "inactive" })
+				.where(eq(tables.providerKey.id, job.providerKeyId!));
+			await processPendingVideoJobs();
+			const pending = await db.query.videoJob.findFirst({
+				where: { id: { eq: job.id } },
+			});
+			expect(pending?.upstreamStatusResponse).toMatchObject({
+				llmgateway_poll_error_count: 1,
+			});
+			expect(pending?.resultLoggedAt).toBeNull();
+		});
+
+		test("polls an unlicensed enterprise organization's base credential", async () => {
+			await harness.setProjectMode("credits");
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "atlas-base-fixture");
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+			vi.stubEnv(
+				"LLM_ATLASCLOUD_API_KEY__ENTERPRISE",
+				"atlas-enterprise-fixture",
+			);
+			vi.stubEnv(
+				"LLM_ATLASCLOUD_BASE_URL__ENTERPRISE",
+				mockServerUrl + "/enterprise",
+			);
+			try {
+				const job = await submit({ prompt, draft: true });
+				setMockVideoStatus(job.upstreamId, "completed");
+				await harness.setOrganizationPlan("enterprise");
+				vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", getApiKeyHashSecret());
+				vi.stubEnv("NODE_ENV", "production");
+				await processPendingVideoJobs();
+				const polled = await db.query.videoJob.findFirst({
+					where: { id: { eq: job.id } },
+				});
+				expect(polled?.status).toBe("completed");
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("checks the pinned managed key again before spending on a draft", async () => {
+			await harness.setProjectMode("credits");
+			const id = "managed-atlas-draft";
+			await cdb.insert(tables.providerKey).values(managedAtlasKey(id, 1));
+			const draft = await submit({ prompt, draft: true });
+			expect(draft.managedProviderKeyId).toBe(id);
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed" })
+				.where(eq(tables.videoJob.id, draft.id));
+			await cdb
+				.insert(tables.providerKey)
+				.values(managedAtlasKey("managed-atlas-other", 0));
+			const final = await submit({ draft_id: draft.id });
+			expect(final.managedProviderKeyId).toBe(id);
+			for (const change of [
+				{ status: "inactive" as const },
+				{ status: "active" as const, dedicatedOrganizationIds: ["other-org"] },
+				{ dedicatedOrganizationIds: null, allowedModels: ["kling-v3-0"] },
+			]) {
+				await cdb
+					.update(tables.providerKey)
+					.set(change)
+					.where(eq(tables.providerKey.id, id));
+				const response = await request({ draft_id: draft.id });
+				expect(response.status).toBe(400);
+				expect(getMockVideos()).toHaveLength(2);
+			}
+		});
+
+		test("never sends a draft to a replacement key", async () => {
+			const draft = await submit({ prompt, draft: true });
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed", providerKeyId: null })
+				.where(eq(tables.videoJob.id, draft.id));
+			const response = await request({ draft_id: draft.id });
+			expect(response.status).toBe(400);
+			expect(await response.text()).toContain(
+				"key that created this draft is unavailable",
+			);
+			expect(getMockVideos()).toHaveLength(1);
+		});
+
+		test("rejects unsupported inputs without relaxing earlier Kling models", async () => {
+			for (const body of [
+				{},
+				{ image: "" },
+				{ image: pngHeaderDataUrl(299, 500) },
+				{ last_frame: pngHeaderDataUrl(1280, 320) },
+				{ prompt, audio: false },
+				{ prompt, seconds: 2 },
+				{ prompt, seconds: 46 },
+				{ prompt, seconds: 4.5 },
+				{ prompt, size: "1280x720" },
+				{ prompt, draft: true, size: "1920x1080" },
+				{ prompt, reference_images: [frame] },
+				{ prompt, seed: 1 },
+				{ model: "kling-v3-0", prompt, seconds: 5, last_frame: frame },
+				{ model: "kling-v3-0", image: frame, seconds: 5 },
+			]) {
+				expect((await request(body)).status).toBe(400);
+			}
+			expect((await request({ draft_id: "not-a-gateway-job" })).status).toBe(
+				404,
+			);
+			expect(getMockVideos()).toHaveLength(0);
+		});
 	});
 
 	test("/v1/videos forwards AtlasCloud text-to-video requests", async () => {
@@ -1208,6 +2366,87 @@ describe("videos", () => {
 		]);
 	});
 
+	test("/v1/videos records a reference video's hashes only with their switch on", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-id",
+			...encryptProviderKeyForStorage(
+				"sk-bytedance-key",
+				"provider-key-id",
+				"org-id",
+			),
+			provider: "bytedance",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+		const url = "https://example.com/reference-motion.mp4";
+		// Made-up bytes; the provider fetches the URL itself.
+		const file = Buffer.from([1, 2, 3, 4]);
+		let downloads = 0;
+		const originalFetch = globalThis.fetch;
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				if (String(input instanceof Request ? input.url : input) === url) {
+					downloads++;
+					return new Response(file, {
+						headers: { "content-type": "video/mp4" },
+					});
+				}
+				return await originalFetch(input, init);
+			});
+		const send = async (requestId: string) => {
+			const response = await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"x-request-id": requestId,
+				},
+				body: JSON.stringify({
+					model: "seedance-2-5",
+					prompt: "A walk through a night market",
+					size: "848x480",
+					seconds: 10,
+					audio: false,
+					reference_videos: [url],
+				}),
+			});
+			expect(response.status).toBe(200);
+			await waitForPendingWork(10_000);
+			await settleVideoHashStore();
+			return await db.query.imageHashRecord.findMany({
+				where: { organizationId: { eq: "org-id" }, media: { eq: "video" } },
+			});
+		};
+		try {
+			expect(await send("video-input-hash-off")).toEqual([]);
+			expect(downloads).toBe(0);
+
+			await harness.setContentFilterSettings({ storeVideoHashes: true });
+			expect(await send("video-input-hash-on")).toMatchObject([
+				{
+					endpoint: "videos",
+					direction: "input",
+					md5: "08d6c05a21512a79a1dfeb9d2a8f262f",
+					urlSha256: createHash("sha256").update(url).digest("hex"),
+				},
+			]);
+			expect(downloads).toBe(1);
+		} finally {
+			fetchSpy.mockRestore();
+			await db
+				.delete(tables.imageHashRecord)
+				.where(eq(tables.imageHashRecord.organizationId, "org-id"));
+		}
+	});
+
 	test("/v1/videos rejects over-30s durations on Seedance 2.5", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
@@ -1298,6 +2537,9 @@ describe("videos", () => {
 		});
 
 		test.each([
+			["seedance-2-6", "1280x720", "16:9", "720p"],
+			["seedance-2-6", "1080x1920", "9:16", "1080p"],
+			["seedance-2-6", "2880x2880", "1:1", "4k"],
 			["seedance-2-5", "4398x1886", "21:9", "4k"],
 			["seedance-2-5", "1440x1440", "1:1", "1080p"],
 			["seedance-2-5-flash", "1112x834", "4:3", "720p"],
@@ -1308,6 +2550,42 @@ describe("videos", () => {
 		])("%s renders %s as ratio %s at %s", async (model, size, ratio, res) => {
 			const body = await upstreamBody(await request({ model, size }));
 			expect(body).toMatchObject({ ratio, resolution: res });
+		});
+
+		test("forwards seconds -1 only where ModelArk picks the length", async () => {
+			for (const model of [
+				"seedance-2-6",
+				"seedance-2-6-flash",
+				"seedance-2-5",
+				"seedance-2-5-flash",
+			]) {
+				const body = await upstreamBody(
+					await request({ model, size: "1280x720", seconds: -1 }),
+				);
+				expect(body.duration).toBe(-1);
+			}
+
+			const unsupported = await request({ model: "seedance-2-0", seconds: -1 });
+			expect(unsupported.status).toBe(400);
+			expect(await unsupported.text()).toContain("seconds -1");
+			const zero = await request({ model: "seedance-2-6", seconds: 0 });
+			expect(zero.status).toBe(400);
+			const belowAuto = await request({ model: "seedance-2-6", seconds: -2 });
+			expect(belowAuto.status).toBe(400);
+		});
+
+		test("renders Seedance 2.6 Flash at 720p and 1080p only", async () => {
+			const body = await upstreamBody(
+				await request({ model: "seedance-2-6-flash", size: "1920x1080" }),
+			);
+			expect(body).toMatchObject({
+				model: "dreamina-seedance-2-6-flash-261215",
+				resolution: "1080p",
+			});
+			for (const size of ["854x480", "3840x2160"]) {
+				const rejected = await request({ model: "seedance-2-6-flash", size });
+				expect(rejected.status).toBe(400);
+			}
 		});
 
 		test("forwards seed and rejects it where ModelArk has none", async () => {
@@ -1468,6 +2746,53 @@ describe("videos", () => {
 				where: { id: { eq: draft.id } },
 			}))!;
 		}
+
+		test("completes a legacy Seedance environment draft without a credential fingerprint", async () => {
+			await harness.setProjectMode("credits");
+			vi.stubEnv("LLM_BYTEDANCE_API_KEY", "seedance-env-fixture");
+			const localFetch = globalThis.fetch;
+			const upstream = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation((_url, init) =>
+					localFetch(mockServerUrl + "/contents/generations/tasks", init),
+				);
+			try {
+				const job = await createCompletedDraft();
+				expect(job.providerConfigIndex).toBe(0);
+				await db
+					.update(tables.videoJob)
+					.set({
+						upstreamCreateResponse: {
+							llmgateway_video_draft: true,
+							llmgateway_requested_duration_seconds: 5,
+							llmgateway_requested_resolution: "480p",
+							llmgateway_video_token_pricing: {
+								includeAudio: false,
+								hasVideoInput: false,
+							},
+						},
+					})
+					.where(eq(tables.videoJob.id, job.id));
+				const response = await request({
+					model: "seedance-2-5",
+					draft_id: job.id,
+					size: "1920x1080",
+				});
+				expect(response.status).toBe(200);
+				const final = await response.json();
+				const rendered = await db.query.videoJob.findFirst({
+					where: { id: { eq: final.id } },
+				});
+				expect(getMockVideo(rendered!.upstreamId)?.requestBody).toEqual({
+					model: "dreamina-seedance-2-5-260628",
+					content: [{ type: "draft_task", draft_task: { id: job.upstreamId } }],
+					resolution: "1080p",
+				});
+			} finally {
+				upstream.mockRestore();
+				vi.unstubAllEnvs();
+			}
+		});
 
 		test("renders a 480p draft, then renders it again at 4K on the same credential", async () => {
 			const draftJob = await createCompletedDraft();
@@ -2555,6 +3880,52 @@ describe("videos", () => {
 		});
 	}
 
+	test("Gemini Omni downloads use the creating BYOK key after its daily cap is reached", async () => {
+		const upstream = await startGeminiInteractionsMock(
+			completedOmniInteraction(5793),
+		);
+		try {
+			await cdb
+				.update(tables.providerKey)
+				.set({ maxRpd: 1 })
+				.where(eq(tables.providerKey.id, "provider-key-ai-studio"));
+			const response = await createOmniVideo({ size: "360x640", seconds: 3 });
+			expect(response.status).toBe(200);
+			const { id } = await response.json();
+			await processPendingVideoJobs();
+			const download = async () => {
+				const result = await app.request(`/v1/videos/${id}/content`, {
+					headers: { Authorization: "Bearer real-token" },
+				});
+				expect(result.status).toBe(200);
+				expect(await result.text()).toBe("omni-video-bytes");
+				expect(
+					upstream.requests.at(-1)?.apiKey === upstream.requests[0]?.apiKey,
+				).toBe(true);
+			};
+			const blocked = await createOmniVideo({ size: "360x640", seconds: 3 });
+			expect(blocked.status).toBe(429);
+			expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(60);
+			await download();
+			const spare = "omni-spare";
+			await cdb.insert(tables.providerKey).values({
+				id: spare,
+				provider: "google-ai-studio",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				...encryptProviderKeyForStorage("other-fixture", spare, "org-id"),
+			});
+			await download();
+			expect(
+				await redisClient.zcard(
+					"rate_limit:provider_key:rpd:provider-key-ai-studio",
+				),
+			).toBe(1);
+		} finally {
+			await upstream.close();
+		}
+	});
+
 	test("/v1/videos runs Gemini Omni through the AI Studio Interactions API", async () => {
 		const upstream = await startGeminiInteractionsMock(
 			completedOmniInteraction(5793),
@@ -3166,6 +4537,226 @@ describe("videos", () => {
 		expect(log?.unifiedFinishReason).toBe("content_filter");
 	});
 
+	describe("meta muse video", () => {
+		async function startMetaVideoMock() {
+			const requests: Array<{
+				authorization?: string;
+				body: Record<string, unknown>;
+			}> = [];
+			const contentRequests: string[] = [];
+			const server = createServer((req, res) => {
+				let body = "";
+				req.on("data", (chunk) => {
+					body += chunk;
+				});
+				req.on("end", () => {
+					if (req.method === "POST" && req.url === "/v1/videos") {
+						const parsed = JSON.parse(body) as Record<string, unknown>;
+						requests.push({
+							authorization: req.headers.authorization,
+							body: parsed,
+						});
+						res.setHeader("Content-Type", "application/json");
+						res.end(
+							JSON.stringify({
+								id: `video_meta_${requests.length}`,
+								object: "video",
+								model: parsed.model,
+								status: "queued",
+								progress: 0,
+								seconds: String(parsed.duration),
+							}),
+						);
+						return;
+					}
+					const match = req.url?.match(/^\/v1\/videos\/video_meta_(\d+)$/);
+					if (req.method === "GET" && match) {
+						const created = requests[Number(match[1]) - 1];
+						res.setHeader("Content-Type", "application/json");
+						res.end(
+							JSON.stringify({
+								id: `video_meta_${match[1]}`,
+								object: "video",
+								status: "completed",
+								progress: 100,
+								seconds: String(created.body.duration),
+								usage: {
+									output_video_seconds: created.body.duration,
+									input_video_seconds: 0,
+									input_images: 0,
+								},
+							}),
+						);
+						return;
+					}
+					if (req.method === "GET" && req.url?.endsWith("/content")) {
+						contentRequests.push(req.headers.authorization ?? "");
+						res.setHeader("Content-Type", "video/mp4");
+						res.end("meta-video-bytes");
+						return;
+					}
+					res.statusCode = 404;
+					res.end("{}");
+				});
+			});
+			await new Promise<void>((resolve) => {
+				server.listen(0, "127.0.0.1", resolve);
+			});
+			const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-meta-video",
+				...encryptProviderKeyForStorage(
+					"meta-test-token",
+					"provider-key-meta-video",
+					"org-id",
+				),
+				provider: "meta",
+				organizationId: "org-id",
+				baseUrl: url,
+			});
+
+			return {
+				requests,
+				contentRequests,
+				close: async () =>
+					await new Promise<void>((resolve) => {
+						server.close(() => resolve());
+					}),
+			};
+		}
+
+		async function createMetaVideo(body: Record<string, unknown>) {
+			return await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "meta/muse-video-2.0",
+					prompt: "A paper boat drifting on a pond",
+					...body,
+				}),
+			});
+		}
+
+		test("sends duration, ratio and resolution, then bills and serves the clip", async () => {
+			const mock = await startMetaVideoMock();
+			try {
+				const res = await createMetaVideo({ size: "1680x720", seconds: 12 });
+				expect(res.status, await res.clone().text()).toBe(200);
+				const { id } = (await res.json()) as { id: string };
+				expect(mock.requests).toHaveLength(1);
+				expect(mock.requests[0].authorization).toBe("Bearer meta-test-token");
+				expect(mock.requests[0].body).toEqual({
+					model: "muse-video-2.0",
+					prompt: "A paper boat drifting on a pond",
+					duration: 12,
+					ratio: "21:9",
+					resolution: "720p",
+				});
+
+				await processPendingVideoJobs();
+				const job = await db.query.videoJob.findFirst({
+					where: { id: { eq: id } },
+				});
+				expect(job?.status).toBe("completed");
+				expect(job?.usedProvider).toBe("meta");
+				const log = await db.query.log.findFirst({
+					where: { id: { eq: job!.logId! } },
+					columns: { cost: true },
+				});
+				expect(log?.cost).toBeCloseTo(
+					new Decimal("0.08").times(12).toNumber(),
+					6,
+				);
+
+				const content = await app.request(`/v1/videos/${id}/content`, {
+					headers: { Authorization: "Bearer real-token" },
+				});
+				expect(content.status).toBe(200);
+				expect(await content.text()).toBe("meta-video-bytes");
+				expect(mock.contentRequests.at(-1)).toBe("Bearer meta-test-token");
+
+				const state = await app.request(`/v1/videos/${id}`, {
+					headers: { Authorization: "Bearer real-token" },
+				});
+				const { content: files } = (await state.json()) as {
+					content: { url: string }[];
+				};
+				const { pathname, search } = new URL(files[0].url);
+				const signed = await app.request(pathname + search);
+				expect(await signed.text()).toBe("meta-video-bytes");
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("sends square reference images as data URLs", async () => {
+			const mock = await startMetaVideoMock();
+			const image = readFixtureImageDataUrl();
+			try {
+				const res = await createMetaVideo({
+					size: "720x720",
+					seconds: 4,
+					reference_images: [image, image],
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				const body = mock.requests[0].body as {
+					ratio: string;
+					reference_images: Array<{ image_url: string }>;
+				};
+				expect(body.ratio).toBe("1:1");
+				expect(body.reference_images).toHaveLength(2);
+				expect(
+					body.reference_images.every((item) =>
+						item.image_url.startsWith("data:image/png;base64,"),
+					),
+				).toBe(true);
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("rejects inputs Muse Video is not wired for before calling upstream", async () => {
+			const mock = await startMetaVideoMock();
+			const image = readFixtureImageDataUrl();
+			try {
+				for (const body of [
+					{ size: "1280x720", seconds: 4, image },
+					{ size: "1280x720", seconds: 4, audio: false },
+					{ size: "1280x720", seconds: 3 },
+					{ size: "1920x1080", seconds: 4 },
+					{
+						size: "1280x720",
+						seconds: 4,
+						reference_images: Array.from({ length: 21 }, () => image),
+					},
+					{
+						size: "1280x720",
+						seconds: 4,
+						reference_images: [image],
+						reference_audios: [{ audio_url: "https://example.com/a.mp3" }],
+					},
+				]) {
+					const res = await createMetaVideo(body);
+					expect(res.status, JSON.stringify(body)).toBe(400);
+				}
+				expect(mock.requests).toHaveLength(0);
+			} finally {
+				await mock.close();
+			}
+		});
+	});
+
 	describe("alibaba wan video", () => {
 		async function startAlibabaVideoMock() {
 			const requests: Array<{
@@ -3189,6 +4780,17 @@ describe("videos", () => {
 							authorization: req.headers.authorization,
 							body: JSON.parse(body),
 						});
+						if (req.headers.authorization?.includes("blocked")) {
+							res.statusCode = 403;
+							res.end(
+								JSON.stringify({
+									code: "identifier_blocked",
+									message: "Request rejected",
+									request_id: "mock-request",
+								}),
+							);
+							return;
+						}
 						if (req.headers.authorization?.includes("revoked")) {
 							res.statusCode = 401;
 							res.end(
@@ -3439,6 +5041,40 @@ describe("videos", () => {
 			}
 		});
 
+		test("does not retry a blocked safety identifier on the next key", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				await harness.setProjectMode("credits");
+				await cdb.insert(tables.providerKey).values(
+					["blocked", "live"].map((name, sortOrder) => ({
+						id: `managed-alibaba-${name}`,
+						provider: "alibaba",
+						...encryptProviderKeyForStorage(
+							`alibaba-${name}-token`,
+							`managed-alibaba-${name}`,
+							null,
+						),
+						managed: true,
+						organizationId: null,
+						region: "singapore",
+						sortOrder,
+						config: { baseUrl: mock.url },
+					})),
+				);
+
+				const res = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 2,
+				});
+				expect(res.status).toBe(403);
+				expect(await res.text()).toContain("safety identifier");
+				expect(mock.requests).toHaveLength(1);
+			} finally {
+				await mock.close();
+			}
+		});
+
 		test("retries a revoked BYOK key on the organization's next key", async () => {
 			const mock = await startAlibabaVideoMock();
 			try {
@@ -3481,7 +5117,7 @@ describe("videos", () => {
 			}
 		});
 
-		test("returns the auth error once every key has been tried", async () => {
+		test("returns the own-key error once every key has been tried", async () => {
 			const mock = await startAlibabaVideoMock();
 			try {
 				await db
@@ -3500,7 +5136,10 @@ describe("videos", () => {
 					size: "1280x720",
 					seconds: 2,
 				});
-				expect(res.status).toBe(401);
+				expect(res.status).toBe(502);
+				const { error } = await res.json();
+				expect(error.code).toBe("provider_key_error");
+				expect(error.message).toContain("Invalid API-key provided.");
 				expect(mock.requests).toHaveLength(1);
 			} finally {
 				await mock.close();
@@ -3682,6 +5321,1676 @@ describe("videos", () => {
 		});
 	});
 
+	describe("provider account errors", () => {
+		const prompt = "A paper boat drifting on a pond";
+		const ownKeyToken = "own-key-token";
+		const headers = {
+			"Content-Type": "application/json",
+			Authorization: "Bearer real-token",
+		};
+		const alibaba = {
+			provider: "alibaba",
+			body: { model: "alibaba/wan-3-0-video", size: "1280x720", seconds: 2 },
+		};
+		const atlascloud = {
+			provider: "atlascloud",
+			body: {
+				model: "atlascloud/kling-v3-0",
+				size: "1280x720",
+				seconds: 5,
+				audio: false,
+			},
+		};
+		const kling = {
+			provider: "atlascloud",
+			body: { model: "atlascloud/kling-v4-5-preview" },
+		};
+		const fal = {
+			provider: "fal-ai",
+			body: { model: "fal-ai/flux-3-max", size: "1280x720", seconds: 5 },
+		};
+		const minimax = {
+			provider: "minimax",
+			body: { model: "minimax/minimax-hailuo-2-3", seconds: 6 },
+		};
+		type VideoCase = typeof alibaba | typeof kling | typeof minimax;
+
+		beforeEach(async () => {
+			// Only the seeded keys may serve these requests.
+			for (const name of Object.keys(process.env)) {
+				if (name.startsWith("LLM_")) {
+					vi.stubEnv(name, "");
+				}
+			}
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+		});
+
+		async function seedPlatformKeys(provider: string) {
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values(
+				[0, 1].map((sortOrder) => {
+					const id = `platform-key-${sortOrder}`;
+					return {
+						id,
+						provider,
+						managed: true,
+						organizationId: null,
+						sortOrder,
+						selectionStrategy: "ordered" as const,
+						...encryptProviderKeyForStorage(`token-${id}`, id, null),
+						config: {
+							baseUrl: mockServerUrl,
+							...(provider === "google-vertex" && {
+								project: "managed-video-project",
+								region: "us-central1",
+							}),
+						},
+					};
+				}),
+			);
+		}
+
+		async function seedOwnKey(provider: string) {
+			await db.insert(tables.providerKey).values({
+				id: "own-key",
+				...encryptProviderKeyForStorage(ownKeyToken, "own-key", "org-id"),
+				provider,
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				...(provider === "google-vertex" && {
+					options: { google_vertex_project_id: "own-video-project" },
+				}),
+			});
+		}
+
+		// Answers every upstream submission with the reply and returns the URLs
+		// that were called.
+		function mockUpstream(
+			status: number,
+			body: unknown,
+			replyHeaders: Record<string, string> = {},
+			matches: (url: string) => boolean = () => true,
+		) {
+			const calls: string[] = [];
+			const original = globalThis.fetch;
+			vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (!url.startsWith(mockServerUrl)) {
+					return await original(input, init);
+				}
+				calls.push(url);
+				return matches(url)
+					? new Response(JSON.stringify(body), {
+							status,
+							headers: { "Content-Type": "application/json", ...replyHeaders },
+						})
+					: await original(input, init);
+			});
+			return calls;
+		}
+
+		async function submit(body: Record<string, unknown>) {
+			return await app.request("/v1/videos", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ prompt, ...body }),
+			});
+		}
+
+		async function expectNeutral(response: Response, status = 502) {
+			const text = await response.text();
+			expect(response.status, text).toBe(status);
+			expect(JSON.parse(text)).toEqual({
+				error: {
+					message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+					type: "upstream_error",
+					param: null,
+					code: "upstream_error",
+				},
+			});
+		}
+
+		async function expectOnlyLog(statusCode: number, upstreamText: string) {
+			await waitForLogs(1);
+			const logs = await db.query.log.findMany();
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatchObject({
+				hasError: true,
+				apiOrigin: "videos",
+				errorDetails: { statusCode },
+			});
+			expect(logs[0].errorDetails?.responseText).toContain(upstreamText);
+			expect(Number(logs[0].cost)).toBe(0);
+			expect(await db.query.videoJob.findMany()).toHaveLength(0);
+			return logs[0];
+		}
+
+		test("answers 502 with Retry-After once every platform key is rate limited", async () => {
+			await seedPlatformKeys(alibaba.provider);
+			const calls = mockUpstream(
+				429,
+				{ code: "Throttling.RateQuota", message: "Requests rate limit" },
+				{ "Retry-After": "17" },
+			);
+
+			const response = await submit(alibaba.body);
+
+			expect(calls).toHaveLength(2);
+			expect(response.headers.get("Retry-After")).toBe("17");
+			expect(response.headers.get("x-should-retry")).toBeNull();
+			await expectNeutral(response);
+			const log = await expectOnlyLog(429, "Requests rate limit");
+			expect(log).toMatchObject({
+				finishReason: "upstream_error",
+				unifiedFinishReason: "upstream_error",
+				errorCategory: "upstream",
+				usedProvider: "alibaba",
+			});
+			expect(
+				log.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+			).toEqual([429, 429]);
+			// Nothing stays reserved for the failed submission.
+			expect(Number(await redisClient.get("video:submitting:org-id"))).toBe(0);
+		});
+
+		test.each([
+			{ status: 401, shouldRetry: "false", retryAfter: null },
+			{ status: 402, shouldRetry: "false", retryAfter: "30" },
+			{ status: 403, shouldRetry: "false", retryAfter: null },
+			{ status: 409, shouldRetry: null, retryAfter: null },
+		])(
+			"answers 502 with neutral text for an upstream $status on platform keys",
+			async ({ status, shouldRetry, retryAfter }) => {
+				await seedPlatformKeys(alibaba.provider);
+				const calls = mockUpstream(status, {
+					error: { message: "Account state refused the call" },
+				});
+
+				const response = await submit(alibaba.body);
+
+				expect(calls).toHaveLength(2);
+				expect(response.headers.get("Retry-After")).toBe(retryAfter);
+				expect(response.headers.get("x-should-retry")).toBe(shouldRetry);
+				await expectNeutral(response);
+				await expectOnlyLog(status, "Account state refused the call");
+			},
+		);
+
+		test("keeps an upstream 5xx status but not its text on platform keys", async () => {
+			await seedPlatformKeys(alibaba.provider);
+			mockUpstream(503, {
+				error: { message: "Billing backend down for projects/our-project" },
+			});
+
+			await expectNeutral(await submit(alibaba.body), 503);
+			await expectOnlyLog(503, "projects/our-project");
+		});
+
+		test.each([
+			{ key: "platform", seed: seedPlatformKeys, attempts: [500, 500] },
+			{ key: "own", seed: seedOwnKey, attempts: [500] },
+		])(
+			"logs a content filter block the provider sent as a 5xx on a $key key",
+			async ({ seed, attempts }) => {
+				const text =
+					"The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy.";
+				await seed("google-ai-studio");
+				mockUpstream(500, { error: { code: 13, message: text } });
+
+				const response = await submit({
+					model: "google-ai-studio/gemini-omni-1.1-flash",
+					seconds: 5,
+				});
+
+				expect(response.status).toBe(500);
+				expect(await response.text()).toContain(text);
+				const log = await expectOnlyLog(500, text);
+				expect(log).toMatchObject({
+					finishReason: "content_filter",
+					unifiedFinishReason: "content_filter",
+				});
+				expect(
+					log.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+				).toEqual(attempts);
+				expect(toCustomerLog(log).errorDetails?.responseText).toContain(text);
+			},
+		);
+
+		test.each([400, 403])(
+			"logs a content filter block sent as a %i once",
+			async (status) => {
+				const text =
+					"The prompt contains sensitive words that violate a policy.";
+				await seedPlatformKeys("google-ai-studio");
+				const calls = mockUpstream(status, { error: { message: text } });
+
+				const response = await submit({
+					model: "google-ai-studio/gemini-omni-1.1-flash",
+					seconds: 5,
+				});
+
+				expect(calls).toHaveLength(1);
+				expect(response.status).toBe(status);
+				await waitForLogs(1);
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				expect(logs[0].errorDetails?.responseText).toContain(text);
+			},
+		);
+
+		test.each([
+			{
+				name: "AtlasCloud code 401",
+				target: atlascloud,
+				reply: { code: 401, msg: "Invalid API key for project 123456789" },
+				status: 401,
+				retryAfter: null,
+			},
+			{
+				name: "AtlasCloud code 429",
+				target: atlascloud,
+				reply: { code: 429, msg: "Too many requests on this account" },
+				status: 429,
+				retryAfter: "21",
+			},
+			{
+				name: "MiniMax insufficient balance",
+				target: minimax,
+				reply: {
+					task_id: "",
+					base_resp: { status_code: 1008, status_msg: "insufficient balance" },
+				},
+				status: 402,
+				retryAfter: "21",
+			},
+			{
+				name: "MiniMax rejected key",
+				target: minimax,
+				reply: {
+					base_resp: { status_code: 2049, status_msg: "invalid api key" },
+				},
+				status: 401,
+				retryAfter: null,
+			},
+			{
+				name: "Alibaba throttling",
+				target: alibaba,
+				reply: { code: "Throttling.RateQuota", message: "Rate quota hit" },
+				status: 429,
+				retryAfter: "21",
+			},
+		])(
+			"treats an account error inside an HTTP 200 the same: $name",
+			async ({ target, reply, status, retryAfter }) => {
+				await seedPlatformKeys(target.provider);
+				const calls = mockUpstream(200, reply, { "Retry-After": "21" });
+
+				const response = await submit(target.body);
+
+				expect(calls).toHaveLength(2);
+				expect(response.headers.get("Retry-After")).toBe(retryAfter);
+				await expectNeutral(response);
+				await expectOnlyLog(status, JSON.stringify(reply));
+			},
+		);
+
+		test.each([
+			{
+				target: alibaba,
+				http: 401,
+				reply: { code: "InvalidApiKey", message: "Invalid API-key provided." },
+				text: "Invalid API-key provided.",
+				upstream: 401,
+			},
+			{
+				target: alibaba,
+				http: 429,
+				reply: { code: "Throttling", message: "Your plan is throttled" },
+				text: "Your plan is throttled",
+				upstream: 429,
+			},
+			{
+				target: minimax,
+				http: 200,
+				reply: {
+					base_resp: { status_code: 1008, status_msg: "insufficient balance" },
+				},
+				text: "insufficient balance",
+				upstream: 402,
+			},
+		])(
+			"tells the customer about their own $target.provider key: $http $text",
+			async ({ target, http, reply, text, upstream }) => {
+				await seedOwnKey(target.provider);
+				mockUpstream(http, reply);
+
+				const response = await submit(target.body);
+
+				expect(response.status).toBe(502);
+				expect(response.headers.get("Retry-After")).toBe(
+					upstream === 401 ? null : "30",
+				);
+				const { error } = await response.json();
+				expect(error.code).toBe("provider_key_error");
+				expect(error.message).toContain(`your own ${target.provider}`);
+				expect(error.message).toContain(text);
+				await expectOnlyLog(upstream, text);
+			},
+		);
+
+		test.each([
+			{ status: 400, text: "Your credit balance is too low", answer: 502 },
+			{
+				status: 400,
+				text: "Quota exceeded for projects/our-cloud-project",
+				answer: 400,
+			},
+			{
+				status: 403,
+				text: "Billing is disabled for project 123456789012",
+				answer: 502,
+			},
+			{
+				status: 404,
+				text: "projects/our-cloud-project/models/x was not found",
+				answer: 502,
+			},
+			{ status: 422, text: "Check your billing plan", answer: 422 },
+		])(
+			"never shows account wording from a platform key: $status $text",
+			async ({ status, text, answer }) => {
+				await seedPlatformKeys(alibaba.provider);
+				// Alibaba's own body shape: the wording is not in an `error` object.
+				mockUpstream(status, { code: "Refused", message: text });
+
+				const response = await submit(alibaba.body);
+				const body = await response.text();
+
+				expect(response.status, body).toBe(answer);
+				expect([
+					PLATFORM_PROVIDER_ERROR_MESSAGE,
+					PLATFORM_PROVIDER_REJECTION_MESSAGE,
+				]).toContain(JSON.parse(body).error.message);
+				expect(body).not.toMatch(/project|billing|credit/i);
+				await waitForLogs(1);
+				const logs = await db.query.log.findMany();
+				expect(logs.length).toBeGreaterThan(0);
+				for (const log of logs) {
+					expect(log.errorDetails?.statusCode).toBe(status);
+					expect(log.errorDetails?.responseText).toContain(text);
+					// The customer's log says what the API said.
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						JSON.parse(body).error.message,
+					);
+				}
+			},
+		);
+
+		test("logs a request once when its keys fail in different ways", async () => {
+			await seedPlatformKeys(alibaba.provider);
+			let calls = 0;
+			const original = globalThis.fetch;
+			vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (!url.startsWith(mockServerUrl)) {
+					return await original(input, init);
+				}
+				return ++calls === 1
+					? Response.json({ code: "Arrearage" }, { status: 400 })
+					: Response.json(
+							{
+								code: "Throttling",
+								message: "Too many calls, not a content_policy_violation",
+							},
+							{ status: 429 },
+						);
+			});
+
+			await expectNeutral(await submit(alibaba.body));
+
+			expect(calls).toBe(2);
+			const log = await expectOnlyLog(429, "Too many calls");
+			expect(
+				log.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+			).toEqual([400, 429]);
+		});
+
+		// The customer's key fails first, then ours, then another provider answers.
+		test.each([
+			{ name: "same code", ownStatus: 429 },
+			{ name: "other code", ownStatus: 401 },
+		])(
+			"a provider's score follows its last failed attempt, $name",
+			async ({ ownStatus }) => {
+				const mappings = models.find(({ id }) => id === "wan-3-0-video")!
+					.providers as ProviderModelMapping[];
+				const xai = models.find(({ id }) => id === "grok-imagine-video-1-5")!
+					.providers[0] as ProviderModelMapping;
+				await seedPlatformKeys("alibaba");
+				await seedOwnKey("alibaba");
+				await db.insert(tables.providerKey).values({
+					id: "own-key-xai",
+					...encryptProviderKeyForStorage("xai-token", "own-key-xai", "org-id"),
+					provider: "xai",
+					organizationId: "org-id",
+					baseUrl: mockServerUrl,
+				});
+				await harness.setProjectMode("hybrid");
+				const original = globalThis.fetch;
+				let calls = 0;
+				vi.spyOn(globalThis, "fetch").mockImplementation(
+					async (input, init) => {
+						const url = input instanceof Request ? input.url : String(input);
+						if (!url.includes("video-synthesis")) {
+							return await original(input, init);
+						}
+						return Response.json(
+							{ code: "Refused", message: "Account problem" },
+							{ status: ++calls === 1 ? ownStatus : 429 },
+						);
+					},
+				);
+
+				mappings.push(xai);
+				let response: Response;
+				try {
+					response = await submit({
+						model: "wan-3-0-video",
+						size: "1280x720",
+						seconds: 6,
+						image: readFixtureImageDataUrl(),
+					});
+				} finally {
+					mappings.splice(mappings.indexOf(xai), 1);
+				}
+				expect(response.status, await response.clone().text()).toBe(200);
+				const { id } = await response.json();
+				const job = await db.query.videoJob.findFirst({ where: { id } });
+				setMockVideoStatus(job!.upstreamId, "completed");
+				await processPendingVideoJobs();
+
+				const [log] = await db.query.log.findMany();
+				const alibabaScore = (row: typeof log) =>
+					row.routingMetadata?.providerScores?.find(
+						(score) => score.providerId === "alibaba",
+					);
+				expect(
+					log.routingMetadata?.routing?.map((attempt) => [
+						attempt.provider,
+						attempt.credentialSource,
+						attempt.status_code,
+					]),
+				).toEqual([
+					["alibaba", "byok", ownStatus],
+					["alibaba", "platform", 429],
+					["alibaba", "platform", 429],
+					["xai", "byok", 200],
+				]);
+				expect(alibabaScore(log)).toMatchObject({
+					failed: true,
+					status_code: 429,
+				});
+				// That attempt was on our key, so the customer reads no 429.
+				const shown = toCustomerLog(log);
+				expect(alibabaScore(shown)).toMatchObject({
+					status_code: 502,
+					error_type: "upstream_error",
+				});
+			},
+		);
+
+		test.each([404, 503])(
+			"keeps and logs an upstream %s on the customer's own key",
+			async (status) => {
+				await seedOwnKey(alibaba.provider);
+				const text = "Model not deployed on this account";
+				mockUpstream(status, { code: "Refused", message: text });
+
+				const response = await submit(alibaba.body);
+
+				expect(response.status).toBe(status);
+				await expectOnlyLog(status, text);
+			},
+		);
+
+		// Every provider's submission goes through the same terminal handling.
+		test.each([
+			alibaba,
+			atlascloud,
+			kling,
+			fal,
+			minimax,
+			{
+				provider: "minimax",
+				body: { model: "minimax/minimax-h3-max", seconds: 5 },
+			},
+			{
+				provider: "xai",
+				body: {
+					model: "xai/grok-imagine-video-1-5",
+					image: readFixtureImageDataUrl(),
+				},
+			},
+			{ provider: "meta", body: { model: "meta/muse-video-2.0", seconds: 5 } },
+			{
+				provider: "bytedance",
+				body: { model: "bytedance/seedance-2-5", seconds: 5 },
+			},
+			{
+				provider: "google-ai-studio",
+				body: { model: "google-ai-studio/gemini-omni-1.1-flash", seconds: 5 },
+			},
+			{
+				provider: "google-vertex",
+				body: { model: "google-vertex/veo-3.1-generate-preview", seconds: 8 },
+			},
+		])(
+			"hides a rejected platform key on $body.model",
+			async ({ provider, body }) => {
+				// Vertex video keys must sit on this base URL and storage project.
+				vi.stubEnv("LLM_GOOGLE_VERTEX_BASE_URL", mockServerUrl);
+				vi.stubEnv("GOOGLE_CLOUD_PROJECT", "managed-video-project");
+				await seedPlatformKeys(provider);
+				const calls = mockUpstream(401, {
+					error: { message: "Incorrect API key provided" },
+				});
+
+				const response = await submit({ seconds: 6, ...body });
+
+				await expectNeutral(response);
+				expect(calls).toHaveLength(2);
+			},
+		);
+
+		test("hides a rejected platform key on the AtlasCloud frame upload", async () => {
+			await seedPlatformKeys(atlascloud.provider);
+			const calls = mockUpstream(
+				401,
+				{ error: { message: "Incorrect API key provided" } },
+				{},
+				(url) => url.endsWith("/uploadMedia"),
+			);
+
+			const response = await submit({
+				...atlascloud.body,
+				image: readFixtureImageDataUrl(),
+			});
+
+			expect(calls.every((url) => url.endsWith("/uploadMedia"))).toBe(true);
+			expect(calls).toHaveLength(2);
+			await expectNeutral(response);
+		});
+
+		test.each([
+			{ name: "Kling preview", target: kling, status: 409 },
+			{ name: "Kling preview", target: kling, status: 429 },
+			{ name: "Kling preview", target: kling, status: 503 },
+			{ name: "fal.ai", target: fal, status: 409 },
+			{ name: "fal.ai", target: fal, status: 429 },
+			{ name: "fal.ai", target: fal, status: 503 },
+		])(
+			"$name: an ambiguous $status sends exactly one submission",
+			async ({ target, status }) => {
+				await seedPlatformKeys(target.provider);
+				const calls = mockUpstream(status, {
+					error: { message: "The account cannot take this now" },
+				});
+
+				const response = await submit(target.body);
+
+				expect(calls).toHaveLength(1);
+				await expectNeutral(response, status === 503 ? 503 : 502);
+			},
+		);
+
+		test("renders a draft only with its own key and hides that key's error", async () => {
+			await seedPlatformKeys("bytedance");
+			const draft = await submit({
+				model: "seedance-2-5",
+				seconds: 5,
+				audio: false,
+				draft: true,
+			});
+			expect(draft.status).toBe(200);
+			const { id } = await draft.json();
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed" })
+				.where(eq(tables.videoJob.id, id));
+			await clearCache();
+			const calls = mockUpstream(401, {
+				error: { message: "Incorrect API key provided" },
+			});
+
+			const response = await app.request("/v1/videos", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					model: "seedance-2-5",
+					draft_id: id,
+					size: "1920x1080",
+				}),
+			});
+
+			expect(calls).toHaveLength(1);
+			await expectNeutral(response);
+		});
+
+		test.each([
+			{ key: "platform", seed: seedPlatformKeys },
+			{ key: "own", seed: seedOwnKey },
+		])(
+			"a job that fails after submission follows the same rules on a $key key",
+			async ({ key, seed }) => {
+				await seed("xai");
+				const created = await submit({
+					model: "xai/grok-imagine-video-1-5",
+					size: "1280x720",
+					seconds: 6,
+					image: { image_url: "data:image/png;base64,aGVsbG8=" },
+				});
+				expect(created.status).toBe(200);
+				const { id } = await created.json();
+				const job = await db.query.videoJob.findFirst({ where: { id } });
+				const text = "Quota exceeded for projects/our-cloud-project";
+				setMockVideoStatusResponse(job!.upstreamId, 429, { error: text });
+				await db
+					.update(tables.videoJob)
+					.set({ upstreamStatusResponse: { llmgateway_poll_error_count: 4 } })
+					.where(eq(tables.videoJob.id, id));
+
+				await processPendingVideoJobs();
+
+				const response = await app.request(`/v1/videos/${id}`, { headers });
+				expect(response.status).toBe(200);
+				const body = await response.json();
+				expect(body.status).toBe("failed");
+				if (key === "platform") {
+					expect(body.error).toEqual({
+						code: "upstream_error",
+						message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+					});
+				} else {
+					expect(body.error.code).toBe("poll_error");
+					expect(body.error.message).toContain(text);
+				}
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				expect(logs[0].errorDetails?.responseText).toContain(
+					`failed with status 429: {"error":"${text}"}`,
+				);
+			},
+		);
+
+		describe("an accepted job whose create answer reports an error", () => {
+			const accountError = {
+				code: "QuotaExceeded",
+				message: "Quota exceeded for projects/our-cloud-project",
+			};
+			const requestError = {
+				code: "InvalidParameter",
+				message: "The duration is not supported",
+			};
+			const mixedError = {
+				code: "InvalidParameter",
+				message: "Not allowed for projects/our-cloud-project",
+			};
+			const cases = [
+				{
+					name: "an account error",
+					status: "failed",
+					error: accountError,
+					platform: {
+						code: "upstream_error",
+						message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+					},
+				},
+				{
+					name: "a refused request",
+					status: "failed",
+					error: requestError,
+					platform: requestError,
+				},
+				{
+					name: "a refused request with account wording",
+					status: "failed",
+					error: mixedError,
+					platform: {
+						code: "invalid_request_error",
+						message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+					},
+				},
+				{
+					name: "an error of a job still running",
+					status: "running",
+					error: accountError,
+					platform: null,
+				},
+			];
+
+			async function submitFailed(status: string, error: object) {
+				mockUpstream(200, { id: "upstream-job", status, error });
+				const created = await submit({
+					model: "bytedance/seedance-2-5",
+					seconds: 5,
+					audio: false,
+				});
+				const text = await created.text();
+				expect(created.status, text).toBe(200);
+				const answer = JSON.parse(text);
+				const read = await app.request(`/v1/videos/${answer.id}`, { headers });
+				expect((await read.json()).error).toEqual(answer.error);
+				const job = await db.query.videoJob.findFirst({
+					where: { id: answer.id },
+				});
+				// The provider's answer stays on the job for us.
+				expect(job?.upstreamCreateResponse).toMatchObject({ error });
+				expect(job?.upstreamStatusResponse).toMatchObject({ error });
+				return answer.error;
+			}
+
+			test.each(cases)(
+				"shows no account text on a platform key: $name",
+				async ({ status, error, platform }) => {
+					await seedPlatformKeys("bytedance");
+
+					expect(await submitFailed(status, error)).toEqual(platform);
+
+					if (status !== "failed") {
+						return;
+					}
+					await processPendingVideoJobs();
+					const [log] = await waitForLogs(1);
+					expect(log.errorDetails?.responseText).toBe(error.message);
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						platform?.message,
+					);
+				},
+			);
+
+			test.each(cases)(
+				"keeps the provider's error on an own key: $name",
+				async ({ status, error }) => {
+					await seedOwnKey("bytedance");
+
+					expect(await submitFailed(status, error)).toEqual({
+						...error,
+						details: error,
+					});
+				},
+			);
+		});
+
+		test.each([
+			{
+				key: "platform",
+				seed: seedPlatformKeys,
+				error: { code: 3, message: "The prompt is too long" },
+				answer: { message: "The prompt is too long" },
+			},
+			{
+				key: "platform",
+				seed: seedPlatformKeys,
+				error: { code: 8, message: "Quota of projects/our-cloud-project" },
+				answer: {
+					code: "upstream_error",
+					message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				},
+			},
+			{
+				key: "own",
+				seed: seedOwnKey,
+				error: { code: 3, message: "The prompt is too long" },
+				answer: {
+					message: "The prompt is too long",
+					details: { code: 3, message: "The prompt is too long" },
+				},
+			},
+		])(
+			"reports a Google operation that is done with error $error.code on a $key key",
+			async ({ seed, error, answer }) => {
+				vi.stubEnv("LLM_GOOGLE_VERTEX_BASE_URL", mockServerUrl);
+				vi.stubEnv("GOOGLE_CLOUD_PROJECT", "managed-video-project");
+				vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+				await seed("google-vertex");
+				mockUpstream(200, { name: "operations/failed-1", done: true, error });
+
+				const response = await submit({
+					model: "google-vertex/veo-3.1-generate-preview",
+					size: "1920x1080",
+					seconds: 8,
+				});
+
+				const text = await response.text();
+				expect(response.status, text).toBe(200);
+				expect(JSON.parse(text).error).toEqual(answer);
+			},
+		);
+
+		describe("a create answer that is already finished", () => {
+			const accountText = "Quota exceeded for projects/our-cloud-project";
+			const veo = {
+				model: "google-vertex/veo-3.1-generate-preview",
+				size: "1280x720",
+				seconds: 8,
+			};
+			const grok = {
+				model: "xai/grok-imagine-video-1-5-lite",
+				size: "1280x720",
+				seconds: 6,
+			};
+			const muse = {
+				model: "meta/muse-video-2.0",
+				size: "1280x720",
+				seconds: 4,
+			};
+			const omni = {
+				model: "google-ai-studio/gemini-omni-1.1-flash",
+				seconds: 5,
+			};
+			const error = { code: "quota_exceeded", message: accountText };
+			const googleError = { code: 8, message: accountText };
+			const failures = [
+				{
+					name: "google-vertex",
+					body: veo,
+					answer: { name: "operations/1", done: true, error: googleError },
+				},
+				{
+					name: "xai done",
+					body: grok,
+					answer: { request_id: "xai-1", status: "done", error },
+				},
+				{
+					name: "xai failed",
+					body: grok,
+					answer: { request_id: "xai-1", status: "failed", error },
+				},
+				{
+					name: "meta",
+					body: muse,
+					answer: { id: "video_1", status: "completed", error },
+				},
+				{
+					name: "meta with a plain text",
+					body: muse,
+					answer: { id: "video_1", status: "completed", error: accountText },
+				},
+				{
+					name: "bytedance",
+					body: { model: "bytedance/seedance-2-5", seconds: 5, audio: false },
+					answer: {
+						id: "task-1",
+						status: "succeeded",
+						error,
+						usage: { completion_tokens: 100_000 },
+					},
+				},
+				{
+					name: "google-ai-studio",
+					body: omni,
+					answer: { id: "int-1", status: "completed", error: googleError },
+				},
+				{
+					name: "google-ai-studio error list",
+					body: omni,
+					answer: { id: "int-1", status: "completed", errors: [googleError] },
+				},
+				{
+					name: "google-ai-studio failed error list",
+					body: omni,
+					answer: { id: "int-1", status: "failed", errors: [googleError] },
+				},
+			];
+
+			async function seedKey(key: "platform" | "own", model: string) {
+				const provider = model.split("/")[0];
+				vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+				if (provider === "google-vertex") {
+					vi.stubEnv("LLM_GOOGLE_VERTEX_BASE_URL", mockServerUrl);
+					vi.stubEnv("GOOGLE_CLOUD_PROJECT", "managed-video-project");
+					vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+				}
+				await (key === "own" ? seedOwnKey : seedPlatformKeys)(provider);
+			}
+
+			async function submitWithWebhook(body: Record<string, unknown>) {
+				const response = await submit({
+					...body,
+					callback_url: "https://example.com/hook",
+					callback_secret: "test-secret",
+				});
+				const text = await response.text();
+				expect(response.status, text).toBe(200);
+				return JSON.parse(text);
+			}
+
+			/** Everything a job can charge, after two passes of the worker. */
+			async function settle(id: string) {
+				for (let pass = 0; pass < 2; pass++) {
+					await db
+						.update(tables.videoJob)
+						.set({ nextPollAt: new Date(0) })
+						.where(eq(tables.videoJob.id, id));
+					await processPendingVideoJobs();
+					await batchProcessLogs();
+				}
+				const job = await db.query.videoJob.findFirst({ where: { id } });
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				const events = await db.query.webhookDeliveryLog.findMany({
+					where: { videoJobId: id },
+				});
+				const organization = await db.query.organization.findFirst({
+					where: { id: "org-id" },
+				});
+				const apiKey = await db.query.apiKey.findFirst({
+					where: { id: "token-id" },
+				});
+				const providerKeys = await db.query.providerKey.findMany();
+				return {
+					job,
+					log: logs[0],
+					events: events.map((event) => event.eventType),
+					charged: {
+						cost: Number(logs[0].cost),
+						credits: Number(
+							new Decimal(100).minus(organization?.credits ?? 0).toFixed(6),
+						),
+						apiKey: Number(apiKey?.usage),
+						providerKeys: providerKeys.reduce(
+							(sum, key) => sum + Number(key.usage),
+							0,
+						),
+						spendCounter: Number(
+							Number(
+								await redisClient.get(spendDailyKey("org-id", Date.now())),
+							).toFixed(6),
+						),
+					},
+				};
+			}
+
+			const nothing = {
+				cost: 0,
+				credits: 0,
+				apiKey: 0,
+				providerKeys: 0,
+				spendCounter: 0,
+			};
+
+			test.each(
+				failures.flatMap((failure) => [
+					{ ...failure, key: "platform" as const },
+					{ ...failure, key: "own" as const },
+				]),
+			)(
+				"with an error is a failed job that costs nothing: $name, $key key",
+				async ({ key, body, answer }) => {
+					await seedKey(key, body.model);
+					const calls = mockUpstream(200, answer);
+
+					const created = await submitWithWebhook(body);
+
+					expect(created.status).toBe("failed");
+					if (key === "platform") {
+						expect(created.error).toEqual({
+							code: "upstream_error",
+							message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+						});
+					} else {
+						expect(created.error.message).toBe(accountText);
+					}
+
+					const { job, log, events, charged } = await settle(created.id);
+					expect(job).toMatchObject({
+						status: "failed",
+						cost: 0,
+						completedAt: expect.any(Date),
+						upstreamCreateResponse: { llmgateway_reserved_spend_usd: 0 },
+					});
+					expect(job?.error).toEqual(created.error);
+					expect(events).toEqual(["video.failed"]);
+					expect(charged).toEqual(nothing);
+					// The outcome is known, so nothing is polled.
+					expect(calls).toHaveLength(1);
+					expect(log).toMatchObject({
+						hasError: true,
+						finishReason: "upstream_error",
+						errorDetails: { responseText: accountText },
+						upstreamResponse: {
+							status: "failed",
+							error: { message: accountText },
+						},
+					});
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						key === "platform" ? PLATFORM_PROVIDER_ERROR_MESSAGE : accountText,
+					);
+				},
+			);
+
+			test.each([
+				{
+					...alibaba,
+					answer: {
+						output: {
+							task_id: "task-1",
+							task_status: "FAILED",
+							code: "Throttling",
+							message: accountText,
+						},
+					},
+				},
+				{
+					...atlascloud,
+					answer: {
+						code: 200,
+						data: { id: "task-1", status: "failed", error: accountText },
+					},
+				},
+				{
+					...minimax,
+					answer: {
+						task_id: "task-1",
+						status: "Fail",
+						base_resp: { status_code: 0, status_msg: accountText },
+					},
+				},
+				{
+					...fal,
+					answer: {
+						request_id: "task-1",
+						status: "COMPLETED",
+						error: accountText,
+					},
+				},
+			])(
+				"with an error fails at the first status poll: $provider",
+				async ({ provider, body, answer }) => {
+					await seedKey("platform", provider);
+					mockUpstream(200, answer);
+
+					const created = await submitWithWebhook(body);
+					expect(created).toMatchObject({ status: "queued", error: null });
+
+					const { job, events, charged } = await settle(created.id);
+					expect(job).toMatchObject({
+						status: "failed",
+						error: { message: PLATFORM_PROVIDER_ERROR_MESSAGE },
+					});
+					expect(events).toEqual(["video.failed"]);
+					expect(charged).toEqual(nothing);
+				},
+			);
+
+			const video = { bytesBase64Encoded: "AAAA", mimeType: "video/mp4" };
+			const emptyError = { code: "", message: "" };
+
+			test.each(
+				[
+					{
+						name: "google-vertex",
+						body: veo,
+						answer: {
+							name: "operations/1",
+							done: true,
+							response: { videos: [video] },
+						},
+						status: "completed",
+						price: 3.2,
+					},
+					{
+						name: "meta with an empty error",
+						body: muse,
+						answer: { id: "video_1", status: "completed", error: emptyError },
+						status: "completed",
+						price: 0.32,
+					},
+					{
+						name: "xai",
+						body: grok,
+						answer: { request_id: "xai-1", status: "done", error: emptyError },
+						status: "queued",
+						price: 0.18,
+					},
+				].flatMap((success) => [
+					{ ...success, key: "platform" as const },
+					{ ...success, key: "own" as const },
+				]),
+			)(
+				"without an error completes and is charged once: $name, $key key",
+				async ({ key, body, answer, status, price }) => {
+					await seedKey(key, body.model);
+					mockUpstream(200, answer);
+
+					const created = await submitWithWebhook(body);
+					expect(created.status).toBe(status);
+
+					const { job, events, charged } = await settle(created.id);
+					expect(job).toMatchObject({ status: "completed" });
+					expect(events).toEqual(["video.completed"]);
+					expect(charged).toEqual({
+						cost: price,
+						credits: key === "platform" ? price : 0,
+						apiKey: price,
+						providerKeys: price,
+						spendCounter: key === "platform" ? price : 0,
+					});
+				},
+			);
+
+			test.each([
+				{
+					name: "google-vertex",
+					body: veo,
+					running: { name: "operations/1", done: false },
+					failed: { name: "operations/1", done: true, error: googleError },
+				},
+				{
+					name: "xai with an error",
+					body: grok,
+					running: { request_id: "xai-1", status: "pending", error },
+					failed: { status: "failed", error },
+				},
+			])(
+				"a job still running is queued and can fail later: $name",
+				async ({ body, running, failed }) => {
+					await seedKey("platform", body.model);
+					mockUpstream(200, running);
+
+					const created = await submitWithWebhook(body);
+					expect(created).toMatchObject({ status: "queued", error: null });
+
+					vi.restoreAllMocks();
+					mockUpstream(200, failed);
+					const { job, events, charged } = await settle(created.id);
+					expect(job).toMatchObject({
+						status: "failed",
+						error: { message: PLATFORM_PROVIDER_ERROR_MESSAGE },
+					});
+					expect(events).toEqual(["video.failed"]);
+					expect(charged).toEqual(nothing);
+				},
+			);
+
+			test("without a video is charged once as before: google-ai-studio", async () => {
+				await seedKey("platform", omni.model);
+				mockUpstream(200, { id: "int-1", status: "completed" });
+
+				const created = await submitWithWebhook(omni);
+				expect(created.status).toBe("completed");
+
+				const { job, events, charged } = await settle(created.id);
+				expect(job).toMatchObject({ status: "completed" });
+				expect(events).toEqual(["video.completed"]);
+				expect(charged).toEqual({
+					cost: 0.5068,
+					credits: 0.5068,
+					apiKey: 0.5068,
+					providerKeys: 0.5068,
+					spendCounter: 0.5068,
+				});
+			});
+
+			describe("a status check that calls a job done", () => {
+				const xaiRunning = { request_id: "xai-1", status: "pending" };
+				const xaiVideo = { url: "https://example.com/v.mp4", duration: 6 };
+				const xaiNoVideo = { url: "", duration: 6, respect_moderation: false };
+				const veoRunning = { name: "operations/1", done: false };
+				const free = { usage: { cost_in_usd_ticks: 0 } };
+				const keys = ["platform", "own"] as const;
+				const firstFrame = "data:image/png;base64,aGVsbG8=";
+
+				async function runJob(
+					key: "platform" | "own",
+					body: { model: string; image?: { image_url: string } },
+					running: Record<string, unknown>,
+					done: Record<string, unknown>,
+				) {
+					await seedKey(key, body.model);
+					mockUpstream(200, running);
+					const created = await submitWithWebhook(body);
+					expect(created.status).toBe("queued");
+
+					vi.restoreAllMocks();
+					mockUpstream(200, done);
+					return await settle(created.id);
+				}
+
+				test.each(
+					[
+						{ name: "an error", answer: { error, video: xaiVideo } },
+						{ name: "an error as a text", answer: { error: accountText } },
+						{ name: "an empty video", answer: { video: xaiNoVideo } },
+						{ name: "no video at all", answer: {} },
+					].flatMap((entry) => keys.map((key) => ({ ...entry, key }))),
+				)(
+					"charges nothing when xAI reports a cost of zero for $name, $key key",
+					async ({ key, answer }) => {
+						const { job, log, events, charged } = await runJob(
+							key,
+							{ ...grok, image: { image_url: firstFrame } },
+							xaiRunning,
+							{ ...answer, ...free, status: "done" },
+						);
+						expect(job).toMatchObject({ status: "completed" });
+						expect(events).toEqual(["video.completed"]);
+						expect(charged).toEqual(nothing);
+						expect(log).toMatchObject({
+							videoOutputCost: 0,
+							imageInputCost: 0,
+						});
+					},
+				);
+
+				test.each([
+					{
+						name: "xai with a video, cost zero",
+						body: grok,
+						running: xaiRunning,
+						done: { status: "done", video: xaiVideo, ...free },
+						price: 0.18,
+					},
+					{
+						name: "xai with a video and an empty error, cost zero",
+						body: grok,
+						running: xaiRunning,
+						done: {
+							status: "done",
+							video: xaiVideo,
+							error: { code: "", message: "" },
+							...free,
+						},
+						price: 0.18,
+					},
+					{
+						name: "xai with a video from an earlier answer, cost zero",
+						body: grok,
+						running: { ...xaiRunning, video: xaiVideo },
+						done: { status: "done", ...free },
+						price: 0.18,
+					},
+					{
+						name: "xai no video with a cost and a first frame",
+						body: { ...grok, image: { image_url: firstFrame } },
+						running: xaiRunning,
+						done: { status: "done", usage: { cost_in_usd_ticks: 1 } },
+						price: 0.19,
+					},
+					...[
+						{ name: "with a cost", usage: { cost_in_usd_ticks: 1 } },
+						{ name: "without a cost", usage: {} },
+						{ name: "with an empty cost", usage: { cost_in_usd_ticks: null } },
+						{ name: "without usage", usage: undefined },
+					].flatMap(({ name, usage }) => [
+						{
+							name: `xai error ${name}`,
+							body: grok,
+							running: xaiRunning,
+							done: { status: "done", error, usage },
+							price: 0.18,
+						},
+						{
+							name: `xai no video ${name}`,
+							body: grok,
+							running: xaiRunning,
+							done: { status: "done", video: xaiNoVideo, usage },
+							price: 0.18,
+						},
+					]),
+					{
+						name: "meta error",
+						body: muse,
+						running: { id: "video_1", status: "queued" },
+						done: { id: "video_1", status: "completed", error, ...free },
+						price: 0.32,
+					},
+					{
+						name: "google-vertex filtered",
+						body: veo,
+						running: veoRunning,
+						done: {
+							name: "operations/1",
+							done: true,
+							response: {
+								raiMediaFilteredCount: 1,
+								raiMediaFilteredReasons: ["Blocked. Support codes: 1"],
+							},
+						},
+						price: 3.2,
+					},
+					{
+						name: "google-vertex without a video",
+						body: veo,
+						running: veoRunning,
+						done: { name: "operations/1", done: true, response: {} },
+						price: 3.2,
+					},
+					{
+						name: "bytedance without a video",
+						body: {
+							model: "bytedance/seedance-2-5",
+							size: "1280x720",
+							seconds: 5,
+							audio: false,
+						},
+						running: { id: "task-1", status: "queued" },
+						done: {
+							id: "task-1",
+							status: "succeeded",
+							content: {},
+							usage: { completion_tokens: 108_000 },
+						},
+						price: 1.1556,
+					},
+					{
+						name: "alibaba without a video",
+						body: alibaba.body,
+						running: { output: { task_id: "task-1", task_status: "PENDING" } },
+						done: { output: { task_id: "task-1", task_status: "SUCCEEDED" } },
+						price: 0.2,
+					},
+					{
+						name: "atlascloud without a video",
+						body: atlascloud.body,
+						running: { code: 200, data: { id: "task-1", status: "created" } },
+						done: {
+							code: 200,
+							data: { id: "task-1", status: "completed", outputs: [] },
+						},
+						price: 0.42,
+					},
+					{
+						name: "minimax hailuo without a video",
+						body: minimax.body,
+						running: { task_id: "task-1", base_resp: { status_code: 0 } },
+						done: {
+							task_id: "task-1",
+							status: "Success",
+							base_resp: { status_code: 0 },
+						},
+						price: 0.2802,
+					},
+					{
+						name: "minimax h3 without a video",
+						body: {
+							model: "minimax/minimax-h3",
+							size: "1366x768",
+							seconds: 5,
+						},
+						running: { id: "task-1" },
+						done: { task: { id: "task-1", status: "succeeded" } },
+						price: 0.4,
+					},
+				])(
+					"is charged once as before: $name",
+					async ({ body, running, done, price }) => {
+						const { job, events, charged } = await runJob(
+							"platform",
+							body,
+							running,
+							done,
+						);
+						expect(job).toMatchObject({ status: "completed" });
+						expect(events).toEqual(["video.completed"]);
+						expect(charged).toEqual({
+							cost: price,
+							credits: price,
+							apiKey: price,
+							providerKeys: price,
+							spendCounter: price,
+						});
+					},
+				);
+			});
+		});
+
+		describe("a refused request inside an HTTP 200", () => {
+			const accountText = "Not allowed for projects/our-cloud-project";
+			const requestText = "The duration is not supported";
+			const refusals = [
+				{
+					target: minimax,
+					reply: (text: string) => ({
+						base_resp: { status_code: 2013, status_msg: text },
+					}),
+				},
+				{
+					target: alibaba,
+					reply: (text: string) => ({
+						code: "InvalidParameter",
+						message: text,
+					}),
+				},
+			];
+
+			test.each(refusals)(
+				"shows no account wording on a $target.provider platform key",
+				async ({ target, reply }) => {
+					await seedPlatformKeys(target.provider);
+					mockUpstream(200, reply(accountText));
+
+					const response = await submit(target.body);
+
+					const text = await response.text();
+					expect(response.status, text).toBe(502);
+					expect(JSON.parse(text).error).toEqual({
+						message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+						type: "invalid_request_error",
+						param: null,
+						code: null,
+					});
+					const log = await expectOnlyLog(502, accountText);
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						PLATFORM_PROVIDER_REJECTION_MESSAGE,
+					);
+				},
+			);
+
+			test.each(refusals)(
+				"is neutral on a $target.provider platform key that is out of funds",
+				async ({ target, reply }) => {
+					await seedPlatformKeys(target.provider);
+					mockUpstream(200, reply("insufficient balance"));
+
+					await expectNeutral(await submit(target.body));
+					await expectOnlyLog(502, "insufficient balance");
+				},
+			);
+
+			test.each(
+				refusals.flatMap((refusal) => [
+					{ ...refusal, key: "own", text: "insufficient balance" },
+					{ ...refusal, key: "platform", text: requestText },
+					{ ...refusal, key: "own", text: requestText },
+					{ ...refusal, key: "own", text: accountText },
+				]),
+			)(
+				"keeps the reason on a $target.provider $key key: $text",
+				async ({ target, reply, key, text }) => {
+					await (key === "own" ? seedOwnKey : seedPlatformKeys)(
+						target.provider,
+					);
+					mockUpstream(200, reply(text));
+
+					const response = await submit(target.body);
+
+					expect(response.status).toBe(502);
+					expect((await response.json()).error.message).toContain(text);
+				},
+			);
+		});
+
+		test.each([
+			{ key: "platform", seed: seedPlatformKeys },
+			{ key: "own", seed: seedOwnKey },
+		])("names no host in a network error on a $key key", async ({ seed }) => {
+			await seed(alibaba.provider);
+			const original = globalThis.fetch;
+			vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (!url.startsWith(mockServerUrl)) {
+					return await original(input, init);
+				}
+				throw new TypeError("connect ECONNREFUSED relay.invented.example:443");
+			});
+
+			const response = await submit(alibaba.body);
+
+			expect(response.status).toBe(500);
+			expect(await response.text()).not.toContain("invented");
+		});
+		test.each([
+			{ key: "platform", seed: seedPlatformKeys },
+			{ key: "own", seed: seedOwnKey },
+		])(
+			"a video prompt refused by Google reads as a content filter block on a $key key",
+			async ({ key, seed }) => {
+				const text =
+					"Input blocked: The prompt could not be submitted. The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy. Try rephrasing the prompt.";
+				await seed("google-ai-studio");
+				mockUpstream(200, { id: "interaction", status: "in_progress" });
+				const created = await submit({
+					model: "google-ai-studio/gemini-omni-1.1-flash",
+					seconds: 5,
+				});
+				expect(created.status).toBe(200);
+				const { id } = await created.json();
+				const error = { code: 13, message: text };
+				mockUpstream(200, { id: "interaction", status: "failed", error });
+
+				await processPendingVideoJobs();
+
+				const response = await app.request(`/v1/videos/${id}`, { headers });
+				expect(response.status).toBe(200);
+				const body = await response.json();
+				expect(body.status).toBe("failed");
+				expect(body.error).toEqual({
+					code: "13",
+					message: text,
+					...(key === "own" && {
+						details: { code: "13", message: text, details: error },
+					}),
+				});
+				expect(JSON.stringify(body)).not.toContain("retry later");
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				expect(logs[0]).toMatchObject({
+					finishReason: "content_filter",
+					unifiedFinishReason: "content_filter",
+					cost: 0,
+				});
+				expect(toCustomerLog(logs[0]).errorDetails?.responseText).toBe(text);
+			},
+		);
+
+		describe("guards", () => {
+			test.each([
+				{ status: 400, attempts: 1 },
+				{ status: 403, attempts: 2 },
+			])(
+				"a provider content filter $status keeps its status and text",
+				async ({ status, attempts }) => {
+					await seedPlatformKeys(alibaba.provider);
+					const calls = mockUpstream(status, {
+						code: "data_inspection_failed",
+						error: { message: "The prompt was refused" },
+					});
+
+					const response = await submit(alibaba.body);
+
+					expect(response.status).toBe(status);
+					expect((await response.json()).error.message).toBe(
+						"The prompt was refused",
+					);
+					expect(calls).toHaveLength(attempts);
+					if (status === 400) {
+						const logs = await waitForLogs(1);
+						expect(logs).toHaveLength(1);
+						expect(logs[0]).toMatchObject({
+							finishReason: "content_filter",
+							unifiedFinishReason: "content_filter",
+							hasError: false,
+							errorDetails: {
+								statusCode: 400,
+								responseText: "The prompt was refused",
+							},
+						});
+					}
+				},
+			);
+
+			test.each([alibaba, kling, fal])(
+				"a blocked safety identifier keeps its status and is not rotated on $body.model",
+				async (target: VideoCase) => {
+					await seedPlatformKeys(target.provider);
+					const calls = mockUpstream(403, {
+						error: { code: "identifier_blocked", message: "Request rejected" },
+					});
+
+					const response = await submit(target.body);
+
+					expect(response.status).toBe(403);
+					expect((await response.json()).error.message).toContain(
+						"safety identifier",
+					);
+					expect(calls).toHaveLength(1);
+				},
+			);
+
+			test.each(
+				[400, 413, 422].flatMap((status) => [
+					{ status, key: "platform", seed: seedPlatformKeys },
+					{ status, key: "own", seed: seedOwnKey },
+				]),
+			)(
+				"a real client error $status keeps its status and text on a $key key",
+				async ({ status, seed }) => {
+					await seed(alibaba.provider);
+					const calls = mockUpstream(status, {
+						error: { message: "Invalid value for 'duration'" },
+					});
+
+					const response = await submit(alibaba.body);
+
+					expect(response.status).toBe(status);
+					expect((await response.json()).error.message).toBe(
+						"Invalid value for 'duration'",
+					);
+					expect(calls).toHaveLength(1);
+				},
+			);
+
+			test("MiniMax's answer to an invalid prompt keeps its text", async () => {
+				await seedPlatformKeys(minimax.provider);
+				mockUpstream(200, {
+					base_resp: {
+						status_code: 1026,
+						status_msg: "input new_sensitive",
+					},
+				});
+
+				const response = await submit(minimax.body);
+
+				expect(response.status).toBe(502);
+				expect((await response.json()).error.message).toBe(
+					"MiniMax video API error: input new_sensitive (code 1026)",
+				);
+			});
+		});
+	});
+
 	describe("tiered gateway content filter", () => {
 		const MODERATION_URL = "https://api.openai.com/v1/moderations";
 		let moderationInputs: unknown[] = [];
@@ -3707,7 +7016,10 @@ describe("videos", () => {
 			});
 		}
 
-		function spyModeration(release?: Promise<void>) {
+		function spyModeration(
+			release?: Promise<void>,
+			categoryScores: Record<string, number> = { violence: 0.97 },
+		) {
 			moderationInputs = [];
 			const originalFetch = globalThis.fetch;
 			return vi
@@ -3726,9 +7038,7 @@ describe("videos", () => {
 							JSON.stringify({
 								id: "modr-video",
 								model: "omni-moderation-latest",
-								results: [
-									{ flagged: true, category_scores: { violence: 0.97 } },
-								],
+								results: [{ flagged: true, category_scores: categoryScores }],
 							}),
 							{ status: 200, headers: { "Content-Type": "application/json" } },
 						);
@@ -3847,6 +7157,91 @@ describe("videos", () => {
 				});
 			} finally {
 				releaseModeration();
+				fetchSpy.mockRestore();
+				if (previousKey === undefined) {
+					delete process.env.LLM_OPENAI_API_KEY;
+				} else {
+					process.env.LLM_OPENAI_API_KEY = previousKey;
+				}
+			}
+		});
+
+		test("blocks on the fallback verdict when the deciding check fails", async () => {
+			await seedXai();
+			await harness.setContentFilterSettings({
+				providerIds: ["xai"],
+				enforce: true,
+				shadowClassifiers: ["internal"],
+				decidingFailureFallback: "enforce",
+			});
+			vi.stubEnv("LLM_OPENAI_API_KEY", "sk-openai-test");
+			vi.stubEnv("LLM_CONTENT_FILTER_INTERNAL_URL", "https://classifier.test");
+			const originalFetch = globalThis.fetch;
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = new URL(
+						typeof input === "string" || input instanceof URL
+							? input
+							: input.url,
+					);
+					if (url.href === MODERATION_URL) {
+						return Response.json({ error: "down" }, { status: 503 });
+					}
+					if (url.origin === "https://classifier.test") {
+						return Response.json({
+							tags: ["child_exploitation"],
+							reasons: ["minor_sexual_content"],
+							block: true,
+							score: 0.97,
+						});
+					}
+					return await originalFetch(input, init);
+				});
+
+			try {
+				const res = await createVideo("video-tier-fallback");
+				expect(res.status).toBe(403);
+				expect((await res.json()).error.message).toBe(
+					GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				);
+				expect(await db.query.videoJob.findFirst()).toBeUndefined();
+				expect(await waitForPendingWork(5000)).toBe(0);
+				const logs = await db.query.log.findMany({
+					where: { requestId: { eq: "video-tier-fallback" } },
+				});
+				// The block's row alone: the 403 is not logged a second time.
+				expect(logs).toHaveLength(1);
+				const [log] = logs;
+				expect(log?.finishReason).toBe("llmgateway_content_filter");
+				expect(log?.gatewayContentFilterEvaluation).toMatchObject({
+					action: "passed",
+					fallback: { classifier: "internal", action: "blocked" },
+				});
+			} finally {
+				fetchSpy.mockRestore();
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("points a child-safety block to help resources", async () => {
+			await seedXai();
+			await harness.setContentFilterSettings({
+				providerIds: ["xai"],
+				enforce: true,
+			});
+			const previousKey = process.env.LLM_OPENAI_API_KEY;
+			process.env.LLM_OPENAI_API_KEY = "sk-openai-test";
+			const fetchSpy = spyModeration(undefined, { "sexual/minors": 0.02 });
+
+			try {
+				const res = await createVideo("video-tier-blocked-csam");
+				expect(res.status).toBe(403);
+				expect((await res.json()).error.message).toBe(
+					GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				);
+				expect(await db.query.videoJob.findFirst()).toBeUndefined();
+			} finally {
 				fetchSpy.mockRestore();
 				if (previousKey === undefined) {
 					delete process.env.LLM_OPENAI_API_KEY;
@@ -4072,6 +7467,134 @@ describe("videos", () => {
 				delete process.env.LLM_GOOGLE_VERTEX_TEST_SIGNED_URL_BASE_URL;
 			}
 		}
+	});
+
+	describe("text a job row stores", () => {
+		beforeEach(async () => {
+			vi.stubEnv("LLM_GOOGLE_CLOUD_PROJECT", "provider-project");
+			vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+			vi.stubEnv("LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET", "vertex-test-bucket");
+			await db
+				.update(tables.organization)
+				.set({ retentionLevel: "retain" })
+				.where(eq(tables.organization.id, "org-id"));
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"vertex-test-token",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "google-vertex",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				options: { google_vertex_project_id: "provider-project" },
+			});
+		});
+
+		async function submit(
+			fields: Record<string, unknown>,
+			headers: Record<string, string> = {},
+		) {
+			return await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"x-debug": "true",
+					...headers,
+				},
+				body: JSON.stringify({
+					model: "google-vertex/veo-3.1-generate-preview",
+					prompt: "An alpine lake at sunrise",
+					seconds: 8,
+					...fields,
+				}),
+			});
+		}
+
+		test.each([
+			{ prompt: "a\0b" },
+			{ callback_url: "https://example.com/hook", callback_secret: "a\0b" },
+		])("rejects a NUL character before submitting %j", async (fields) => {
+			const response = await submit(fields);
+			expect(response.status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+			expect(await db.query.videoJob.findMany()).toHaveLength(0);
+		});
+
+		test("rejects a deeply nested body before submitting it", async () => {
+			let nested: unknown = 1;
+			for (let level = 0; level < 300; level++) {
+				nested = { "1": nested };
+			}
+			const response = await submit({ extra: nested });
+			expect(response.status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+		});
+
+		test("stores a submitted job without debug payload when the insert fails", async () => {
+			const realInsert = db.insert.bind(db);
+			let failures = 0;
+			vi.spyOn(db, "insert").mockImplementation(((
+				table: typeof tables.videoJob,
+			) => {
+				if (table === tables.videoJob && failures++ === 0) {
+					throw new RangeError("Maximum call stack size exceeded");
+				}
+				return realInsert(table);
+			}) as never);
+
+			const response = await submit({});
+
+			expect(response.status).toBe(200);
+			expect(getMockVideos()).toHaveLength(1);
+			const [job] = await db.query.videoJob.findMany();
+			expect(job.id).toBe((await response.json()).id);
+			expect(job.upstreamCreateResponse).not.toHaveProperty(
+				"llmgateway_raw_request",
+			);
+			expect(job.upstreamCreateResponse).toHaveProperty(
+				"llmgateway_requested_duration_seconds",
+				8,
+			);
+		});
+
+		test("logs the finished video of a request with a long id", async () => {
+			const requestId = randomBytes(6_000).toString("base64");
+			const response = await submit({}, { "x-request-id": requestId });
+			expect(response.status).toBe(200);
+			const echoed = response.headers.get("x-request-id")!;
+			expect(echoed).toHaveLength(512);
+
+			setMockVideoStatus(getMockVideos()[0].id, "completed");
+			await processPendingVideoJobs();
+
+			const logs = await db.query.log.findMany();
+			expect(logs).toMatchObject([{ requestId: echoed }]);
+			expect(logs[0].cost).toBeGreaterThan(0);
+		});
+
+		test("stores the job of a prompt with a lone surrogate", async () => {
+			const response = await submit({ prompt: "A lake \ud83d" });
+			expect(response.status).toBe(200);
+			expect(getMockVideos()).toHaveLength(1);
+			expect(await db.query.videoJob.findMany()).toMatchObject([
+				{
+					prompt: "A lake \ufffd",
+					upstreamCreateResponse: {
+						llmgateway_raw_request: { prompt: "A lake \ufffd" },
+					},
+				},
+			]);
+		});
 	});
 
 	test("/v1/videos accepts 10 second google-vertex jobs", async () => {
@@ -5559,6 +9082,59 @@ describe("Seedance pricing regressions", () => {
 			expect(getMockVideo(job!.upstreamId)?.referenceVideoUrls).toEqual(
 				referenceVideos,
 			);
+		},
+	);
+
+	test.each([
+		{ model: "seedance-2-6", size: "1920x1080", resolution: "1080p" },
+		{ model: "seedance-2-6-flash", size: "1280x720", resolution: "720p" },
+		{ model: "seedance-2-5-flash", size: "1280x720", resolution: "720p" },
+	])(
+		"reserves the 30-second maximum for $model with seconds -1",
+		async ({ model, size, resolution }) => {
+			const mapping = models
+				.find((entry) => entry.id === model)!
+				.providers.find(
+					(entry) => entry.providerId === "bytedance",
+				)! as ProviderModelMapping;
+			const expected = new Decimal(
+				mapping.perSecondPrice![`${resolution}_video`] ??
+					mapping.perSecondPrice!.default_video,
+			)
+				.mul(30)
+				.toNumber();
+			const body = {
+				model: `bytedance/${model}`,
+				seconds: -1,
+				size,
+				audio: false,
+			};
+
+			await harness.setOrganizationCredits(
+				new Decimal(expected).minus("0.01").toString(),
+			);
+			const blocked = await submit(body);
+			expect(blocked.status).toBe(402);
+			expect(getMockVideos()).toHaveLength(0);
+
+			await harness.setOrganizationCredits("100");
+			await clearCache();
+			const accepted = await submit(body);
+			expect(accepted.status).toBe(200);
+			const created = await accepted.json();
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id } },
+			});
+			expect(
+				Number(
+					(job?.upstreamCreateResponse as Record<string, unknown> | null)
+						?.llmgateway_reserved_spend_usd,
+				),
+			).toBeCloseTo(expected);
+			expect(getMockVideo(job!.upstreamId)?.requestBody).toMatchObject({
+				duration: -1,
+				resolution,
+			});
 		},
 	);
 });

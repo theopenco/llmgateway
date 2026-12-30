@@ -7,98 +7,64 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Audio Studio"
-- tapOn: "Audio model 1: Choose"
-- tapOn:
-    id: "field-search-models"
-- inputText: "tts-1"
-- tapOn: "Done typing"
-- tapOn: "Choose TTS-1"
-- tapOn: "Compare another audio model"
-- tapOn: "Audio model 2: Choose"
-- tapOn:
-    id: "field-search-models"
-- inputText: "gpt-4o-mini-tts"
-- tapOn: "Done typing"
-- tapOn: "Choose GPT-4o Mini TTS"
-- scrollUntilVisible:
-    element:
-      id: "field-words-to-speak"
-    direction: DOWN
-    centerElement: true
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Audio model: .*"
+      SEARCH: ${output.speech2Id}
+      NAME: ${output.speech2Name}
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Compare another model"
+      SEARCH: ${output.speechId}
+      NAME: ${output.speechName}
 - tapOn:
     id: "field-words-to-speak"
 - inputText: ${output.audioPrompt}
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element: "Generate speech"
-    direction: DOWN
-- tapOn: "Generate speech"
-- scrollUntilVisible:
-    element:
+- tapOn: "Create speech"
+- extendedWaitUntil:
+    visible:
       text: "Play"
-      below: "tts-1"
-      enabled: true
-    direction: DOWN
-    centerElement: true
+      below: ${output.speech2Name}
     timeout: 30000
 - tapOn:
     text: "Play"
-    below: "tts-1"
+    below: ${output.speech2Name}
     waitToSettleTimeoutMs: 200
 - extendedWaitUntil:
     visible: "Replay"
-    timeout: 15000
+    timeout: 20000
 - scrollUntilVisible:
     element:
       text: "Play"
-      below: "gpt-4o-mini-tts"
-      enabled: true
+      below: ${output.speechName}
     direction: DOWN
-    centerElement: true
+    timeout: 30000
 - tapOn:
     text: "Play"
-    below: "gpt-4o-mini-tts"
+    below: ${output.speechName}
     waitToSettleTimeoutMs: 200
 - extendedWaitUntil:
     visible:
       text: "Replay"
-      below: "gpt-4o-mini-tts"
-    timeout: 15000
+      below: ${output.speechName}
+    timeout: 20000
 - launchApp
 - runFlow: helpers/organization.yaml
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Audio Studio"
-- scrollUntilVisible:
-    element:
-      id: "field-search-audio"
-    direction: DOWN
-    centerElement: true
+- tapOn: "Your audio"
 - tapOn:
-    id: "field-search-audio"
+    id: "field-search-your-audio"
 - inputText: ${output.audioPrompt}
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element: '${"Play saved audio: " + output.audioPrompt}'
-    direction: DOWN
-- tapOn: '${"Play saved audio: " + output.audioPrompt}'
-- scrollUntilVisible:
-    element: "Generate speech"
-    direction: UP
+- pressKey: Enter
+- tapOn: ${"Open " + output.audioPrompt}
 - scrollUntilVisible:
     element:
       text: "Play"
-      below: "gpt-4o-mini-tts"
-      enabled: true
+      below: ${output.speechName}
     direction: DOWN
-    centerElement: true
-- tapOn:
-    text: "Play"
-    below: "gpt-4o-mini-tts"
-    waitToSettleTimeoutMs: 200
-- extendedWaitUntil:
-    visible:
-      text: "Replay"
-      below: "gpt-4o-mini-tts"
-    timeout: 15000
+    timeout: 30000

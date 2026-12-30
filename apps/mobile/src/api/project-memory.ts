@@ -1,5 +1,5 @@
 import { client, queryClient } from "@/api/client";
-import { ensureGatewayKey } from "@/api/gateway-key";
+import { withGatewayKey } from "@/api/gateway-fetch";
 
 import type { Reply } from "@/api/reply";
 
@@ -29,16 +29,17 @@ export async function rememberProjectExchange({
 		return;
 	}
 	try {
-		const token = await ensureGatewayKey(billingProjectId);
-		const { data } = await client.POST("/chat-projects/{id}/memories/extract", {
-			params: { path: { id: knowledgeProjectId } },
-			body: {
-				userMessage: userMessage.slice(0, 8000),
-				assistantMessage: reply.content.slice(0, 8000),
-			},
-			headers: { "x-llmgateway-key": token },
-			signal: AbortSignal.timeout(90_000),
-		});
+		const { data } = await withGatewayKey(billingProjectId, (token) =>
+			client.POST("/chat-projects/{id}/memories/extract", {
+				params: { path: { id: knowledgeProjectId } },
+				body: {
+					userMessage: userMessage.slice(0, 8000),
+					assistantMessage: reply.content.slice(0, 8000),
+				},
+				headers: { "x-llmgateway-key": token },
+				signal: AbortSignal.timeout(90_000),
+			}),
+		);
 		if (!data) {
 			throw new Error("The project memory response was not returned.");
 		}

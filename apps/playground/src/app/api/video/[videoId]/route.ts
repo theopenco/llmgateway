@@ -5,7 +5,7 @@ import {
 	getGatewayErrorMessage,
 	readGatewayResponseBody,
 } from "@/app/api/video/utils";
-import { getPlaygroundKeyForRequest } from "@/lib/constants";
+import { readPlaygroundKey } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
 
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
@@ -47,8 +47,8 @@ export async function GET(
 
 	const { videoId } = await params;
 
-	const cookieStore = await cookies();
-	const apiKey = getPlaygroundKeyForRequest(cookieStore);
+	// A status read never issues or rotates a key.
+	const apiKey = readPlaygroundKey(await cookies(), req.headers);
 
 	if (!apiKey) {
 		return NextResponse.json({ error: "Missing API key" }, { status: 400 });

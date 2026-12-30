@@ -9,5 +9,12 @@ appId: io.llmgateway.lounge
     point: "37%,19%"
 - eraseText: 80
 - inputText: "lounge-knowledge"
-- tapOn:
-    point: "18%,41%"
+# The search result can take a few seconds to appear.
+- retry:
+    maxRetries: 3
+    commands:
+      - tapOn:
+          point: "18%,34%"
+      - extendedWaitUntil:
+          visible: ".*lounge-knowledge.md.*"
+          timeout: 8000

@@ -16,8 +16,8 @@ Use the canonical snapshot ID shown in the [models directory](https://llmgateway
 when you need a specific release. A provider's upstream deployment name is not a
 canonical ID. The original ID keeps naming the original release: when a provider's
 deployment moves to a newer snapshot, its mapping moves to the dated ID and the
-original ID keeps only providers still serving the original weights. Requests are
-never redirected from one canonical ID to another.
+original ID keeps only providers still serving the original weights. A request for
+one canonical ID never redirects to another unless you supply an explicit [model chain](#ordered-model-fallback).
 
 Update provider-pinned requests, dynamic routes, model allowlists, and session
 configuration before retiring mappings stop serving. Sessions do not alias one
@@ -37,7 +37,9 @@ including mappings with no traffic in the selected window. Airside listings use
 their filed prices. Inactive listings remain visible but are excluded from scoring.
 Approved, active Airside carriers participate in automatic provider selection and
 fallback using their filed prices and capabilities, including carriers defined
-entirely in Airside. Inactive or unapproved carriers remain visible but are
+entirely in Airside. A carrier's approved [traffic discount and landing
+fee](/learn/airside-fares) also change the price it competes at; developers pay
+the filed price less the discount. Inactive or unapproved carriers remain visible but are
 excluded from scoring. A provider prefix is optional, including when multiple
 carriers list a model that is absent from the static catalogue.
 
@@ -68,9 +70,25 @@ An organization can also carry a provider access restriction set by LLM Gateway.
 Automatic provider selection checks `reasoning_effort` (or `reasoning.effort`)
 against each mapping's declared `reasoningEfforts` before scoring. A mapping that
 does not accept the requested level is excluded, including for `auto`, `smart`,
-dynamic routes, session reuse, and fallback. The gateway does not substitute
-another level for an effort you supplied. If no eligible mapping remains, the
+dynamic routes, session reuse, and fallback. If no eligible mapping remains, the
 request fails before reaching a provider.
+
+A request that names a provider skips that check. OpenAI, Azure, Mistral and Z.ai
+are known to reject levels a mapping does not declare, and so is inference.net for
+some DeepSeek levels. There the gateway sends the next higher declared level, or
+the highest one when none is higher. For example, `medium` becomes `high` on a
+deployment that accepts `low`, `high` and `max`, and `none` becomes `low` on a
+model that always reasons. On these providers a level below everything the model
+accepts is raised to `minimal` or `low` at most. When the model's lowest level is
+`medium` or higher, the request fails with a `400` that names the supported
+levels, so switching reasoning off does not bill for `medium` or `high`.
+
+Other providers do not have that limit. Some receive a thinking budget or a
+thinking level instead, and a level the model does not list can rise to `high`
+there: `low` does on a Gemini model that only lists `high`. The rest receive the
+level unchanged and can answer with an error. See
+[Applied effort](/features/reasoning#applied-effort) for each case and for how the
+response reports the level that was applied.
 
 `none` can use a non-reasoning mapping; a reasoning mapping with declared efforts
 must explicitly accept `none`. Mappings without declared efforts retain the
@@ -78,6 +96,21 @@ legacy reasoning-capability check, but rank behind mappings that declare the
 requested effort: they serve it only when no declared mapping remains. See the
 live [models page](https://llmgateway.io/models) for each deployment's supported
 efforts.
+
+## Image-count compatibility
+
+Some deployments cap how many images one chat request may carry, counted across
+every message. Provider selection skips a deployment whose declared cap the
+request exceeds, including for `auto`, session reuse, and fallback, so a session
+that crosses the cap mid-conversation moves to a provider that accepts it. The
+session moves once and stays there, and the turn that moves it pays the full input
+price because the new provider's prompt cache starts cold. When the gateway picks the provider, the log lists each skipped one under filtered
+providers with the reason `more images than the provider accepts per request`;
+providers skipped after a rate limit are not listed. The cap comes from the model
+catalogue, else from LLM Gateway's own setting for the listing, else from the
+[carrier's tested limit](/features/airside#images-per-request). A request that names a capped
+provider, or a model without another deployment, fails with a `400` that states
+the cap before reaching the provider.
 
 ## Global Provider Rate Limits
 
@@ -118,8 +151,8 @@ A limit of `0` permits only requests exempt under its mode: **strict** blocks
 all matching requests, **soft** allows existing session pins, and **lax** also
 allows explicit provider requests. Zero caps cannot be used as a last resort
 for non-exempt traffic. Routing can choose an available alternative; if no
-eligible initial route remains, the gateway returns `429`. Exempt requests
-still increment both configured counters.
+eligible initial route remains, the gateway returns `429`, or `503` if the
+request named the provider. Exempt requests still increment both configured counters.
 
 Lax caps apply to automatic provider selection under every routing strategy,
 including dynamic provider ordering. Auto model selection excludes exhausted
@@ -157,6 +190,19 @@ provider/session pins. A provider pin does not normally pin a particular account
 so round robin can affect account-local prompt-cache hits. Required credential
 pins, including encrypted-reasoning replays, still take precedence. Organization
 BYOK keys and environment credentials retain their existing selection behavior.
+
+### OpenAI moderation
+
+An administrator can spread OpenAI moderation calls over all eligible platform
+keys (admin → Content filter; off by default). It covers
+[`/v1/moderations`](/features/moderations) and the gateway's own content filter
+calls, whatever each key's selection strategy, and environment keys too. Each
+call starts at the next key, then fails over as usual. A key that answered `429`
+is passed over until its `retry-after` ends while a healthy key is free; when
+none is, the usual order applies. The setting does not change which keys may
+serve a call, and other endpoints keep their order. OpenAI's limits apply to
+each organization and project, so spreading helps only when the keys belong to
+different ones.
 
 ### Dedicated credentials
 
@@ -406,6 +452,70 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 	prompt-cache–aware routing those plans depend on.
 </Callout>
 
+### Price ceilings and performance targets
+
+`POST /v1/chat/completions` accepts three optional fields. Requests without them
+route exactly as described elsewhere on this page.
+
+```json
+{
+	"model": "glm-4.7",
+	"messages": [{ "role": "user", "content": "Hello!" }],
+	"max_price": { "input": 0.000001, "output": 0.000005 },
+	"preferred_max_latency": 2,
+	"preferred_min_throughput": 40
+}
+```
+
+#### `max_price`
+
+A **hard ceiling in USD per token**, not per million tokens or per request. The
+example allows up to $1 per million input tokens and $5 per million output
+tokens. Set `input`, `output` or both, each a number of at least `0`; equality
+is allowed, and `0` requires a known zero rate.
+
+The gateway compares catalogue rates (see the [models page](https://llmgateway.io/models)),
+before discounts:
+
+- Input covers the base input rate and every cache and modality input rate;
+  output covers the base output rate and image and audio output rates.
+- Both base rates must be known, even if only one side is capped.
+- A `priority` service tier is checked at its tier price. A `flex` request is
+  checked at standard rates, since a provider may serve it at those.
+- Routes priced by context tier, peak schedule, or per second, image, video,
+  character, audio hour or page, and routes without catalogue pricing, are
+  never eligible.
+
+The ceiling removes routes before a provider is chosen, for `auto`, `smart`,
+dynamic routes, model IDs, provider and region pins, and session pins. Retries
+only move to providers and keys inside the ceiling. It narrows what IAM allows
+and never widens IAM pricing rules. It does not cover separate fees such as web
+search or storage, or what a provider bills directly on your own key. Requests
+with `max_price` skip the response cache.
+
+When no eligible route fits, or an explicit provider or region pin is over the
+ceiling, the request fails before inference with `400` and the message "No
+eligible provider has known, fixed token rates within max_price."
+
+#### `preferred_max_latency` and `preferred_min_throughput`
+
+Positive numbers: seconds to the first token, and output tokens per second.
+They are preferences, not timeouts or guarantees. The gateway compares them
+with the recent average time to first token and throughput that routing already
+tracks for each provider and region of the model, at the request's service tier.
+A route without recent measurements does not meet a target.
+
+Routes meeting **every** target rank first, then normal scoring applies within
+each group. Explicit provider order and healthy session pins still take
+precedence, and routes below the low-uptime fallback threshold get no
+preference. Other routes stay available for fallback. If no route meets the
+targets, normal ranking applies. Coding plans reject these two fields with
+`400`.
+
+With [ordered model fallback](#ordered-model-fallback), every model in the chain
+uses these fields. A `max_price` rejection is not a provider outage, so it ends
+the chain.
+
 ### Anthropic safeguards
 
 A nonempty `safeguards` body with its paired dated beta makes server-side review
@@ -418,6 +528,10 @@ relax this requirement; a beta header alone does not enable it.
 See [Claude Code auto mode](/features/anthropic-endpoint#auto-mode-safeguard-review)
 for upstream availability and the opt-out that restores broader routing with
 billed client-side classifier requests.
+
+### Tools added mid-conversation
+
+When a conversation [adds tools after its start](/features/mid-conversation-tools), automatic model and provider selection, session pins, and retries keep to providers that take them in place. If there is none, routing is unchanged and the tools are declared up front.
 
 ### Sticky Session Routing
 
@@ -474,13 +588,19 @@ Sessions on models with provider-bound reasoning keep their eligible provider th
 
 The selection reason in routing metadata shows `session-sticky` when a request was pinned via a session id.
 
+#### Conversations without a session id
+
+Requests without a session id still keep a conversation on one provider when its prompt is at least **%routing.thresholds.cachePromptTokens% tokens**. The gateway identifies the conversation by its opening messages (system or developer messages plus the first user message), which every later turn repeats, and pins it to the provider and region that served its latest turn. The pin lasts **%routing.sticky.ttlSeconds% seconds** after the most recent turn.
+
+The pinned provider is kept even when another provider scores better, because leaving it bills the whole prompt prefix again. The conversation moves when that provider drops below **%routing.sticky.uptimeThreshold%%** uptime or is no longer an eligible candidate. Unlike a session pin, this pin does not affect [automatic retry & fallback](#automatic-retry--fallback). When a fallback provider serves a turn, the pin moves to that provider. The selection reason shows `conversation-sticky`. A session id is still the most reliable signal, so clients that have one should send it.
+
 <Callout type="info">
 	Sticky routing optimizes for cache locality over per-request churn. Once a
 	session is pinned it stays on its provider even if a cheaper or faster
 	alternative becomes momentarily available, since the prompt-cache savings
 	typically outweigh the difference — but the initial pick still respects price
-	and priority. Requests without a session id are unaffected and continue to use
-	the weighted smart-routing algorithm.
+	and priority. Short requests without a session id are unaffected and continue
+	to use the weighted smart-routing algorithm.
 </Callout>
 
 ### Airside verification routing
@@ -496,7 +616,7 @@ session and DevPass routing is unchanged.
 
 ### Provider-Specific Routing
 
-To use a specific provider without any fallbacks, prefix the model name with the provider name followed by a slash. This also reaches deployments with a smaller context window than the model's largest, which routing by model ID skips:
+To request a specific provider, prefix the model name with the provider name followed by a slash. This also reaches deployments with a smaller context window than the model's largest, which routing by model ID skips:
 
 ```bash
 # Use OpenAI specifically
@@ -518,7 +638,19 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-A pin is never rerouted: if the provider's mapping for the model has been deactivated, the request returns `410` instead of falling back. Drop the provider prefix to route to an active provider.
+<Callout type="warn">
+	**A provider prefix alone does not guarantee that only this provider sees your
+	request.** Another provider can serve it when the one you named has [low
+	uptime](#low-uptime-protection), is over a platform limit, or is switched off
+	on our side. If you pin for data residency or because of a contract with the
+	provider, also send [`X-No-Fallback:
+	true`](#disabling-fallback-with-x-no-fallback-header): the request then goes
+	to the provider you named or fails.
+</Callout>
+
+The response shows both: `metadata.requested_provider` is the provider you named, `metadata.used_provider` the one that answered. Streamed `/v1/responses` replies do not carry these two fields; look up the request in your activity log instead. While the provider you named is healthy, the request goes there, and if it fails there, it is not retried on another provider.
+
+A pin to a deactivated mapping is not rerouted: the request returns `410` instead of falling back. When the provider now serves a newer model in its place, the error message names the exact id to use. Otherwise, drop the provider prefix to route to an active provider. A model whose mappings are all deactivated also returns `410`; when it has a replacement or a `-latest` alias, the error message names it.
 
 <Callout type="info">
 	Provider-specific routing is not available on **DevPass coding plans** —
@@ -562,6 +694,8 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 If your provider key stores an explicit region, that region acts like a lock and LLMGateway will only use that region for provider-specific requests. If no explicit region is configured on the provider key, provider-specific requests can still score all eligible regions for that provider.
 
+[Rerank](/features/rerank) models that AWS Bedrock serves from one region are the exception: on Amazon's public endpoints they are called there whatever region your key names. A key set to Europe is not sent to such a model outside the EU, and hybrid mode does not fall back to credits. A base URL that is a proxy, private endpoint or GovCloud address is used as configured, also with a key set to Europe; where it forwards requests is up to that endpoint. See [AWS Bedrock](/integrations/aws-bedrock#model-not-available-error) for the details.
+
 Routing metadata reflects this:
 
 - Dynamic provider-region selection shows all eligible regional scores that were considered
@@ -591,7 +725,9 @@ On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidat
 
 When you specify a provider explicitly, LLMGateway checks the provider's recent uptime (from the time-decayed metrics window described above). If the uptime falls below %routing.retry.lowUptimeFallbackThreshold%%, the system automatically routes your request to the best available alternative provider to ensure reliability. This protects your application from providers experiencing temporary issues. The fallback threshold (default `90%`) is configurable. Models with [provider-bound reasoning](#smart-routing-algorithm) skip this reroute, since the alternative provider would reject the conversation's reasoning payloads.
 
-An explicitly requested provider that has exhausted a [global provider rate limit](#global-provider-rate-limits) without an applicable exemption is likewise rerouted to the best available alternative. With `X-No-Fallback: true` the request is rejected with a `429` instead. When no alternative is available, the request proceeds on the requested provider anyway — unless the exceeded cap is lax-mode or zero, which is still enforced with a `429`.
+An explicitly requested provider that has exhausted a [global provider rate limit](#global-provider-rate-limits) without an applicable exemption is likewise rerouted to the best available alternative. With `X-No-Fallback: true` the request is rejected with a `429` instead. When no alternative is available, the request proceeds on the requested provider anyway — unless the exceeded cap is lax-mode, which is still enforced with a `429`. A cap of zero means the provider is switched off: if the request cannot be moved, it returns a `503` that names the provider.
+
+After either reroute, the request is no longer tied to the provider you named: if the substitute fails, it [falls back](#automatic-retry--fallback) to the remaining providers like a request without a provider. It does not go back to the provider it was moved away from. If every substitute fails too, the error names the provider you requested, with `code: "pinned_provider_unavailable"`.
 
 <Callout type="info">
 	If the requested provider has low uptime but no alternative providers are
@@ -627,6 +763,63 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 When the `X-No-Fallback` header is used, the routing metadata in logs will include `noFallback: true` to indicate that fallback was disabled for that request.
 
+## Ordered model fallback
+
+Send `models` to `POST /v1/chat/completions` to choose your own fallback order
+across models. Requests without `models` route exactly as described in the rest
+of this page.
+
+```bash
+curl https://api.llmgateway.io/v1/chat/completions \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4o-mini",
+    "models": ["gpt-4o"],
+    "messages": [{"role": "user", "content": "Summarize this conversation."}]
+  }'
+```
+
+- `models` holds 1 to 3 [model IDs](https://llmgateway.io/models) of up to 256
+  characters each, provider-prefixed IDs included. If you also send `model`, it
+  goes first, and the combined list must stay within 3 distinct IDs.
+- The request needs `messages`. It cannot be combined with `prompt`, a prompt
+  reference, `web_search`, `web_search_options` or a `web_search` tool. Any of
+  these, a duplicate or a fourth ID returns `400` with type
+  `invalid_request_error` and code `invalid_parameters`.
+- Only `/v1/chat/completions` accepts `models`. Sponsored onboarding requests
+  with `models` return `400` "Model chains require a direct chat completions
+  request".
+
+Each model runs as its own request: normal access, residency, capability and
+spending checks, then the [automatic provider fallback](#automatic-retry--fallback)
+below. A chain tries every eligible provider of a model instead of the configured
+retry count, and makes no same-key retries. When the last attempt of a model
+fails before any output, the next model starts if the failure was a timeout, a
+connection error, or an upstream `500`, `502`, `503`, `504` or `529` that is
+not a content, policy, credential, quota or rate-limit error. For JSON responses
+a connection reset counts only before the first body byte. An SSE stream that
+ends with only keepalives, lifecycle events or `[DONE]` counts as an outage.
+
+The chain stops, and the last model's error is returned, when:
+
+- the error is a client error, an access or IAM denial, a content block, a rate
+  limit (including `429`), an exhausted budget or a client disconnect;
+- a provider or key rate limit refused a retry, or a provider cap applies to the
+  model (fallback models never take the pinned-provider exemption);
+- `X-No-Fallback: true` is set, or the conversation replays provider-bound
+  reasoning (OpenAI encrypted reasoning, Gemini thought signatures);
+- streaming output or reasoning has started (a stream is never restarted on
+  another model);
+- 24 upstream attempts (credentials, providers and models together) have been
+  made, or the gateway deadline passed.
+
+The session ID stays the same, but provider pins are scoped to each model. The
+serving model's pricing applies; check `metadata.used_model`,
+`metadata.used_provider` and `usage` in the response or the final stream usage
+chunk. Every failed attempt is logged with `retried: true` and links to the
+serving request's log. Chains skip the response cache.
+
 ## Automatic Retry & Fallback
 
 When using model ID routing (without a provider prefix), LLMGateway automatically retries failed requests on alternate providers. This happens transparently within the same API call — your application receives the successful response as if nothing went wrong.
@@ -642,7 +835,7 @@ When using model ID routing (without a provider prefix), LLMGateway automaticall
 Request → Provider A (500 error) → Provider B (200 OK) → Response
 ```
 
-Both streaming and non-streaming requests support automatic retry. A streaming request is retried when the provider fails before sending any output, including an error event that follows only stream lifecycle events such as `response.created`. Once output has reached the client, a later error ends the stream instead.
+Both streaming and non-streaming requests support automatic retry. A streaming request is retried when the provider fails before sending any output, including an error event or a dropped connection that follows only stream lifecycle events such as `response.created` or the start of a reasoning block with no visible text yet. On some providers the opening chunk already counts as output, even without text. A failure is no longer retried after about 4 MB of events without output. Outside model chains (`models`), a stream that the provider closes normally without any output is not retried either. Until the first output arrives, the stream carries only keepalive comments. Once output has reached the client, a later error ends the stream instead.
 
 ### What Triggers a Retry
 
@@ -651,20 +844,22 @@ Retries are triggered by failures classified as **provider-side or gateway-side 
 - **5xx errors** (500 Internal Server Error, 502 Bad Gateway, 503 Service Unavailable, etc.)
 - **Timeouts** (upstream provider took too long to respond)
 - **Connection failures** (network errors, DNS failures, etc.)
-- **Upstream rate limits** (a `429` from the provider)
-- **Provider account and mapping problems** — an upstream `401`/`403` (bad provider credentials), `402` (provider account out of funds), `404`/`405` (model or endpoint mapping gap), and a few specific `400` bodies that indicate the same kinds of gateway-side problems
+- **Upstream rate limits and conflicts** (a `429` or `409` from the provider)
+- **Upstream failures reported as a 4xx** — a `408` (the provider timed out reading the request) or a `424` (something the provider depends on failed)
+- **Provider account and mapping problems** — an upstream `401`/`403` (bad provider credentials), `402` (provider account out of funds or quota), `404`/`405` (model or endpoint mapping gap), and a few specific `400` bodies that indicate the same kinds of gateway-side problems
 
 Retries are **not** triggered by:
 
 - **4xx client errors** — a request that is genuinely invalid (validation errors, unsupported parameters) fails the same way everywhere, so it is passed through with its original status instead of retried
 - **Content filter responses** (Azure ResponsibleAI, etc.)
+- **A blocked safety identifier**, whatever its status code: it covers the whole organization, so no other key, region or provider is tried (see [Error Handling](/resources/error-handling#upstream-provider-errors))
 
 ### When Retry Is Disabled
 
 Automatic retry to a different provider is disabled when:
 
 - The `X-No-Fallback: true` header is set
-- A specific provider is requested (e.g., `openai/gpt-4o`)
+- A specific provider is requested (e.g., `openai/gpt-4o`), unless the gateway [already moved the request](#low-uptime-protection) to another one
 - The request replays signed Gemini thought parts on a model that returns them — another provider would reject them. Image models and other models without reasoning keep fallback. OpenAI encrypted reasoning does not block fallback: the retry is sent without it (see below).
 - No alternative providers are available for the requested model
 - The maximum retry count (default 2) has been exhausted
@@ -754,6 +949,8 @@ Every provider attempt — both failed and successful — is recorded in the `ro
 
 This matters most in **hybrid** mode, where a request that fails on your own key falls back to LLM Gateway's credential: both attempts appear in the same `routing` array, and only `credentialSource` tells them apart — `apiKeyHash` is an opaque fingerprint that says two attempts used different keys, not which key was yours. The same value is stored on the log as `routingMetadata.usedCredentialSource` for the credential that ultimately served the request, and is shown as a **your key** / **LLM Gateway key** badge in the dashboard's routing view.
 
+In activity logs, a failed `platform` attempt that the provider answered with 401, 402, 403 or 429 is shown as 502: the problem is on our side, not with your key, credits or limits. A request that was itself refused, for example for its content, keeps its status.
+
 #### Which of your keys ran
 
 A `byok` attempt also carries the key itself: `providerKeyId`, and `providerKeyLabel` — the key as it is named on your [provider keys](https://llmgateway.io/dashboard) page (its name, or its masked token when it has none). So when several of your keys are configured for a provider and the gateway rotates between them, each attempt says which one it used instead of leaving you to decode a fingerprint.
@@ -838,7 +1035,7 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Free Models Only
 
-When using auto routing, you can restrict the selection to only free models (models with zero input and output pricing) by setting the `free_models_only` parameter to `true`:
+With `"model": "auto"` or `"model": "smart"`, set `free_models_only` to `true` to restrict selection to models marked free. A model with no text token price may still charge per image, second, or request.
 
 ```bash
 # Auto route to free models only
@@ -852,16 +1049,11 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-<Callout type="success">
-	Adding even a small amount of credits to your account (e.g., $10) will
-	immediately upgrade your free model rate limits from 5 requests per 10 minutes
-	to 20 requests per minute (free-model use still requires a verified email).
-</Callout>
-
 <Callout type="info">
-	The `free_models_only` parameter only works with auto routing (`"model":
-	"auto"`). If no free models are available that meet your request requirements,
-	the API will return an error.
+	Free model availability changes. If no eligible free model matches, routing
+	returns `400`. For `smart`, the search stays within your configured list.
+	Free-model usage requires a verified email and is subject to [rate
+	limits](/resources/rate-limits#free-models).
 </Callout>
 
 ### Reasoning models only
@@ -897,9 +1089,8 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 ```
 
 <Callout type="info">
-	The `no_reasoning` parameter only works with auto routing (`"model": "auto"`).
-	If no non-reasoning models are available that meet your request requirements,
-	the API will return an error.
+	`no_reasoning` filters candidates for `auto` and `smart` routing. If no
+	eligible non-reasoning model matches, routing returns `400`.
 </Callout>
 
 <Callout type="success">

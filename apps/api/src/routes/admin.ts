@@ -4,6 +4,15 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	ACCOUNT_LIMIT_MODES,
+	BRAKE_MODES,
+	getSignInProtectionEnvOverrides,
+	getStoredSignInProtection,
+	setSignInProtection,
+	VERIFICATION_MODES,
+} from "@/auth/sign-in-protection-settings.js";
+import { getReservedSignupDomains } from "@/auth/signup-domain-guard.js";
+import {
 	cancelOrganizationSubscriptions,
 	getCancelledOrganizationPlanState,
 	isTerminalSubscriptionError,
@@ -16,25 +25,43 @@ import {
 import {
 	ADMIN_REFUND_REASONS,
 	computeAdminRefundability,
+	describeTransaction,
 	executeAdminRefund,
+	loadRefundOriginals,
 	sumRefundsByTransaction,
 } from "@/lib/admin-refund.js";
+import {
+	type AdminAuditReport,
+	adminAuditReportsByClaim,
+	adminAuditReportSchema,
+} from "@/lib/airside-audit-reports.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import {
+	contentFilterProviderEditsSchema,
 	getContentFilterSettings,
 	getEuContentFilterSettings,
 	listContentFilterProviders,
 	setContentFilterSettings,
 	setEuContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
+import { resetLowBalanceBaseline } from "@/lib/credit-alerts.js";
 import {
 	CREDIT_PURCHASE_BLOCK_SETTING_ID,
 	isCreditPurchaseBlockEnabled,
 	isCreditPurchaseBlockForcedByEnv,
 } from "@/lib/credit-purchase-guard.js";
+import { RESEND_SENT_REF } from "@/lib/crm-integrations.js";
+import {
+	CONTACT_ADDRESS,
+	logCrmMail,
+	noteUnconfirmedMail,
+	notRecorded,
+	sendCrmMail,
+	SENT_NOT_LOGGED,
+	sharedMailbox,
+} from "@/lib/crm-mail.js";
 import {
 	EnterpriseSeatLimitError,
-	withEnterpriseSeatsForActivation,
 	withEnterpriseSeatsForPromotion,
 } from "@/lib/enterprise-seats.js";
 import {
@@ -46,7 +73,9 @@ import {
 	errorScopeSchema,
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
+import { isDefiniteRejection } from "@/lib/growth-mail.js";
 import { buildLogErrorFilter } from "@/lib/log-error-filter.js";
+import { errorClass, withoutAddresses } from "@/lib/log-safe.js";
 import {
 	mappingErrorShapesSchema,
 	mappingErrorWindowSchema,
@@ -58,17 +87,32 @@ import {
 	errorTimelineSchema,
 	resolveMappingErrorWindow,
 } from "@/lib/mapping-error-shapes.js";
+import { deleteMemberRemovals } from "@/lib/member-removals.js";
 import { modeSplitFields } from "@/lib/mode-split.js";
 import {
 	getModelErrorRateAlertsSettings,
 	setModelErrorRateAlertsSettings,
 } from "@/lib/model-error-rate-alerts.js";
+import {
+	describeUnblock,
+	requireBlockDetails,
+	unblockOrganization,
+} from "@/lib/organization-blocks.js";
 import { buildOrganizationSearchFilter } from "@/lib/organization-search.js";
 import {
 	getOrganizationTimeseries,
 	organizationTimeseriesQuery,
 	organizationTimeseriesSchema,
 } from "@/lib/organization-timeseries.js";
+import {
+	draftShownFromToken,
+	enforceSendGuard,
+	growthProspectsFor,
+	issueDraftToken,
+	resolveOutreachAccounts,
+	sendGuardFields,
+	withOutreachLock,
+} from "@/lib/outreach-guard.js";
 import { managedProviderKeyName } from "@/lib/provider-key-label.js";
 import { PG_INTEGER_MAX } from "@/lib/provider-key-rate-limits.js";
 import { parseReferralBonusPercent } from "@/lib/referral-bonus.js";
@@ -87,6 +131,11 @@ import {
 	getThreeDSecureEnvOverride,
 	setForcedThreeDSecureMode,
 } from "@/lib/three-d-secure.js";
+import { canVerifyEmails } from "@/lib/unverified-account-gate.js";
+import {
+	countUserOrganizations,
+	resolveUserOrganizationLimit,
+} from "@/lib/user-organization-limit.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { getStripe } from "@/routes/payments.js";
 import {
@@ -113,6 +162,7 @@ import {
 	getBlockedSignupEmailDomains,
 	setBlockedSignupEmailDomains,
 } from "@/utils/email-domain-blocking.js";
+import { withTimeout } from "@/utils/email.js";
 import {
 	HOURLY_BUCKET_THRESHOLD_MINUTES,
 	fillIdleHistory,
@@ -129,7 +179,9 @@ import { resolveInvoiceBillingDetails } from "@/utils/plan-billing.js";
 import { scrubMessagesBase64 } from "@/utils/scrub-messages-base64.js";
 
 import { getOrgTierQualifyingSpendUsd } from "@llmgateway/actions";
+import { corporateDomain } from "@llmgateway/actions/crm";
 import { logAuditEvent } from "@llmgateway/audit";
+import { publishCreditChanges } from "@llmgateway/cache";
 import {
 	aliasedTable,
 	and,
@@ -138,11 +190,11 @@ import {
 	avgEffectiveTtftSql,
 	cdb,
 	computeAirsideAdjustment,
+	countMappingHistoryOnce,
 	db,
 	desc,
 	effectiveTtftTotals,
 	eq,
-	excludeRegionalMappingRows,
 	gte,
 	inArray,
 	invalidateOrganizationsCache,
@@ -169,8 +221,15 @@ import {
 	globalProviderKeyModelStats,
 	globalSourceStats,
 	rootModelIdSql,
+	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	lockOrganizationBlocks,
+	ORGANIZATION_BLOCK_CATEGORIES,
+	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
+	type OrganizationBlockDetails,
+	recordOrganizationBlock,
+	retainSessionAddresses,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -187,10 +246,17 @@ import {
 	MAX_BULK_BLOCK_ORGANIZATIONS,
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
+	CONTENT_FILTER_FALLBACK_MODES,
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
+	CHILD_SAFETY_MIN_THRESHOLD,
+	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
+	lowTrustSexualImagesSettingsSchema,
 	euContentFilterSettingsInputSchema,
+	imageSafetySettingsSchema,
+	videoSafetySettingsSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
@@ -198,10 +264,17 @@ import {
 	isValidSystemBannerLink,
 	LOG_ERROR_TYPES,
 	modelErrorRateAlertsSettingsSchema,
+	RESPONSES_ARCHIVE_SETTING_ID,
+	MODERATION_MODEL_ID,
+	MODERATION_PROVIDER_ID,
 	parseUsedModel,
 	resolveTrustTierOverride,
 	SYSTEM_BANNER_SEVERITIES,
 } from "@llmgateway/shared";
+import {
+	ACCOUNT_BLOCK_REASONS,
+	type AccountBlockReason,
+} from "@llmgateway/shared/account-block";
 import { AIRSIDE_BILLING_MODES } from "@llmgateway/shared/airside-billing";
 import {
 	getResendClient,
@@ -217,6 +290,10 @@ import {
 	ENTERPRISE_FEATURES,
 	normalizeEnterpriseFeatures,
 } from "@llmgateway/shared/enterprise-features";
+import {
+	UNVERIFIED_ACTION_MODES,
+	UNVERIFIED_KEY_MODES,
+} from "@llmgateway/shared/unverified-accounts";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ContentFilterSettings, SystemBanner } from "@llmgateway/shared";
@@ -623,9 +700,13 @@ const organizationSchema = z.object({
 	// verification: no credit purchases and no inference until an admin
 	// activates the account under "Flagged Accounts".
 	riskFlagged: z.boolean().optional(),
+	// Legal hold end after a child-safety report; past or null = no hold.
+	legalHoldUntil: z.string().nullable().optional(),
 	referralBonusEnabled: z.boolean().optional(),
 	referralBonusPercent: z.number().optional(),
+	referralUnlocked: z.boolean().optional(),
 	dataStreamsEnabled: z.boolean().optional(),
+	bloodGatewayEnabled: z.boolean().optional(),
 	requestLogExportEnabled: z.boolean().optional(),
 	ownerUserId: z.string().nullable().optional(),
 	ownerName: z.string().nullable().optional(),
@@ -944,6 +1025,12 @@ const memberSchema = z.object({
 		emailVerified: z.boolean(),
 		status: z.enum(["active", "deactivated"]),
 		risk: accountRiskSchema,
+		organizations: z.object({
+			count: z.number().int(),
+			limit: z.number().int(),
+			// Admin override. Null = the default limit applies.
+			limitOverride: z.number().int().nullable(),
+		}),
 	}),
 });
 
@@ -1372,11 +1459,11 @@ admin.openapi(getMetrics, async (c) => {
 			),
 			totalRefunds: sumTransactionWhere(
 				tables.transaction.amount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			refundedCredits: sumTransactionWhere(
 				tables.transaction.creditAmount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			grossCreditsRevenue: sumTransactionWhere(
 				tables.transaction.amount,
@@ -1777,11 +1864,11 @@ admin.openapi(getTimeseries, async (c) => {
 			),
 			refunds: sumTransactionWhere(
 				tables.transaction.amount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			refundedCredits: sumTransactionWhere(
 				tables.transaction.creditAmount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			devpassRevenue: sumTransactionWhere(
 				tables.transaction.amount,
@@ -1796,7 +1883,7 @@ admin.openapi(getTimeseries, async (c) => {
 			devpassRefunds: sumTransactionWhere(
 				tables.transaction.amount,
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.organization.kind, "devpass"),
 					sql`original.type IN (${sql.join(
 						[...DEV_PLAN_TX_TYPES, ...LEGACY_DEV_PLAN_TX_TYPES].map(
@@ -1815,7 +1902,7 @@ admin.openapi(getTimeseries, async (c) => {
 		.leftJoin(
 			sql`${tables.transaction} original`,
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				sql`original.id = ${tables.transaction.relatedTransactionId}`,
 			),
 		)
@@ -3009,7 +3096,10 @@ admin.openapi(getOrganizations, async (c) => {
 			.select({
 				organizationId: tables.transaction.organizationId,
 				total:
-					sql<string>`COALESCE(SUM(CASE WHEN ${tables.transaction.type} = 'credit_refund' THEN -CAST(${tables.transaction.amount} AS NUMERIC) ELSE CAST(${tables.transaction.amount} AS NUMERIC) END), 0)`.as(
+					sql<string>`COALESCE(SUM(CASE WHEN ${tables.transaction.type} IN (${sql.join(
+						REFUND_TRANSACTION_TYPES.map((t) => sql`${t}`),
+						sql`, `,
+					)}) THEN -CAST(${tables.transaction.amount} AS NUMERIC) ELSE CAST(${tables.transaction.amount} AS NUMERIC) END), 0)`.as(
 						"total",
 					),
 			})
@@ -3038,7 +3128,7 @@ admin.openapi(getOrganizations, async (c) => {
 							firstRowPerInvoiceFilter(subscriptionPaymentTypes),
 						),
 						and(
-							eq(tables.transaction.type, "credit_refund"),
+							inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 							subscriptionPaymentFilter(subscriptionRefundOriginalTx),
 						),
 					),
@@ -3349,23 +3439,23 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 					),
 				...modeSplitFields(projectHourlyStats),
 				inputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 						"inputTokens",
 					),
 				outputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 						"outputTokens",
 					),
 				cachedTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 						"cachedTokens",
 					),
 				cacheWriteTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 						"cacheWriteTokens",
 					),
 				totalTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 						"totalTokens",
 					),
 				totalCost:
@@ -3465,7 +3555,7 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				eq(refundedTopUp.organizationId, orgId),
 				eq(refundedTopUp.status, "completed"),
@@ -3729,9 +3819,12 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
 			riskFlagged: org.riskFlagged,
+			legalHoldUntil: org.legalHoldUntil?.toISOString() ?? null,
 			referralBonusEnabled: org.referralBonusEnabled,
 			referralBonusPercent: parseReferralBonusPercent(org.referralBonusPercent),
+			referralUnlocked: org.referralUnlocked,
 			dataStreamsEnabled: org.dataStreamsEnabled,
+			bloodGatewayEnabled: org.bloodGatewayEnabled,
 			requestLogExportEnabled: org.requestLogExportEnabled,
 		},
 		transactions: transactions.map((t) => ({
@@ -4013,6 +4106,7 @@ admin.openapi(getOrganizationMembers, async (c) => {
 						name: true,
 						emailVerified: true,
 						status: true,
+						organizationLimit: true,
 						...accountRiskColumns,
 					},
 				},
@@ -4042,6 +4136,10 @@ admin.openapi(getOrganizationMembers, async (c) => {
 			orderBy: { name: "asc" },
 		}),
 	]);
+	const organizationCounts = await countUserOrganizations(
+		db,
+		members.map((member) => member.userId),
+	);
 
 	return c.json({
 		members: members.map((m) => ({
@@ -4067,6 +4165,11 @@ admin.openapi(getOrganizationMembers, async (c) => {
 				emailVerified: m.user!.emailVerified,
 				status: m.user!.status,
 				risk: toAccountRisk(m.user!),
+				organizations: {
+					count: organizationCounts.get(m.userId) ?? 0,
+					limit: resolveUserOrganizationLimit(m.user!.organizationLimit),
+					limitOverride: m.user!.organizationLimit,
+				},
 			},
 		})),
 		total: members.length,
@@ -4227,23 +4330,23 @@ admin.openapi(getProjectMetrics, async (c) => {
 				),
 			...modeSplitFields(projectHourlyStats),
 			inputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 					"inputTokens",
 				),
 			outputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 					"outputTokens",
 				),
 			cachedTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 					"cachedTokens",
 				),
 			cacheWriteTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 					"cacheWriteTokens",
 				),
 			totalTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 					"totalTokens",
 				),
 			totalCost:
@@ -6328,6 +6431,23 @@ const deleteOrganizationRateLimit = createRoute({
 	},
 });
 
+/**
+ * {@link validateProviderAndModel}, plus the moderation model: it is outside
+ * the catalogue, but `/v1/moderations` is rate limited under its id.
+ */
+async function validateRateLimitTarget(
+	provider: string | null,
+	model: string | null,
+): Promise<{ error?: string }> {
+	if (
+		model === MODERATION_MODEL_ID &&
+		(provider === null || provider === MODERATION_PROVIDER_ID)
+	) {
+		return {};
+	}
+	return await validateProviderAndModel(provider, model);
+}
+
 type RateLimitType = z.infer<typeof rateLimitSchema>["limitType"];
 
 // Each row carries one window; the others stay null.
@@ -6407,7 +6527,7 @@ async function updateRateLimit(
 
 			const provider = body.provider ?? null;
 			const model = body.model ?? null;
-			const validation = await validateProviderAndModel(provider, model);
+			const validation = await validateRateLimitTarget(provider, model);
 			if (validation.error) {
 				throw new HTTPException(400, { message: validation.error });
 			}
@@ -6458,7 +6578,7 @@ admin.openapi(createGlobalRateLimit, async (c) => {
 	const model = body.model ?? null;
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -6667,6 +6787,61 @@ admin.openapi(updateDailyVerificationScope, async (c) => {
 	});
 });
 
+// --- Stored responses in object storage ---
+
+const responsesArchiveSchema = z.object({ enabled: z.boolean() }).openapi({});
+
+async function isResponsesArchiveEnabled(): Promise<boolean> {
+	const setting = await db.query.systemSetting.findFirst({
+		where: { id: RESPONSES_ARCHIVE_SETTING_ID },
+	});
+	return setting?.enabled ?? false;
+}
+
+const getResponsesArchive = createRoute({
+	method: "get",
+	path: "/settings/responses-archive",
+	request: {},
+	responses: {
+		200: {
+			content: { "application/json": { schema: responsesArchiveSchema } },
+			description: "Whether stored responses move to object storage.",
+		},
+	},
+});
+
+const updateResponsesArchive = createRoute({
+	method: "put",
+	path: "/settings/responses-archive",
+	request: {
+		body: {
+			content: { "application/json": { schema: responsesArchiveSchema } },
+		},
+	},
+	responses: {
+		200: {
+			content: { "application/json": { schema: responsesArchiveSchema } },
+			description: "Updated stored responses setting.",
+		},
+	},
+});
+
+admin.openapi(getResponsesArchive, async (c) => {
+	return c.json({ enabled: await isResponsesArchiveEnabled() });
+});
+
+admin.openapi(updateResponsesArchive, async (c) => {
+	const { enabled } = c.req.valid("json");
+	await db
+		.insert(tables.systemSetting)
+		.values({ id: RESPONSES_ARCHIVE_SETTING_ID, enabled })
+		.onConflictDoUpdate({
+			target: tables.systemSetting.id,
+			set: { enabled, updatedAt: new Date() },
+		});
+	return c.json({ enabled: await isResponsesArchiveEnabled() });
+});
+
 // --- Tiered gateway content filter ---
 
 const contentFilterSettingsResponseSchema = z
@@ -6678,20 +6853,45 @@ const contentFilterSettingsResponseSchema = z
 		enforceEnterprise: z.boolean(),
 		classifier: z.enum(CONTENT_FILTER_CLASSIFIERS),
 		shadowClassifiers: z.array(z.enum(CONTENT_FILTER_CLASSIFIERS)),
+		decidingFailureFallback: z.enum(CONTENT_FILTER_FALLBACK_MODES),
+		decidingFailureFallbackGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
+		spreadModerationKeys: z.boolean(),
 		moderateImages: z.boolean(),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+		additionalBlockGroups: z.array(
+			z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS),
+		),
 		csamScoreThreshold: z.number(),
+		// Null: same as `csamScoreThreshold`.
+		csamBlockScoreThreshold: z.number().nullable(),
+		lowTrustImageMinorsThreshold: z.number().nullable(),
 		preserveFlaggedPayloads: z.boolean(),
 		preserveFlaggedPayloadsEnterprise: z.boolean(),
 		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
+		preserveFlaggedImages: z.boolean(),
+		preserveImagesMinorsThreshold: z.number(),
+		hashFlaggedPayloadImages: z.boolean(),
+		storeImageHashes: z.boolean(),
+		storeVideoHashes: z.boolean(),
+		childSafetyReview: childSafetyReviewSettingsSchema,
+		imageSafety: imageSafetySettingsSchema,
+		videoSafety: videoSafetySettingsSchema,
+		lowTrustSexualImages: lowTrustSexualImagesSettingsSchema,
 		providers: z.array(
 			z.object({
 				id: z.string(),
 				name: z.string(),
 				color: z.string().nullable(),
+				status: z.enum(["active", "inactive"]),
+				// `unknown`: a stored id that is neither in the catalogue nor a
+				// database row.
+				source: z.enum(["catalogue", "database", "unknown"]),
+				// Share of the last hour's requests on platform keys, every
+				// endpoint included. Null while inactive or without a count.
+				recentRequestShare: z.number().nullable(),
 				enabled: z.boolean(),
 				enforced: z.boolean(),
 				devPassEnforced: z.boolean(),
@@ -6724,12 +6924,41 @@ const updateContentFilterSettingsRoute = createRoute({
 				"application/json": {
 					// Optional so a save from an older admin build keeps the stored value.
 					schema: contentFilterSettingsSchema.extend({
+						providerEdits: contentFilterProviderEditsSchema.optional(),
+						providerIds: z.array(z.string()).optional(),
+						enforceProviderIds: z.array(z.string()).optional(),
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
+						spreadModerationKeys: z.boolean().optional(),
+						decidingFailureFallback: z
+							.enum(CONTENT_FILTER_FALLBACK_MODES)
+							.optional(),
+						decidingFailureFallbackGroups: z
+							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+							.optional(),
+						additionalBlockGroups: z
+							.array(z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS))
+							.optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 							.optional(),
+						preserveFlaggedImages: z.boolean().optional(),
+						hashFlaggedPayloadImages: z.boolean().optional(),
+						storeImageHashes: z.boolean().optional(),
+						storeVideoHashes: z.boolean().optional(),
+						preserveImagesMinorsThreshold: z
+							.number()
+							.min(CHILD_SAFETY_MIN_THRESHOLD)
+							.max(1)
+							.optional(),
+						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
+						imageSafety: imageSafetySettingsSchema.optional(),
+						videoSafety: videoSafetySettingsSchema.optional(),
+						lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.optional(),
+						// Null clears the value back to `csamScoreThreshold`.
+						csamBlockScoreThreshold: z.number().min(0).max(1).nullish(),
+						lowTrustImageMinorsThreshold: z.number().min(0).max(1).nullish(),
 					}),
 				},
 			},
@@ -6745,7 +6974,15 @@ const updateContentFilterSettingsRoute = createRoute({
 	},
 });
 
-function contentFilterSettingsResponse(settings: ContentFilterSettings) {
+/** Omitted keeps the stored value; null clears it. */
+function keepOrClear(
+	input: number | null | undefined,
+	stored: number | undefined,
+): number | undefined {
+	return input === undefined ? stored : (input ?? undefined);
+}
+
+async function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 	return {
 		enabled: settings.enabled,
 		sampleRatePercent: settings.sampleRatePercent,
@@ -6754,41 +6991,89 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		enforceEnterprise: settings.enforceEnterprise,
 		classifier: settings.classifier,
 		shadowClassifiers: settings.shadowClassifiers,
+		decidingFailureFallback: settings.decidingFailureFallback,
+		decidingFailureFallbackGroups: settings.decidingFailureFallbackGroups,
 		internalScope: settings.internalScope,
 		openaiScope: settings.openaiScope,
+		spreadModerationKeys: settings.spreadModerationKeys,
 		moderateImages: settings.moderateImages,
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
+		additionalBlockGroups: settings.additionalBlockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
+		csamBlockScoreThreshold: settings.csamBlockScoreThreshold ?? null,
+		lowTrustImageMinorsThreshold: settings.lowTrustImageMinorsThreshold ?? null,
 		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
 		preserveFlaggedPayloadsEnterprise:
 			settings.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups: settings.preserveFlaggedGroups,
-		providers: listContentFilterProviders(settings),
+		preserveFlaggedImages: settings.preserveFlaggedImages,
+		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
+		storeImageHashes: settings.storeImageHashes,
+		storeVideoHashes: settings.storeVideoHashes,
+		childSafetyReview: settings.childSafetyReview,
+		imageSafety: settings.imageSafety,
+		videoSafety: settings.videoSafety,
+		lowTrustSexualImages: settings.lowTrustSexualImages,
+		providers: await listContentFilterProviders(settings),
 	};
 }
 
 admin.openapi(getContentFilterSettingsRoute, async (c) => {
 	return c.json(
-		contentFilterSettingsResponse(await getContentFilterSettings()),
+		await contentFilterSettingsResponse(await getContentFilterSettings()),
 	);
 });
 
 admin.openapi(updateContentFilterSettingsRoute, async (c) => {
-	const input = c.req.valid("json");
-	const stored = await getContentFilterSettings();
-	const settings = await setContentFilterSettings({
+	const { providerEdits, ...input } = c.req.valid("json");
+	const save = { actor: c.get("user")!, providerEdits };
+	const settings = await setContentFilterSettings(save, (stored) => ({
 		...input,
+		providerIds: input.providerIds ?? stored.providerIds,
+		enforceProviderIds: input.enforceProviderIds ?? stored.enforceProviderIds,
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
+		spreadModerationKeys:
+			input.spreadModerationKeys ?? stored.spreadModerationKeys,
+		decidingFailureFallback:
+			input.decidingFailureFallback ?? stored.decidingFailureFallback,
+		decidingFailureFallbackGroups:
+			input.decidingFailureFallbackGroups ??
+			stored.decidingFailureFallbackGroups,
+		additionalBlockGroups:
+			input.additionalBlockGroups ?? stored.additionalBlockGroups,
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups:
 			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
-	});
-	return c.json(contentFilterSettingsResponse(settings));
+		preserveFlaggedImages:
+			input.preserveFlaggedImages ?? stored.preserveFlaggedImages,
+		preserveImagesMinorsThreshold:
+			input.preserveImagesMinorsThreshold ??
+			stored.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages:
+			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
+		storeImageHashes: input.storeImageHashes ?? stored.storeImageHashes,
+		storeVideoHashes: input.storeVideoHashes ?? stored.storeVideoHashes,
+		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
+		imageSafety: input.imageSafety ?? stored.imageSafety,
+		videoSafety: input.videoSafety ?? stored.videoSafety,
+		lowTrustSexualImages:
+			input.lowTrustSexualImages ?? stored.lowTrustSexualImages,
+		csamBlockScoreThreshold: keepOrClear(
+			input.csamBlockScoreThreshold,
+			stored.csamBlockScoreThreshold,
+		),
+		lowTrustImageMinorsThreshold: keepOrClear(
+			input.lowTrustImageMinorsThreshold,
+			stored.lowTrustImageMinorsThreshold,
+		),
+	}));
+	return c.json(await contentFilterSettingsResponse(settings));
 });
 
 // The EU gateway's settings (`content_filter_eu`): internal classifier only,
@@ -6816,7 +7101,11 @@ const updateEuContentFilterSettingsRoute = createRoute({
 		body: {
 			content: {
 				// Omitted fields keep the stored value.
-				"application/json": { schema: euContentFilterSettingsInputSchema },
+				"application/json": {
+					schema: euContentFilterSettingsInputSchema.extend({
+						providerEdits: contentFilterProviderEditsSchema.optional(),
+					}),
+				},
 			},
 		},
 	},
@@ -6832,13 +7121,15 @@ const updateEuContentFilterSettingsRoute = createRoute({
 
 admin.openapi(getEuContentFilterSettingsRoute, async (c) => {
 	return c.json(
-		contentFilterSettingsResponse(await getEuContentFilterSettings()),
+		await contentFilterSettingsResponse(await getEuContentFilterSettings()),
 	);
 });
 
 admin.openapi(updateEuContentFilterSettingsRoute, async (c) => {
-	const settings = await setEuContentFilterSettings(c.req.valid("json"));
-	return c.json(contentFilterSettingsResponse(settings));
+	const { providerEdits, ...input } = c.req.valid("json");
+	const save = { actor: c.get("user")!, providerEdits };
+	const settings = await setEuContentFilterSettings(save, input);
+	return c.json(await contentFilterSettingsResponse(settings));
 });
 
 // --- Signup Country Blocking ---
@@ -7043,6 +7334,108 @@ admin.openapi(updateForceThreeDSecure, async (c) => {
 	await setForcedThreeDSecureMode(mode);
 
 	return c.json(await forceThreeDSecureState());
+});
+
+// --- Sign-in protection ---
+
+const signInProtectionModesSchema = z.object({
+	accountLimit: z.enum(ACCOUNT_LIMIT_MODES),
+	brake: z.enum(BRAKE_MODES),
+	verification: z.enum(VERIFICATION_MODES),
+	newDeviceAlerts: z.boolean(),
+	reservedDomains: z.boolean(),
+	unverifiedActions: z.enum(UNVERIFIED_ACTION_MODES),
+	unverifiedKeys: z.enum(UNVERIFIED_KEY_MODES),
+});
+
+const signInProtectionSchema = z
+	.object({
+		// The stored admin setting.
+		stored: signInProtectionModesSchema.extend({
+			verificationSince: z.string().nullable(),
+			unverifiedActionsSince: z.string().nullable(),
+		}),
+		// Env variables that override the stored setting, per measure.
+		envOverrides: signInProtectionModesSchema.partial(),
+		// Email verification needs the hosted mail setup; self-hosted ignores it.
+		hosted: z.boolean(),
+		// Whether verification mail can go out. Without it the unverified-account
+		// measures are inert.
+		canVerifyEmails: z.boolean(),
+		// What `reservedDomains` reserves when on.
+		reservedSignupDomains: z.array(z.string()),
+	})
+	.openapi({});
+
+async function signInProtectionState() {
+	const { verificationSince: _since, ...envOverrides } =
+		getSignInProtectionEnvOverrides();
+	return {
+		stored: await getStoredSignInProtection(),
+		envOverrides,
+		hosted: process.env.HOSTED === "true",
+		canVerifyEmails: canVerifyEmails(),
+		reservedSignupDomains: getReservedSignupDomains(true),
+	};
+}
+
+const getSignInProtectionRoute = createRoute({
+	method: "get",
+	path: "/settings/sign-in-protection",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: signInProtectionSchema },
+			},
+			description: "Sign-in protection measures and their modes.",
+		},
+	},
+});
+
+const updateSignInProtectionRoute = createRoute({
+	method: "put",
+	path: "/settings/sign-in-protection",
+	request: {
+		body: {
+			content: {
+				"application/json": {
+					schema: signInProtectionModesSchema.partial().openapi({}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: signInProtectionSchema },
+			},
+			description: "Updated sign-in protection.",
+		},
+	},
+});
+
+admin.openapi(getSignInProtectionRoute, async (c) => {
+	return c.json(await signInProtectionState());
+});
+
+admin.openapi(updateSignInProtectionRoute, async (c) => {
+	const update = c.req.valid("json");
+	// The gateway cannot tell whether mail is set up, so a mode that would lock
+	// accounts out for good is never stored.
+	if (
+		[update.unverifiedActions, update.unverifiedKeys].some(
+			(mode) => mode !== undefined && mode !== "off",
+		) &&
+		!canVerifyEmails()
+	) {
+		throw new HTTPException(400, {
+			message:
+				"This deployment cannot send verification emails, so unverified accounts could never verify. Set up email delivery first.",
+		});
+	}
+	await setSignInProtection(update);
+	return c.json(await signInProtectionState());
 });
 
 // --- Model error-rate Discord alerts ---
@@ -7510,7 +7903,7 @@ admin.openapi(createOrganizationRateLimit, async (c) => {
 	}
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -7657,7 +8050,21 @@ const getAvailableRateLimitOptions = createRoute({
 });
 
 admin.openapi(getAvailableRateLimitOptions, async (c) => {
-	return c.json(await getProviderModelOptions());
+	const options = await getProviderModelOptions();
+	return c.json({
+		...options,
+		mappings: [
+			...options.mappings,
+			{
+				providerId: MODERATION_PROVIDER_ID,
+				providerName: "OpenAI",
+				modelId: MODERATION_MODEL_ID,
+				modelName: "OpenAI Moderation",
+				family: "openai",
+				source: "catalogue" as const,
+			},
+		],
+	});
 });
 
 // ==================== Provider & Model Stats ====================
@@ -7924,7 +8331,7 @@ admin.openapi(getProviderStats, async (c) => {
 					gte(mphTs, startDate),
 					lt(mphTs, endDateExclusive),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
-					excludeRegionalMappingRows(mph),
+					countMappingHistoryOnce(mph, mphTs),
 				),
 			)
 			.groupBy(mph.providerId)
@@ -9050,7 +9457,7 @@ admin.openapi(getModelDetail, async (c) => {
 					eq(mph.modelId, modelId),
 					gte(mphTs, startDate),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
-					excludeRegionalMappingRows(mph),
+					countMappingHistoryOnce(mph, mphTs),
 				),
 			)
 			.groupBy(mph.providerId),
@@ -9295,6 +9702,7 @@ admin.openapi(giftCreditsRoute, async (c) => {
 		};
 	});
 
+	void publishCreditChanges([orgId]);
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
@@ -9415,6 +9823,8 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
 
+		await resetLowBalanceBaseline(tx, orgId, creditAmount.toString());
+
 		return {
 			txn,
 			updatedCredits: String(updatedOrg.credits),
@@ -9422,6 +9832,7 @@ admin.openapi(manualCreditsRoute, async (c) => {
 	});
 	const transactionId = txn.id;
 
+	void publishCreditChanges([orgId]);
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
@@ -9449,10 +9860,10 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			}),
 		);
 	} catch (error) {
-		logger.error(
-			"Invoice email failed (manual payment); credits were added",
-			error as Error,
-		);
+		logger.error("Invoice email failed (manual payment); credits were added", {
+			organizationId: org.id,
+			error: errorClass(error),
+		});
 	}
 
 	return c.json({
@@ -9691,6 +10102,9 @@ const updateReferralBonusRoute = createRoute({
 					schema: z.object({
 						enabled: z.boolean(),
 						percent: z.number().min(0).max(1000),
+						// Waives the minimum paid top-ups for referring others. Omit to
+						// keep the current value.
+						unlocked: z.boolean().optional(),
 					}),
 				},
 			},
@@ -9704,6 +10118,7 @@ const updateReferralBonusRoute = createRoute({
 						message: z.string(),
 						referralBonusEnabled: z.boolean(),
 						referralBonusPercent: z.number(),
+						referralUnlocked: z.boolean(),
 					}),
 				},
 			},
@@ -9725,27 +10140,45 @@ const updateReferralBonusRoute = createRoute({
 admin.openapi(updateReferralBonusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { enabled, percent } = c.req.valid("json");
+	const { enabled, percent, unlocked } = c.req.valid("json");
 
-	const org = await db.query.organization.findFirst({
-		where: {
-			id: { eq: orgId },
+	// The unlock transition is audited from the locked row, so a concurrent
+	// save cannot make the recorded "from" value stale.
+	const { previousUnlocked, referralUnlocked } = await db.transaction(
+		async (tx) => {
+			const [org] = await tx
+				.select({
+					status: tables.organization.status,
+					referralUnlocked: tables.organization.referralUnlocked,
+				})
+				.from(tables.organization)
+				.where(eq(tables.organization.id, orgId))
+				.for("update")
+				.$withCache(false);
+
+			if (!org || org.status === "deleted") {
+				throw new HTTPException(404, {
+					message: "Organization not found",
+				});
+			}
+
+			const [updated] = await tx
+				.update(tables.organization)
+				.set({
+					referralBonusEnabled: enabled,
+					referralBonusPercent: percent.toString(),
+					// Omitted means unchanged: never write the flag back.
+					...(unlocked !== undefined && { referralUnlocked: unlocked }),
+				})
+				.where(eq(tables.organization.id, orgId))
+				.returning({ referralUnlocked: tables.organization.referralUnlocked });
+
+			return {
+				previousUnlocked: org.referralUnlocked,
+				referralUnlocked: updated.referralUnlocked,
+			};
 		},
-	});
-
-	if (!org || org.status === "deleted") {
-		throw new HTTPException(404, {
-			message: "Organization not found",
-		});
-	}
-
-	await db
-		.update(tables.organization)
-		.set({
-			referralBonusEnabled: enabled,
-			referralBonusPercent: percent.toString(),
-		})
-		.where(eq(tables.organization.id, orgId));
+	);
 
 	await logAuditEvent({
 		organizationId: orgId,
@@ -9756,6 +10189,9 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		metadata: {
 			enabled,
 			percent,
+			...(referralUnlocked !== previousUnlocked && {
+				referralUnlocked: { from: previousUnlocked, to: referralUnlocked },
+			}),
 		},
 	});
 
@@ -9763,6 +10199,7 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		message: "Referral bonus updated successfully",
 		referralBonusEnabled: enabled,
 		referralBonusPercent: percent,
+		referralUnlocked,
 	});
 });
 
@@ -9930,6 +10367,8 @@ const manageOrganizationRoute = createRoute({
 							.optional(),
 						// Omitted leaves the current value unchanged.
 						contentFilterLogOnly: z.boolean().optional(),
+						// Omitted leaves the current value unchanged.
+						contentFilterExempt: z.boolean().optional(),
 						// Null clears the plan term (open-ended plan).
 						planExpiresAt: planTermDateSchema,
 						planStartedAt: planTermDateSchema,
@@ -9961,6 +10400,7 @@ const manageOrganizationRoute = createRoute({
 						trustTierOverride: z.number().int().nullable(),
 						contentFilterTierOverride: z.number().int().nullable(),
 						contentFilterLogOnly: z.boolean(),
+						contentFilterExempt: z.boolean(),
 						planExpiresAt: z.string().nullable(),
 						planStartedAt: z.string().nullable(),
 						isTrialActive: z.boolean(),
@@ -9997,6 +10437,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		trustTierOverride,
 		contentFilterTierOverride,
 		contentFilterLogOnly,
+		contentFilterExempt,
 		planExpiresAt,
 		planStartedAt,
 		isTrialActive,
@@ -10086,6 +10527,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				trustTierOverride,
 				contentFilterTierOverride,
 				contentFilterLogOnly,
+				contentFilterExempt,
 				planExpiresAt: expiresAt,
 				planStartedAt: startedAt,
 				isTrialActive,
@@ -10139,6 +10581,11 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		"contentFilterLogOnly",
 		previous.contentFilterLogOnly,
 		contentFilterLogOnly,
+	);
+	recordChange(
+		"contentFilterExempt",
+		previous.contentFilterExempt,
+		contentFilterExempt,
 	);
 	recordChange(
 		"planStartedAt",
@@ -10197,6 +10644,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				? org.contentFilterTierOverride
 				: contentFilterTierOverride,
 		contentFilterLogOnly: contentFilterLogOnly ?? org.contentFilterLogOnly,
+		contentFilterExempt: contentFilterExempt ?? previous.contentFilterExempt,
 		planExpiresAt: expiresAt?.toISOString() ?? null,
 		planStartedAt: startedAt?.toISOString() ?? null,
 		isTrialActive,
@@ -10249,6 +10697,17 @@ const setOrganizationStatusRoute = createRoute({
 				"application/json": {
 					schema: z.object({
 						status: orgStatusSchema,
+						// Staff only, never shown to the customer. Both are required to
+						// disable; the comment is optional to re-enable.
+						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES).optional(),
+						internalComment: z
+							.string()
+							.trim()
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH)
+							.optional(),
+						// Re-enable only: leave members another blocked organization
+						// holds deactivated instead of refusing.
+						keepHeldMembers: z.boolean().optional(),
 					}),
 				},
 			},
@@ -10292,7 +10751,12 @@ const setOrganizationStatusRoute = createRoute({
 admin.openapi(setOrganizationStatusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { status } = c.req.valid("json");
+	const { status, category, internalComment, keepHeldMembers } =
+		c.req.valid("json");
+	const details =
+		status === "deleted"
+			? requireBlockDetails({ category, internalComment })
+			: null;
 
 	const org = await db.query.organization.findFirst({
 		where: { id: { eq: orgId } },
@@ -10302,46 +10766,42 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		throw new HTTPException(404, { message: "Organization not found" });
 	}
 
-	if (status === "deleted") {
-		assertOrganizationDeletable(org);
+	if (!details) {
+		// Re-enabling an active organization changes nothing.
+		if ((org.status ?? "active") === "active") {
+			return c.json({ message: "Organization is active", status });
+		}
+		const outcome = await unblockOrganization(orgId, user!, {
+			internalComment,
+			keepHeldMembers,
+		});
+		return c.json({ message: describeUnblock(orgId, outcome), status });
 	}
 
-	const cancelledSubscriptionIds =
-		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
+	assertOrganizationDeletable(org);
+	const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
-	): Promise<void> => {
-		await executor
+	await db.transaction(async (tx) => {
+		await lockOrganizationBlocks(tx);
+		await tx
 			.update(tables.organization)
-			.set({
-				status,
-				...(status === "active" ? { blockReason: null } : {}),
-				...(status === "deleted" ? getCancelledOrganizationPlanState() : {}),
-			})
+			.set({ status, ...getCancelledOrganizationPlanState() })
 			.where(eq(tables.organization.id, orgId));
-	};
-
-	try {
-		if (status === "active" && org.status !== "active") {
-			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
-		} else {
-			await updateOrganization(db);
-		}
-	} catch (error) {
-		if (error instanceof EnterpriseSeatLimitError) {
-			throw new HTTPException(409, { message: error.message });
-		}
-		throw error;
-	}
+		await recordOrganizationBlock(tx, {
+			organizationId: orgId,
+			...details,
+			source: "admin_disable",
+			blockedByUserId: user!.id,
+		});
+		await deleteMemberRemovals(tx, orgId);
+	});
 
 	await invalidateOrganizationsCache([orgId]);
 
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
-		action:
-			status === "deleted" ? "organization.delete" : "organization.update",
+		action: "organization.delete",
 		resourceType: "organization",
 		resourceId: orgId,
 		metadata: {
@@ -10353,13 +10813,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		},
 	});
 
-	return c.json({
-		message:
-			status === "deleted"
-				? "Organization disabled successfully"
-				: "Organization re-enabled successfully",
-		status,
-	});
+	return c.json({ message: "Organization disabled successfully", status });
 });
 
 // --- Block Organization (cancel subscriptions immediately + disable access) ---
@@ -10371,7 +10825,22 @@ const blockOrganizationRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({ reason: z.string().trim().max(1000).optional() }),
+					schema: z.object({
+						// Staff only, never shown to the customer.
+						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES),
+						internalComment: z
+							.string()
+							.trim()
+							.min(1)
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
+						// Shown to the members at sign-in and in API errors. No
+						// default: it has to be true for this block.
+						reason: z.enum(ACCOUNT_BLOCK_REASONS),
+						// Second admin confirmation: the balance the admin agreed to
+						// forfeit. Blocks an organization with credits only when it
+						// still matches the current balance.
+						confirmForfeitCredits: z.string().trim().max(64).optional(),
+					}),
 				},
 			},
 		},
@@ -10412,7 +10881,8 @@ const blockOrganizationRoute = createRoute({
 					}),
 				},
 			},
-			description: "Organization still has a positive credit balance.",
+			description:
+				"Organization still has a positive credit balance and confirmForfeitCredits does not match it.",
 		},
 	},
 });
@@ -10439,6 +10909,7 @@ async function blockSoleMemberOrganizations(
 	memberUserIds: string[],
 	adminUserId: string,
 	blockReason: string | null,
+	parent: OrganizationBlockDetails & { blockId: string },
 ): Promise<{
 	alsoBlockedOrganizationIds: string[];
 	skippedOrganizationIds: string[];
@@ -10490,14 +10961,44 @@ async function blockSoleMemberOrganizations(
 
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-		await db
-			.update(tables.organization)
-			.set({
-				status: "deleted",
-				blockReason,
-				...getCancelledOrganizationPlanState(),
-			})
-			.where(eq(tables.organization.id, org.id));
+		const blocked = await db.transaction(async (tx) => {
+			await lockOrganizationBlocks(tx);
+			// An admin may have lifted the block this one follows from meanwhile.
+			const [parentBlock] = await tx
+				.select({ id: tables.organizationBlock.id })
+				.from(tables.organizationBlock)
+				.where(
+					and(
+						eq(tables.organizationBlock.id, parent.blockId),
+						isNull(tables.organizationBlock.unblockedAt),
+					),
+				);
+			if (!parentBlock) {
+				return false;
+			}
+			await tx
+				.update(tables.organization)
+				.set({
+					status: "deleted",
+					blockReason,
+					...getCancelledOrganizationPlanState(),
+				})
+				.where(eq(tables.organization.id, org.id));
+			await recordOrganizationBlock(tx, {
+				organizationId: org.id,
+				category: parent.category,
+				internalComment: parent.internalComment,
+				source: "member_cascade",
+				customerReason: blockReason,
+				blockedByUserId: adminUserId,
+				parentBlockId: parent.blockId,
+			});
+			await deleteMemberRemovals(tx, org.id);
+			return true;
+		});
+		if (!blocked) {
+			break;
+		}
 
 		await invalidateOrganizationsCache([org.id]);
 
@@ -10531,16 +11032,24 @@ async function blockSoleMemberOrganizations(
 
 /**
  * Blocks a single organization: cancels its Stripe subscriptions, marks it
- * deleted, deactivates every member, and writes the audit entry. Shared by the
- * single-org and bulk block endpoints so both paths always apply the exact same
- * effects.
+ * deleted, deactivates every member, records the block with its internal
+ * category and comment, and writes the audit entry. Shared by the single-org
+ * and bulk block endpoints so both paths always apply the exact same effects.
  */
 async function blockOrganizationById(
 	orgId: string,
 	adminUserId: string,
-	reason?: string,
+	block: {
+		category?: string;
+		internalComment?: string;
+		reason: AccountBlockReason;
+		source: "admin" | "admin_bulk";
+	},
+	{ confirmForfeitCredits }: { confirmForfeitCredits?: string } = {},
 ): Promise<BlockOrganizationOutcome> {
-	const blockReason = reason?.trim() || null;
+	// Before any Stripe call: a block without its internal note is refused.
+	const details = requireBlockDetails(block);
+	const blockReason = block.reason;
 	const org = await db.query.organization.findFirst({
 		where: { id: { eq: orgId } },
 	});
@@ -10550,8 +11059,21 @@ async function blockOrganizationById(
 	}
 
 	// Checked before any Stripe call so a paying organization is refused without
-	// its subscriptions being cancelled first.
-	assertOrganizationDeletable(org);
+	// its subscriptions being cancelled first. An admin who confirmed forfeiting
+	// exactly the current balance blocks it anyway.
+	const balance = Number(org.credits ?? "0");
+	const forfeitConfirmed =
+		confirmForfeitCredits !== undefined &&
+		Number.isFinite(balance) &&
+		Number(confirmForfeitCredits) === balance;
+	if (!forfeitConfirmed) {
+		if (confirmForfeitCredits !== undefined && !(balance <= 0)) {
+			throw new HTTPException(409, {
+				message: `"${org.name}" now holds ${org.credits ?? "0"} in credits, not the ${confirmForfeitCredits} you confirmed. Review the balance and confirm again.`,
+			});
+		}
+		assertOrganizationDeletable(org);
+	}
 
 	// Cancel every Stripe subscription the org holds (dashboard plan, DevPass and
 	// Chat plan alike) before mutating local state.
@@ -10563,38 +11085,70 @@ async function blockOrganizationById(
 	});
 	const memberUserIds = memberLinks.map((m) => m.userId);
 
-	await db.transaction(async (tx) => {
-		await tx
+	const { creditsAtBlock, blockId } = await db.transaction(async (tx) => {
+		await lockOrganizationBlocks(tx);
+		const [blocked] = await tx
 			.update(tables.organization)
 			.set({
 				status: "deleted",
 				blockReason,
 				...getCancelledOrganizationPlanState(),
 			})
-			.where(eq(tables.organization.id, orgId));
+			.where(eq(tables.organization.id, orgId))
+			.returning({ credits: tables.organization.credits });
 
+		let activeMembers: { id: string }[] = [];
 		if (memberUserIds.length > 0) {
-			await tx
-				.update(tables.user)
-				.set({ status: "deactivated", blockReason })
-				.where(inArray(tables.user.id, memberUserIds));
+			// The members this block switches off. Those already deactivated keep
+			// their reason, which ties them to the block that lists them.
+			activeMembers = await tx
+				.select({ id: tables.user.id })
+				.from(tables.user)
+				.where(
+					and(
+						inArray(tables.user.id, memberUserIds),
+						eq(tables.user.status, "active"),
+					),
+				)
+				.orderBy(tables.user.id)
+				// Not "update": that would also hold up inserts that reference them.
+				.for("no key update");
+			if (activeMembers.length > 0) {
+				await tx
+					.update(tables.user)
+					.set({ status: "deactivated", blockReason })
+					.where(
+						inArray(
+							tables.user.id,
+							activeMembers.map((member) => member.id),
+						),
+					);
+			}
 
+			// Sessions are the only other copy of the sign-in addresses.
+			await retainSessionAddresses(tx, memberUserIds);
 			await tx
 				.delete(tables.session)
 				.where(inArray(tables.session.userId, memberUserIds));
 		}
+		// Address changes lock the user before the removals, too.
+		await deleteMemberRemovals(tx, orgId);
+
+		return {
+			// The balance at the moment of deletion, recorded as forfeited.
+			creditsAtBlock: blocked?.credits ?? org.credits,
+			blockId: await recordOrganizationBlock(tx, {
+				organizationId: orgId,
+				...details,
+				source: block.source,
+				customerReason: blockReason,
+				blockedByUserId: adminUserId,
+				deactivatedUserIds: activeMembers.map((member) => member.id),
+			}),
+		};
 	});
 
 	await invalidateOrganizationsCache([orgId]);
-
-	if (memberUserIds.length > 0) {
-		const members = await db.query.user.findMany({
-			where: { id: { in: memberUserIds } },
-			columns: { email: true, emailVerified: true },
-		});
-
-		await Promise.all(members.map((member) => deleteResendContact(member)));
-	}
 
 	await logAuditEvent({
 		organizationId: orgId,
@@ -10609,6 +11163,9 @@ async function blockOrganizationById(
 			cancelledSubscriptionIds,
 			memberCount: memberUserIds.length,
 			deactivatedUserCount: memberUserIds.length,
+			...(Number(creditsAtBlock ?? "0") > 0
+				? { forfeitedCredits: creditsAtBlock }
+				: {}),
 			source: "admin",
 		},
 	});
@@ -10619,7 +11176,20 @@ async function blockOrganizationById(
 			memberUserIds,
 			adminUserId,
 			blockReason,
+			{ ...details, blockId },
 		);
+
+	// Last, so a slow mailing list never delays blocking the members' other
+	// organizations. One at a time: Resend rate-limits a team per second.
+	if (memberUserIds.length > 0) {
+		const members = await db.query.user.findMany({
+			where: { id: { in: memberUserIds } },
+			columns: { email: true, emailVerified: true },
+		});
+		for (const member of members) {
+			await deleteResendContact(member);
+		}
+	}
 
 	return {
 		cancelledSubscriptionIds,
@@ -10633,13 +11203,19 @@ async function blockOrganizationById(
 admin.openapi(blockOrganizationRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { reason } = c.req.valid("json");
+	const { category, internalComment, reason, confirmForfeitCredits } =
+		c.req.valid("json");
 
 	const {
 		cancelledSubscriptionIds,
 		alsoBlockedOrganizationIds,
 		skippedOrganizationIds,
-	} = await blockOrganizationById(orgId, user!.id, reason);
+	} = await blockOrganizationById(
+		orgId,
+		user!.id,
+		{ category, internalComment, reason, source: "admin" },
+		{ confirmForfeitCredits },
+	);
 
 	const extra = [
 		alsoBlockedOrganizationIds.length > 0
@@ -10847,6 +11423,13 @@ const bulkBlockOrganizationsRoute = createRoute({
 				"application/json": {
 					schema: z.object({
 						search: z.string(),
+						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES),
+						internalComment: z
+							.string()
+							.trim()
+							.min(1)
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
+						reason: z.enum(ACCOUNT_BLOCK_REASONS),
 						// The number of organizations the admin confirmed in the UI. The
 						// server re-resolves the set and refuses to act unless it matches
 						// exactly, so a filter that widened between preview and confirm
@@ -10911,7 +11494,9 @@ const bulkBlockOrganizationsRoute = createRoute({
 
 admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 	const user = c.get("user");
-	const { search, expectedCount } = c.req.valid("json");
+	const { search, expectedCount, category, internalComment, reason } =
+		c.req.valid("json");
+	const details = requireBlockDetails({ category, internalComment });
 
 	const { candidates } = await resolveBulkBlockCandidates(search, user!.id);
 
@@ -10941,7 +11526,11 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 	// not abort the organizations that follow it.
 	for (const candidate of candidates) {
 		try {
-			const outcome = await blockOrganizationById(candidate.id, user!.id);
+			const outcome = await blockOrganizationById(candidate.id, user!.id, {
+				...details,
+				reason,
+				source: "admin_bulk",
+			});
 			blocked.push({
 				id: candidate.id,
 				name: candidate.name,
@@ -10955,9 +11544,9 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 					: error instanceof Error
 						? error.message
 						: "Unknown error";
-			logger.error(
-				`Bulk block failed for organization ${candidate.id}: ${message}`,
-			);
+			logger.error(`Bulk block failed for organization ${candidate.id}`, {
+				error: errorClass(error),
+			});
 			failed.push({ id: candidate.id, name: candidate.name, error: message });
 		}
 	}
@@ -11162,7 +11751,7 @@ admin.openapi(getProviderHistory, async (c) => {
 				eq(mph.providerId, providerId),
 				gte(mphTs, rangeStart),
 				mode === "total" ? undefined : eq(mph.usedMode, mode),
-				excludeRegionalMappingRows(mph),
+				countMappingHistoryOnce(mph, mphTs),
 			),
 		)
 		.groupBy(mphTs)
@@ -11520,7 +12109,7 @@ admin.openapi(getMappingHistory, async (c) => {
 							),
 						),
 				)
-			: excludeRegionalMappingRows(mph);
+			: countMappingHistoryOnce(mph, mphTs);
 
 	const rows = await db
 		.select({
@@ -11686,6 +12275,8 @@ const providerDetailSchema = z.object({
 						verifiedAt: z.string().nullable(),
 					}),
 				),
+				// The auditor's documents behind the stated certifications.
+				auditReports: z.array(adminAuditReportSchema),
 				// Active listings, the models a fare override can target.
 				listedModels: z.array(z.string()),
 				modelOverrides: z.array(
@@ -11822,9 +12413,7 @@ admin.openapi(getProviderDetail, async (c) => {
 					eq(mph.providerId, providerId),
 					gte(mphTs, rangeStart),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
-					// Grouped per model, so the mapping's regional rows would be added
-					// on top of the root row that already contains them.
-					excludeRegionalMappingRows(mph),
+					countMappingHistoryOnce(mph, mphTs),
 				),
 			)
 			.groupBy(mph.modelId),
@@ -11894,6 +12483,7 @@ admin.openapi(getProviderDetail, async (c) => {
 		carrierFilings,
 		carrierModels,
 		carrierMembers,
+		carrierReports,
 	] = carrier
 		? await Promise.all([
 				db.query.providerCompanyDomain.findMany({
@@ -11924,8 +12514,9 @@ admin.openapi(getProviderDetail, async (c) => {
 					with: { user: true },
 					orderBy: { createdAt: "asc" },
 				}),
+				adminAuditReportsByClaim([carrier.claim.id]),
 			])
-		: [[], [], [], [], []];
+		: [[], [], [], [], [], new Map<string, AdminAuditReport[]>()];
 	const fareFields = (row: {
 		discountPercent: string;
 		marginPercent: string;
@@ -12100,6 +12691,7 @@ admin.openapi(getProviderDetail, async (c) => {
 							verificationMethod: d.verificationMethod,
 							verifiedAt: d.verifiedAt?.toISOString() ?? null,
 						})),
+						auditReports: carrierReports.get(carrier.claim.id) ?? [],
 						listedModels: carrierModels.map((m) => m.modelName),
 						modelOverrides: carrierOverrides.flatMap((row) =>
 							row.modelId
@@ -12188,6 +12780,9 @@ const getMappingDetail = createRoute({
 	},
 });
 
+// The window the worker's per-mapping rolling counters cover.
+const ROLLING_STATS_WINDOW_MS = 60 * 60 * 1000;
+
 admin.openapi(getMappingDetail, async (c) => {
 	const { providerId, modelId } = c.req.valid("param");
 	const query = c.req.valid("query");
@@ -12243,6 +12838,8 @@ admin.openapi(getMappingDetail, async (c) => {
 					: undefined,
 			),
 		)
+		// Without a region, the region-less root describes the mapping.
+		.orderBy(sql`${tables.modelProviderMapping.region} is not null`)
 		.limit(1);
 
 	if (mappingRow.length === 0) {
@@ -12314,7 +12911,15 @@ admin.openapi(getMappingDetail, async (c) => {
 		.from(mph)
 		.where(
 			and(
-				eq(mph.modelProviderMappingId, m.id),
+				// Without a region the view covers the provider's whole model, as
+				// the history chart does.
+				region !== undefined
+					? eq(mph.modelProviderMappingId, m.id)
+					: and(
+							eq(mph.providerId, providerId),
+							eq(mph.modelId, modelId),
+							countMappingHistoryOnce(mph, mphTs),
+						),
 				gte(mphTs, rangeStart),
 				mode === "total" ? undefined : eq(mph.usedMode, mode),
 			),
@@ -12323,6 +12928,42 @@ admin.openapi(getMappingDetail, async (c) => {
 	// The lifetime fallback counters blend every mode, so a narrowed view
 	// reports the window's sums only.
 	const hasWindowData = mode !== "total" || Number(aggRow?.logsCount ?? 0) > 0;
+	// The fallback is derived from the same source as the per-mapping counters
+	// (the last hour of credit traffic) instead of reading them, since inactive
+	// mappings keep stale ones. Without a region it spans every mapping of the
+	// provider and model.
+	const minuteHistory = tables.modelProviderMappingHistory;
+	const [lifetime] = hasWindowData
+		? [m]
+		: await db
+				.select({
+					logsCount: sql<number>`COALESCE(SUM(${minuteHistory.logsCount}), 0)::int`,
+					errorsCount: sql<number>`COALESCE(SUM(${minuteHistory.errorsCount}), 0)::int`,
+					clientErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.clientErrorsCount}), 0)::int`,
+					gatewayErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.gatewayErrorsCount}), 0)::int`,
+					upstreamErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.upstreamErrorsCount}), 0)::int`,
+					cachedCount: sql<number>`COALESCE(SUM(${minuteHistory.cachedCount}), 0)::int`,
+				})
+				.from(minuteHistory)
+				.where(
+					and(
+						region !== undefined
+							? eq(minuteHistory.modelProviderMappingId, m.id)
+							: and(
+									eq(minuteHistory.providerId, providerId),
+									eq(minuteHistory.modelId, modelId),
+									countMappingHistoryOnce(
+										minuteHistory,
+										minuteHistory.minuteTimestamp,
+									),
+								),
+						eq(minuteHistory.usedMode, "credits"),
+						gte(
+							minuteHistory.minuteTimestamp,
+							new Date(Date.now() - ROLLING_STATS_WINDOW_MS),
+						),
+					),
+				);
 
 	return c.json({
 		mapping: {
@@ -12343,19 +12984,21 @@ admin.openapi(getMappingDetail, async (c) => {
 			contextSize: m.contextSize,
 			maxOutput: m.maxOutput,
 			streaming: m.streaming,
-			logsCount: hasWindowData ? Number(aggRow?.logsCount ?? 0) : m.logsCount,
+			logsCount: hasWindowData
+				? Number(aggRow?.logsCount ?? 0)
+				: lifetime.logsCount,
 			errorsCount: hasWindowData
 				? Number(aggRow?.errorsCount ?? 0)
-				: m.errorsCount,
+				: lifetime.errorsCount,
 			clientErrorsCount: hasWindowData
 				? Number(aggRow?.clientErrorsCount ?? 0)
-				: m.clientErrorsCount,
+				: lifetime.clientErrorsCount,
 			gatewayErrorsCount: hasWindowData
 				? Number(aggRow?.gatewayErrorsCount ?? 0)
-				: m.gatewayErrorsCount,
+				: lifetime.gatewayErrorsCount,
 			upstreamErrorsCount: hasWindowData
 				? Number(aggRow?.upstreamErrorsCount ?? 0)
-				: m.upstreamErrorsCount,
+				: lifetime.upstreamErrorsCount,
 			completedCount: Number(aggRow?.completedCount ?? 0),
 			lengthLimitCount: Number(aggRow?.lengthLimitCount ?? 0),
 			contentFilterCount: Number(aggRow?.contentFilterCount ?? 0),
@@ -12364,7 +13007,7 @@ admin.openapi(getMappingDetail, async (c) => {
 			unknownFinishCount: Number(aggRow?.unknownFinishCount ?? 0),
 			cachedCount: hasWindowData
 				? Number(aggRow?.cachedCount ?? 0)
-				: m.cachedCount,
+				: lifetime.cachedCount,
 			avgTimeToFirstToken:
 				aggRow?.avgTtft !== undefined && aggRow?.avgTtft !== null
 					? Number(aggRow.avgTtft)
@@ -14031,16 +14674,17 @@ admin.openapi(getModelProviderMappings, async (c) => {
 				)
 				.where(
 					and(
-						// Page rows may include both the synthetic root mapping and its
-						// concrete regions. Totals use the root, which already contains
-						// all regional traffic, independently of which rows are rendered.
 						searchClause,
 						gte(mappingHistory.bucket, dateRange!.startDate),
 						lt(mappingHistory.bucket, dateRange!.endDateExclusive),
 						mode === "total"
 							? undefined
 							: eq(mappingHistory.table.usedMode, mode),
-						excludeRegionalMappingRows(mappingHistory.table),
+						// Totals count each request once, whichever rows are rendered.
+						countMappingHistoryOnce(
+							mappingHistory.table,
+							mappingHistory.bucket,
+						),
 					),
 				)
 		: Promise.resolve([
@@ -15066,7 +15710,11 @@ const getContactSubmission = createRoute({
 		200: {
 			content: {
 				"application/json": {
-					schema: contactSubmissionSchema.openapi({}),
+					schema: contactSubmissionSchema
+						// Vouches for the inquiry this page shows, and nothing
+						// newer; pass it back on reply.
+						.extend({ draftToken: z.string().nullable() })
+						.openapi({}),
 				},
 			},
 			description: "Single enterprise contact submission.",
@@ -15109,6 +15757,8 @@ admin.openapi(getContactSubmission, async (c) => {
 		...submission,
 		createdAt: submission.createdAt.toISOString(),
 		archivedAt: submission.archivedAt?.toISOString() ?? null,
+		// Vouches for this inquiry, nothing else.
+		draftToken: issueDraftToken([[submission.email, submission.createdAt]]),
 	});
 });
 
@@ -15122,10 +15772,14 @@ const replyContactSubmission = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						subject: z.string().min(1),
-						body: z.string().min(1),
-					}),
+					schema: z
+						.object({
+							subject: z.string().min(1),
+							body: z.string().min(1),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},
@@ -15135,22 +15789,34 @@ const replyContactSubmission = createRoute({
 			content: {
 				"application/json": {
 					schema: z
-						.object({ success: z.boolean(), message: z.string() })
+						.object({
+							success: z.boolean(),
+							message: z.string(),
+							// Set when the reply went out but its CRM feed write failed.
+							warning: z.string().nullable(),
+						})
 						.openapi({}),
 				},
 			},
-			description: "Reply sent or failed.",
+			description:
+				"Reply sent from the shared CRM mailbox and logged on the lead's CRM account.",
 		},
 	},
 });
 
 admin.openapi(replyContactSubmission, async (c) => {
 	const { id } = c.req.valid("param");
-	const { subject, body: emailBody } = c.req.valid("json");
+	const {
+		subject,
+		body: emailBody,
+		draftToken,
+		override,
+	} = c.req.valid("json");
+	const actorEmail = c.get("user")?.email ?? null;
 	const t = tables.enterpriseContactSubmission;
 
 	const rows = await db
-		.select({ email: t.email })
+		.select({ email: t.email, name: t.name })
 		.from(t)
 		.where(eq(t.id, id))
 		.limit(1);
@@ -15159,31 +15825,78 @@ admin.openapi(replyContactSubmission, async (c) => {
 	if (!submission) {
 		throw new HTTPException(404, { message: "Submission not found" });
 	}
+	const email = submission.email.trim().toLowerCase();
 
-	const resend = getResendClient();
-	if (!resend) {
-		return c.json(
-			{ success: false, message: "Email service is not configured." },
-			200,
-		);
+	// A lead is a sales conversation: it goes out from the shared contact@
+	// inbox (Sent copy, thread, CRM feed), never a colleague's mailbox or the
+	// account-email domain.
+	const mailbox = await sharedMailbox(CONTACT_ADDRESS);
+	if (!mailbox) {
+		throw new HTTPException(409, {
+			message: `Connect ${CONTACT_ADDRESS} in CRM settings and share it first: replies to leads go out from that mailbox only.`,
+		});
 	}
+	const shown = draftShownFromToken(draftToken);
+	const accounts = await resolveOutreachAccounts(email);
+	const accountId =
+		accounts[0]?.id ?? corporateDomain(email) ?? `lead:${email}`;
+	const logged = await withOutreachLock(
+		[email],
+		[accountId, ...accounts.map((a) => a.id)],
+		async (renewLock) => {
+			await enforceSendGuard({
+				recipients: [email],
+				accounts,
+				// It answers the lead's own inquiry.
+				purpose: "reply",
+				shown,
+				override,
+				actorEmail,
+				channel: `contact form reply from ${mailbox.accountEmail}`,
+				noteOn: { accountId },
+			});
+			await renewLock();
+			const sent = await sendCrmMail(
+				mailbox,
+				{
+					from: { email: mailbox.accountEmail, name: mailbox.displayName },
+					to: [{ email, name: submission.name }],
+					cc: [],
+					subject,
+					text: emailBody,
+				},
+				{ accountId, authorEmail: actorEmail },
+			);
+			try {
+				await logCrmMail({
+					accountId,
+					mailbox: mailbox.accountEmail,
+					messageId: sent.id,
+					to: [{ email, name: submission.name }],
+					subject,
+					text: emailBody,
+					reply: true,
+					authorEmail: actorEmail,
+				});
+				return true;
+			} catch (error) {
+				// The reply is out; failing the request would invite a resend.
+				logger.error("Contact form reply sent but not logged on its account", {
+					submissionId: id,
+					accountId: withoutAddresses(accountId),
+					messageId: sent.id,
+					error: errorClass(error),
+				});
+				return false;
+			}
+		},
+	);
 
-	const { error } = await resend.emails.send({
-		from: fromEmail,
-		to: [submission.email],
-		replyTo: replyToEmail,
-		subject,
-		text: emailBody,
+	return c.json({
+		success: true,
+		message: "Reply sent successfully.",
+		warning: logged ? null : SENT_NOT_LOGGED,
 	});
-
-	if (error) {
-		return c.json(
-			{ success: false, message: `Failed to send: ${error.message}` },
-			200,
-		);
-	}
-
-	return c.json({ success: true, message: "Reply sent successfully." });
 });
 
 // ── Send Email to Any User ──────────────────────────────────────────────────
@@ -15195,17 +15908,21 @@ const sendEmail = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						to: z.string().email(),
-						subject: z.string().min(1),
-						body: z.string().min(1),
-						/**
-						 * Admins compose the body, so only they can say what it is.
-						 * "marketing" honours the suppression list and adds an
-						 * unsubscribe footer and headers.
-						 */
-						category: z.enum(["transactional", "marketing"]),
-					}),
+					schema: z
+						.object({
+							to: z.string().email(),
+							subject: z.string().min(1),
+							body: z.string().min(1),
+							/**
+							 * Admins compose the body, so only they can say what it is.
+							 * "marketing" honours the suppression list and adds an
+							 * unsubscribe footer and headers.
+							 */
+							category: z.enum(["transactional", "marketing"]),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},
@@ -15215,7 +15932,12 @@ const sendEmail = createRoute({
 			content: {
 				"application/json": {
 					schema: z
-						.object({ success: z.boolean(), message: z.string() })
+						.object({
+							success: z.boolean(),
+							message: z.string(),
+							// Set when the email went out but its CRM feed write failed.
+							warning: z.string().nullable(),
+						})
 						.openapi({}),
 				},
 			},
@@ -15225,48 +15947,183 @@ const sendEmail = createRoute({
 });
 
 admin.openapi(sendEmail, async (c) => {
-	const { to, subject, body: emailBody, category } = c.req.valid("json");
+	const {
+		to,
+		subject,
+		body: emailBody,
+		category,
+		override,
+	} = c.req.valid("json");
+	const actorEmail = c.get("user")?.email ?? null;
 
+	// Leads and Growth prospects hear from sales through the CRM (Gmail) or
+	// Growth (the outreach domain), never account email: an admin can label
+	// any copy "transactional", so the label cannot be what lets it through.
+	const [accounts, prospects] = await Promise.all([
+		resolveOutreachAccounts(to),
+		growthProspectsFor(to),
+	]);
+	const sales = [
+		...accounts
+			.filter((a) => a.stage !== "customer" || category === "marketing")
+			.map((a) => `${a.name} in the CRM`),
+		...prospects.map((p) => `${p.name} in Growth`),
+	];
+	if (sales.length > 0) {
+		throw new HTTPException(409, {
+			message: `${to} is a sales contact (${sales.join(", ")}). Email them from the CRM or Growth, which send through Gmail or the outreach domain, never account email.`,
+		});
+	}
+	// Customers' account email still passes the guard. Anyone else is unknown to
+	// sales (a self-serve user, say), so there is no conversation to guard.
+	if (accounts.length > 0) {
+		return await withOutreachLock(
+			[to],
+			accounts.map((a) => a.id),
+			async (renewLock) => {
+				await enforceSendGuard({
+					recipients: [to],
+					accounts,
+					purpose: "transactional",
+					override,
+					actorEmail,
+					channel: "admin transactional email",
+				});
+				await renewLock();
+				return c.json(
+					await sendAdminEmail({
+						to,
+						subject,
+						emailBody,
+						category,
+						accountIds: accounts.map((a) => a.id),
+						actorEmail,
+					}),
+				);
+			},
+		);
+	}
+	return c.json(
+		await sendAdminEmail({
+			to,
+			subject,
+			emailBody,
+			category,
+			accountIds: [],
+			actorEmail,
+		}),
+	);
+});
+
+const ACCOUNT_EMAIL_TIMEOUT_MS = 15_000;
+
+async function sendAdminEmail(input: {
+	to: string;
+	subject: string;
+	emailBody: string;
+	category: "transactional" | "marketing";
+	accountIds: string[];
+	actorEmail: string | null;
+}): Promise<{ success: boolean; message: string; warning: string | null }> {
+	const { to, subject, emailBody, category, actorEmail } = input;
 	const resend = getResendClient();
 	if (!resend) {
-		return c.json(
-			{ success: false, message: "Email service is not configured." },
-			200,
-		);
+		return {
+			success: false,
+			message: "Email service is not configured.",
+			warning: null,
+		};
 	}
 
 	const isMarketing = category === "marketing";
 	if (isMarketing && (await isEmailSuppressed(to, "marketing"))) {
-		return c.json({
+		return {
 			success: false,
 			message: "Recipient has unsubscribed from marketing email.",
-		});
+			warning: null,
+		};
 	}
 
 	const token = isMarketing
 		? signUnsubscribeToken({ email: to, category: "marketing" })
 		: null;
 
-	const { error } = await resend.emails.send({
-		from: fromEmail,
-		to: [to],
-		replyTo: replyToEmail,
-		subject,
-		text: token
-			? `${emailBody}${renderFooterText("marketing", token)}`
-			: `${emailBody}${renderFooterText("transactional")}`,
-		...(token ? { headers: buildUnsubscribeHeaders(token) } : {}),
+	const { data, error } = await withTimeout(
+		resend.emails.send({
+			from: fromEmail,
+			to: [to],
+			replyTo: replyToEmail,
+			subject,
+			text: token
+				? `${emailBody}${renderFooterText("marketing", token)}`
+				: `${emailBody}${renderFooterText("transactional")}`,
+			...(token ? { headers: buildUnsubscribeHeaders(token) } : {}),
+		}),
+		ACCOUNT_EMAIL_TIMEOUT_MS,
+		"Resend did not respond in time",
+	).catch((error: unknown) => {
+		// No answer at all reads like Resend's own server error: unclear.
+		logger.error("Admin email got no answer from Resend", {
+			error: errorClass(error),
+		});
+		return { data: null, error: null };
 	});
 
-	if (error) {
-		return c.json(
-			{ success: false, message: `Failed to send: ${error.message}` },
-			200,
-		);
+	if (!data) {
+		if (error && isDefiniteRejection(error)) {
+			return {
+				success: false,
+				message: `Failed to send: ${error.message}`,
+				warning: null,
+			};
+		}
+		const noted = await noteUnconfirmedMail({
+			accountIds: input.accountIds,
+			from: fromEmail,
+			recipients: [to],
+			subject,
+			text: emailBody,
+			authorEmail: actorEmail,
+		});
+		return {
+			success: false,
+			message: `Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.${noted === "all" ? "" : notRecorded("the Resend logs", noted)}`,
+			warning: null,
+		};
 	}
 
-	return c.json({ success: true, message: "Email sent successfully." });
-});
+	// Logged on the account, so the send guard sees it next time. The email
+	// is out either way; failing the request would invite a resend.
+	try {
+		for (const accountId of input.accountIds) {
+			await db
+				.insert(tables.crmAccount)
+				.values({ id: accountId })
+				.onConflictDoNothing();
+			await db
+				.insert(tables.crmActivity)
+				.values({
+					accountId,
+					kind: "email",
+					subject,
+					body: `Sent from ${fromEmail} (transactional) to ${to}\n\n${emailBody}`,
+					contactEmail: to.toLowerCase(),
+					authorEmail: actorEmail,
+					externalRef: `${RESEND_SENT_REF}${data.id}:${accountId}`,
+				})
+				.onConflictDoNothing();
+		}
+	} catch (error) {
+		logger.error("Admin email sent but not logged on its CRM account", {
+			accountIds: input.accountIds.map(withoutAddresses),
+			messageId: data.id,
+			error: errorClass(error),
+		});
+		return { success: true, message: "Email sent.", warning: SENT_NOT_LOGGED };
+	}
+
+	return { success: true, message: "Email sent successfully.", warning: null };
+}
 
 // ── Chat Support Logs ───────────────────────────────────────────────────────
 
@@ -17462,7 +18319,7 @@ admin.openapi(getDevpassSubscribers, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				or(
 					inArray(allTimeRefundOriginalTx.type, [
@@ -17924,7 +18781,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 		)
 		.where(
 			and(
-				eq(subscriberRefundTx.type, "credit_refund"),
+				inArray(subscriberRefundTx.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(subscriberRefundTx.status, "completed"),
 				isNotNull(subscriberRefundTx.amount),
 				sql`CAST(${subscriberRefundTx.amount} AS NUMERIC) > 0`,
@@ -18047,7 +18904,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 				),
 			),
 		// Refunds this month for DevPass transactions. Mirrors the timeseries
-		// refund query (joins credit_refund rows to their original tx and filters
+		// refund query (joins refund rows to their original tx and filters
 		// to dev plan types, plus legacy subscription_* rows on DevPass orgs) but
 		// aggregates to a single month total so the KPI strip reflects refund
 		// activity that the snapshot-based MRR cards can't show.
@@ -18067,7 +18924,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 			)
 			.where(
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.transaction.status, "completed"),
 					gte(tables.transaction.createdAt, monthStart),
 					eq(tables.organization.kind, "devpass"),
@@ -18119,7 +18976,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 			)
 			.where(
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.transaction.status, "completed"),
 					eq(tables.organization.kind, "devpass"),
 					eq(resetPassRefundOriginalTx.type, "dev_plan_reset_pass"),
@@ -18195,7 +19052,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 			)
 			.where(
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.transaction.status, "completed"),
 					eq(tables.organization.kind, "devpass"),
 					refundsCountedTopupFilter(
@@ -18403,7 +19260,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		.groupBy(sql`DATE(${tables.transaction.createdAt})`)
 		.orderBy(asc(sql`DATE(${tables.transaction.createdAt})`));
 
-	// Refunds per day for DevPass transactions. `credit_refund` rows store the
+	// Refunds per day for DevPass transactions. Refund rows store the
 	// refunded amount as a positive `amount` and link back via
 	// `relatedTransactionId`. Net them out of revenue when the refunded
 	// transaction was a dev plan or (legacy + personal org) subscription row.
@@ -18427,7 +19284,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				gte(tables.transaction.createdAt, startDate),
 				lte(tables.transaction.createdAt, endDate),
@@ -18491,7 +19348,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				gte(tables.transaction.createdAt, startDate),
 				lte(tables.transaction.createdAt, endDate),
@@ -18807,7 +19664,7 @@ admin.openapi(getDevpassPaygStats, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				eq(tables.organization.kind, "devpass"),
 				refundsCountedTopupFilter(tables.transaction, paygRefundOriginalTx),
@@ -19171,7 +20028,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				or(
 					inArray(detailRefundOriginalTx.type, allTimeRevenueTypes),
@@ -19225,6 +20082,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 					// the refund exists only as a badge on the original row — and
 					// gifted or manually paid credits appear from nowhere.
 					"credit_refund",
+					"subscription_refund",
 					"credit_gift",
 					"credit_manual_payment",
 					// Legacy types — pre dev_plan_* rename, still in DB for older
@@ -19390,6 +20248,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 		orgId,
 		transactions.map((t) => t.id),
 	);
+	const refundOriginalsById = await loadRefundOriginals(transactions, orgId);
 
 	return c.json({
 		subscriber,
@@ -19418,7 +20277,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 				creditAmount: t.creditAmount ?? null,
 				currency: t.currency,
 				status: t.status,
-				description: t.description ?? null,
+				description: describeTransaction(t, refundOriginalsById),
 				relatedTransactionId: t.relatedTransactionId ?? null,
 				refundable: refundability.refundable,
 				refundIneligibleReason: refundability.reason,
@@ -20075,7 +20934,7 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				inArray(allTimeRefundOriginalTx.type, [...CHAT_PLAN_TX_TYPES]),
 			),
@@ -20366,7 +21225,7 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				gte(tables.transaction.createdAt, monthStart),
 				eq(tables.organization.kind, "chat"),
@@ -20663,7 +21522,7 @@ admin.openapi(getChatPlansTimeseries, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				eq(tables.organization.kind, "chat"),
 				gte(tables.transaction.createdAt, startDate),
@@ -21073,7 +21932,7 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				inArray(detailRefundOriginalTx.type, [...CHAT_PLAN_TX_TYPES]),
 			),
@@ -21096,20 +21955,42 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 			currency: tables.transaction.currency,
 			status: tables.transaction.status,
 			description: tables.transaction.description,
+			relatedTransactionId: tables.transaction.relatedTransactionId,
 		})
 		.from(tables.transaction)
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				inArray(tables.transaction.type, [
-					"chat_plan_start",
-					"chat_plan_upgrade",
-					"chat_plan_downgrade",
-					"chat_plan_cancel",
-					"chat_plan_resume",
-					"chat_plan_end",
-					"chat_plan_renewal",
-				]),
+				or(
+					inArray(tables.transaction.type, [
+						"chat_plan_start",
+						"chat_plan_upgrade",
+						"chat_plan_downgrade",
+						"chat_plan_cancel",
+						"chat_plan_resume",
+						"chat_plan_end",
+						"chat_plan_renewal",
+					]),
+					// Money going back out. Without the refund rows a refunded plan
+					// payment reads as a charge that was never reversed. Only refunds
+					// of Lounge plan payments — a top-up or DevPass refund in the same
+					// org is not part of this history.
+					and(
+						inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
+						inArray(
+							tables.transaction.relatedTransactionId,
+							db
+								.select({ id: tables.transaction.id })
+								.from(tables.transaction)
+								.where(
+									and(
+										eq(tables.transaction.organizationId, orgId),
+										inArray(tables.transaction.type, [...CHAT_PLAN_TX_TYPES]),
+									),
+								),
+						),
+					),
+				),
 			),
 		)
 		.orderBy(desc(tables.transaction.createdAt))
@@ -21233,6 +22114,8 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 		createdAt: org.createdAt.toISOString(),
 	};
 
+	const refundOriginalsById = await loadRefundOriginals(transactions, orgId);
+
 	return c.json({
 		subscriber,
 		transactions: transactions.map((t) => ({
@@ -21243,7 +22126,7 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 			creditAmount: t.creditAmount ?? null,
 			currency: t.currency,
 			status: t.status,
-			description: t.description ?? null,
+			description: describeTransaction(t, refundOriginalsById),
 		})),
 		paymentFailures: paymentFailures.map((p) => ({
 			id: p.id,

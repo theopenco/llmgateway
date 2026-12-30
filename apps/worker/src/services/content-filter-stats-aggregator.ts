@@ -122,7 +122,9 @@ function hourWindow(targetHour: Date) {
  * scope it read. Each shadow classifier on the evaluation adds its own rows
  * under role "shadow" (never blocked), so flag rates compare per classifier on
  * the same requests by grouping on classifier alone. The legacy single
- * `shadow` verdict is ignored.
+ * `shadow` verdict is ignored. A fallback verdict adds a row under role
+ * "fallback", counts only: it is one of the shadow verdicts, whose duration and
+ * scores are already in the shadow rows.
  * The "all" rows also carry classifier durations, failed checks included.
  *
  * The same scan feeds contentFilterHourlyLatencyStats: the classifier's own
@@ -163,7 +165,8 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 				evaluation."classifierDurationMs" as classifier_duration_ms,
 				evaluation."classifierRequests" as classifier_requests,
 				evaluation."imageDurationMs" as image_duration_ms,
-				evaluation.shadows
+				evaluation.shadows,
+				evaluation.fallback
 			from ${log}
 			cross join lateral jsonb_to_record(${log.gatewayContentFilterEvaluation}) as evaluation(
 				classifier text,
@@ -178,7 +181,8 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 				"classifierDurationMs" double precision,
 				"classifierRequests" integer,
 				"imageDurationMs" double precision,
-				shadows jsonb
+				shadows jsonb,
+				fallback jsonb
 			)
 			where ${log.createdAt} >= ${startUtc}::timestamp
 				and ${log.createdAt} < ${startUtc}::timestamp + interval '1 hour'
@@ -241,6 +245,22 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 					case when jsonb_typeof(shadows) = 'array' then shadows else '[]'::jsonb end
 				) as shadow
 				where shadow ->> 'classifier' is not null
+				union all
+				select
+					fallback ->> 'classifier',
+					'fallback',
+					coalesce((fallback ->> 'violation')::boolean, false),
+					fallback ->> 'action' = 'blocked',
+					fallback -> 'matchedCategories',
+					null::jsonb,
+					false,
+					null::bigint,
+					fallback ->> 'internalScope',
+					null::double precision,
+					null::integer,
+					null::double precision
+				-- No classifier: no shadow had a verdict either.
+				where fallback ->> 'classifier' is not null
 			) as verdict
 		)
 		select

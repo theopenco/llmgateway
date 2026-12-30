@@ -57,21 +57,27 @@ test("uses the editing endpoint with data URLs for references", async () => {
 	});
 });
 
-test("rejects excess input images before making a billable request", async () => {
-	await expect(
-		generateImages(
-			"project",
-			"Combine",
-			defaultImageSettings("grok-imagine-image-2-0"),
-			Array.from({ length: 2 }, () => ({
-				base64: "reference",
-				mediaType: "image/png",
-			})),
-			1,
-		),
-	).rejects.toThrow("at most 1");
-	expect(post).not.toHaveBeenCalled();
-});
+test.each([
+	["grok-imagine-image", 1],
+	["grok-imagine-image-2-0", 5],
+] as const)(
+	"rejects excess input images for %s before making a billable request",
+	async (model, limit) => {
+		await expect(
+			generateImages(
+				"project",
+				"Combine",
+				defaultImageSettings(model),
+				Array.from({ length: limit + 1 }, () => ({
+					base64: "reference",
+					mediaType: "image/png",
+				})),
+				1,
+			),
+		).rejects.toThrow("at most " + limit + " reference images");
+		expect(post).not.toHaveBeenCalled();
+	},
+);
 
 test("requests one SVG from models with SVG output", async () => {
 	const result = await generateImages(

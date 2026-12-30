@@ -1,0 +1,51 @@
+/// The review of risky tool calls that Claude Code asks Anthropic for: a list in the body and the names of betas, which only
+/// count together (`anthropic-safeguards.ts`). Providers without it never see either half.
+namespace gateway.safeguards
+
+/// What is sent to a provider that reviews calls.
+pub struct Wanted {
+    /// The list as JSON.
+    pub json: str,
+    pub betas: Vec<str>,
+}
+
+priv const FAMILIES: [str; 2] = ["dangerous-tool-use-", "auto-mode-classifier-"]
+
+/// Whether the name of a beta belongs to a review. Any date will do, so that a new revision works at once.
+pub fn is_beta(name: [u8]) -> bool {
+    for family in FAMILIES {
+        if !std.bytes.starts_with(name, family) { continue }
+        let date = name[family.len()..]
+        if date.len() != 10 { return false }
+        for i in 0..date.len() {
+            let is_right = if i == 4 || i == 7 { date[i] == '-' } else { date[i] >= '0' && date[i] <= '9' }
+            if !is_right { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// What the request asks for, or none when either half is missing.
+pub fn wanted(req: gateway.types.ChatRequest) -> Option<Wanted> {
+    let .Some(json) = req.anthropic_safeguards_json else { return .None }
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return .None }
+    let list = doc.root().get("safeguards")?
+    let names = doc.root().get("betas")?
+    let betas: Vec<str> = []
+    let items = names.elems()
+    while items.next(names) is .Some(item) {
+        if item.as_str() is .Some(name) && is_beta(std.bytes.of_str(name)) && !betas.contains(name) { betas.push(name) }
+    }
+    if list.len() == 0 || betas.is_empty() { return .None }
+    .Some(Wanted { json: std.text.from_utf8_lossy(list.raw_bytes()), betas })
+}
+
+/// The answer when nobody the request may go to reviews calls.
+pub fn refusal() -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 400,
+        message: "No compatible provider is available for the requested Anthropic safeguards. Use Claude on Anthropic, Amazon Bedrock, Google Vertex AI or Microsoft Foundry, or remove safeguards (in Claude Code, CLAUDE_CODE_AUTO_MODE_SERVER=0 uses billed client-side classifier requests until February 16, 2027).",
+        logged: .Some(gateway.auth.Logged { status_text: "Bad Request", cause: "unsupported_anthropic_safeguards" }),
+    }
+}

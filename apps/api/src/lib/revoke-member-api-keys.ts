@@ -1,49 +1,62 @@
-import { and, cdb, db, eq, inArray, ne, tables } from "@llmgateway/db";
+import {
+	and,
+	drizzleCache,
+	eq,
+	getTableName,
+	inArray,
+	ne,
+	tables,
+	type db,
+} from "@llmgateway/db";
 
 /**
- * Revoke the API keys a member created within an organization.
+ * Soft-delete the personal API keys a member created in an organization. Run it
+ * in the transaction that deletes their membership, so neither happens without
+ * the other, and call `evictMemberAccess` after the commit.
  *
- * API keys are scoped to a project (which belongs to an org) and record their
- * creator in `createdBy`, but the gateway authenticates a request purely on
- * `apiKey.status`/project status — it never re-checks that the creator is still
- * a member. So when a member is removed (via the dashboard) or deprovisioned
- * (via SCIM), their `userOrganization` row is deleted but their keys keep
- * working. Call this at every membership-removal chokepoint to soft-delete those
- * keys so access is actually revoked.
- *
- * Scoped to `keyType: "user"` (personal developer keys) on purpose: platform and
- * end-user keys are shared org infrastructure that must not break because the
- * individual who happened to create them left. Setting `status: "deleted"`
- * auto-invalidates the gateway's `apiKey` cache, so revocation takes effect on
- * the next request.
+ * Scoped to `keyType: "user"` on purpose: platform and end-user keys are shared
+ * org infrastructure that must not break because the individual who happened to
+ * create them left.
  *
  * @returns the number of keys revoked.
  */
 export async function revokeMemberApiKeys(
+	database: Pick<typeof db, "select" | "update">,
 	userId: string,
 	organizationId: string,
 ): Promise<number> {
-	const projects = await db.query.project.findMany({
-		where: { organizationId: { eq: organizationId } },
-		columns: { id: true },
-	});
-	const projectIds = projects.map((p) => p.id);
-	if (projectIds.length === 0) {
-		return 0;
-	}
-
-	const revoked = await cdb
+	const revoked = await database
 		.update(tables.apiKey)
 		.set({ status: "deleted" })
 		.where(
 			and(
 				eq(tables.apiKey.createdBy, userId),
-				inArray(tables.apiKey.projectId, projectIds),
+				inArray(
+					tables.apiKey.projectId,
+					database
+						.select({ id: tables.project.id })
+						.from(tables.project)
+						.where(eq(tables.project.organizationId, organizationId)),
+				),
 				eq(tables.apiKey.keyType, "user"),
 				ne(tables.apiKey.status, "deleted"),
 			),
 		)
 		.returning({ id: tables.apiKey.id });
-
 	return revoked.length;
+}
+
+/**
+ * Evict the gateway's cached keys and memberships, so that a former member's
+ * next request is refused. Call it after the commit: until then a request can
+ * cache the old rows again.
+ */
+export async function evictMemberAccess(): Promise<void> {
+	await drizzleCache.onMutate({
+		tables: [
+			getTableName(tables.apiKey),
+			getTableName(tables.userOrganization),
+			getTableName(tables.userProject),
+		],
+	});
 }

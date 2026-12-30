@@ -9,28 +9,40 @@ import { AuthDialog } from "@/components/playground/auth-dialog";
 import { VideoControls } from "@/components/playground/video-controls";
 import { VideoGallery } from "@/components/playground/video-gallery";
 import { VideoHeader } from "@/components/playground/video-header";
+import { VideoShotLibrary } from "@/components/playground/video-shot-library";
 import { VideoSidebar } from "@/components/playground/video-sidebar";
 import { ChatPlanUpsell } from "@/components/pricing/chat-plan-upsell";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
+import { useLiveOrganization } from "@/hooks/useOrganization";
 import {
 	useSaveVideoHistory,
 	useUpdateVideoHistory,
 	useVideoHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefusalText } from "@/hooks/useRefusalText";
+import {
+	useStudioSelection,
+	replaceStudioItem,
+} from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
 import { useAppConfig } from "@/lib/config";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
-import { useApi, useFetchClient } from "@/lib/fetch-client";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
+import { useFetchClient } from "@/lib/fetch-client";
 import { mapModels } from "@/lib/mapmodels";
 import {
 	getModelPreferenceCookie,
 	setModelPreferenceCookie,
 	VIDEO_MODEL_COOKIE,
+	resolveStudioModels,
+	activeStudioModels,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
 import {
@@ -54,11 +66,18 @@ import {
 	supportsVideoReferenceAudioInput,
 	videoContentUrl,
 	VideoPollError,
+	isKling45Preview,
+	buildAnimePrompt,
+	type AnimeShot,
+	KLING_PREVIEW_FRAME_TYPES,
+	KLING_PREVIEW_FRAME_ERROR,
 } from "@/lib/video-gen";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
+import type { DraftRender } from "@/components/playground/video-draft-action";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
 import type {
@@ -138,26 +157,19 @@ export default function VideoPageClient({
 	initialModelPreference,
 }: VideoPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 	const posthog = usePostHog();
 	const config = useAppConfig();
 	const fetchClient = useFetchClient();
-	const api = useApi();
+
 	const pathname = usePathname();
 	const router = useRouter();
 	const searchParams = useSearchParams();
 
-	const videoGenModels = useMemo(() => {
-		const now = new Date();
-		return models.filter((m) => {
-			if (!m.output?.includes("video")) {
-				return false;
-			}
-			return m.mappings.some(
-				(mapping) =>
-					!mapping.deactivatedAt || new Date(mapping.deactivatedAt) > now,
-			);
-		});
-	}, [models]);
+	const videoGenModels = useMemo(
+		() => activeStudioModels(models.filter((m) => m.output?.includes("video"))),
+		[models],
+	);
 
 	const mapped = useMemo(
 		() => mapModels(videoGenModels, providers),
@@ -165,36 +177,48 @@ export default function VideoPageClient({
 	);
 	const availableModels = mapped;
 
-	const [selectedModels, setSelectedModels] = useState<string[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam) {
-			const models = modelParam.split(",").filter(Boolean);
-			if (models.length > 0) {
-				return models;
-			}
-		}
-		const stored =
-			getModelPreferenceCookie(VIDEO_MODEL_COOKIE) ?? initialModelPreference;
-		if (stored) {
-			const models = stored.split(",").filter(Boolean);
-			if (models.length > 0) {
-				return models;
-			}
-		}
-		const first = videoGenModels[0];
-		return first ? [first.id] : [];
-	});
-	const [comparisonMode, setComparisonMode] = useState(
-		() => searchParams.get("compare") === "1",
+	const {
+		selectedModels,
+		comparisonMode,
+		handleModelChange,
+		handleAddModel,
+		handleRemoveModel,
+		handleComparisonModeChange,
+		restoreModels,
+		resetComparison,
+	} = useStudioSelection(
+		() =>
+			resolveStudioModels(
+				[
+					searchParams.get("model"),
+					getModelPreferenceCookie(VIDEO_MODEL_COOKIE) ??
+						initialModelPreference,
+				],
+				videoGenModels,
+			),
+		videoGenModels,
 	);
-	const [prompt, setPrompt] = useState("");
+	const [promptText, setPromptText] = useState("");
+	const [shot, setShot] = useState<AnimeShot | null>(null);
+	const setPrompt = useCallback((text: string) => {
+		setShot(null);
+		setPromptText(text);
+	}, []);
+	const promptRef = useRef<HTMLTextAreaElement>(null);
 	const [activeItems, setActiveItems] = useState<VideoGalleryItem[]>([]);
+	const [savedPlayback, setSavedPlayback] = useState<{
+		id: string;
+		key: string;
+	}>();
 	const videoIdFromUrl = searchParams.get("id");
 	const [selectedItemId, setSelectedItemId] = useState<string | null>(
 		videoIdFromUrl,
 	);
 	const [isGenerating, setIsGenerating] = useState(false);
 	const [showTopUp, setShowTopUp] = useState(false);
+	// Mounted on first open and kept mounted, so the Stripe chunk is only
+	// fetched when the dialog is actually used (see credits-display.tsx).
+	const [topUpMounted, setTopUpMounted] = useState(false);
 
 	const [videoSize, setVideoSize] = useState<VideoSize>("1280x720");
 	const [videoDuration, setVideoDuration] = useState<VideoDuration>(8);
@@ -269,6 +293,7 @@ export default function VideoPageClient({
 					models: item.models.map((m) => ({
 						modelId: m.modelId,
 						modelName: m.modelName,
+						jobId: m.jobId,
 						job: null,
 						videoUrl: m.videoUrl,
 						expiresAt: m.expiresAt ?? null,
@@ -285,16 +310,19 @@ export default function VideoPageClient({
 		];
 	}, [activeItems, dbIdByLocalId, historyData, config.apiUrl]);
 
-	const displayItems = useMemo<VideoGalleryItem[]>(() => {
+	const displayItems = useMemo(() => {
 		if (activeItems.length > 0) {
 			return activeItems;
 		}
 		if (selectedItemId) {
 			const item = galleryItems.find((i) => i.id === selectedItemId);
+			if (item && savedPlayback?.id === item.id) {
+				return [{ ...item, playbackKey: savedPlayback.key }];
+			}
 			return item ? [item] : [];
 		}
 		return [];
-	}, [activeItems, selectedItemId, galleryItems]);
+	}, [activeItems, selectedItemId, galleryItems, savedPlayback]);
 
 	const canUseFrameInputs = useMemo(
 		() =>
@@ -308,6 +336,8 @@ export default function VideoPageClient({
 			selectedModels.every((modelId) => supportsVideoEndFrameInput(modelId)),
 		[selectedModels],
 	);
+	const allowFrameOnly =
+		selectedModels.length > 0 && selectedModels.every(isKling45Preview);
 	const canUseReferenceInputs = useMemo(
 		() =>
 			selectedModels.length > 0 &&
@@ -416,11 +446,9 @@ export default function VideoPageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
+				const response = await requestEnsuredKey(projectId, {
 					signal: controller.signal,
+					background: true,
 				});
 				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;
@@ -497,41 +525,43 @@ export default function VideoPageClient({
 			if (localRowIds.has(item.id) || resumedItemIdsRef.current.has(item.id)) {
 				continue;
 			}
-			const pending = item.models.flatMap((m) =>
-				m.jobId && isPendingVideoModel(m) ? [{ ...m, jobId: m.jobId }] : [],
+			const pending = item.models.flatMap((m, slot) =>
+				m.jobId && isPendingVideoModel(m) ? [{ slot, jobId: m.jobId }] : [],
 			);
 			if (pending.length === 0) {
 				continue;
 			}
 			resumedItemIdsRef.current.add(item.id);
-			const results = new Map<string, SavedVideoModelResult>(
-				item.models.map((m) => [m.modelId, { ...m }]),
-			);
-			const persist = async () => {
-				try {
-					await updateVideoHistory({
-						params: { path: { id: item.id } },
-						body: { models: Array.from(results.values()) },
-					});
-				} catch {
-					toast.error("Couldn't update this video in your history");
-				}
+			const results: SavedVideoModelResult[] = [...item.models];
+			let historyChain = Promise.resolve();
+			const persist = (slot: number, patch: Partial<SavedVideoModelResult>) => {
+				results[slot] = { ...results[slot], ...patch };
+				historyChain = historyChain.then(async () => {
+					try {
+						await updateVideoHistory({
+							params: { path: { id: item.id } },
+							body: { models: [...results] },
+						});
+					} catch {
+						toast.error("Couldn't update this video in your history");
+					}
+				});
+				return historyChain;
 			};
-			for (const model of pending) {
-				const controllerKey = `${item.id}-${model.modelId}`;
+			for (const { slot, jobId } of pending) {
+				const controllerKey = item.id + "-" + slot;
 				const controller = new AbortController();
 				resumeControllersRef.current.set(controllerKey, controller);
 				void (async () => {
 					try {
 						for await (const job of pollVideoJob(
-							model.jobId,
+							jobId,
 							fetchClient,
 							controller.signal,
 						)) {
 							const outcome = savedResultForJob(job);
 							if (outcome) {
-								results.set(model.modelId, { ...model, ...outcome });
-								await persist();
+								await persist(slot, outcome);
 							}
 						}
 					} catch (error) {
@@ -541,11 +571,7 @@ export default function VideoPageClient({
 						// Only a missing job is final; any other poll failure leaves the
 						// row pending so the next page load retries it.
 						if (error instanceof VideoPollError && error.status === 404) {
-							results.set(model.modelId, {
-								...model,
-								error: "Video is no longer available",
-							});
-							await persist();
+							await persist(slot, { error: "Video is no longer available" });
 						}
 					} finally {
 						resumeControllersRef.current.delete(controllerKey);
@@ -560,6 +586,16 @@ export default function VideoPageClient({
 		setSelectedItemId(videoIdFromUrl);
 	}, [videoIdFromUrl]);
 
+	const restoreSelection = useCallback(
+		(item: VideoGalleryItem, open = false) => {
+			const restored = resolveStudioModels(
+				[item.models.map((m) => m.modelId).join(",")],
+				videoGenModels,
+			);
+			restoreModels(restored, open ? item.id : undefined);
+		},
+		[videoGenModels, restoreModels],
+	);
 	const lastRestoredIdRef = useRef<string | null>(null);
 
 	// Restore compare mode and selected models when loading a history item on page load.
@@ -577,10 +613,8 @@ export default function VideoPageClient({
 			return;
 		}
 		lastRestoredIdRef.current = selectedItemId;
-		const isCompare = item.models.length > 1;
-		setComparisonMode(isCompare);
-		setSelectedModels(item.models.map((m) => m.modelId));
-	}, [selectedItemId, galleryItems, activeItems.length]);
+		restoreSelection(item);
+	}, [selectedItemId, galleryItems, activeItems.length, restoreSelection]);
 
 	useEffect(() => {
 		if (!canUseFrameInputs) {
@@ -707,9 +741,11 @@ export default function VideoPageClient({
 				videoDuration,
 				inputImageCount,
 				referenceVideos.length,
+				getAudioForModel,
 			),
 		[
 			comparisonMode,
+			getAudioForModel,
 			inputImageCount,
 			referenceVideos.length,
 			selectedModels,
@@ -752,33 +788,6 @@ export default function VideoPageClient({
 		videoSize,
 	]);
 
-	// Keep URL in sync with selected model(s)
-	useEffect(() => {
-		// Read current URL params directly to avoid stale searchParams closure
-		// and to prevent an infinite loop where router.replace produces a new
-		// searchParams reference that re-triggers this effect (each such cycle
-		// causes Next.js to refetch the RSC, re-hitting /orgs forever).
-		const currentParams = new URLSearchParams(window.location.search);
-		if (comparisonMode) {
-			currentParams.set("model", selectedModels.join(","));
-			currentParams.set("compare", "1");
-		} else {
-			const primary = selectedModels[0];
-			if (primary) {
-				currentParams.set("model", primary);
-			} else {
-				currentParams.delete("model");
-			}
-			currentParams.delete("compare");
-		}
-		const qs = currentParams.toString();
-		const nextUrl = `${pathname}${qs ? `?${qs}` : ""}`;
-		const currentUrl = `${window.location.pathname}${window.location.search}`;
-		if (nextUrl !== currentUrl) {
-			router.replace(nextUrl, { scroll: false });
-		}
-	}, [comparisonMode, pathname, router, selectedModels]);
-
 	useEffect(() => {
 		if (selectedModels.length > 0) {
 			setModelPreferenceCookie(VIDEO_MODEL_COOKIE, selectedModels.join(","));
@@ -793,7 +802,7 @@ export default function VideoPageClient({
 	const updateGalleryModel = useCallback(
 		(
 			itemId: string,
-			modelId: string,
+			slot: number,
 			updates: Partial<VideoGalleryItem["models"][number]>,
 		) => {
 			setActiveItems((prev) =>
@@ -803,12 +812,9 @@ export default function VideoPageClient({
 					}
 					return {
 						...item,
-						models: item.models.map((m) => {
-							if (m.modelId !== modelId) {
-								return m;
-							}
-							return { ...m, ...updates };
-						}),
+						models: item.models.map((m, i) =>
+							i === slot ? { ...m, ...updates } : m,
+						),
 					};
 				}),
 			);
@@ -819,39 +825,79 @@ export default function VideoPageClient({
 	// In the Chat plan context the plan status endpoint is the source of truth
 	// for remaining credits; the org row passed from the server can be stale.
 	const isChatPlanContext = Boolean(selectedOrganization?.kind === "chat");
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: isChatPlanContext && !!user, staleTime: 30_000 },
+	const { data: chatPlanStatus } = useChatPlanStatus(
+		isChatPlanContext && !!user,
 	);
 	const chatPlanSubscribed = Boolean(
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
 	);
 
+	const prompt = shot
+		? buildAnimePrompt(
+				shot,
+				videoDuration,
+				effectiveAudioEnabled,
+				videoInputMode === "frames",
+			)
+		: promptText;
+
+	const formSelection = [selectedProject?.id, ...selectedModels].join();
+	/** The media as shown, which a late refusal must not mix with older ones. */
+	const mediaRef = useRef({ selection: formSelection, empty: true });
+	useEffect(() => {
+		mediaRef.current = {
+			selection: formSelection,
+			empty:
+				!frameInputs.start &&
+				!frameInputs.end &&
+				referenceImages.length === 0 &&
+				referenceVideos.length === 0 &&
+				referenceAudios.length === 0,
+		};
+	}, [
+		formSelection,
+		frameInputs,
+		referenceImages,
+		referenceVideos,
+		referenceAudios,
+	]);
 	const generateVideos = useCallback(
-		async (overridePrompt?: string | unknown) => {
-			const effectivePrompt =
-				typeof overridePrompt === "string" ? overridePrompt : prompt;
+		async (draft?: DraftRender) => {
+			const effectivePrompt = draft?.prompt ?? prompt;
 			if (
-				!effectivePrompt.trim() ||
+				(!draft &&
+					!effectivePrompt.trim() &&
+					!(allowFrameOnly && (frameInputs.start || frameInputs.end))) ||
 				selectedModels.length === 0 ||
+				pendingRef.current > 0 ||
 				isGenerating
 			) {
 				return;
 			}
 
-			if (someModelsRequireImage && !frameInputs.start) {
+			if (
+				!draft &&
+				selectedModels.some(isKling45Preview) &&
+				[frameInputs.start, frameInputs.end].some(
+					(image) =>
+						image && !KLING_PREVIEW_FRAME_TYPES.includes(image.mediaType),
+				)
+			) {
+				toast.error(KLING_PREVIEW_FRAME_ERROR);
+				return;
+			}
+			if (!draft && someModelsRequireImage && !frameInputs.start) {
 				toast.error(
 					"Selected model requires an input image. Please add a start frame.",
 				);
 				return;
 			}
-			if (frameInputs.end && !frameInputs.start) {
+			if (!draft && frameInputs.end && !frameInputs.start && !allowFrameOnly) {
 				toast.error("A last frame needs a first frame. Please add one.");
 				return;
 			}
 			if (
+				!draft &&
 				selectedModels.some(requiresVideoLipSyncInputs) &&
 				(referenceImages.length !== 1 || referenceAudios.length !== 1)
 			) {
@@ -865,45 +911,54 @@ export default function VideoPageClient({
 			const run = { canceled: false };
 			runsRef.current.add(run);
 			setIsGenerating(true);
-			posthog.capture("playground_video_generated", {
-				models: selectedModels,
-				model_count: selectedModels.length,
-				comparison_mode: comparisonMode,
-				video_size: videoSize,
-				video_duration: videoDuration,
-				audio_enabled: effectiveAudioEnabled,
-				has_frame_inputs: !!(frameInputs.start ?? frameInputs.end),
-				has_reference_images: referenceImages.length > 0,
-				has_reference_videos: referenceVideos.length > 0,
-				has_reference_audios: referenceAudios.length > 0,
-			});
-
 			const itemId = crypto.randomUUID();
-			const modelsToGenerate = comparisonMode
-				? selectedModels
-				: selectedModels.slice(0, 1);
+			const modelsToGenerate = draft
+				? [draft.modelId]
+				: comparisonMode
+					? selectedModels
+					: selectedModels.slice(0, 1);
+			posthog.capture("playground_video_generated", {
+				models: modelsToGenerate,
+				model_count: modelsToGenerate.length,
+				comparison_mode: modelsToGenerate.length > 1,
+				video_size: draft ? "1080p" : videoSize,
+				video_duration: draft?.seconds ?? videoDuration,
+				audio_enabled: draft ? true : effectiveAudioEnabled,
+				has_frame_inputs: !draft && !!(frameInputs.start ?? frameInputs.end),
+				has_reference_images: !draft && referenceImages.length > 0,
+				has_reference_videos: !draft && referenceVideos.length > 0,
+				has_reference_audios: !draft && referenceAudios.length > 0,
+			});
 
 			const placeholderItem: VideoGalleryItem = {
 				id: itemId,
-				prompt: currentPrompt,
+				prompt: draft
+					? `1080p · ${currentPrompt}`
+					: currentPrompt || "Video from keyframes",
 				timestamp: Date.now(),
 				organizationId: selectedOrganization?.id,
 				frameInputs:
-					frameInputs.start || frameInputs.end ? { ...frameInputs } : undefined,
+					!draft && (frameInputs.start || frameInputs.end)
+						? { ...frameInputs }
+						: undefined,
 				referenceImages:
-					referenceImages.length > 0 ? [...referenceImages] : undefined,
-				inputPreviews: [
-					...(frameInputs.start
-						? [{ src: frameInputs.start.dataUrl, label: "First frame" }]
-						: []),
-					...(frameInputs.end
-						? [{ src: frameInputs.end.dataUrl, label: "Last frame" }]
-						: []),
-					...referenceImages.map((ref, i) => ({
-						src: ref.dataUrl,
-						label: `Reference ${i + 1}`,
-					})),
-				],
+					!draft && referenceImages.length > 0
+						? [...referenceImages]
+						: undefined,
+				inputPreviews: draft
+					? []
+					: [
+							...(frameInputs.start
+								? [{ src: frameInputs.start.dataUrl, label: "First frame" }]
+								: []),
+							...(frameInputs.end
+								? [{ src: frameInputs.end.dataUrl, label: "Last frame" }]
+								: []),
+							...referenceImages.map((ref, i) => ({
+								src: ref.dataUrl,
+								label: `Reference ${i + 1}`,
+							})),
+						],
 				models: modelsToGenerate.map((modelId) => ({
 					modelId,
 					modelName: getModelName(modelId),
@@ -916,14 +971,16 @@ export default function VideoPageClient({
 
 			setActiveItems((prev) => [placeholderItem, ...prev]);
 			setSelectedItemId(null);
-			setPrompt("");
-			setFrameInputs({
-				start: null,
-				end: null,
-			});
-			setReferenceImages([]);
-			setReferenceVideos([]);
-			setReferenceAudios([]);
+			if (!draft) {
+				setPrompt("");
+				setFrameInputs({
+					start: null,
+					end: null,
+				});
+				setReferenceImages([]);
+				setReferenceVideos([]);
+				setReferenceAudios([]);
+			}
 
 			pendingRef.current = modelsToGenerate.length;
 
@@ -955,26 +1012,20 @@ export default function VideoPageClient({
 					: {}),
 			};
 
-			const results = new Map<string, SavedVideoModelResult>(
-				modelsToGenerate.map((modelId) => [
+			const results: SavedVideoModelResult[] = modelsToGenerate.map(
+				(modelId) => ({
 					modelId,
-					{
-						modelId,
-						modelName: getModelName(modelId),
-						jobId: null,
-						videoUrl: null,
-						expiresAt: null,
-					},
-				]),
+					modelName: getModelName(modelId),
+					jobId: null,
+					videoUrl: null,
+					expiresAt: null,
+				}),
 			);
 			const setResult = (
-				modelId: string,
+				slot: number,
 				patch: Partial<SavedVideoModelResult>,
 			) => {
-				const current = results.get(modelId);
-				if (current) {
-					results.set(modelId, { ...current, ...patch });
-				}
+				results[slot] = { ...results[slot], ...patch };
 			};
 
 			// The history row is created by the first accepted job and updated as
@@ -986,7 +1037,7 @@ export default function VideoPageClient({
 			let historyChain: Promise<void> = Promise.resolve();
 			const persist = () => {
 				historyChain = historyChain.then(async () => {
-					const snapshot = Array.from(results.values());
+					const snapshot = [...results];
 					if (saveFailed || (!savedId && !snapshot.some((m) => m.jobId))) {
 						return;
 					}
@@ -1000,7 +1051,7 @@ export default function VideoPageClient({
 						}
 						const saved = await saveVideoHistory({
 							body: {
-								prompt: currentPrompt,
+								prompt: placeholderItem.prompt,
 								organizationId: selectedOrganization?.id,
 								frameInputs: placeholderItem.frameInputs,
 								referenceImages: placeholderItem.referenceImages,
@@ -1017,12 +1068,9 @@ export default function VideoPageClient({
 						setDbIdByLocalId((prev) =>
 							new Map(prev).set(itemId, saved.item.id),
 						);
+						setSavedPlayback({ id: saved.item.id, key: itemId });
 						setSelectedItemId(saved.item.id);
-						const params = new URLSearchParams(window.location.search);
-						params.set("id", saved.item.id);
-						router.replace(`${pathname}?${params.toString()}`, {
-							scroll: false,
-						});
+						replaceStudioItem(pathname, saved.item.id);
 					} catch {
 						if (!savedId) {
 							saveFailed = true;
@@ -1037,7 +1085,25 @@ export default function VideoPageClient({
 				return historyChain;
 			};
 
+			// Once every model was refused, everything can be sent again.
+			let refusals = 0;
+			const restoreInputs = () => {
+				if (draft || run.canceled || refusals < modelsToGenerate.length) {
+					return;
+				}
+				setPromptText((current) => current || currentPrompt);
+				const media = mediaRef.current;
+				if (!media.empty || media.selection !== formSelection) {
+					return;
+				}
+				setFrameInputs(frameInputs);
+				setReferenceImages(referenceImages);
+				setReferenceVideos(referenceVideos);
+				setReferenceAudios(referenceAudios);
+			};
+
 			const createJob = async (
+				slot: number,
 				modelId: string,
 				signal: AbortSignal,
 			): Promise<VideoJob | null> => {
@@ -1047,19 +1113,28 @@ export default function VideoPageClient({
 						method: "POST",
 						headers: {
 							"Content-Type": "application/json",
+							...playgroundProjectHeaders(selectedProject?.id),
 							...(noFallback ? { "x-no-fallback": "true" } : {}),
 						},
-						body: JSON.stringify({
-							model: modelId,
-							prompt: currentPrompt,
-							size: videoSize,
-							seconds: videoDuration,
-							audio: getAudioForModel(modelId),
-							...getVideoReasoningRequestFields(modelId, reasoningEffort),
-							...inputFields,
-						}),
+						body: JSON.stringify(
+							draft
+								? { model: modelId, draft_id: draft.jobId }
+								: {
+										model: modelId,
+										...(currentPrompt ? { prompt: currentPrompt } : {}),
+										size: videoSize,
+										seconds: videoDuration,
+										audio: getAudioForModel(modelId),
+										...getVideoReasoningRequestFields(modelId, reasoningEffort),
+										...inputFields,
+									},
+						),
 						signal,
 					});
+					if (await reportEmailNotVerified(response)) {
+						refusals++;
+						restoreInputs();
+					}
 
 					if (!response.ok) {
 						const errorData = await response.json().catch(() => null);
@@ -1079,35 +1154,35 @@ export default function VideoPageClient({
 					}
 
 					const job: VideoJob = await response.json();
-					updateGalleryModel(itemId, modelId, { job, isLoading: true });
-					setResult(modelId, { jobId: job.id });
+					updateGalleryModel(itemId, slot, { job, isLoading: true });
+					setResult(slot, { jobId: job.id });
 					void persist();
 					return job;
 				} catch (error) {
 					if (error instanceof DOMException && error.name === "AbortError") {
-						setResult(modelId, { error: "Canceled" });
+						setResult(slot, { error: "Canceled" });
 						void persist();
 						return null;
 					}
 					const errorMessage =
 						error instanceof Error ? error.message : "Video generation failed";
-					toast.error(errorMessage);
-					updateGalleryModel(itemId, modelId, {
+					toast.error(refusalText(errorMessage));
+					updateGalleryModel(itemId, slot, {
 						isLoading: false,
 						error: errorMessage,
 					});
-					setResult(modelId, { error: errorMessage });
+					setResult(slot, { error: errorMessage });
 					void persist();
 					return null;
 				}
 			};
 
 			void Promise.all(
-				modelsToGenerate.map(async (modelId) => {
+				modelsToGenerate.map(async (modelId, slot) => {
 					const controller = new AbortController();
-					abortControllersRef.current.set(`${itemId}-${modelId}`, controller);
+					abortControllersRef.current.set(`${itemId}-${slot}`, controller);
 					try {
-						const job = await createJob(modelId, controller.signal);
+						const job = await createJob(slot, modelId, controller.signal);
 						if (!job) {
 							return;
 						}
@@ -1118,30 +1193,30 @@ export default function VideoPageClient({
 						)) {
 							const outcome = savedResultForJob(updatedJob);
 							if (updatedJob.status === "completed" && outcome) {
-								updateGalleryModel(itemId, modelId, {
+								updateGalleryModel(itemId, slot, {
 									job: updatedJob,
 									videoUrl: outcome.videoUrl ?? null,
 									expiresAt: outcome.expiresAt ?? null,
 									isLoading: false,
 								});
-								setResult(modelId, outcome);
+								setResult(slot, outcome);
 								await persist();
 							} else if (
 								updatedJob.status === "failed" ||
 								updatedJob.status === "canceled" ||
 								updatedJob.status === "expired"
 							) {
-								updateGalleryModel(itemId, modelId, {
+								updateGalleryModel(itemId, slot, {
 									job: updatedJob,
 									error: updatedJob.error?.message ?? "Video generation failed",
 									isLoading: false,
 								});
 								if (outcome) {
-									setResult(modelId, outcome);
+									setResult(slot, outcome);
 									await persist();
 								}
 							} else {
-								updateGalleryModel(itemId, modelId, { job: updatedJob });
+								updateGalleryModel(itemId, slot, { job: updatedJob });
 							}
 						}
 					} catch (error) {
@@ -1155,12 +1230,12 @@ export default function VideoPageClient({
 						toast.error(errorMessage);
 						// A failed poll says nothing about the job: the saved row stays
 						// pending and the next page load resumes it.
-						updateGalleryModel(itemId, modelId, {
+						updateGalleryModel(itemId, slot, {
 							isLoading: false,
 							error: errorMessage,
 						});
 					} finally {
-						abortControllersRef.current.delete(`${itemId}-${modelId}`);
+						abortControllersRef.current.delete(`${itemId}-${slot}`);
 						// A reset run already released the generating state.
 						if (!run.canceled) {
 							pendingRef.current--;
@@ -1175,6 +1250,7 @@ export default function VideoPageClient({
 		},
 		[
 			comparisonMode,
+			setPrompt,
 			prompt,
 			selectedModels,
 			isGenerating,
@@ -1186,6 +1262,7 @@ export default function VideoPageClient({
 			effectiveAudioEnabled,
 			getAudioForModel,
 			frameInputs,
+			allowFrameOnly,
 			posthog,
 			referenceImages,
 			referenceVideos,
@@ -1194,57 +1271,35 @@ export default function VideoPageClient({
 			someModelsRequireImage,
 			selectedOrganization?.id,
 			selectedOrganization?.role,
+			selectedProject?.id,
+			formSelection,
+			refusalText,
 			isChatPlanContext,
 			chatPlanSubscribed,
 			pathname,
-			router,
 			saveVideoHistory,
 			updateVideoHistory,
 		],
 	);
 
-	const handleModelChange = useCallback((index: number, model: string) => {
-		setSelectedModels((prev) => {
-			const updated = [...prev];
-			updated[index] = model;
-			return updated;
-		});
-	}, []);
-
-	const handleAddModel = useCallback(() => {
-		if (selectedModels.length >= 3) {
+	const handleApplyShot = (
+		suggestion: string | AnimeShot,
+		image?: VideoInputImage,
+	) => {
+		if (isGenerating || pendingRef.current > 0) {
 			return;
 		}
-		const first = videoGenModels[0];
-		setSelectedModels((prev) => [...prev, first?.id ?? ""]);
-	}, [selectedModels.length, videoGenModels]);
-
-	const handleRemoveModel = useCallback((index: number) => {
-		setSelectedModels((prev) => prev.filter((_, i) => i !== index));
-	}, []);
-
-	const handleComparisonModeChange = useCallback(
-		(enabled: boolean) => {
-			setComparisonMode(enabled);
-			if (enabled && selectedModels.length < 2) {
-				const second = videoGenModels[1] ?? videoGenModels[0];
-				if (second) {
-					setSelectedModels((prev) => [...prev, second.id]);
-				}
-			} else if (!enabled) {
-				setSelectedModels((prev) => prev.slice(0, 1));
-			}
-		},
-		[selectedModels.length, videoGenModels],
-	);
-
-	const handleSuggestionClick = useCallback(
-		(suggestion: string) => {
+		if (typeof suggestion === "string") {
 			setPrompt(suggestion);
-			void generateVideos(suggestion);
-		},
-		[generateVideos],
-	);
+		} else {
+			setShot(suggestion);
+		}
+		if (image && canUseFrameInputs && videoInputMode === "none") {
+			setFrameInputs({ start: image, end: null });
+		}
+		promptRef.current?.focus({ preventScroll: true });
+		promptRef.current?.scrollIntoView({ block: "nearest" });
+	};
 
 	const handleNewChat = useCallback(() => {
 		runsRef.current.forEach((run) => {
@@ -1266,13 +1321,9 @@ export default function VideoPageClient({
 		setReferenceVideos([]);
 		setReferenceAudios([]);
 		setIsGenerating(false);
-		setComparisonMode(false);
+		resetComparison();
 		pendingRef.current = 0;
-		const params = new URLSearchParams(window.location.search);
-		params.delete("id");
-		const qs = params.toString();
-		router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-	}, [pathname, router]);
+	}, [setPrompt, resetComparison]);
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
@@ -1284,36 +1335,28 @@ export default function VideoPageClient({
 				const item = galleryItems.find((i) => i.id === itemId);
 				if (item) {
 					lastRestoredIdRef.current = itemId;
-					const isCompare = item.models.length > 1;
-					setComparisonMode(isCompare);
-					setSelectedModels(item.models.map((m) => m.modelId));
+					restoreSelection(item, true);
 				}
-				const params = new URLSearchParams(window.location.search);
-				params.set("id", itemId);
-				if (item && item.models.length > 1) {
-					params.set("compare", "1");
-				} else {
-					params.delete("compare");
-				}
-				router.push(`${pathname}?${params.toString()}`, { scroll: false });
 			}
 		},
-		[activeItems, galleryItems, pathname, router],
+		[activeItems, galleryItems, restoreSelection],
 	);
 
 	const chatPlanCreditsRemaining =
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none"
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
-	const isLowCredits = selectedOrganization
-		? isChatPlanContext
-			? chatPlanStatus !== undefined &&
-				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(selectedOrganization.credits) < 1
-		: false;
-	// In the Chat plan context an out-of-credits state upsells the plans inline
-	// instead of a top-up banner.
-	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	const billingOrganization = useLiveOrganization(selectedOrganization);
+	const isLowCredits =
+		!!billingOrganization && Number(billingOrganization.credits) < 1;
+	const planExhausted =
+		isChatPlanContext &&
+		!!chatPlanStatus &&
+		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const showPlanUpsell = planExhausted && displayItems.length === 0;
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "videos"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
@@ -1352,7 +1395,7 @@ export default function VideoPageClient({
 						onRemoveModel={handleRemoveModel}
 						comparisonMode={comparisonMode}
 						onComparisonModeChange={handleComparisonModeChange}
-						hideCompare={displayItems.length > 0}
+						comparisonDisabled={isGenerating}
 					/>
 					{isLowCredits &&
 						!isChatPlanContext &&
@@ -1364,71 +1407,101 @@ export default function VideoPageClient({
 								<Button
 									variant="outline"
 									size="sm"
-									onClick={() => setShowTopUp(true)}
+									onClick={() => {
+										setTopUpMounted(true);
+										setShowTopUp(true);
+									}}
+									onMouseEnter={() => setTopUpMounted(true)}
+									onFocus={() => setTopUpMounted(true)}
 								>
 									Top Up
 								</Button>
 							</div>
 						)}
-					<VideoControls
-						prompt={prompt}
-						setPrompt={setPrompt}
-						selectedModels={selectedModels}
-						videoSize={videoSize}
-						setVideoSize={handleSizeChange}
-						videoDuration={videoDuration}
-						setVideoDuration={handleDurationChange}
-						audioEnabled={effectiveAudioEnabled}
-						setAudioEnabled={setAudioEnabled}
-						reasoningEffort={reasoningEffort}
-						setReasoningEffort={setReasoningEffort}
-						audioToggleDisabled={isGenerating || audioToggleLocked}
-						audioToggleDisabledReason={audioToggleLockedReason}
-						canUseFrameInputs={canUseFrameInputs}
-						canUseEndFrameInputs={canUseEndFrameInputs}
-						canUseReferenceInputs={canUseReferenceInputs}
-						canUseReferenceVideoInputs={canUseReferenceVideoInputs}
-						canUseReferenceAudioInputs={canUseReferenceAudioInputs}
-						frameInputs={frameInputs}
-						setFrameInputs={setFrameInputs}
-						referenceImages={referenceImages}
-						setReferenceImages={setReferenceImages}
-						referenceVideos={referenceVideos}
-						setReferenceVideos={setReferenceVideos}
-						referenceAudios={referenceAudios}
-						setReferenceAudios={setReferenceAudios}
-						supportedVideoSizes={supportedVideoRequestOptions.sizes}
-						supportedVideoDurations={supportedVideoRequestOptions.durations}
-						estimatedCostUsd={estimatedCostUsd}
-						isGenerating={isGenerating}
-						onGenerate={generateVideos}
-						imageInputRequired={someModelsRequireImage}
-					/>
-					<div className="flex-1 overflow-y-auto p-4">
-						{showPlanUpsell ? (
-							<ChatPlanUpsell
-								noun="videos"
-								isAuthenticated={!!user}
-								subscribed={chatPlanSubscribed}
-							/>
-						) : (
-							<div className="max-w-6xl mx-auto">
-								<VideoGallery
-									items={displayItems}
-									comparisonMode={comparisonMode}
-									onSuggestionClick={handleSuggestionClick}
+					<div className="min-h-0 flex-1 overflow-y-auto">
+						<VideoControls
+							promptRef={promptRef}
+							prompt={prompt}
+							setPrompt={setPrompt}
+							selectedModels={selectedModels}
+							videoSize={videoSize}
+							setVideoSize={handleSizeChange}
+							videoDuration={videoDuration}
+							setVideoDuration={handleDurationChange}
+							audioEnabled={effectiveAudioEnabled}
+							setAudioEnabled={setAudioEnabled}
+							reasoningEffort={reasoningEffort}
+							setReasoningEffort={setReasoningEffort}
+							audioToggleDisabled={audioToggleLocked}
+							audioToggleDisabledReason={audioToggleLockedReason}
+							canUseFrameInputs={canUseFrameInputs}
+							canUseEndFrameInputs={canUseEndFrameInputs}
+							allowFrameOnly={allowFrameOnly}
+							canUseReferenceInputs={canUseReferenceInputs}
+							canUseReferenceVideoInputs={canUseReferenceVideoInputs}
+							canUseReferenceAudioInputs={canUseReferenceAudioInputs}
+							frameInputs={frameInputs}
+							setFrameInputs={setFrameInputs}
+							referenceImages={referenceImages}
+							setReferenceImages={setReferenceImages}
+							referenceVideos={referenceVideos}
+							setReferenceVideos={setReferenceVideos}
+							referenceAudios={referenceAudios}
+							setReferenceAudios={setReferenceAudios}
+							supportedVideoSizes={supportedVideoRequestOptions.sizes}
+							supportedVideoDurations={supportedVideoRequestOptions.durations}
+							estimatedCostUsd={estimatedCostUsd}
+							balanceLabel={
+								selectedOrganization?.kind === "chat"
+									? "Chat plan"
+									: selectedOrganization?.name
+							}
+							isGenerating={isGenerating}
+							onGenerate={
+								planExhausted
+									? explainPlanRequired
+									: () => void generateVideos()
+							}
+							imageInputRequired={someModelsRequireImage}
+						/>
+						<div className="p-4">
+							{showPlanUpsell ? (
+								<ChatPlanUpsell
+									noun="videos"
+									isAuthenticated={!!user}
+									subscribed={chatPlanSubscribed}
 								/>
-							</div>
-						)}
+							) : displayItems.length === 0 ? (
+								<VideoShotLibrary
+									key={selectedModels.join(",")}
+									duration={videoDuration}
+									audio={effectiveAudioEnabled}
+									hasFrame={videoInputMode === "frames"}
+									canAddFrame={canUseFrameInputs && videoInputMode === "none"}
+									onUse={handleApplyShot}
+								/>
+							) : (
+								<div className="max-w-6xl mx-auto">
+									<VideoGallery
+										items={displayItems}
+										projectId={selectedProject?.id}
+										busy={isGenerating}
+										onRender={generateVideos}
+									/>
+								</div>
+							)}
+						</div>
 					</div>
 				</div>
 			</div>
 			<AuthDialog open={showAuthDialog} returnUrl={returnUrl} />
-			<TopUpCreditsDialog
-				open={showTopUp}
-				onOpenChange={setShowTopUp}
-				organizationId={selectedOrganization?.id}
-			/>
+			{topUpMounted && (
+				<TopUpCreditsDialog
+					open={showTopUp}
+					onOpenChange={setShowTopUp}
+					organizationId={selectedOrganization?.id}
+				/>
+			)}
 		</SidebarProvider>
 	);
 }

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { and, db, eq, tables } from "@llmgateway/db";
 
 import {
@@ -272,6 +273,38 @@ describe("syncAirsideCarrierPrices for a catalogue carrier", () => {
 		await db
 			.delete(tables.providerCompany)
 			.where(eq(tables.providerCompany.id, companyId));
+	});
+
+	test("never reads it with an internal-only credential", async () => {
+		const insertKey = async (
+			name: string,
+			trafficScope: "all" | "internal",
+			sortOrder: number,
+		) => {
+			const id = `${name}-${suffix}`;
+			await db.insert(tables.providerKey).values({
+				id,
+				provider: providerId,
+				managed: true,
+				sortOrder,
+				trafficScope,
+				...encryptProviderKeyForStorage(`token-${name}`, id, null),
+			});
+		};
+		const token = async () => {
+			const [claim] = await db
+				.select()
+				.from(tables.providerClaim)
+				.where(eq(tables.providerClaim.providerCompanyId, companyId));
+			return (await resolveModelsEndpoint(claim))?.token;
+		};
+		await insertKey("internal", "internal", 0);
+		expect((await token()) === process.env.LLM_MISTRAL_API_KEY).toBe(true);
+		await insertKey("shared", "all", 1);
+		expect((await token()) === "token-shared").toBe(true);
+		await db
+			.delete(tables.providerKey)
+			.where(eq(tables.providerKey.provider, providerId));
 	});
 
 	test("reads the provider's own API with the platform credential", async () => {

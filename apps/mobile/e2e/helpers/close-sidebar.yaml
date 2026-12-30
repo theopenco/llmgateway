@@ -1,0 +1,10 @@
+appId: io.llmgateway.lounge
+---
+- runFlow:
+    when:
+      visible: "Close sidebar"
+    commands:
+      - tapOn: "Close sidebar"
+- extendedWaitUntil:
+    visible: "New conversation"
+    timeout: 10000

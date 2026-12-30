@@ -1,0 +1,110 @@
+[
+	{
+		"id": "01",
+		"title": "Coin toss",
+		"start": 0,
+		"end": 7,
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 7,
+			"size": "1920x1080",
+			"prompt": "Theatrical hand-drawn Japanese action anime. Fine ink and hand-painted city backgrounds, expressive mature faces, hard cel shadows. Both supplied drawings are exact model and wardrobe references for this fictional duel. Keep faces on model even during motion.\n0–1s: The brass coin spins in midair at the crossing. Jensen raises one eyebrow. Both move before it can fall.\n1–4s: Whip down to a low full-body tracking shot as they sprint across the zebra stripes. Jensen throws two quick feints, Dario dips under them. Dust races past the lens.\n4–7s: Track back. Dario pivots into a powerful flying side kick. Jensen steps in and catches the kick on his forearm. End on contact, a sharp pressure arc sweeping behind their shoes. Stay wide for the whole exchange.\nSound: a metallic ping, rubber soles, snapping cloth and a deep thump.\nContinuity throughout every frame: Jensen Huang, the older man on the LEFT, has a broad face with smile lines, short smooth side-parted SILVER hair, slim rectangular black glasses, black leather jacket, solid BLACK crew-neck shirt and black trousers. Dario Amodei on the RIGHT has a high forehead, short dark brown CURLS, rounded cheeks, strong nose and round dark frames, navy blazer over a solid DARK BLUE COLLARED BUTTON-DOWN shirt, blue trousers. Both wear dark shoes. Both sets of glasses remain on. Preserve ages, hairstyle, facial structure and identical dark clothing through every angle. Keep light off their shirts. Two people only. One coherent scene, no panels, no writing, music, dialogue or gore.",
+			"image": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/open.jpg"
+			},
+			"last_frame": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/block.jpg"
+			}
+		}
+	},
+	{
+		"id": "02",
+		"title": "City lift",
+		"start": 7,
+		"end": 14,
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 7,
+			"size": "1920x1080",
+			"prompt": "Theatrical hand-drawn Japanese action anime. Fine ink and hand-painted city backgrounds, expressive mature faces, hard cel shadows. Both supplied drawings are exact model and wardrobe references for this fictional duel. Keep faces on model even during motion.\n0–2s: The blocked kick sends out a wave of dust and a ripple through the glass tower. The two spring apart. Dario skids out of frame right.\n2–5s: The camera tracks Jensen as his feet slide to a stop. A pebble floats next to his cheek. He raises his palm in a single controlled motion. Smash cut to a big wide shot of entire empty streets lifting out of the city. Buildings and road rise as one, with debris falling away.\n5–7s: Snap back to Jensen alone in the final angle, holding the district aloft. He barely smiles. Keep the shot moving through the last instant.\nSound: glass rings, grit, low structural groan swelling like thunder.\nContinuity throughout every frame: Jensen Huang, the older man on the LEFT, has a broad face with smile lines, short smooth side-parted SILVER hair, slim rectangular black glasses, black leather jacket, solid BLACK crew-neck shirt and black trousers. Dario Amodei on the RIGHT has a high forehead, short dark brown CURLS, rounded cheeks, strong nose and round dark frames, navy blazer over a solid DARK BLUE COLLARED BUTTON-DOWN shirt, blue trousers. Both wear dark shoes. Both sets of glasses remain on. Preserve ages, hairstyle, facial structure and identical dark clothing through every angle. Keep light off their shirts. Two people only. One coherent scene, no panels, no writing, music, dialogue or gore.",
+			"image": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/block.jpg"
+			},
+			"last_frame": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/up.jpg"
+			}
+		}
+	},
+	{
+		"id": "03",
+		"title": "Vertical chase",
+		"start": 14,
+		"end": 24,
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 10,
+			"size": "1920x1080",
+			"prompt": "Theatrical hand-drawn Japanese action anime. Fine ink and hand-painted city backgrounds, expressive mature faces, hard cel shadows. Both supplied drawings are exact model and wardrobe references for this fictional duel. Keep faces on model even during motion.\n0–2s: The levitating street rockets past Jensen as he turns. Cut to Dario vaulting onto a floating piece of road between the skyscrapers. The camera races beside his feet.\n2–6s: Dario springs up the side of a tilting glass tower. Jensen accelerates in from below, closing the gap. A passing slab briefly hides the camera and reveals them side by side.\n6–10s: Orbit a quarter turn and pull back looking down the facade at the city. Both run straight up the glass. Their reflections slide under their shoes. True running strides, fluttering sleeves, distinct silhouettes.\nSound: fast hollow footsteps on glass, rushing wind, road slabs cracking behind.\nContinuity throughout every frame: Jensen Huang, the older man on the LEFT, has a broad face with smile lines, short smooth side-parted SILVER hair, slim rectangular black glasses, black leather jacket, solid BLACK crew-neck shirt and black trousers. Dario Amodei on the RIGHT has a high forehead, short dark brown CURLS, rounded cheeks, strong nose and round dark frames, navy blazer over a solid DARK BLUE COLLARED BUTTON-DOWN shirt, blue trousers. Both wear dark shoes. Both sets of glasses remain on. Preserve ages, hairstyle, facial structure and identical dark clothing through every angle. Keep light off their shirts. Two people only. One coherent scene, no panels, no writing, music, dialogue or gore.",
+			"image": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/up.jpg"
+			},
+			"last_frame": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/glass.jpg"
+			}
+		}
+	},
+	{
+		"id": "04",
+		"title": "Above the clouds",
+		"start": 24,
+		"end": 34,
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 10,
+			"size": "1920x1080",
+			"prompt": "Theatrical hand-drawn Japanese action anime. Fine ink and hand-painted city backgrounds, expressive mature faces, hard cel shadows. Both supplied drawings are exact model and wardrobe references for this fictional duel. Keep faces on model even during motion.\n0–3s: They dash up the glass, exchanging fast blocks as the camera runs backward. On the last pane they push off hard. The windows crack a beat behind them.\n3–6s: Tilt rapidly up with their acceleration. The skyline drops away. Cut to a distant view of twin trails entering a towering white cloud bank.\n6–10s: Burst out over an endless sea of cloud. They circle wide in opposite arcs, then accelerate at each other and collide fists above the clouds. A single high contrast impact frame. A huge vapor ring expands from contact in the deep blue sky. Keep their clothes dark against the bright clouds.\nSound: rushing wind, sharp breaking glass, muffled cloud rush, late thunderclap.\nContinuity throughout every frame: Jensen Huang, the older man on the LEFT, has a broad face with smile lines, short smooth side-parted SILVER hair, slim rectangular black glasses, black leather jacket, solid BLACK crew-neck shirt and black trousers. Dario Amodei on the RIGHT has a high forehead, short dark brown CURLS, rounded cheeks, strong nose and round dark frames, navy blazer over a solid DARK BLUE COLLARED BUTTON-DOWN shirt, blue trousers. Both wear dark shoes. Both sets of glasses remain on. Preserve ages, hairstyle, facial structure and identical dark clothing through every angle. Keep light off their shirts. Two people only. One coherent scene, no panels, no writing, music, dialogue or gore.",
+			"image": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/glass.jpg"
+			},
+			"last_frame": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/sky.jpg"
+			}
+		}
+	},
+	{
+		"id": "05",
+		"title": "The decision",
+		"start": 34,
+		"end": 45,
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 11,
+			"size": "1920x1080",
+			"prompt": "Theatrical hand-drawn Japanese action anime. Fine ink and hand-painted city backgrounds, expressive mature faces, hard cel shadows. Both supplied drawings are exact model and wardrobe references for this fictional duel. Keep faces on model even during motion.\n0–4s: LOCKED CLOSEUP of Dario alone, exactly the face in the opening drawing. The falling skyline reflects in his glasses. His eyes track down and his mouth tightens. Absolutely serious. Hold his face without a cut or camera movement for FOUR full seconds.\n4–7s: Jensen rushes in from screen left. Cut out wide. Dario turns past him midair, they pivot as one. A loose road slab plummets below them. Both look down.\n7–11s: They dive to catch it. Hard cut to a low moving camera ahead of both men, now side by side in freefall toward lens through wisps of vapor. Both faces remain clear, jacket tails fly up behind them. Do not let fog wash over clothes.\nSound: four quiet seconds except for breath, then a short crack and building wind.\nContinuity throughout every frame: Jensen Huang, the older man on the LEFT, has a broad face with smile lines, short smooth side-parted SILVER hair, slim rectangular black glasses, black leather jacket, solid BLACK crew-neck shirt and black trousers. Dario Amodei on the RIGHT has a high forehead, short dark brown CURLS, rounded cheeks, strong nose and round dark frames, navy blazer over a solid DARK BLUE COLLARED BUTTON-DOWN shirt, blue trousers. Both wear dark shoes. Both sets of glasses remain on. Preserve ages, hairstyle, facial structure and identical dark clothing through every angle. Keep light off their shirts. Two people only. One coherent scene, no panels, no writing, music, dialogue or gore.",
+			"image": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/stare.jpg"
+			},
+			"last_frame": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/dive.jpg"
+			}
+		}
+	},
+	{
+		"id": "06",
+		"title": "The catch",
+		"start": 45,
+		"end": 60,
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 15,
+			"size": "1920x1080",
+			"prompt": "Theatrical hand-drawn Japanese action anime. Fine ink and hand-painted city backgrounds, expressive mature faces, hard cel shadows. Both supplied drawings are exact model and wardrobe references for this fictional duel. Keep faces on model even during motion.\n0–4s: Race ahead of both men in freefall. Whip past the tower windows as they dive below the falling street. Roll with them until the horizon is level. The air clears.\n4–8s: Wide underneath the avenue. Both throw their palms up together. Dust scatters in two pressure rings. A sweeping city view reveals the entire intersection settling safely into place.\n8–12s: Return to curb height. Jensen lands on the left, Dario lands on the right, two separate bursts of dust. Stand back up in one smooth movement.\n12–15s: Cut to a medium two-shot. A tiny brass coin spins down into Jensen’s cupped palm. They share a restrained smile. Preserve the likeness and the blue shirt collar of the last drawing.\nSound: diving wind, twin impacts, settling rubble, quiet, one clear metallic coin click.\nContinuity throughout every frame: Jensen Huang, the older man on the LEFT, has a broad face with smile lines, short smooth side-parted SILVER hair, slim rectangular black glasses, black leather jacket, solid BLACK crew-neck shirt and black trousers. Dario Amodei on the RIGHT has a high forehead, short dark brown CURLS, rounded cheeks, strong nose and round dark frames, navy blazer over a solid DARK BLUE COLLARED BUTTON-DOWN shirt, blue trousers. Both wear dark shoes. Both sets of glasses remain on. Preserve ages, hairstyle, facial structure and identical dark clothing through every angle. Keep light off their shirts. Two people only. One coherent scene, no panels, no writing, music, dialogue or gore.",
+			"image": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/dive.jpg"
+			},
+			"last_frame": {
+				"image_url": "https://llmgateway.io/changelog/kling-4-5-preview/frames/catch.jpg"
+			}
+		}
+	}
+]

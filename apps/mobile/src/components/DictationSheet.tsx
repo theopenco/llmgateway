@@ -1,4 +1,5 @@
 import { useIsFocused } from "@react-navigation/native";
+import { useMutation } from "@tanstack/react-query";
 import {
 	useEffect,
 	useMemo,
@@ -6,23 +7,23 @@ import {
 	useState,
 	useSyncExternalStore,
 } from "react";
-import { AppState, Linking, Modal, ScrollView, Text, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { AppState, Text, View } from "react-native";
 
-import { api } from "@/api/client";
-import { mintTranscriptionSession } from "@/api/realtime";
+import { MicrophoneNotice } from "@/components/MicrophoneSettings";
 import { ModelPicker } from "@/components/ModelPicker";
 import {
 	Button,
-	colors,
 	ErrorNotice,
 	IconButton,
+	Sheet,
 	styles,
 } from "@/components/ui";
-import { createMicrophone } from "@/lib/microphone";
+import { VoiceOrb } from "@/components/VoiceOrb";
+import { useModels } from "@/hooks/use-models";
+import { haptic } from "@/lib/haptics";
+import { eligibleModels, starterFirst } from "@/lib/models";
 import { playbackTime } from "@/lib/playback-time";
-import { connectRealtime } from "@/lib/realtime-socket";
-import { supportsRealtimeTranscription } from "@/lib/transcription-model";
+import { recordedTurns, transcriptionPatience } from "@/lib/recorded-turns";
 import { TranscriptionSession } from "@/lib/transcription-session";
 
 import type { TranscriptionStatus } from "@/lib/transcription-session";
@@ -47,249 +48,224 @@ export function DictationSheet({
 	onClose: () => void;
 }) {
 	const focused = useIsFocused();
-	const callbacks = useRef({ onInsert, onClose });
-	callbacks.current = { onInsert, onClose };
-	const started = useRef(false);
-	const dismissed = useRef(false);
+	const callbacksRef = useRef({ onInsert, onClose });
+	callbacksRef.current = { onInsert, onClose };
+	const startedRef = useRef(false);
+	const dismissedRef = useRef(false);
 	const [selectedModel, setSelectedModel] = useState("");
 	const [insertWhenReady, setInsertWhenReady] = useState(false);
-	const [settingsError, setSettingsError] = useState<unknown>();
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
+	const models = useModels();
+	const [first] = starterFirst(
+		eligibleModels(models.data?.models ?? [], "transcription"),
+		"transcription",
 	);
-	const choices = (models.data?.models ?? []).flatMap((model) =>
-		model.status === "active"
-			? model.mappings
-					.filter(
-						(mapping) =>
-							supportsRealtimeTranscription(mapping) &&
-							mapping.status === "active" &&
-							(!mapping.deactivatedAt ||
-								new Date(mapping.deactivatedAt).getTime() > Date.now()),
-					)
-					.map(
-						(mapping) =>
-							`${mapping.providerId}/${model.id}${mapping.region ? `:${mapping.region}` : ""}`,
-					)
-			: [],
-	);
-	const model = selectedModel || choices[0] || "";
-	const session = useMemo(
-		() =>
-			new TranscriptionSession({
-				microphone: createMicrophone,
-				mint: (selection, signal) =>
-					mintTranscriptionSession(projectId, selection, signal),
-				connect: connectRealtime,
-			}),
-		[projectId],
-	);
+	const model = selectedModel || first?.id || "";
+	const turns = useMemo(() => recordedTurns(projectId), [projectId]);
+	const session = useMemo(() => new TranscriptionSession(turns), [turns]);
 	const state = useSyncExternalStore(session.subscribe, session.getSnapshot);
 	const transcript = state.segments
 		.map((segment) => segment.text.trim())
 		.filter(Boolean)
 		.join(" ");
-	const error =
-		state.error || state.segments.find((segment) => segment.error)?.error;
-	const busy = state.status !== "idle";
-	const live = state.status === "live";
-	const cancel = () => {
-		if (dismissed.current) {
+	const insert = (text: string) => {
+		if (dismissedRef.current || !text) {
 			return;
 		}
-		dismissed.current = true;
-		void session.finish();
-		callbacks.current.onClose();
+		dismissedRef.current = true;
+		callbacksRef.current.onInsert(text);
+		callbacksRef.current.onClose();
 	};
-	const insert = () => {
-		if (dismissed.current || !transcript) {
+	const resendAbortRef = useRef<AbortController>(null);
+	const resend = useMutation({
+		mutationFn: () =>
+			new Promise<string>((resolve, reject) => {
+				const abort = new AbortController();
+				resendAbortRef.current = abort;
+				const deadline = setTimeout(() => {
+					abort.abort();
+					reject(
+						new Error(
+							"This took too long. Try again, or choose another model.",
+						),
+					);
+				}, transcriptionPatience);
+				void turns
+					.resend(model, abort.signal)
+					.then(resolve, reject)
+					.finally(() => clearTimeout(deadline));
+			}),
+		onSuccess: insert,
+	});
+	/** The recording is there, but could not be turned into text. */
+	const unsent =
+		!resend.data && state.segments.some(({ status }) => status !== "complete");
+	const error = resend.isIdle
+		? state.error || state.segments.find((segment) => segment.error)?.error
+		: resend.error?.message;
+	const status = resend.isPending ? "ending" : state.status;
+	const busy = status !== "idle";
+	const live = status === "live";
+	const cancel = () => {
+		if (dismissedRef.current) {
 			return;
 		}
-		dismissed.current = true;
-		callbacks.current.onInsert(transcript);
-		callbacks.current.onClose();
+		dismissedRef.current = true;
+		void session.finish();
+		callbacksRef.current.onClose();
 	};
 	useEffect(() => {
-		if (model && focused && !started.current && !dismissed.current) {
-			started.current = true;
+		if (model && focused && !startedRef.current && !dismissedRef.current) {
+			startedRef.current = true;
 			void session.start(model, true);
 		}
 	}, [model, focused, session]);
 	useEffect(() => {
 		const subscription = AppState.addEventListener("change", (next) => {
-			if (next === "background" && !dismissed.current) {
-				dismissed.current = true;
+			if (next === "background" && !dismissedRef.current) {
+				dismissedRef.current = true;
 				void session.finish();
-				callbacks.current.onClose();
+				callbacksRef.current.onClose();
 			}
 		});
 		return () => {
-			dismissed.current = true;
+			dismissedRef.current = true;
 			subscription.remove();
+			resendAbortRef.current?.abort();
 			void session.finish();
 		};
 	}, [session]);
 	useEffect(() => {
-		if (!focused && !dismissed.current) {
-			dismissed.current = true;
+		if (!focused && !dismissedRef.current) {
+			dismissedRef.current = true;
 			void session.finish();
-			callbacks.current.onClose();
+			callbacksRef.current.onClose();
 		}
 	}, [focused, session]);
 	useEffect(() => {
 		if (insertWhenReady && !busy) {
 			setInsertWhenReady(false);
-			if (!dismissed.current && transcript && !error) {
-				dismissed.current = true;
-				callbacks.current.onInsert(transcript);
-				callbacks.current.onClose();
+			if (!dismissedRef.current && transcript && !error) {
+				dismissedRef.current = true;
+				callbacksRef.current.onInsert(transcript);
+				callbacksRef.current.onClose();
 			}
 		}
 	}, [insertWhenReady, busy, transcript, error]);
-	const retryModels = () => void models.refetch();
 	return (
-		<Modal
+		<Sheet
 			visible
-			animationType="slide"
-			presentationStyle="pageSheet"
-			onRequestClose={cancel}
-		>
-			<SafeAreaView style={styles.screen}>
-				<View
-					style={[
-						styles.row,
-						{
-							justifyContent: "space-between",
-							paddingHorizontal: 20,
-							paddingTop: 10,
-						},
-					]}
-				>
-					<Text style={[styles.heading, { flex: 1 }]}>Dictate a message</Text>
-					<IconButton
-						name="close"
-						accessibilityLabel="Cancel dictation"
-						variant="soft"
-						onPress={cancel}
-					/>
-				</View>
-				<ScrollView
-					contentContainerStyle={{ flexGrow: 1, padding: 24, gap: 24 }}
-				>
-					<View
-						style={{
-							flex: 1,
-							justifyContent: "center",
-							alignItems: "center",
-							gap: 24,
+			title="Dictate a message"
+			closeLabel="Cancel dictation"
+			onClose={cancel}
+			footer={
+				live ? (
+					<Button
+						title="Done"
+						icon="check"
+						gold
+						onPress={() => {
+							haptic("medium");
+							setInsertWhenReady(true);
+							session.stop();
 						}}
-					>
-						<View
-							accessible
-							accessibilityRole="progressbar"
-							accessibilityLabel="Microphone level"
-							accessibilityValue={{
-								min: 0,
-								max: 100,
-								now: Math.round(state.level * 100),
-							}}
-							style={{
-								height: 112,
-								flexDirection: "row",
-								alignItems: "center",
-								gap: 7,
-							}}
-						>
-							{[0.3, 0.55, 0.8, 1, 0.8, 0.55, 0.3].map((weight, index) => (
-								<View
-									key={index}
-									style={{
-										width: 10,
-										borderRadius: 5,
-										height: Math.max(12, state.level * weight * 90),
-										backgroundColor: live ? colors.text : colors.subtle,
-									}}
-								/>
-							))}
-						</View>
-						<Text
-							style={[styles.title, { textAlign: "center", fontSize: 28 }]}
-							accessibilityLiveRegion="polite"
-						>
-							{models.isPending ? "Getting ready…" : statusLabels[state.status]}
-						</Text>
-						<Text style={[styles.muted, { textAlign: "center" }]}>
-							{live
-								? "Speak naturally, then tap Done."
-								: "Your words will be added to the message box."}
-						</Text>
-						{busy && (
-							<Text style={styles.muted}>{playbackTime(state.elapsed)}</Text>
-						)}
+					/>
+				) : !busy && model ? (
+					<>
 						{!!transcript && (
-							<Text selectable style={styles.body}>
-								{transcript}
-							</Text>
+							<Button
+								title="Add to message"
+								gold
+								onPress={() => insert(transcript)}
+							/>
+						)}
+						{unsent && (
+							<Button title="Try again" gold onPress={() => resend.mutate()} />
+						)}
+						<Button
+							title={transcript || unsent ? "Record again" : "Start recording"}
+							icon="mic"
+							secondary={!!transcript || unsent}
+							onPress={() => {
+								setInsertWhenReady(false);
+								resend.reset();
+								void session.start(model, true);
+							}}
+						/>
+					</>
+				) : undefined
+			}
+		>
+			<View style={{ alignItems: "center", gap: 14, paddingTop: 16 }}>
+				<VoiceOrb
+					size={180}
+					level={state.level}
+					mood={
+						live
+							? state.muted
+								? "muted"
+								: "listening"
+							: busy
+								? "working"
+								: "resting"
+					}
+				/>
+				<Text
+					style={[styles.title, { textAlign: "center" }]}
+					accessibilityLiveRegion="polite"
+				>
+					{models.isPending ? "Getting ready…" : statusLabels[status]}
+				</Text>
+				<Text style={[styles.muted, { textAlign: "center" }]}>
+					{live
+						? "Speak naturally, then tap Done."
+						: unsent && !busy
+							? "Your recording is kept until you close this."
+							: "Your words will be added to the message box."}
+				</Text>
+				{busy && (
+					<View style={[styles.row, { gap: 4 }]}>
+						<Text style={[styles.muted, { fontVariant: ["tabular-nums"] }]}>
+							{playbackTime(state.elapsed)}
+						</Text>
+						{live && (
+							<IconButton
+								name={state.muted ? "mic-off" : "mic"}
+								iconSize={17}
+								color="muted"
+								accessibilityLabel={
+									state.muted ? "Unmute microphone" : "Mute microphone"
+								}
+								onPress={() => session.setMuted(!state.muted)}
+							/>
 						)}
 					</View>
-					<ErrorNotice
-						error={error ? new Error(error) : (models.error ?? settingsError)}
-					/>
-					{state.error?.includes("iOS Settings") && (
-						<Button
-							title="Open microphone settings"
-							secondary
-							onPress={() => {
-								void Linking.openSettings().catch(setSettingsError);
-							}}
-						/>
-					)}
-					{!busy && !models.isPending && !model && !models.error && (
-						<Text style={styles.muted}>
-							No dictation models are available in this workspace.
-						</Text>
-					)}
-					{!busy && model && (
-						<ModelPicker
-							value={model}
-							onChange={setSelectedModel}
-							capability="realtimeTranscription"
-							label="Dictation model"
-						/>
-					)}
-					{!busy && !transcript && started.current && !error && (
-						<Text style={styles.muted}>
-							No speech was detected. Try speaking closer to the microphone.
-						</Text>
-					)}
-					{models.error && <Button title="Retry" onPress={retryModels} />}
-					{live ? (
-						<Button
-							title="Done"
-							onPress={() => {
-								setInsertWhenReady(true);
-								session.stop();
-							}}
-						/>
-					) : !busy && model ? (
-						<>
-							{!!transcript && <Button title="Use text" onPress={insert} />}
-							<Button
-								title={started.current ? "Try again" : "Start recording"}
-								secondary={!!transcript}
-								onPress={() => {
-									setInsertWhenReady(false);
-									setSettingsError(undefined);
-									void session.start(model, true);
-								}}
-							/>
-						</>
-					) : null}
-				</ScrollView>
-			</SafeAreaView>
-		</Modal>
+				)}
+			</View>
+			{!!transcript && (
+				<Text selectable style={[styles.body, { textAlign: "center" }]}>
+					{transcript}
+				</Text>
+			)}
+			<MicrophoneNotice message={error} />
+			<ErrorNotice error={models.error} onRetry={() => void models.refetch()} />
+			{!busy && !models.isPending && !model && !models.error && (
+				<Text style={[styles.muted, { textAlign: "center" }]}>
+					No dictation models are available in this workspace.
+				</Text>
+			)}
+			{!busy && !transcript && startedRef.current && !error && (
+				<Text style={[styles.muted, { textAlign: "center" }]}>
+					No speech was detected. Try speaking closer to the microphone.
+				</Text>
+			)}
+			{!busy && !!model && (
+				<ModelPicker
+					value={model}
+					onChange={setSelectedModel}
+					output="transcription"
+					label="Dictation model"
+				/>
+			)}
+		</Sheet>
 	);
 }

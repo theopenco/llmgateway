@@ -5,6 +5,8 @@ import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { JsonLd } from "@/components/seo/json-ld";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import { allUseCases } from "content-collections";
 
 import type { UseCase } from "content-collections";
@@ -12,13 +14,11 @@ import type { Metadata } from "next";
 
 export const metadata: Metadata = {
 	title: "Use Cases — What You Can Build",
-	description:
-		"Coding agents, AI support, RAG, cost optimization, cyber security, and reverse engineering — build on one API for 200+ models with fallback, caching, and analytics.",
+	description: `Coding agents, AI support, RAG, cost optimization, cyber security, and reverse engineering — build on one API for ${MARKETING_STATS.models} models with fallback, caching, and analytics.`,
 	alternates: { canonical: "/use-cases" },
 	openGraph: {
 		title: "Use Cases — What You Can Build with LLM Gateway",
-		description:
-			"Coding agents, AI support, RAG, cost optimization, cyber security, and reverse engineering on one API for 200+ models with fallback, caching, and analytics.",
+		description: `Coding agents, AI support, RAG, cost optimization, cyber security, and reverse engineering on one API for ${MARKETING_STATS.models} models with fallback, caching, and analytics.`,
 		type: "website",
 		url: "https://llmgateway.io/use-cases",
 	},
@@ -84,9 +84,9 @@ export default function UseCasesIndexPage() {
 								What you can build with LLM Gateway
 							</h1>
 							<p className="mt-4 text-lg leading-relaxed text-muted-foreground">
-								One OpenAI-compatible API for 200+ models — with automatic
-								fallback, prompt caching, and per-request cost analytics.
-								Here&apos;s what teams build on it.
+								One OpenAI-compatible API for {MARKETING_STATS.models} models —
+								with automatic fallback, prompt caching, and per-request cost
+								analytics. Here&apos;s what teams build on it.
 							</p>
 						</header>
 

@@ -51,18 +51,24 @@ const VOLATILE_TOKEN_MASKS: [pattern: string, replacement: string][] = [
 ];
 
 /**
- * An already truncated response text, with volatile tokens masked when
- * `groupSimilar` so errors differing only by ids share one shape. Applied to
- * pre-aggregated rows so each distinct text is masked once, not every log.
+ * An already truncated response text. When `groupSimilar`, JSON is normalized
+ * (jsonb sorts keys and drops formatting) and volatile tokens are masked, so
+ * errors differing only by key order, whitespace, or ids share one shape. Text
+ * that is not valid JSON, including JSON cut off by the truncation, is only
+ * masked. The outer LEFT bounds numbers jsonb writes out in full (`1e9999`).
+ * Applied to pre-aggregated rows so each distinct text is processed once, not
+ * every log.
  */
-function maskedResponseText(column: SQL, groupSimilar: boolean): SQL {
-	return groupSimilar
-		? VOLATILE_TOKEN_MASKS.reduce(
-				(expr, [pattern, replacement]) =>
-					sql`regexp_replace(${expr}, ${pattern}, ${replacement}, 'g')`,
-				column,
-			)
-		: column;
+function groupedResponseText(column: SQL, groupSimilar: boolean): SQL {
+	if (!groupSimilar) {
+		return column;
+	}
+	const normalized = sql`CASE WHEN pg_input_is_valid(${column}, 'jsonb') THEN LEFT(${column}::jsonb::text, 4000) ELSE ${column} END`;
+	return VOLATILE_TOKEN_MASKS.reduce(
+		(expr, [pattern, replacement]) =>
+			sql`regexp_replace(${expr}, ${pattern}, ${replacement}, 'g')`,
+		normalized,
+	);
 }
 
 // Selectable time windows, mapping each value to its SQL interval bound, an
@@ -313,7 +319,7 @@ export async function queryMappingErrorShapes({
 		masked_buckets AS (
 			SELECT status_code,
 				status_text,
-				${maskedResponseText(sql`response_text`, groupSimilar)} AS response_text,
+				${groupedResponseText(sql`response_text`, groupSimilar)} AS response_text,
 				cause,
 				classification,
 				streamed,
@@ -713,7 +719,7 @@ export async function queryIncidentErrorTypes({
 		masked_groups AS (
 			SELECT status_code,
 				status_text,
-				${maskedResponseText(sql`response_text`, groupSimilar)} AS response_text,
+				${groupedResponseText(sql`response_text`, groupSimilar)} AS response_text,
 				cause,
 				classification,
 				used_provider,

@@ -1,0 +1,233 @@
+/// What an envelope of [[gateway.airside_envelope]] asks for, one call to a carrier with the key and the prices it brings along,
+/// and the words for what goes wrong with it. Pure.
+namespace gateway.airside_call
+
+pub struct Ask {
+    pub run_id: str,
+    pub key_id: Option<str>,
+    /// The deployment that is to be proven.
+    pub mapping_id: Option<str>,
+    pub provider: str,
+    pub fingerprint: Option<str>,
+    pub model: str,
+    pub external_id: str,
+    pub location: Option<str>,
+    pub decisions: bool,
+    pub streaming: bool,
+    pub reasons: bool,
+    /// Whose API the carrier speaks, `getProviderApiTransport`.
+    pub transport: str,
+    pub pricing: gateway.value.Value,
+    pub format: Option<str>,
+    pub endpoint: str,
+    /// As the sender wrote them. The key is in here, so they are never shown.
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+/// What is asked for does not fit the schema. Nobody is told why.
+pub struct Invalid {}
+
+/// `payloadSchema`
+pub fn read(payload: gateway.value.Value) -> Ask fails { Invalid } {
+    let hooks = gateway.zod.Hooks { refine: refine, ..gateway.zod.no_hooks() }
+    let schema = gateway.zod.Schema.load(gateway.airside_rules.PAYLOAD) catch { gateway.zod.Broken { .. } => fail Invalid {} }
+    let read = gateway.zod.parse(schema, payload, hooks)
+    if !read.issues.is_empty() { fail Invalid {} }
+    let all = read.value
+    let target = gateway.value.get(all, "target") ?? fail Invalid {}
+    let provider = text(target, "providerId") ?? ""
+    let headers: Vec<(str, str)> = []
+    if gateway.value.get(all, "headers") is .Some(found) && found is .Object(fields) {
+        for field in fields { if field.value is .Text(value) { headers.push((field.key.clone(), value.clone())) } }
+    }
+    Ask {
+        run_id: text(all, "runId") ?? "",
+        key_id: text(all, "providerKeyId"),
+        mapping_id: text(all, "proofMappingId"),
+        fingerprint: text(target, "credentialFingerprint"),
+        model: text(target, "modelName") ?? "",
+        external_id: text(target, "externalId") ?? "",
+        location: text(target, "region"),
+        decisions: is_true(target, "decisions"),
+        streaming: is_true(target, "streaming"),
+        reasons: is_true(target, "reasoning"),
+        transport: transport(provider, text(target, "apiFormat") ?? ""),
+        provider,
+        pricing: gateway.value.or_undefined(gateway.value.get(all, "pricing")),
+        format: text(all, "responseFormat"),
+        endpoint: text(all, "endpoint") ?? "",
+        headers,
+        body: text(all, "body") ?? "",
+    }
+}
+
+/// A price is a finite number.
+priv fn refine(_name: str, value: gateway.value.Value) -> bool {
+    let .Text(said) = value else { return false }
+    let n = gateway.js.number_of(said)
+    n - n == 0.0
+}
+
+priv fn text(value: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(value, key) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+priv fn is_true(value: gateway.value.Value, key: str) -> bool { gateway.value.get(value, key) is .Some(.Bool(yes)) && yes }
+
+priv fn transport(provider: str, format: str) -> str {
+    match format {
+        "" | "provider-native" => provider.clone(),
+        "anthropic-messages" => "anthropic",
+        "google-vertex" => "google-vertex",
+        _ => "openai",
+    }
+}
+
+priv const NORMALIZED: str = "openai-chat-completions"
+priv const PROOF: str = "airside-proof-token-ids"
+
+/// Whether a stream is to be put into chunks of chat completions.
+pub fn Ask.is_normalized(a: Ask) -> bool { (a.format ?? "") == NORMALIZED }
+
+pub fn Ask.wants_proof(a: Ask) -> bool { (a.format ?? "") == PROOF }
+
+// Headers
+
+/// They are ours to say.
+priv const TAKEN_OUT: [str; 7] = ["host", "connection", "content-length", "transfer-encoding", "cookie", "forwarded", "x-forwarded-for"]
+
+/// `new Headers` refuses them, in these words.
+pub struct Wrong { pub message: str }
+
+/// The headers of the call as `fetch` sends them: a name that is there twice counts once, with both values.
+pub fn Ask.sent_headers(a: Ask) -> Vec<gateway.desk.Header> fails { Wrong } {
+    for (name, value) in a.headers {
+        if beyond_bytes(name) is .Some(message) { fail Wrong { message } }
+        if beyond_bytes(value) is .Some(message) { fail Wrong { message } }
+    }
+    let found: Vec<gateway.desk.Header> = []
+    for (name, given) in a.headers {
+        let value = trimmed(given)
+        if name.is_empty() || !is_token(name) { fail Wrong { message: "Headers.append: \"$name\" is an invalid header name." } }
+        if has_break(value) { fail Wrong { message: "Headers.append: \"$value\" is an invalid header value." } }
+        let low = std.text.ascii_lower_str(name)
+        let at = found.find_index({ header => std.text.ascii_lower_str(header.name) == low })
+        if at is .Some(i) { found[i].value.push(", $value") } else { found.push(gateway.desk.Header { name: name.clone(), value }) }
+    }
+    found.retain { header => !TAKEN_OUT.any({ name => std.bytes.eq_ignore_ascii_case(header.name, 0, header.name.len(), name) }) }
+    if header(found, "content-type").is_none() { found.push(gateway.desk.Header { name: "content-type", value: "text/plain;charset=UTF-8" }) }
+    found
+}
+
+pub fn header(headers: Vec<gateway.desk.Header>, name: str) -> Option<str> {
+    for one in headers { if std.text.ascii_lower_str(one.name) == name { return .Some(one.value.clone()) } }
+    .None
+}
+
+/// Why `fetch` would not even try it.
+pub fn Ask.unsendable(a: Ask, headers: Vec<gateway.desk.Header>) -> Option<str> {
+    let url = gateway.url.parse(a.endpoint)?
+    if !url.username.is_empty() || !url.password.is_empty() { return .Some("Request cannot be constructed from a URL that includes credentials: ${a.endpoint}") }
+    if url.scheme != "https" && url.scheme != "http" { return .Some("fetch failed: unknown scheme") }
+    for one in headers {
+        let name = std.text.ascii_lower_str(one.name)
+        if name == "keep-alive" || name == "upgrade" { return .Some("fetch failed: invalid $name header") }
+        if name == "expect" { return .Some("fetch failed: expect header not supported") }
+    }
+    .None
+}
+
+/// Text is turned into bytes, one for each UTF-16 unit.
+priv fn beyond_bytes(said: str) -> Option<str> {
+    let at: u64 = 0
+    for c in said.chars() {
+        let code = c.to_u64()
+        if code > 255 {
+            let unit = if gateway.halves.meant_by(code.to_u32()) is .Some(half) { half.to_u64() } else if code >= 0x10000 { 0xd800 + ((code - 0x10000) >> 10) } else { code }
+            return .Some("Cannot convert argument to a ByteString because the character at index $at has a value of $unit which is greater than 255.")
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn trimmed(value: str) -> str {
+    let from: u64 = 0
+    let to = value.len()
+    while from < to && is_blank(value.byte(from)) { from += 1 }
+    while to > from && is_blank(value.byte(to - 1)) { to -= 1 }
+    value[from..to].clone()
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn has_break(value: [u8]) -> bool { value.any({ b => b == 0 || b == '\r' || b == '\n' }) }
+
+priv fn is_token(name: [u8]) -> bool {
+    let signs = b"!#$%&'*+-.^_`|~"
+    name.all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || std.bytes.find_byte(signs, 0, signs.len(), b) < signs.len() })
+}
+
+// Words
+
+priv const ABORTED: str = "This operation was aborted"
+
+/// `errorText`: the error and what is behind it.
+pub fn words_of(failed: gateway.desk.Failed) -> str {
+    if failed.is_too_large && failed.cause is .Content { return TOO_LARGE }
+    // Whoever waits for the head of an answer hears of the end of the time only as an end.
+    if failed.is_late() && !failed.in_body { return ABORTED }
+    let known = failed.as_failure()
+    if known.why is .Some(why) { "${known.text}: ${message_in(why)}" } else { known.text.clone() }
+}
+
+/// The client left.
+pub fn left() -> str { ABORTED }
+
+pub const TOO_LARGE: str = "Response body is larger than 128 MB"
+
+/// `Error: message (code: E)` without what is around the message.
+priv fn message_in(why: str) -> str {
+    let from = if (try why.find(": ")) is .Ok(at) && !why[..at].contains(" ") { at + 2 } else { 0 }
+    let to = why.len()
+    if why.ends_with(")") && (try why.find(" (code: ")) is .Ok(at) && at >= from { to = at }
+    why[from..to].clone()
+}
+
+/// `upstreamFailureBody`
+pub fn failure_body(is_late: bool, is_refused: bool = false) -> str {
+    let message = if is_late { "The provider endpoint did not respond within 300 seconds." } else if is_refused { gateway.refused_url.MESSAGE.clone() } else { "The request to the provider endpoint failed." }
+    "{\"error\":{\"message\":\"$message\"}}"
+}
+
+/// The id a carrier gives the proof it has kept.
+pub fn proof_id(headers: Vec<gateway.desk.Header>) -> Option<str> {
+    let found: Option<(str, str)> = .None
+    for one in headers {
+        let name: str = one.name.clone()
+        if !name.starts_with("x-") || !name.ends_with("-proof-id") || name.len() < 12 { continue }
+        let middle: [u8] = name[2..(name.len() - 9)]
+        if !middle.all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' }) { continue }
+        let id: [u8] = one.value
+        if id.len() == 0 || id.len() > 128 || !id.all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' }) { continue }
+        // `Headers` lists names in order.
+        if found is .Some((first, _)) && first <= name { continue }
+        found = .Some((name, one.value.clone()))
+    }
+    if found is .Some((_, id)) { .Some(id) } else { .None }
+}
+
+/// Whether `seed` is one of a proof: 64 hexadecimal digits.
+pub fn is_seed(seed: str) -> bool {
+    let bytes: [u8] = seed
+    bytes.len() == 64 && bytes.all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') })
+}
+
+/// Which probe of a proof it is, if it is one of `size`.
+pub fn Ask.probe_index(a: Ask, size: u64) -> Option<i64> {
+    for (name, value) in a.headers {
+        if name != "x-llmgateway-proof-index" { continue }
+        let n = std.num.parse_i64_bytes(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        return if n >= 0 && n < size.to_i64() && "$n" == value { .Some(n) } else { .None }
+    }
+    .None
+}

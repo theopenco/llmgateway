@@ -1,0 +1,14 @@
+appId: io.llmgateway.lounge
+---
+# The first message to a model needs permission, once for each account and device.
+- extendedWaitUntil:
+    visible: "Allow and continue|New conversation"
+    timeout: 30000
+- runFlow:
+    when:
+      visible: "Allow and continue"
+    commands:
+      - tapOn: "Allow and continue"
+- extendedWaitUntil:
+    visible: "New conversation"
+    timeout: 20000

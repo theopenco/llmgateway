@@ -1,0 +1,87 @@
+/// Whether an organization has credits left, and what the endpoints that are no chats say when it has none. Pure;
+/// [[gateway.svc_purse]] asks for the spend caps first.
+namespace gateway.credit_gates
+
+/// `AvailableCredits`, in USD.
+@derive(Copy)
+pub struct Credits {
+    pub regular: f64,
+    pub dev_plan: f64,
+    pub chat_plan: f64,
+    pub total: f64,
+}
+
+/// `getAvailableCredits`. The organization's own balance only counts next to a coding plan when it chose so.
+pub fn available_credits(o: gateway.account.Organization) -> Credits {
+    let regular: f64 = if o.dev_plan == "none" || o.dev_plan_payg_enabled { gateway.account.amount(o.credits) } else { 0.0 }
+    let dev_plan: f64 = if o.dev_plan == "none" { 0.0 } else { gateway.account.amount(o.dev_plan_credits_limit) - gateway.account.amount(o.dev_plan_credits_used) }
+    let chat_plan: f64 = if o.chat_plan == "none" { 0.0 } else { gateway.account.amount(o.chat_plan_credits_limit) - gateway.account.amount(o.chat_plan_credits_used) }
+    Credits { regular, dev_plan, chat_plan, total: regular + dev_plan + chat_plan }
+}
+
+/// Which plan an endpoint names when nothing is left. Each has its own function in TypeScript, and they differ.
+@derive(Copy, Eq, Show)
+pub enum Gate {
+    /// Embeddings, OCR and transcriptions: the coding plan, then the chat plan.
+    DevFirst,
+    /// Speech: the chat plan unless a coding plan has something left, then the coding plan.
+    ChatFirst,
+    /// Moderations: like `DevFirst`, with a hint what to do about a coding plan.
+    Hinted,
+    /// Search and rerank: the coding plan alone, with the end of its cycle as a timestamp.
+    DevOnly,
+    /// Decisions: neither.
+    Plain,
+}
+
+/// The refusal of an organization that has to pay with credits and has none. `is_hybrid` is for a project that may use
+/// keys of its own and has none for the provider.
+pub fn refusal(o: gateway.account.Organization, gate: Gate, is_hybrid: bool) -> Option<gateway.auth.Refusal> {
+    let left = available_credits(o)
+    if left.total > 0.0 { return .None }
+    let prefix: str = if is_hybrid { "No API key set for provider. " } else { "" }
+    let dev_is_empty = o.dev_plan != "none" && left.dev_plan <= 0.0
+    let chat_is_empty = o.chat_plan != "none" && left.chat_plan <= 0.0
+    let ended = "Dev Plan credit limit reached. Upgrade your plan or wait for renewal on"
+    let chat = gateway.auth.Refusal { status: 402, message: "Chat Plan credit limit reached. Upgrade your plan or wait for renewal on ${day_of(o.chat_plan_expires_at_ms)}." }
+    match gate {
+        .DevFirst | .Hinted if dev_is_empty => {
+            let hint: str = if gate is .Hinted { hint_of(o) } else { "" }
+            .Some(gateway.auth.Refusal { status: 402, message: "$prefix$ended ${day_of(o.dev_plan_expires_at_ms)}.$hint" })
+        },
+        .DevFirst | .Hinted if chat_is_empty => .Some(chat),
+        .ChatFirst if chat_is_empty && left.dev_plan <= 0.0 => .Some(chat),
+        .ChatFirst if dev_is_empty => .Some(gateway.auth.Refusal { status: 402, message: "$prefix$ended ${day_of(o.dev_plan_expires_at_ms)}." }),
+        .DevOnly if dev_is_empty && !o.dev_plan_credits_limit.is_empty() => {
+            let end: str = if o.dev_plan_expires_at_ms is .Some(ms) { gateway.queries.iso_time(ms, "Z") } else { "unknown" }
+            .Some(gateway.auth.Refusal { status: 402, message: "$prefix$ended $end." })
+        },
+        _ => .Some(gateway.auth.Refusal {
+            status: 402,
+            message: if is_hybrid { "No API key set for provider and organization has insufficient credits" } else { "Organization ${o.id} has insufficient credits" },
+        }),
+    }
+}
+
+/// `buildDevPlanCreditLimitError`: what helps right now.
+priv fn hint_of(o: gateway.account.Organization) -> str {
+    if o.dev_plan_payg_enabled { return " Your pay-as-you-go balance is empty — top up credits from your DevPass dashboard to keep going." }
+    let waiting = gateway.account.amount(o.credits)
+    if waiting > 0.0 {
+        return " You have $$${gateway.js.cents(waiting)} in credits waiting — enable pay-as-you-go overflow in your DevPass dashboard to spend them."
+    }
+    " Or enable pay-as-you-go overflow in your DevPass dashboard to keep going past your allowance."
+}
+
+/// `toLocaleDateString()` on a server: American, in UTC.
+priv fn day_of(ends_ms: Option<i64>) -> str {
+    let .Some(ms) = ends_ms else { return "your next billing date" }
+    let date = std.time.civil_from_days(gateway.limits.utc_day(ms))
+    "${date.month.to_u64()}/${date.day.to_u64()}/${date.year}"
+}
+
+/// The refusal of an organization that pays its provider itself but cannot pay for keeping the payloads.
+pub fn retention_refusal(o: gateway.account.Organization, retains: bool) -> Option<gateway.auth.Refusal> {
+    if !retains || available_credits(o).total > 0.0 { return .None }
+    .Some(gateway.auth.Refusal { status: 402, message: gateway.spend.NO_STORAGE_CREDITS.clone() })
+}

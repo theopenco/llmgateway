@@ -1,12 +1,13 @@
 import { describeGatewayError } from "@/lib/gateway-error";
 
-import { getModelImageConfig } from "@llmgateway/shared";
+import { getModelImageConfig } from "@llmgateway/shared/image-generation-config";
 
 export {
+	generatedImageMediaType,
 	getModelImageConfig,
 	GPT_IMAGE_SIZES,
 	type AspectRatio,
-} from "@llmgateway/shared";
+} from "@llmgateway/shared/image-generation-config";
 
 export interface GeneratedImage {
 	base64: string;
@@ -90,6 +91,7 @@ export interface GalleryItem {
 	models: {
 		modelId: string;
 		modelName: string;
+		imageSize?: string;
 		images: GalleryImage[];
 		// Number of images still expected while a generation is in flight.
 		imageCount?: number;

@@ -1,0 +1,73 @@
+/// Checks gateway.videos_request against testdata/videos-requests.json, which the schema of the compiled TypeScript produced.
+namespace gateway.videos_request_tests
+
+priv struct Broken { what: str }
+
+priv fn text(node: std.json.DocNode, name: str) -> Option<str> { if node.get(name) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn count(node: std.json.DocNode, name: str) -> u64 { if node.get(name) is .Some(found) { found.as_u64() ?? 0 } else { 0 } }
+
+test "bodies are taken and refused as zod does" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.new()
+        doc.parse_into(std.sys.Fs.read_text("testdata/videos-requests.json")?)?
+        let sizes: Vec<gateway.videos_catalogue.Size> = []
+        let .Some(names) = doc.root().get("sizes") else { fail Broken { what: "sizes" } }
+        let each = names.elems()
+        while each.next(names) is .Some(name) { sizes.push(gateway.videos_catalogue.Size { size: name.as_str() ?? "", width: 1, height: 1, resolution: "", orientation: .Square }) }
+        let .Some(cases) = doc.root().get("cases") else { fail Broken { what: "cases" } }
+        assert cases.len() >= 500
+        let items = cases.elems()
+        while items.next(cases) is .Some(node) {
+            let json = text(node, "body") ?? "null"
+            let body = gateway.value.parse(json)?
+            let ask = match move gateway.videos_request.check(body, sizes, ["kling-v4-5-preview", "atlascloud/kling-v4-5-preview"])? {
+                .Right(found) => found,
+                .Wrong(issues) => {
+                    // The golden data has the words of the handler, which are those of zod in one line.
+                    let said: Vec<str> = []
+                    for issue in issues { said.push("${issue.dotted()}: ${issue.message}") }
+                    std.test.assert_eq(json, "Invalid request parameters: ${std.text.join(said, ", ")}", text(node, "message") ?? "taken")
+                    continue
+                },
+            }
+            let .Some(data) = text(node, "data") else { fail Broken { what: "$json: ${text(node, "message") ?? ""}" } }
+            let want = gateway.value.parse(data)?
+            std.test.assert_eq(json, ask.mode.name(), text(node, "mode") ?? "")
+            std.test.assert_eq(json, ask.images(), count(node, "images"))
+            std.test.assert_eq(json, ask.videos.len(), count(node, "videos"))
+            std.test.assert_eq(json, ask.audios.len(), count(node, "audios"))
+            std.test.assert_eq(json, ask.model, (gateway.value.text_at(want, "model") ?? "").to_owned())
+            std.test.assert_eq(json, ask.prompt ?? "none", (gateway.value.text_at(want, "prompt") ?? "none").to_owned())
+            std.test.assert_eq(json, ask.callback_url ?? "none", (gateway.value.text_at(want, "callback_url") ?? "none").to_owned())
+            let seconds: i64 = if gateway.value.get(want, "seconds") is .Some(found) && found is .Number(x) { x.to_i64() } else { -99 }
+            std.test.assert_eq(json, ask.seconds ?? -99, seconds)
+            if gateway.value.get(want, "video") is .Some(_) { std.test.assert_eq(json, ask.source is .Some(source) && source.is_edit, !gateway.value.says(want, "video_task", "extend")) }
+        }
+    }
+}
+
+test "whom a request is for" {
+    for (json, want) in [
+        ("{\"safety_identifier\":\"a\",\"user\":\"b\"}", "a"), ("{\"safety_identifier\":null,\"user\":\"b\"}", "b"), ("{\"user\":5}", "none"), ("{\"safety_identifier\":\"\",\"user\":\"b\"}", "none"),
+        ("{}", "none"),
+    ] {
+        std.test.assert_eq(json, gateway.videos_request.identifier_of(gateway.value.parse(json)?) ?? "none", want)
+    }
+}
+
+priv fn model(id: str, provider: str, ends: Option<i64>) -> gateway.types.Model {
+    let mapping = gateway.types.Mapping { provider_id: provider.clone(), external_id: id.clone(), deactivated_at_ms: ends, video: .Some(gateway.videos_catalogue.Deployment {}) }
+    gateway.types.Model { id: id.clone(), name: id.clone(), family: "", providers: [mapping] }
+}
+
+test "models are found with and without their provider, and retired ones are said to be" {
+    let catalogue = gateway.catalogue.Catalogue.of([model("old", "a", .Some(5)), model("new", "b", .None)], [], [])
+    for (name, want) in [("new", "1 "), ("b/new", "1 b"), ("a/new", "400"), ("old", "410"), ("a/old", "410"), ("none", "400")] {
+        let said: str = ""
+        let found: Option<gateway.videos_request.Named> = .None
+        try { found = .Some(gateway.videos_request.find_model(catalogue, name, 10)?) } catch { gateway.auth.Refusal { status, .. } => said = "$status" }
+        if found is .Some(named) { said = "${named.model} ${named.provider ?? ""}" }
+        std.test.assert_eq(name, said, want)
+    }
+}

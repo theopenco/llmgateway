@@ -20,6 +20,8 @@ import { Button } from "@/components/ui/button";
 import { useAuth } from "@/lib/auth-client";
 import { useAppConfig } from "@/lib/config";
 
+import { withSignupMethod } from "@llmgateway/shared/signup-method";
+
 type SocialProvider = "github" | "google";
 
 const PROVIDER_LABELS: Record<SocialProvider, string> = {
@@ -119,11 +121,7 @@ export function SocialAuthButtons({
 				// fire the signup analytics + ads conversion that the email path
 				// fires inline (OAuth redirects away before we could capture here).
 				newUserCallbackURL: newUserCallbackPath
-					? origin +
-						newUserCallbackPath +
-						(newUserCallbackPath.includes("?") ? "&" : "?") +
-						"signup_method=" +
-						provider
+					? origin + withSignupMethod(newUserCallbackPath, provider)
 					: undefined,
 			});
 			if (res?.error) {

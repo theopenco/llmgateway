@@ -31,7 +31,7 @@ import {
 	db,
 	desc,
 	eq,
-	excludeRegionalMappingRows,
+	countMappingHistoryOnce,
 	gte,
 	ilike,
 	inArray,
@@ -393,9 +393,8 @@ function mappingHistorySource(scope: LoadScope): LoadSource {
 
 	const filters = [
 		gte(mphTs, rangeStart),
-		// Regional rows are already merged into their region-less root row, so
-		// summing both double-counts a provider whose traffic is all regional.
-		excludeRegionalMappingRows(mph),
+		// Legacy rows hold regional traffic on both the root and the region.
+		countMappingHistoryOnce(mph, mphTs),
 	];
 	if (scope.mode !== "total") {
 		filters.push(eq(mph.usedMode, scope.mode));

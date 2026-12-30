@@ -6,7 +6,7 @@ import {
 	voiceSelection,
 } from "@/api/realtime";
 
-import type { CatalogModel } from "@/components/ProviderOptions";
+import type { CatalogModel } from "@/lib/models";
 
 jest.mock("@/api/gateway", () => ({ gatewayClient: jest.fn() }));
 const post = jest.fn();

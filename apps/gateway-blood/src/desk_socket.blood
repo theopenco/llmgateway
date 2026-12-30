@@ -1,0 +1,111 @@
+/// Opening a WebSocket to a provider, as `new WebSocket(url, { headers, handshakeTimeout })` of `ws` does.
+namespace gateway.desk
+
+/// Why there is no connection.
+pub enum Unopened {
+    /// Not within the time it had.
+    Late,
+    /// The address is guarded, and nobody may go there.
+    Refused(gateway.refused_url.Why),
+    /// The provider answered with this status instead of switching.
+    Declined(u16),
+    /// Anything else, with words for the process log.
+    Broken(str),
+}
+
+/// Opens `url` (`ws:` or `wss:`) within `within_ms`. The connection belongs to the caller. The client may leave meanwhile: only
+/// the session that is being opened finds out.
+pub fn open_socket_to(mut d: Desk, url: str, headers: [Header], is_guarded: bool, within_ms: u64) -> gateway.realtime_socket.Link needs { Host } fails { Unopened } {
+    let until_ns = std.sys.Clock.now() + within_ms * 1_000_000
+    let .Some(parsed) = gateway.url.parse(url) else { fail .Broken("Invalid URL: $url") }
+    if parsed.fragment is .Some(_) { fail .Broken("The URL contains a fragment identifier") }
+    let is_secure = match parsed.scheme {
+        "wss" | "https" => true,
+        "ws" | "http" => false,
+        _ => fail .Broken("The URL's protocol must be one of \"ws:\", \"wss:\", \"http:\", \"https:\", or \"ws+unix:\""),
+    }
+    let usual: u64 = if is_secure { 443 } else { 80 }
+    let port = (parsed.port ?? usual).to_u16()
+    let name = parsed.hostname()
+    let host = if name.starts_with("[") { name.replace("[", "").replace("]", "") } else { name.clone() }
+    let authority = if port.to_u64() == usual { name.clone() } else { "$name:$port" }
+    let path = if (parsed.query ?? "").is_empty() { parsed.path.clone() } else { "${parsed.path}?${parsed.query ?? ""}" }
+    let proxy: Option<http.Url> = if is_guarded { .None } else { d.cfg.provider_proxy.clone() }
+
+    let key = new_key(mut d)
+    let link = gateway.upstream.Link {}
+    link.reset()
+    let target = if proxy is .Some(_) { "${if is_secure { "https" } else { "http" }}://$authority$path" } else { path }
+    gateway.websocket_handshake.push_request(mut link.tx, target, authority, headers, key, credentials(parsed, headers)) catch { gateway.websocket_handshake.Unopened { message } => fail .Broken(message) }
+
+    let (next, next_port, seals): (str, u16, bool) = if proxy is .Some(p) { (p.host.clone(), p.port, p.scheme is http.Scheme.Https) } else { (host, port, is_secure) }
+    let (fd, session) = connect(mut d, next, next_port, seals, is_guarded, until_ns, false) catch {
+        Failed { cause, peer, refused, .. } => {
+            if refused is .Some(why) { fail .Refused(why.clone()) }
+            if cause is .Unanswered || std.sys.Clock.now() >= until_ns { fail .Late }
+            let failed = gateway.failure.unconnected(cause, peer)
+            fail .Broken(failed.why ?? failed.text)
+        },
+        Left {} => fail .Broken("socket hang up"),
+    }
+    link.fd = fd
+    link.tls = session
+    own(d, link)
+    let deflate = shake_hands(mut d, mut link, key, until_ns) catch {
+        why => {
+            close_link(d, link)
+            if is_guarded && why is .Declined(status) && status >= 300 && status < 400 { fail .Refused(gateway.refused_url.redirected(url)) }
+            fail why
+        },
+    }
+    disown(d, link)
+    gateway.realtime_socket.Link { fd: link.fd, session: link.tls, ahead: std.mem.replace(mut link.rx, std.bytes.Bytes.new()), deflate }
+}
+
+/// Writes `answer`, which is a whole one with its head, and hangs up.
+pub fn hang_up_with(mut d: Desk, mut c: Call, answer: [u8]) needs { Host } {
+    c.told = .Everything
+    c.has_body = false
+    c.is_kept = false
+    d.client.tx.push_bytes(answer)
+    push_out(mut d)
+}
+
+/// `randomBytes(16).toString("base64")`
+priv fn new_key(mut d: Desk) -> str needs { Host } {
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0u64..16 { bytes[i] = d.entropy.byte() }
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// The header Node.js makes of a name and a password in the URL, unless there is one already.
+priv fn credentials(url: gateway.url.Url, headers: [Header]) -> Option<str> {
+    if url.username.is_empty() && url.password.is_empty() { return .None }
+    if headers.any({ header => std.text.ascii_lower_str(header.name) == "authorization" }) { return .None }
+    let both = gateway.url.percent_decoded(std.bytes.of_str(url.username))
+    both.push_byte(':')
+    both.push_bytes(gateway.url.percent_decoded(std.bytes.of_str(url.password)))
+    .Some("Basic ${std.enc.base64_str(both, .Standard)}")
+}
+
+/// Sends the request in `link.tx` and reads the answer. What came behind it stays in `link.rx`.
+priv fn shake_hands(mut d: Desk, mut link: gateway.upstream.Link, key: str, until_ns: u64) -> Option<bool> needs { Host } fails { Unopened } {
+    if send_link(mut d, mut link, until_ns, false) is .Some(stop) { fail cut_off(stop) }
+    if read_head(mut d, mut link, Request { url: "", heeds_client: false }, until_ns) is .Some(stop) { fail cut_off(stop) }
+    let head: http.ReplyHeadSpan = http.parse_reply_head_span(link.rx, false) catch { http.BadReply { .. } => fail cut_off(.Garbled) }
+    if head.status != 101 { fail .Declined(head.status) }
+    let headers = headers_of(link.rx.view_of()[head.head_start..head.head_end])
+    // Node.js takes a 101 that does not name the new protocol for a word in passing and goes on waiting.
+    if !gateway.websocket_handshake.is_switch(headers) { fail .Late }
+    let deflate = gateway.websocket_handshake.check(headers, key) catch { gateway.websocket_handshake.Unopened { message } => fail .Broken(message) }
+    link.rx.consume(head.body_start)
+    deflate
+}
+
+priv fn cut_off(stop: Stop) -> Unopened {
+    match stop {
+        .Late => .Late,
+        .Garbled => .Broken("Parse Error"),
+        _ => .Broken("socket hang up"),
+    }
+}

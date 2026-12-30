@@ -339,6 +339,11 @@ export interface ProviderDefinition {
 	headquarters?: string | null;
 	/** Data usage and privacy policy details */
 	dataPolicy?: ProviderDataPolicy | null;
+	/**
+	 * Overrides for requests on a customer's own key, where `dataPolicy` holds
+	 * only because of a setting in LLM Gateway's account.
+	 */
+	ownKeyDataPolicy?: MappingDataPolicy;
 	/** Additional provider policy links shown in the Data & Privacy card */
 	additionalLinks?: ProviderAdditionalLink[];
 }
@@ -617,7 +622,7 @@ export const providers: ProviderDefinition[] = [
 		name: "Vertex AI (OpenAI-compatible)",
 		forwardsSafetyIdentifier: false,
 		description:
-			"Access partner models (e.g. xAI Grok) via Google Cloud Vertex AI's OpenAI-compatible Chat Completions endpoint.",
+			"Access partner models (e.g. xAI Grok, Meta Muse) via Google Cloud Vertex AI's OpenAI-compatible Chat Completions and Responses endpoints.",
 		env: {
 			required: {
 				apiKey: "LLM_VERTEX_OPENAI_SERVICE_ACCOUNT_JSON",
@@ -665,6 +670,7 @@ export const providers: ProviderDefinition[] = [
 	{
 		id: "vertex-anthropic",
 		name: "Vertex AI (Anthropic)",
+		anthropicSafeguards: true,
 		forwardsSafetyIdentifier: true,
 		description:
 			"Access Claude models via Google Cloud Vertex AI with the Anthropic Messages API.",
@@ -945,44 +951,6 @@ export const providers: ProviderDefinition[] = [
 			retentionPeriod: null,
 			iso27001: true,
 		},
-	},
-	{
-		id: "runpod",
-		name: "Runpod",
-		forwardsSafetyIdentifier: false,
-		description: "Runpod's serverless public inference endpoints",
-		env: {
-			required: {
-				apiKey: "LLM_RUNPOD_KEY",
-			},
-			optional: {
-				baseUrl: "LLM_RUNPOD_BASE_URL",
-			},
-		},
-		website: "https://www.runpod.io",
-		termsUrl: "https://www.runpod.io/legal/terms-of-service",
-		privacyPolicyUrl: "https://www.runpod.io/legal/privacy-policy",
-		usagePolicyUrl: "https://www.runpod.io/legal/terms-of-service",
-		legalEntity: "Runpod, Inc.",
-		headquarters: "US",
-		dataPolicy: {
-			apiTraining: null,
-			promptLogging: null,
-			retentionPeriod: null,
-			soc2: 2,
-			iso27001: true,
-			gdpr: true,
-		},
-		additionalLinks: [
-			{
-				desc: "Compliance",
-				link: "https://www.runpod.io/legal/compliance",
-			},
-			{
-				desc: "Trust Center",
-				link: "https://trust.runpod.io/",
-			},
-		],
 	},
 	{
 		id: "novita",
@@ -1305,6 +1273,7 @@ export const providers: ProviderDefinition[] = [
 	{
 		id: "azure-anthropic",
 		name: "Azure Anthropic",
+		anthropicSafeguards: true,
 		forwardsSafetyIdentifier: true,
 		description:
 			"Anthropic Claude models on Microsoft Foundry via the Anthropic Messages API",
@@ -1640,6 +1609,7 @@ export const providers: ProviderDefinition[] = [
 			required: {
 				apiKey: "LLM_BYTEDANCE_API_KEY",
 			},
+			optional: { baseUrl: "LLM_BYTEDANCE_BASE_URL" },
 		},
 		cancellation: true,
 		color: "#FF4757",
@@ -2105,6 +2075,117 @@ export const providers: ProviderDefinition[] = [
 			gdpr: true,
 		},
 	},
+	{
+		id: "cohere",
+		name: "Cohere",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Cohere builds enterprise embedding and reranking models for search and retrieval-augmented generation.",
+		env: {
+			required: {
+				apiKey: "LLM_COHERE_API_KEY",
+			},
+			optional: {
+				baseUrl: "LLM_COHERE_BASE_URL",
+			},
+		},
+		cancellation: true,
+		color: "#39594D",
+		website: "https://cohere.com",
+		statusPageUrl: "https://status.cohere.com",
+		announcement: null,
+		apiKeyInstructions: "Create a production API key in the Cohere dashboard.",
+		learnMore: "https://docs.cohere.com",
+		termsUrl: "https://cohere.com/terms-of-use",
+		privacyPolicyUrl: "https://cohere.com/privacy",
+		usagePolicyUrl: "https://docs.cohere.com/docs/usage-policy",
+		legalEntity: "Cohere Inc.",
+		headquarters: "CA",
+		dataPolicy: {
+			apiTraining: null,
+			promptLogging: true,
+			retentionPeriod: "30 days",
+			soc2: 2,
+			iso27001: null,
+			gdpr: true,
+		},
+	},
+	{
+		id: "prime-intellect",
+		name: "Prime Intellect",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Prime Intellect trains open models such as INTELLECT and serves them on its own GPUs through Prime Inference, an OpenAI-compatible API.",
+		env: {
+			required: {
+				apiKey: "LLM_PRIME_INTELLECT_API_KEY",
+			},
+		},
+		cancellation: true,
+		color: "#7C5CE6",
+		website: "https://www.primeintellect.ai/inference",
+		statusPageUrl: "https://status.primeintellect.ai",
+		announcement: null,
+		apiKeyInstructions:
+			"Create an API key with the Inference permission under API Keys & Secrets in the Prime Intellect dashboard.",
+		learnMore: "https://docs.primeintellect.ai/inference/overview",
+		termsUrl: "https://www.primeintellect.ai/terms-of-service",
+		privacyPolicyUrl: "https://www.primeintellect.ai/privacy-policy",
+		usagePolicyUrl: "https://www.primeintellect.ai/terms-of-service",
+		legalEntity: "Prime Intellect, Inc.",
+		headquarters: "US",
+		dataPolicy: {
+			apiTraining: false,
+			promptLogging: null,
+			retentionPeriod: null,
+			soc2: null,
+			iso27001: null,
+			gdpr: true,
+		},
+	},
+	{
+		id: "quiver",
+		name: "QuiverAI",
+		forwardsSafetyIdentifier: false,
+		description:
+			"QuiverAI builds the Arrow vector models, which write logos, icons and illustrations as editable SVG code.",
+		env: {
+			required: {
+				apiKey: "LLM_QUIVER_API_KEY",
+			},
+		},
+		cancellation: false,
+		color: "#000000",
+		website: "https://quiver.ai",
+		statusPageUrl: null,
+		announcement: null,
+		apiKeyInstructions:
+			"Create a production project key with the Responses capability and the Arrow models under API Keys in the QuiverAI API Platform.",
+		learnMore: "https://docs.quiver.ai/developers/platform/api-keys",
+		termsUrl: "https://quiver.ai/legal/terms",
+		privacyPolicyUrl: "https://quiver.ai/legal/privacy",
+		usagePolicyUrl: "https://quiver.ai/legal/acceptable-use",
+		legalEntity: "QuiverAI, Inc.",
+		headquarters: "CA",
+		// Quiver trains on an organization's traffic until it turns that off, which
+		// LLM Gateway has: https://docs.quiver.ai/developers/platform/data-controls.
+		// Content may still be stored, and Quiver states no period.
+		dataPolicy: {
+			apiTraining: false,
+			promptLogging: true,
+			retentionPeriod: null,
+			soc2: null,
+			iso27001: false,
+			gdpr: null,
+		},
+		ownKeyDataPolicy: { apiTraining: true },
+		additionalLinks: [
+			{
+				desc: "Security and data handling",
+				link: "https://quiver.ai/security",
+			},
+		],
+	},
 ] as const satisfies ProviderDefinition[];
 
 export type ProviderId = (typeof providers)[number]["id"];
@@ -2504,6 +2585,19 @@ export function withMappingDataPolicy(
 	return { ...provider, dataPolicy: { ...provider.dataPolicy, ...override } };
 }
 
+/**
+ * Public one-liner for a provider that lets each account decide about training
+ * and does not train on LLM Gateway's. Undefined for all others.
+ */
+export function getOwnKeyTrainingNote(
+	provider: ProviderDefinition | undefined,
+): string | undefined {
+	return provider?.dataPolicy?.apiTraining === false &&
+		provider.ownKeyDataPolicy?.apiTraining
+		? `No training on LLM Gateway's key. With your own ${provider.name} key, your ${provider.name} account's setting applies.`
+		: undefined;
+}
+
 export interface ModelMappingAvailability {
 	providerId: string;
 	dataPolicy?: MappingDataPolicy;
@@ -2668,6 +2762,7 @@ export const PROVIDER_COUNTRY_NAMES: Record<string, string> = {
 	FR: "France",
 	DE: "Germany",
 	JP: "Japan",
+	CA: "Canada",
 };
 
 /** Convert an ISO 3166-1 alpha-2 country code to its Unicode flag emoji. */

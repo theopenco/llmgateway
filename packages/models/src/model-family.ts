@@ -28,6 +28,7 @@ const MODEL_FAMILY_LABELS: Record<string, string> = {
 	nvidia: "NVIDIA",
 	openai: "OpenAI",
 	perplexity: "Perplexity",
+	resemble: "Resemble AI",
 	sakana: "Sakana AI",
 	xai: "xAI",
 	xiaomi: "Xiaomi",

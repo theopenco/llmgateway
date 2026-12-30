@@ -65,13 +65,19 @@ function AutoTopUpSettings() {
 		},
 	);
 
+	// Sync from the fields this form owns. Depending on the whole org object
+	// would wipe unsaved edits whenever any other org field changes (e.g. a
+	// credit top-up invalidating /orgs).
 	useEffect(() => {
-		if (selectedOrganization) {
-			setEnabled(selectedOrganization.autoTopUpEnabled ?? false);
-			setThreshold(Number(selectedOrganization.autoTopUpThreshold) || 10);
-			setAmount(Number(selectedOrganization.autoTopUpAmount) || 10);
-		}
-	}, [selectedOrganization]);
+		setEnabled(selectedOrganization?.autoTopUpEnabled ?? false);
+		setThreshold(Number(selectedOrganization?.autoTopUpThreshold) || 10);
+		setAmount(Number(selectedOrganization?.autoTopUpAmount) || 10);
+	}, [
+		selectedOrganization?.id,
+		selectedOrganization?.autoTopUpEnabled,
+		selectedOrganization?.autoTopUpThreshold,
+		selectedOrganization?.autoTopUpAmount,
+	]);
 
 	const updateOrganization = api.useMutation("patch", "/orgs/{id}");
 

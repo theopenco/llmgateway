@@ -8,6 +8,9 @@ import { JsonLd } from "@/components/seo/json-ld";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import { pageTitle } from "@/lib/page-title";
 
+import { isVisibleMapping } from "@llmgateway/shared/components";
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 const CATEGORY_LINKS: ReadonlyArray<{ href: string; label: string }> = [
 	{ href: "/models/coding", label: "Best models for coding" },
 	{ href: "/models/reasoning", label: "Reasoning models" },
@@ -42,21 +45,20 @@ export const metadata = {
 	alternates: {
 		canonical: "https://llmgateway.io/models",
 	},
-	title: pageTitle("LLM Models List — Compare 250+ AI Models & Live Prices"),
-	description:
-		"Browse the full LLM models list: 250+ AI models from OpenAI, Anthropic, Google, and 40+ providers with live prices, context size and capabilities. Call any model via one API.",
+	title: pageTitle(
+		`LLM Models List — Compare ${MARKETING_STATS.models} AI Models & Live Prices`,
+	),
+	description: `Compare ${MARKETING_STATS.models} AI models across ${MARKETING_STATS.providers} providers by price, context size, and capabilities.`,
 	openGraph: {
-		title: "LLM Models List — Compare 250+ AI Models & Live Prices",
-		description:
-			"Browse the full LLM models list: 250+ AI models from OpenAI, Anthropic, Google, and 40+ providers with live prices, context size and capabilities. Call any model via one API.",
+		title: `LLM Models List — Compare ${MARKETING_STATS.models} AI Models & Live Prices`,
+		description: `Compare ${MARKETING_STATS.models} AI models across ${MARKETING_STATS.providers} providers by price, context size, and capabilities.`,
 		type: "website",
 		url: "https://llmgateway.io/models",
 	},
 	twitter: {
 		card: "summary_large_image",
-		title: "LLM Models List — Compare 250+ AI Models & Live Prices",
-		description:
-			"Browse 250+ AI models from leading providers with live prices. Filter by capability, price, and context size.",
+		title: `LLM Models List — Compare ${MARKETING_STATS.models} AI Models & Live Prices`,
+		description: `Compare ${MARKETING_STATS.models} AI models across ${MARKETING_STATS.providers} providers by price, context size, and capabilities.`,
 	},
 };
 
@@ -66,6 +68,18 @@ export default async function ModelsPage() {
 		fetchProviders(),
 	]);
 
+	const now = new Date();
+	const listedModels = models.filter((model) =>
+		model.mappings.some(
+			(mapping) =>
+				mapping.providerId !== "llmgateway" &&
+				isVisibleMapping(
+					mapping,
+					{ status: null, showDeactivated: false },
+					now,
+				),
+		),
+	);
 	// Standalone top-level ItemList (referenced by the CollectionPage via @id)
 	// so parsers that only inspect top-level @type values still see the list.
 	const itemListSchema = {
@@ -73,8 +87,8 @@ export default async function ModelsPage() {
 		"@type": "ItemList",
 		"@id": "https://llmgateway.io/models#model-list",
 		name: "LLM Models List",
-		numberOfItems: models.length,
-		itemListElement: models.map((model, index) => ({
+		numberOfItems: listedModels.length,
+		itemListElement: listedModels.map((model, index) => ({
 			"@type": "ListItem",
 			position: index + 1,
 			url: `https://llmgateway.io/models/${encodeURIComponent(model.id)}`,
@@ -86,8 +100,7 @@ export default async function ModelsPage() {
 		"@context": "https://schema.org",
 		"@type": "CollectionPage",
 		name: "LLM Models List",
-		description:
-			"Browse the full LLM models list: 250+ AI models from OpenAI, Anthropic, Google, and 40+ providers with live prices, context size and capabilities.",
+		description: `Compare ${MARKETING_STATS.models} AI models across ${MARKETING_STATS.providers} providers by price, context size, and capabilities.`,
 		url: "https://llmgateway.io/models",
 		mainEntity: { "@id": "https://llmgateway.io/models#model-list" },
 	};
@@ -120,7 +133,7 @@ export default async function ModelsPage() {
 					models={models}
 					providers={providers}
 					title="LLM models list"
-					description="250+ AI models from OpenAI, Anthropic, Google, and 40+ providers with live prices — filter by capability, price, and context size."
+					description={`${MARKETING_STATS.models} AI models from ${MARKETING_STATS.providers} providers. Filter by capability, price, and context size.`}
 					seoContent={
 						<>
 							<section className="container mx-auto px-4 pb-16">

@@ -1440,6 +1440,27 @@ PODS:
     - ReactCommon/turbomodule/core
     - ReactNativeDependencies
     - Yoga
+  - react-native-image-picker (8.3.0):
+    - hermes-engine
+    - RCTRequired
+    - RCTTypeSafety
+    - React-bridging
+    - React-Core
+    - React-debug
+    - React-Fabric
+    - React-featureflags
+    - React-graphics
+    - React-ImageManager
+    - React-jsi
+    - React-NativeModulesApple
+    - React-RCTFabric
+    - React-renderercss
+    - React-rendererdebug
+    - React-utils
+    - ReactCodegen
+    - ReactCommon/turbomodule/core
+    - ReactNativeDependencies
+    - Yoga
   - react-native-safe-area-context (5.9.1):
     - hermes-engine
     - RCTRequired
@@ -2403,6 +2424,7 @@ DEPENDENCIES:
   - React-microtasksnativemodule (from `../node_modules/react-native/ReactCommon/react/nativemodule/microtasks`)
   - React-mutationobservernativemodule (from `../node_modules/react-native/ReactCommon/react/nativemodule/mutationobserver`)
   - "react-native-document-picker (from `../node_modules/@react-native-documents/picker`)"
+  - react-native-image-picker (from `../node_modules/react-native-image-picker`)
   - react-native-safe-area-context (from `../node_modules/react-native-safe-area-context`)
   - react-native-webview (from `../node_modules/react-native-webview`)
   - React-NativeModulesApple (from `../node_modules/react-native/ReactCommon/react/nativemodule/core/platform/ios`)
@@ -2556,6 +2578,8 @@ EXTERNAL SOURCES:
     :path: "../node_modules/react-native/ReactCommon/react/nativemodule/mutationobserver"
   react-native-document-picker:
     :path: "../node_modules/@react-native-documents/picker"
+  react-native-image-picker:
+    :path: "../node_modules/react-native-image-picker"
   react-native-safe-area-context:
     :path: "../node_modules/react-native-safe-area-context"
   react-native-webview:
@@ -2706,6 +2730,7 @@ SPEC CHECKSUMS:
   React-microtasksnativemodule: 1c893921a22c435d7f51b15d80cbd23e1d7da22b
   React-mutationobservernativemodule: fda8f4e5db7e4634e10f07cf6d32e6db770f8dc5
   react-native-document-picker: a0f3a92019d51b53c295768bae247246b78ca708
+  react-native-image-picker: e31d8d0d5d0a984ad2eb0d8745920b3c32a00c22
   react-native-safe-area-context: e2e8878d32c222a0cb76f034e8997486eca4725c
   react-native-webview: 4d95a5ba79ecaa9e698851ac37a486afd683be2f
   React-NativeModulesApple: 8fbe4c2233d7fd9c89ad99432f58ded499b15e21
@@ -2741,19 +2766,19 @@ SPEC CHECKSUMS:
   React-viewtransitionnativemodule: 58beffacaaf421485140cbccd7952dbcf8292df7
   React-webperformancenativemodule: 6af78dd64cb5a586b13da7a265329491908505f8
   ReactAppDependencyProvider: 531dee09fa5ac21ef8a236a0c4767c3b2f9db977
-  ReactCodegen: cc1ec550a3720000ca9cf7e26deb53857c85972d
+  ReactCodegen: 48302cacbabf866883b0561808f573f3a75c9d95
   ReactCommon: 59c2e19772dfac038571c93ed25fcb9c3b318227
   ReactNativeDependencies: 94c922c39e0e6150ee9ad05e2ca1946e0ef55783
   ReactNativeEnrichedMarkdown: 96ab4154f69a8f93f1cfe2e51bd2cf35193e287b
   ReactNativeFileAccess: dc6b9332ae13192961c3464c20e52df51d34cb7d
   ReactNativeVideo: 87d692c653ba257abd9a6e3dab1e768ee75b9483
-  RNAudioAPI: abf55db32e548ce611cbb2a3614ce3e48729ba57
+  RNAudioAPI: 752cf713bb800798c86cfe1767eab17f172a30e5
   RNCClipboard: 93375695275b24a6738ea21e78cb865e1ed869d9
   RNGestureHandler: 9a5c2dece6095151dd94d99d6c428720f08bdae8
   RNKeychain: 9a6ea3f5824cfeea8652d70f59a16d9e73e6c817
-  RNReanimated: ee973fb38e45daedea9822e621ca913e55e86618
+  RNReanimated: 6b55eea290bdcafb015a2491d0fbd0502dbdca45
   RNScreens: 8d0c0c7cb5d00fb03847a9cf502d5bf70ee14874
-  RNWorklets: b0a6a4f24eafa640990cf5dbca4016e2b544144f
+  RNWorklets: ac18f4e801ca1452e9e7448c9f6bf148be8df8ec
   SocketRocket: d57b1af80c029e12a75cd9b218287c67381e4593
   Yoga: 9ddcb167a9925a24e745b8548de3b77c69828931
   ZIPFoundation: dfd3d681c4053ff7e2f7350bc4e53b5dba3f5351

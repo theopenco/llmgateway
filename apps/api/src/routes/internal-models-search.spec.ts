@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
-import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
+import {
+	buildModelSearchEntries,
+	resetModelSearchRowsMemo,
+} from "@/routes/internal-models.js";
 
 import { db, inArray, tables, eq } from "@llmgateway/db";
+import { searchModelEntries } from "@llmgateway/shared";
 
 const PREFIX = "search-spec";
 const MODEL_IDS = [
@@ -214,5 +218,49 @@ describe("GET /internal/models/search", () => {
 			(await app.request(`/internal/models/search?q=${"a".repeat(101)}`))
 				.status,
 		).toBe(400);
+	});
+});
+
+describe("buildModelSearchEntries", () => {
+	test("lists a virtual alias as its own row, ranked first for its id", () => {
+		const target = "deepseek-v4.1-flash-1214";
+		const alias = "deepseek-v4.1-flash-latest";
+		const entries = buildModelSearchEntries({
+			models: [
+				{
+					id: target,
+					name: "DeepSeek V4.1 Flash 1214",
+					family: "deepseek",
+					aliases: [alias, "fixed-alias"],
+					createdAt: new Date("2026-12-14"),
+					releasedAt: null,
+					free: false,
+				},
+			],
+			mappings: [
+				{
+					modelId: target,
+					providerId: "deepseek",
+					deactivatedAt: null,
+					requestPrice: null,
+				},
+			],
+			providers: [{ id: "deepseek", name: "DeepSeek" }],
+		});
+
+		expect(entries).toMatchObject([
+			{ id: target, aliases: ["fixed-alias"] },
+			{
+				id: alias,
+				name: "DeepSeek V4.1 Flash Latest",
+				aliases: [],
+				providerIds: ["deepseek"],
+			},
+		]);
+		expect(
+			searchModelEntries(entries, { query: alias }).items.map(
+				(item) => item.entry.id,
+			),
+		).toEqual([alias]);
 	});
 });

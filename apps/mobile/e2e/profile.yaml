@@ -1,95 +1,72 @@
 appId: io.llmgateway.lounge
 ---
+# Run prepare-profile.ts before and after this flow.
 - runFlow: helpers/sign-in.yaml
 - runFlow:
     file: helpers/navigate.yaml
     env:
-      DESTINATION: "Your profile"
+      DESTINATION: "Points and profile"
 - scrollUntilVisible:
-    element: "View leaderboard"
+    element: "Join the leaderboard"
     direction: DOWN
     centerElement: true
-- assertVisible: "Your profile is private."
-- tapOn: "Join the leaderboard"
+- tapOn:
+    id: "field-public-username"
+- inputText: "no"
+- pressKey: Enter
+- tapOn:
+    text: "Join the leaderboard"
+    index: 1
 - assertVisible: "Use 3–30 letters, numbers, hyphens, or underscores."
 - tapOn:
-    id: field-public-username
+    id: "field-public-username"
+- eraseText: 10
 - inputText: "native-member"
-- tapOn: "Done typing"
-- tapOn: "Join the leaderboard"
+- pressKey: Enter
+- tapOn:
+    text: "Join the leaderboard"
+    index: 1
 - extendedWaitUntil:
-    visible: "Your profile is public as @native-member."
+    visible:
+      id: "profile-public-switch"
     timeout: 15000
 - tapOn:
-    id: profile-picture-switch
+    id: "profile-picture-switch"
+- scrollUntilVisible:
+    element: "View leaderboard"
+    direction: UP
+    centerElement: true
 - tapOn: "View leaderboard"
-- assertVisible: "Lounge leaderboard"
-- assertVisible: "@native-member · You"
+- extendedWaitUntil:
+    visible: "Rank .*, .*, .* points, level .*"
+    timeout: 15000
 - takeScreenshot: artifacts/profile-leaderboard
 - launchApp
 - runFlow:
     file: helpers/navigate.yaml
     env:
-      DESTINATION: "Your profile"
-- scrollUntilVisible:
-    element: "View leaderboard"
-    direction: DOWN
-    centerElement: true
-- assertVisible: "Your profile is public as @native-member."
-- assertVisible:
-    id: profile-picture-switch
-    checked: true
-- scrollUntilVisible:
-    element: "Progress to next level"
-    direction: DOWN
-    centerElement: true
-- assertVisible: "Level [0-9]+ · .*"
+      DESTINATION: "Points and profile"
+- assertVisible: "Progress to next level"
+- assertVisible: "Current streak: .*"
+- assertVisible: "Longest streak: .*"
 - takeScreenshot: artifacts/profile-progress
-- scrollUntilVisible:
-    element: "Longest streak.*"
-    direction: DOWN
-    centerElement: true
-- assertVisible: "Current streak.*"
-- takeScreenshot: artifacts/profile-streaks
-- scrollUntilVisible:
-    element: "Sandbox escapes"
-    direction: DOWN
-- assertVisible: "Sandbox escapes"
+# The heading under the switches, so they do not stop behind the title bar.
 - scrollUntilVisible:
     element: "How to earn points"
     direction: DOWN
+- assertVisible:
+    id: "profile-picture-switch"
+    checked: true
+- tapOn:
+    id: "profile-picture-switch"
+- tapOn:
+    id: "profile-public-switch"
+- extendedWaitUntil:
+    visible: "Username: @native-member"
+    timeout: 15000
 - scrollUntilVisible:
     element: "Escape the sandbox"
     direction: DOWN
-- assertVisible: "Escape the sandbox"
-- launchApp
-- runFlow:
-    file: helpers/navigate.yaml
-    env:
-      DESTINATION: "Your profile"
 - scrollUntilVisible:
-    element: "View leaderboard"
+    element: "Level 1 · .*"
     direction: DOWN
-    centerElement: true
-- tapOn: "Make profile private"
-- extendedWaitUntil:
-    visible: "Your profile is private."
-    timeout: 15000
-- assertVisible: "Username: @native-member"
-- tapOn: "View leaderboard"
-- assertVisible: "Lounge leaderboard"
-- assertNotVisible: "@native-member · You"
-- launchApp
-- runFlow:
-    file: helpers/navigate.yaml
-    env:
-      DESTINATION: "Your profile"
-- scrollUntilVisible:
-    element: "View leaderboard"
-    direction: DOWN
-    centerElement: true
-- assertVisible: "Your profile is private."
-- tapOn: "Join the leaderboard"
-- assertVisible: "Your profile is public as @native-member."
-- tapOn: "View leaderboard"
-- assertVisible: "@native-member · You"

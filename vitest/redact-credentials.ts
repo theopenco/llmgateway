@@ -13,7 +13,7 @@ import { inspect } from "node:util";
 
 /**
  * `LLM_*` is the provider-credential namespace, so it is treated as secret by
- * default: `LLM_RUNPOD_KEY` carries a real key and matches none of the naming
+ * default: `LLM_ATRIA_KEY` carries a real key and matches none of the naming
  * patterns below. Only the catalogue's non-secret knobs are exempt, and a
  * missing exemption costs a redacted config value in test output — the
  * opposite mistake costs a credential.

@@ -1,0 +1,111 @@
+/// Refusals around realtime sessions. One before the WebSocket is open is a plain HTTP answer, one inside a session a
+/// message of its kind; both leave a row for the customer to see (`realtime/errors.ts`, `writeHttpError` of
+/// `realtime/server.ts`, `realtime/turn-denial-log.ts`, `logRealtimeClientError`).
+namespace gateway.realtime_errors
+
+/// Who was refused, as far as that is known.
+pub struct Caller {
+    pub request_id: str = "",
+    pub token: Option<str> = .None,
+    pub requested_model: Option<str> = .None,
+    pub source: Option<str> = .None,
+    pub user_agent: Option<str> = .None,
+    pub client_safety_identifier: Option<str> = .None,
+    pub custom_headers: Vec<gateway.value.Field> = [],
+}
+
+priv fn words(status: u16) -> str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        410 => "Gone",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+/// `writeHttpError`: the whole answer, after which the connection ends.
+pub fn answer(refusal: gateway.auth.Refusal, request_id: str) -> std.bytes.Bytes {
+    let body = gateway.realtime_mint.error_body(refusal)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("HTTP/1.1 ${refusal.status} ${words(refusal.status)}\r\nContent-Type: application/json\r\n")
+    if !request_id.is_empty() { out.push_str("x-request-id: $request_id\r\n") }
+    if refusal.limited is .Some(limited) && limited.retry_after is .Some(seconds) { out.push_str("Retry-After: ${gateway.limits.number_text(seconds)}\r\n") }
+    out.push_str("Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// `reject` without its answer: a refusal that is the caller's own doing leaves a row.
+pub fn note(mut d: gateway.desk.Desk, caller: Caller, refusal: gateway.auth.Refusal) needs { gateway.desk.Host } {
+    if refusal.status < 400 || refusal.status >= 500 { return }
+    let code: str = if refusal.code is .Some(named) { named.clone() } else { "" }
+    let category: Option<str> = if code == "org_session_limit" || code == "key_session_limit" { .Some("concurrency_limit") } else { .None }
+    write(mut d, caller, gateway.svc_log.ClientError { api_origin: "realtime", message: refusal.message.clone(), cause: code, status: refusal.status, category })
+}
+
+/// The status an HTTP request would have been refused with for what a session refuses.
+priv fn status_of(code: str) -> u16 {
+    match code {
+        "api_key_revoked" | "api_key_limit" => 401,
+        "project_archived" => 410,
+        "insufficient_credits" | "session_spend_limit" => 402,
+        "spend_cap_reached" | "rate_limit_exceeded" => 429,
+        "gate_unavailable" => 503,
+        _ => 403,
+    }
+}
+
+/// `logRealtimeTurnDenial`: the row of work that was refused inside a session.
+pub fn note_denial(mut d: gateway.desk.Desk, about: gateway.realtime.About, code: str, message: str) needs { gateway.desk.Host } {
+    let status = status_of(code)
+    if status >= 500 { return }
+    let caller = Caller {
+        request_id: "${about.id}:${gateway.desk.short_id(mut d, 12)}", token: .Some(about.token.clone()), requested_model: .Some(about.requested_model.clone()),
+        source: about.source.clone(), user_agent: about.user_agent.clone(), client_safety_identifier: about.client_safety_identifier.clone(),
+    }
+    write(mut d, caller, gateway.svc_log.ClientError { api_origin: "realtime", message: message.clone(), cause: code.clone(), status })
+}
+
+/// `logRealtimeClientError`. That a row cannot be written changes nothing about the refusal.
+priv fn write(mut d: gateway.desk.Desk, caller: Caller, error: gateway.svc_log.ClientError) needs { gateway.desk.Host } {
+    try {
+        write_row(mut d, caller, error)?
+    } catch {
+        _ => gateway.desk.tell(d, gateway.journal.warn("Failed to persist gateway client error").text("apiOrigin", "realtime").cause("the row could not be written")),
+    }
+}
+
+priv fn write_row(mut d: gateway.desk.Desk, caller: Caller, error: gateway.svc_log.ClientError) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let token: str = if caller.token is .Some(known) { known.clone() } else { "" }
+    if token.is_empty() { return }
+    let .Some(key) = gateway.svc_account.find_api_key_by_token(mut d, token)? else { return }
+    let .Some(project) = gateway.svc_account.find_project_by_id(mut d, key.project_id)? else { return }
+    let organization = gateway.svc_account.find_organization_cached_by_id(mut d, project.organization_id)?
+    let retains = if organization is .Some(o) { gateway.svc_account.retains(d, o, key) } else { false }
+    if error.status == 429 && !gateway.svc_log.is_within_sample(mut d, key.id) { return }
+    let model: str = if caller.requested_model is .Some(named) { named.clone() } else { "unknown" }
+    let identity: gateway.value.Value = .Object([])
+    let named = caller.client_safety_identifier.clone()
+    if named is .Some(id) { identity = .Object([gateway.value.named("safety_identifier", .Text(id.clone()))]) }
+    if gateway.log_row.safety_identifier(identity) is .None { identity = .Object([]) }
+    let options = gateway.log_row.Options {
+        request_id: caller.request_id.clone(), organization_id: project.organization_id.clone(), project_id: key.project_id.clone(), mode: project.mode.clone(),
+        api_key_id: key.id.clone(), end_user_session_id: if key.session is .Some(s) { .Some(s.id.clone()) } else { .None },
+        end_customer_wallet_id: key.end_customer_wallet_id.clone(), used_model: model.clone(), used_provider: "llmgateway", requested_model: model,
+        messages: .List([]), source: caller.source.clone(), api_origin: .Some("realtime"), custom_headers: caller.custom_headers.clone(), raw_request: identity,
+        user_agent: caller.user_agent.clone(),
+    }
+    let row = gateway.svc_log.create_log_entry(d, options)
+    let category = error.category.clone()
+    if category.is_none() && organization is .Some(o) { category = gateway.svc_log.blocked_category(o, error) }
+    gateway.log_row.refuse(mut row, error.status, error.message, error.cause, category)
+    gateway.log_row.make_storable(mut row)
+    gateway.svc_log.insert(mut d, move row, retains)?
+}

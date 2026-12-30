@@ -1,6 +1,9 @@
 // Monthly shares, ratios and indexed growth from aggregated LLM Gateway
-// traffic, December 2025 to November 2026. Regenerate from the admin global
+// traffic, December 2025 through December 27, 2026 UTC. Use the admin global
 // stats export; never add absolute volumes or spend here.
+
+export const STATE_OF_AI_2026_UPDATED = "2026-12-28";
+
 export const STATE_OF_AI_2026 = [
 	{
 		month: "Dec '25",
@@ -409,6 +412,40 @@ export const STATE_OF_AI_2026 = [
 		cachedInput: 87.9,
 		inputPerOutput: 58.7,
 		freshTokens: 85.8,
+	},
+	{
+		month: "Dec '26*",
+		tokenIndex: 76.6,
+		requestIndex: 26.3,
+		openTokens: 68,
+		openRequests: 20.9,
+		frontierTokens: 22.1,
+		frontierRequests: 39.7,
+		deepseekTokens: 58,
+		deepseekRequests: 17.4,
+		openaiTokens: 8.8,
+		openaiRequests: 14.6,
+		zaiTokens: 5,
+		zaiRequests: 1.5,
+		anthropicTokens: 4.4,
+		anthropicRequests: 2.8,
+		googleTokens: 8.9,
+		googleRequests: 22.3,
+		xaiTokens: 0.1,
+		xaiRequests: 0.1,
+		otherTokens: 14.8,
+		otherRequests: 41.3,
+		independentHosts: 92.3,
+		creatorApi: 7.7,
+		hostChina: 8.1,
+		hostUs: 37,
+		hostAirside: 54.3,
+		hostElsewhere: 0.6,
+		agentTokens: 35.8,
+		agentRequests: 4.1,
+		cachedInput: 85.4,
+		inputPerOutput: 63.6,
+		freshTokens: 68.3,
 	},
 ] as const;
 

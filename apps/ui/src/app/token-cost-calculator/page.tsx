@@ -11,7 +11,7 @@ const PAGE_URL = "https://llmgateway.io/token-cost-calculator";
 export const metadata: Metadata = {
 	title: "LLM Token Cost Calculator & Tokenizer",
 	description:
-		"Free LLM token counter and cost calculator. Count tokens with a real tokenizer, then compare costs on GPT-5, Claude, Gemini, and 200+ models.",
+		"Count prompt tokens in your browser with o200k_base and compare estimated costs across models and providers.",
 	keywords: [
 		"LLM token cost calculator",
 		"token counter",
@@ -34,13 +34,13 @@ export const metadata: Metadata = {
 		url: PAGE_URL,
 		title: "LLM Token Cost Calculator & Tokenizer | LLM Gateway",
 		description:
-			"Paste a prompt to count tokens, then compare cost across GPT-5, Claude, Gemini, and 200+ models at zero markup.",
+			"Count prompt tokens in your browser with o200k_base and compare estimated costs across models and providers.",
 	},
 	twitter: {
 		card: "summary_large_image",
 		title: "LLM Token Cost Calculator & Tokenizer | LLM Gateway",
 		description:
-			"Count your prompt's exact tokens and compare the cost across 200+ LLMs with LLM Gateway.",
+			"Count prompt tokens in your browser with o200k_base and compare estimated costs across models and providers.",
 	},
 };
 
@@ -71,7 +71,7 @@ const appSchema = {
 	operatingSystem: "Web",
 	url: PAGE_URL,
 	description:
-		"Free tool to count the exact tokens in any prompt with a real BPE tokenizer and compare LLM costs across GPT-5, GPT-4o, Claude, Gemini, and 200+ models, with cheapest-provider routing from LLM Gateway.",
+		"Count prompt tokens in your browser with o200k_base and compare estimated costs across models and providers.",
 	offers: {
 		"@type": "Offer",
 		price: "0",

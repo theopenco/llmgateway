@@ -50,10 +50,11 @@ export function PricingSummary() {
 			</h2>
 			<p className="mt-4 text-muted-foreground md:text-lg">
 				LLM Gateway charges the provider&apos;s per-token rate with no markup on
-				tokens. Buying credits adds a flat {MARKETING_STATS.platformFee}{" "}
-				platform fee, plus {MARKETING_STATS.internationalCardFee} for
-				international cards. Using your own provider keys is free, and so is
-				self-hosting the open-source gateway.
+				tokens. Buying credits adds a {MARKETING_STATS.platformFee} platform
+				fee. Direct top-ups with non-US cards add{" "}
+				{MARKETING_STATS.internationalCardFee}. Hosted Stripe Checkout does not
+				add that card fee. There is no platform fee for your own provider keys
+				or the self-hosted open-source gateway.
 			</p>
 			<div className="mt-6 overflow-x-auto rounded-2xl border">
 				<table className="w-full min-w-[560px] text-left text-sm">

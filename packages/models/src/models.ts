@@ -9,6 +9,8 @@ import { baiduModels } from "./models/baidu.js";
 import { blackForestLabsModels } from "./models/black-forest-labs.js";
 import { bytedanceModels } from "./models/bytedance.js";
 import { canopylabsModels } from "./models/canopylabs.js";
+import { cloudflareModels } from "./models/cloudflare.js";
+import { cohereModels } from "./models/cohere.js";
 import { deepseekModels } from "./models/deepseek.js";
 import { elevenlabsModels } from "./models/elevenlabs.js";
 import { googleModels } from "./models/google.js";
@@ -26,8 +28,11 @@ import { nvidiaModels } from "./models/nvidia.js";
 import { openaiModels } from "./models/openai.js";
 import { openbmbModels } from "./models/openbmb.js";
 import { perplexityModels } from "./models/perplexity.js";
+import { primeIntellectModels } from "./models/prime-intellect.js";
+import { quiverModels } from "./models/quiver.js";
 import { recraftModels } from "./models/recraft.js";
 import { reflectionModels } from "./models/reflection.js";
+import { resembleModels } from "./models/resemble.js";
 import { sakanaModels } from "./models/sakana.js";
 import { stepfunModels } from "./models/stepfun.js";
 import { tencentModels } from "./models/tencent.js";
@@ -363,6 +368,8 @@ export interface ProviderModelMapping {
 	 * Price per input character in USD. Used by speech generation models that
 	 * bill on input characters rather than tokens (e.g. OpenAI `tts-1`), since
 	 * the OpenAI speech endpoint returns audio bytes without token usage.
+	 * Alibaba speech mappings without it bill DashScope's reported input and
+	 * output tokens (`inputPrice`, `outputAudioPrice` or `outputPrice`).
 	 */
 	inputCharacterPrice?: Price;
 	/**
@@ -373,11 +380,22 @@ export interface ProviderModelMapping {
 	 */
 	inputAudioHourPrice?: Price;
 	/**
+	 * Minimum audio duration in seconds a duration-billed transcription request
+	 * is charged for (e.g. Groq bills every request as at least 10 seconds).
+	 */
+	minBilledAudioSeconds?: number;
+	/**
 	 * Price per user text input item in USD. Used by realtime speech-to-speech
 	 * models that bill session time plus a flat fee for each text
 	 * message the caller adds to the conversation (e.g. xAI Grok Voice).
 	 */
 	inputTextItemPrice?: Price;
+	/**
+	 * Price per hour of standby time in USD, for realtime mappings billed on
+	 * session duration with a cheaper rate while inference is paused (OpenAI
+	 * GPT-Live). Active time bills at inputAudioHourPrice.
+	 */
+	standbyAudioHourPrice?: Price;
 	/**
 	 * Price per image output token in USD (for models with separate text/image output pricing)
 	 */
@@ -446,6 +464,12 @@ export interface ProviderModelMapping {
 	 */
 	imageOutputTokensByResolution?: Record<string, number>;
 	/**
+	 * Image output tokens the provider publishes per `<quality>/<size>`, for
+	 * models whose usage varies with quality. Shown as price estimates only:
+	 * billing uses the tokens each response reports.
+	 */
+	imageOutputTokenEstimates?: Record<string, number>;
+	/**
 	 * Resolution-based token counts for image input.
 	 * Maps resolution keys (e.g., "1K", "2K", "4K", "default") to tokens per image.
 	 * The per-token price comes from imageInputPrice.
@@ -456,6 +480,12 @@ export interface ProviderModelMapping {
 	 * Price per request in USD
 	 */
 	requestPrice?: Price;
+	/**
+	 * Unit `requestPrice` is charged per. `search_unit` (rerank): one query
+	 * against up to 100 document chunks, where a document longer than 512
+	 * tokens together with the query counts as several chunks.
+	 */
+	requestPriceUnit?: "request" | "search_unit";
 	/**
 	 * Price per page processed in USD for OCR models. Billed against the
 	 * `usage_info.pages_processed` count returned by the /v1/ocr endpoint.
@@ -559,6 +589,7 @@ export interface ProviderModelMapping {
 	 * audio content.
 	 */
 	audio?: boolean;
+	videoInput?: boolean;
 	/**
 	 * Whether this specific model accepts document inputs (`file` content
 	 * blocks carrying PDF or text-family MIME types) for this provider. Used by
@@ -849,6 +880,13 @@ export interface ProviderModelMapping {
 	 */
 	midConversationSystem?: boolean;
 	/**
+	 * Whether this mapping's upstream accepts a new tool definition inside the
+	 * conversation: a `tool_addition` block on Claude, the Interactions API (which
+	 * the caller opts in to) on Gemini. When unset, tools added mid-conversation
+	 * are declared up front instead, which changes the cached prefix.
+	 */
+	midConversationTools?: boolean;
+	/**
 	 * Test skip/only functionality
 	 */
 	test?: "skip" | "only";
@@ -861,13 +899,20 @@ export interface ProviderModelMapping {
 	 */
 	stability?: StabilityLevel;
 	/**
-	 * Date when the model mapping will be deprecated (still usable but filtered from selection algorithms)
+	 * Date from which selection algorithms skip the mapping: auto, smart routing
+	 * and dynamic routes, even when it is their only model. Requests naming the
+	 * model still work. Never set a past date while callers may rely on those.
 	 */
 	deprecatedAt?: Date;
 	/**
 	 * Date when the model mapping will be deactivated (returns error when requested)
 	 */
 	deactivatedAt?: Date;
+	/**
+	 * Model id that replaces this mapping on the same provider. The 410 for the
+	 * retired mapping names it; requests are never rerouted to it.
+	 */
+	replacedBy?: string;
 	/**
 	 * Whether this model uses a dedicated image generation API.
 	 * When true, requests are routed to a provider-specific image generation endpoint.
@@ -879,6 +924,12 @@ export interface ProviderModelMapping {
 	 * rejected up front for mappings without this flag.
 	 */
 	svgOutput?: boolean;
+	/**
+	 * Whether every image is an SVG document the model writes as text in a chat
+	 * answer. The images endpoints then return SVG by default and reject other
+	 * formats. Set together with `svgOutput`.
+	 */
+	svgOnly?: boolean;
 	/**
 	 * Image `size` values in `WIDTHxHEIGHT` form this mapping accepts. The
 	 * list is exhaustive unless `supportsCustomImageSize` is set, in which
@@ -911,6 +962,13 @@ export interface ProviderModelMapping {
 	 * declared separately). 0 when the mapping accepts none.
 	 */
 	maxInputImages?: number;
+	/**
+	 * Maximum images a chat request may carry, counted across every message.
+	 * Routing skips the mapping for requests with more, since the upstream
+	 * rejects them with a 400 ("Too many images"). Unset means no known limit.
+	 * Separate from `maxInputImages`, which limits generation reference images.
+	 */
+	maxChatInputImages?: number;
 	/**
 	 * Maximum images one request can return (`n`). Omitted when the provider
 	 * has no fixed limit.
@@ -954,6 +1012,13 @@ export interface ProviderModelMapping {
 	 */
 	realtime?: boolean;
 	/**
+	 * Wire protocol of a realtime mapping. "live" is OpenAI's Live API, served
+	 * by the gateway's /v1/live/sessions WebSocket instead of /v1/realtime and
+	 * billed on session duration (inputAudioHourPrice active,
+	 * standbyAudioHourPrice paused). Unset means the /v1/realtime protocol.
+	 */
+	realtimeProtocol?: "live";
+	/**
 	 * Whether this mapping can transcribe input audio for realtime sessions.
 	 * When true, the gateway's /v1/realtime proxy allows this mapping as the
 	 * `input_audio_transcription.model` of a realtime session and bills each
@@ -993,6 +1058,12 @@ export interface ProviderModelMapping {
 	 */
 	rerank?: boolean;
 	/**
+	 * Scale of the scores the upstream returns. `logit` scores are passed
+	 * through a sigmoid so `relevance_score` stays between 0 and 1; unset means
+	 * the upstream already returns probabilities.
+	 */
+	rerankScoreType?: "logit";
+	/**
 	 * Whether this model uses a dedicated typed-decision API (OpenAI Decisions,
 	 * TypeSafe System One). When true, requests are routed to the gateway's
 	 * /v1/decisions endpoint (TypeSafe models also on the legacy /v1/systemone),
@@ -1018,10 +1089,23 @@ export interface ProviderModelMapping {
 	 */
 	supportedVoices?: string[];
 	/**
+	 * ISO 639-1 languages of a speech model that must be told the language of
+	 * the input (`language` on /v1/audio/speech). The first entry is the
+	 * default. Leave unset on models that detect the language themselves.
+	 */
+	supportedSpeechLanguages?: string[];
+	/**
 	 * Gemini TTS models that read `text` verbatim: speech `instructions` are sent
 	 * as `speechMetadata.style` instead of being prefixed to the input.
 	 */
 	speechStyleMetadata?: boolean;
+	/**
+	 * Prompt-driven DashScope audio generation models (qwen-audio-3.1-tts-next)
+	 * that take one `text_prompt` instead of text plus a preset voice. Speech
+	 * requests send `input` as the prompt, or wrap it with `instructions` as
+	 * the voice description; `voice` is rejected.
+	 */
+	speechTextPrompt?: boolean;
 	/**
 	 * Geographic region for this provider mapping.
 	 * Set automatically when a mapping with `regions` is expanded into flat entries.
@@ -1089,6 +1173,12 @@ export interface ProviderModelMapping {
 	 * renders it again at 1080p or 4K from the same seed and inputs.
 	 */
 	supportsVideoDraft?: boolean;
+	/**
+	 * `seconds: -1` lets the provider pick the output length. Credits are
+	 * reserved for the model's maximum duration
+	 * and billing uses the provider's reported usage.
+	 */
+	supportsVideoAutoDuration?: boolean;
 }
 
 export type StabilityLevel = "stable" | "beta" | "unstable" | "experimental";
@@ -1218,10 +1308,15 @@ export const models = [
 	...zaiModels,
 	...elevenlabsModels,
 	...canopylabsModels,
+	...resembleModels,
 	...typesafeModels,
 	...thinkingmachinesModels,
 	...stepfunModels,
 	...ibmModels,
 	...reflectionModels,
 	...amazonModels,
+	...cloudflareModels,
+	...cohereModels,
+	...primeIntellectModels,
+	...quiverModels,
 ] as const satisfies ModelDefinition[];

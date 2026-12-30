@@ -378,7 +378,8 @@ Realtime mappings with vision support accept `input_image` content in
 `conversation.item.create` and per-response `response.create.input` messages.
 Use an inline base64 PNG, JPEG, WebP or GIF data URL, or a public HTTPS image URL.
 Remote images are downloaded by the gateway with DNS and socket-level URL safety
-checks; redirects and private hosts are rejected. Image inputs share a 10 MB decoded
+checks; redirects and private hosts are rejected with one message, whatever the
+reason. Image inputs share a 10 MB decoded
 size limit per event, and downloads share the `IMAGE_FETCH_TIMEOUT_MS` deadline (15 seconds
 by default). The provider receives inline data, never the remote URL.
 
@@ -425,7 +426,8 @@ Compatible realtime providers also accept native `mcp` tools in session or
 per-response configuration. Set an explicit `server_label` and public HTTPS
 `server_url`; the gateway validates the URL and its DNS records before forwarding
 the configuration. Opaque connectors, private hosts, URL credentials and
-transport-header overrides are rejected. Use `authorization` or `headers` for
+transport-header overrides are rejected. A refused `server_url` gets the
+`invalid_mcp_url` error with one message, whatever the reason. Use `authorization` or `headers` for
 server authentication, and `require_approval` to control tool-call approval.
 
 ```json
@@ -452,6 +454,67 @@ finish after `response.done`: wait for `response.mcp_call.completed` or
 serializes these calls and drains outstanding work on disconnect. Other hosted
 tool types, such as web search and code interpreter, are not supported by this
 realtime integration.
+
+## GPT-Live Sessions
+
+OpenAI's GPT-Live models speak the [Live API](https://developers.openai.com/api/docs/guides/voice-websockets?api=live),
+a different protocol from `/v1/realtime`. Connect them to
+**`/v1/live/sessions`** with the model in the URL, send `session.start` as
+the first event, and wait for `session.started` before streaming audio. Every
+other Live event passes through unchanged.
+
+```ts
+import WebSocket from "ws";
+
+const ws = new WebSocket(
+	"wss://api.llmgateway.io/v1/live/sessions?model=gpt-live-1.2",
+	{ headers: { Authorization: `Bearer ${process.env.LLM_GATEWAY_API_KEY}` } },
+);
+
+ws.on("open", () => {
+	ws.send(
+		JSON.stringify({
+			type: "session.start",
+			session: {
+				instructions: "Help the caller plan a restaurant reservation.",
+				audio: {
+					format: { type: "audio/pcm", rate: 24000 },
+					output: { voice: "marin" },
+				},
+			},
+		}),
+	);
+});
+```
+
+The gateway pins `session.model` to the model you connected with; a different
+model in `session.start` is rejected. GPT-Live is billed per second of
+session time at the model's listed rates: active time at the active rate,
+standby time at the standby rate. Each cumulative
+`session.usage.updated` and the final `session.closed` are billed before they
+reach you, and the gateway re-checks credits, API key status and limits after
+each one, closing the session with an `error` event when a check fails. The
+account is also re-checked, at most every five seconds, before your events are
+forwarded. If the account cannot be read, the event is not forwarded and you
+get an `error` event with code `gate_unavailable`. Later events may already have
+been forwarded, so send it again only if the order does not matter. During an
+outage, a check may use the last known state of the account.
+
+Send `session.close` and wait for `session.closed` to end a session; if the
+connection drops first, time since the last usage report is billed from the
+gateway's clock.
+
+Between two reports, the gateway re-checks credits, API key status and budgets
+every five seconds, also while you send nothing. If it cannot read the account
+for 30 seconds, it ends the session with code `gate_unavailable`.
+
+Live sessions through the gateway support client delegation only: handle
+delegated tasks in your application and report back with
+`session.thinking.append` or `session.commentary.append`. Responses and
+Decisions delegation, Decisions triggers, `response.*` and `decision.*`
+events, and stored sessions (`store: true`) are rejected, because they run
+backend models the session cannot meter. Live sessions authenticate with an
+API key header; realtime client secrets do not apply.
 
 ## Billing and Session Gating
 
@@ -482,7 +545,8 @@ like any other request, including separate line items for input transcription.
 ## Current Limitations
 
 - **WebSocket transport only** — native WebRTC SDP negotiation and SIP call-control
-  endpoints are not exposed by the gateway. Client secrets authenticate gateway
+  endpoints are not exposed by the gateway, so GPT-Live video input, which
+  requires WebRTC, is not available. Client secrets authenticate gateway
   WebSocket sessions, not direct provider connections. Providers may support
   these transports, but gateway support requires a trusted media and event relay:
   a provider sideband alone cannot enforce authorization, credit limits, or
@@ -501,7 +565,8 @@ like any other request, including separate line items for input transcription.
 ## Self-Hosting
 
 Realtime is disabled by default on self-hosted deployments. Set
-`REALTIME_INLINE=true` to attach the `/v1/realtime` WebSocket listener (and
+`REALTIME_INLINE=true` to attach the `/v1/realtime` and `/v1/live/sessions`
+WebSocket listeners (and
 the client-secret mint endpoint) to the gateway process — `pnpm dev` sets
 this automatically. Client secrets require Redis. See `.env.example` for the
 tunables (session caps, concurrency limits, shutdown grace period).

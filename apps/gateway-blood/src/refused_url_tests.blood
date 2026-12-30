@@ -1,0 +1,67 @@
+/// Checks gateway.refused_url against testdata/refused-urls.json, which the compiled TypeScript produced.
+namespace gateway.refused_url_tests
+
+priv fn golden(part: str) -> Vec<gateway.value.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { cells(field(gateway.value.parse(std.sys.Fs.read_text("testdata/refused-urls.json")?)?, part)) }
+
+priv fn field(value: gateway.value.Value, key: str) -> gateway.value.Value { gateway.value.or_null(gateway.value.get(value, key)) }
+
+priv fn cells(value: gateway.value.Value) -> Vec<gateway.value.Value> { if value is .List(items) { items.clone() } else { [] } }
+
+priv fn text(value: gateway.value.Value) -> str { if value is .Text(found) { found.clone() } else { "" } }
+
+/// The fields of the line, as `refusal` has them.
+priv fn told(why: Option<gateway.refused_url.Why>) -> str {
+    let .Some(known) = why else { return "null" }
+    let out = std.bytes.Bytes.new()
+    known.line(gateway.refused_url.Whose {}).push(mut out, gateway.journal.Style {}, .None, 0)
+    let said = gateway.value.parse(out) ?? .Null
+    let fields: Vec<gateway.value.Field> = []
+    for name in ["reason", "host", "address", "code"] { if gateway.value.get(said, name) is .Some(found) { fields.push(gateway.value.named(name, found.to_owned())) } }
+    json(.Object(move fields))
+}
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+test "URLs are refused for the reasons TypeScript has" {
+    provide { std.sys.Host } {
+        let all = golden("texts")?
+        assert all.len() > 100
+        for case in all {
+            let url = text(field(case, "url"))
+            std.test.assert_eq(url, told(gateway.refused_url.of_text(url)), json(field(case, "refusal")))
+            std.test.assert_eq("$url requested", told(gateway.refused_url.of_request(url)), json(field(case, "request")))
+            std.test.assert_eq("$url scheme", gateway.refused_url.has_other_scheme(url), field(case, "other") is .Bool(true))
+        }
+    }
+}
+
+test "what DNS says is judged as in TypeScript, and names are asked for as absolute ones" {
+    provide { std.sys.Host } {
+        let all = golden("lookups")?
+        assert all.len() > 10
+        for case in all {
+            let host = text(field(case, "host"))
+            let addrs: Vec<std.sys.SocketAddr> = []
+            for one in cells(field(case, "addrs")) { addrs.push(std.sys.SocketAddr.parse_ip(text(one), 443)?) }
+            let fault: Option<str> = if field(case, "fault") is .Text(code) { .Some(code.clone()) } else { .None }
+            std.test.assert_eq(host, told(gateway.refused_url.of_lookup(host, addrs, fault)), json(field(case, "refusal")))
+            for name in cells(field(case, "asked")) { std.test.assert_eq("$host asked", gateway.refused_url.absolute(host), text(name)) }
+        }
+    }
+}
+
+test "a line says whose URL it was" {
+    let out = std.bytes.Bytes.new()
+    gateway.refused_url.late("a.example").line(gateway.refused_url.whose_at("chat", "org")).push(mut out, gateway.journal.Style {}, .None, 0)
+    assert out.into_str_lossy().contains("\"reason\":\"DNS lookup failed\",\"host\":\"a.example\",\"route\":\"/v1/chat/completions\",\"organizationId\":\"org\"")
+}
+
+test "a name somebody else has chosen is asked for once more when DNS fails for a moment" {
+    provide { std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("fine.example.", ["8.8.8.8"])
+        std.sys.DnsTable.set_error("failing.example.", .TemporaryFailure { host: "failing.example." })
+        assert gateway.config.resolve_strange("fine.example.", 443).0.len() == 1
+        assert gateway.config.resolve_strange("failing.example.", 443).1 == .Some("EAI_AGAIN")
+        assert gateway.config.resolve_strange("missing.example.", 443).1 == .Some("ENOTFOUND")
+    }
+}

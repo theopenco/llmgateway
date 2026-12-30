@@ -60,6 +60,7 @@ import {
 	formatValidationError,
 	responsesRequestSchema,
 } from "./schemas.js";
+import { storedResponseUsage } from "./tools/billed-usage.js";
 import {
 	appendConversationItems,
 	CONVERSATION_MAX_ITEMS,
@@ -73,7 +74,6 @@ import {
 	stripEncryptedReasoningContent,
 	type ResponsesApiOutput,
 	type ResponsesApiResponse,
-	type ResponsesApiUsage,
 } from "./tools/convert-chat-to-responses.js";
 import { convertResponsesInputToMessages } from "./tools/convert-responses-to-chat.js";
 import {
@@ -97,6 +97,7 @@ import {
 	type StoredResponseError,
 	type StoredResponseStatus,
 } from "./tools/response-state.js";
+import { storedInput } from "./tools/stored-input.js";
 import { extractAdditionalTools } from "./tools/tool-registry.js";
 
 import type { ResponsesError } from "./tools/convert-streaming-to-responses.js";
@@ -117,6 +118,7 @@ function forwardedHeaders(c: Context<ServerTypes>): Record<string, string> {
 	const optional = [
 		"x-no-fallback",
 		"x-no-cache",
+		"x-google-interactions",
 		"x-session-id",
 		"x-session-affinity",
 		"session_id",
@@ -176,7 +178,10 @@ function storedResponseData(
 ): StoredResponseData {
 	return {
 		id: responsesResponse.id,
-		input: inputItems,
+		input: storedInput(
+			inputItems,
+			responsesResponse.incomplete_details?.reason,
+		),
 		output: responsesResponse.output,
 		instructions: req.instructions,
 		model: responsesResponse.model,
@@ -327,7 +332,7 @@ async function authenticateRequest(
 			await assertProjectWithinBudget(project, apiKey);
 		}
 	} catch (e) {
-		if (e instanceof HTTPException) {
+		if (e instanceof HTTPException && e.status < 500) {
 			// Keep spend-limit codes so clients and the batch worker can tell a
 			// reached limit from a bad key.
 			return {
@@ -619,18 +624,44 @@ responses.post("/", async (c) => {
 
 	// Clients using the Responses tool registry (Codex 0.144+) declare their
 	// tools as an `additional_tools` input item instead of the top-level `tools`
-	// array. Lift them out before the input becomes chat messages.
+	// array. Every tool goes on the chat request's `tools`; the message a later
+	// item follows names the ones it adds, so providers that can add tools
+	// mid-conversation do so in place. The items stay in the stored input.
 	const additionalTools = extractAdditionalTools(inputItems);
-	inputItems = additionalTools.items;
 	const toolRegistry = additionalTools.registry;
+	const declaredToolNames = new Set(
+		(req.tools ?? []).flatMap((tool: Record<string, unknown>) =>
+			tool.type === "function" && typeof tool.name === "string"
+				? [tool.name]
+				: [],
+		),
+	);
 	if (additionalTools.tools.length > 0) {
-		req.tools = [...(req.tools ?? []), ...additionalTools.tools];
+		req.tools = [
+			...(req.tools ?? []),
+			...additionalTools.tools.filter(
+				(tool) => !declaredToolNames.has(tool.name as string),
+			),
+		];
+		// The declared function wins, so its calls come back as plain calls.
+		declaredToolNames.forEach((name) => {
+			toolRegistry.customNames.delete(name);
+			toolRegistry.namespaces.delete(name);
+		});
+	}
+	if (req.conversation) {
+		// A conversation does not store these items, so clients resend them and
+		// their position moves each turn. Up front, the prefix stays stable.
+		additionalTools.tools.forEach((tool) =>
+			declaredToolNames.add(tool.name as string),
+		);
 	}
 
 	// Convert Responses API input to chat completions messages
 	const messages = convertResponsesInputToMessages(
 		inputItems as Parameters<typeof convertResponsesInputToMessages>[0],
 		req.instructions,
+		declaredToolNames,
 	);
 
 	// Convert tools format: Responses API has name/description/parameters at top level,
@@ -901,7 +932,15 @@ responses.post("/", async (c) => {
 	// storeResponse(), not the log entry.
 	let response: Response;
 	try {
-		response = await requestChatCompletion(internalHeaders, chatRequest, logId);
+		// The client's disconnect cancels the upstream call in the chat handler.
+		response = await requestChatCompletion(
+			internalHeaders,
+			chatRequest,
+			logId,
+			{
+				signal: c.req.raw.signal,
+			},
+		);
 	} catch (error) {
 		await settleConversationTurn(null);
 		throw error;
@@ -1001,6 +1040,8 @@ responses.post("/", async (c) => {
 			// `{ error }` payload followed by [DONE]; track the event name so the
 			// failure ends this stream as response.failed, not response.completed.
 			let currentEventType: string | null = null;
+			// The client left and the chat handler stopped the provider.
+			let canceled = false;
 			let terminalSent = false;
 			const sendFailed = async (error?: ResponsesError) => {
 				terminalSent = true;
@@ -1025,10 +1066,18 @@ responses.post("/", async (c) => {
 				if (!line.startsWith("data: ")) {
 					return false;
 				}
+				if (currentEventType === "canceled") {
+					canceled = true;
+					return false;
+				}
 				const data = line.slice(6).trim();
 
 				if (data === "[DONE]") {
 					terminalSent = true;
+					// Partial output is neither stored nor appended.
+					if (canceled) {
+						return true;
+					}
 					await sendCreated();
 					// Send completion events
 					const completionEvents = createCompletionEvents(
@@ -1057,7 +1106,10 @@ responses.post("/", async (c) => {
 							logId,
 							{
 								id: logId,
-								input: inputItems,
+								input: storedInput(
+									inputItems,
+									completedResponse?.incomplete_details?.reason,
+								),
 								output,
 								instructions: req.instructions,
 								model: state.model,
@@ -1623,31 +1675,10 @@ function storedResponseBody(
 	// A background response reports usage once it is terminal: what its chat
 	// call was billed (zero when it never started), with the cost and its
 	// breakdown. Usage that is not known yet, or a pending response's, is null.
-	const usage: ResponsesApiResponse["usage"] =
-		storedUsage === undefined && !isFinished(status)
-			? null
-			: {
-					input_tokens: (storedUsage?.input_tokens as number) ?? 0,
-					output_tokens: (storedUsage?.output_tokens as number) ?? 0,
-					total_tokens: (storedUsage?.total_tokens as number) ?? 0,
-					input_tokens_details: {
-						cached_tokens:
-							((storedUsage?.input_tokens_details as Record<string, unknown>)
-								?.cached_tokens as number) ?? 0,
-					},
-					output_tokens_details: {
-						reasoning_tokens:
-							((storedUsage?.output_tokens_details as Record<string, unknown>)
-								?.reasoning_tokens as number) ?? 0,
-					},
-					...(typeof storedUsage?.cost === "number" && {
-						cost: storedUsage.cost,
-					}),
-					...(storedUsage?.cost_details !== undefined && {
-						cost_details:
-							storedUsage.cost_details as ResponsesApiUsage["cost_details"],
-					}),
-				};
+	const usage: ResponsesApiResponse["usage"] = storedResponseUsage(
+		storedUsage,
+		isFinished(status),
+	);
 
 	if (stored.response) {
 		return {

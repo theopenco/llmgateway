@@ -215,3 +215,128 @@ test.each([
 	expect(response.status).toBe(400);
 	expect(upstream).not.toHaveBeenCalled();
 });
+test.each(["a\r\nX-Test: 1", "a\nb", "a\u0000b"])(
+	"rejects an invalid cookie parameter %j with 400",
+	async (cookie: string) => {
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("GATEWAY_URL", undefined);
+		const upstream = vi.spyOn(globalThis, "fetch");
+		const url = new URL("http://localhost/api/proxy");
+		url.searchParams.set("url", "https://docs.llmgateway.io/api/health");
+		url.searchParams.set("cookie", cookie);
+		const response = await POST(new Request(url, { method: "GET" }));
+		expect(response.status).toBe(400);
+		expect(upstream).not.toHaveBeenCalled();
+	},
+);
+test("forwards a valid cookie parameter", async () => {
+	vi.stubEnv("NODE_ENV", "production");
+	vi.stubEnv("GATEWAY_URL", undefined);
+	const upstream = vi
+		.spyOn(globalThis, "fetch")
+		.mockResolvedValue(Response.json({ ok: true }));
+	const url = new URL("http://localhost/api/proxy");
+	url.searchParams.set("url", "https://api.llmgateway.io/v1/models");
+	url.searchParams.set("cookie", "session=abc");
+	const response = await POST(new Request(url, { method: "GET" }));
+	expect(response.status).toBe(200);
+	const forwarded = upstream.mock.calls[0][0];
+	if (!(forwarded instanceof Request)) {
+		throw new Error("Expected a proxied Request");
+	}
+	expect(forwarded.headers.get("cookie")).toBe("session=abc");
+});
+test("rejects the management API origin", async () => {
+	vi.stubEnv("GATEWAY_URL", "https://gateway.example.com");
+	vi.stubEnv("API_URL", "https://internal-api.example.com");
+	const upstream = vi.spyOn(globalThis, "fetch");
+	const target = "https://internal-api.example.com/auth/verify-email?token=t";
+	const response = await POST(
+		new Request(`http://localhost/api/proxy?url=${encodeURIComponent(target)}`),
+	);
+	expect(response.status).toBe(400);
+	expect(upstream).not.toHaveBeenCalled();
+});
+test("strips upstream session cookies from the response", async () => {
+	vi.stubEnv("GATEWAY_URL", "https://gateway.example.com");
+	const headers = new Headers({ "content-type": "application/json" });
+	headers.append("set-cookie", "session=attacker; Domain=.example.com");
+	headers.append("set-cookie", "other=1");
+	headers.set("set-auth-token", "token");
+	const upstream = new Response('{"ok":true}', { status: 201, headers });
+	const upstreamUrl = "https://backend.example.com/v1/models";
+	Object.defineProperty(upstream, "url", { value: upstreamUrl });
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(upstream);
+	const target = "https://gateway.example.com/v1/models";
+	const response = await POST(
+		new Request(`http://localhost/api/proxy?url=${encodeURIComponent(target)}`),
+	);
+	expect(response.status).toBe(201);
+	expect(response.headers.get("x-forwarded-host")).toBe(upstreamUrl);
+	expect(response.headers.getSetCookie()).toEqual([]);
+	expect(response.headers.get("set-auth-token")).toBeNull();
+	expect(response.headers.get("content-type")).toBe("application/json");
+	expect(await response.json()).toEqual({ ok: true });
+});
+test("does not forward the visitor's own cookies", async () => {
+	vi.stubEnv("GATEWAY_URL", "https://gateway.example.com");
+	const upstream = vi
+		.spyOn(globalThis, "fetch")
+		.mockResolvedValue(Response.json({ ok: true }));
+	const target = "https://gateway.example.com/v1/chat/completions";
+	const response = await POST(
+		new Request(
+			`http://localhost/api/proxy?url=${encodeURIComponent(target)}`,
+			{
+				method: "POST",
+				headers: {
+					cookie: "session=victim",
+					"Content-Type": "application/json",
+				},
+				body: '{"a":1}',
+			},
+		),
+	);
+	expect(response.status).toBe(200);
+	const forwarded = upstream.mock.calls[0][0];
+	if (!(forwarded instanceof Request)) {
+		throw new Error("Expected a proxied Request");
+	}
+	expect(forwarded.headers.get("cookie")).toBeNull();
+	expect(await forwarded.text()).toBe('{"a":1}');
+});
+test("does not follow redirects from other allowed origins", async () => {
+	vi.stubEnv("GATEWAY_URL", "https://gateway.example.com");
+	const upstream = vi
+		.spyOn(globalThis, "fetch")
+		.mockResolvedValue(Response.json({ ok: true }));
+	const target = "https://docs.llmgateway.io/api/search";
+	const response = await POST(
+		new Request(
+			`http://localhost/api/proxy?url=${encodeURIComponent(target)}`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: '{"a":1}',
+			},
+		),
+	);
+	expect(response.status).toBe(200);
+	const forwarded = upstream.mock.calls[0][0];
+	if (!(forwarded instanceof Request)) {
+		throw new Error("Expected a proxied Request");
+	}
+	expect(forwarded.url).toBe(target);
+	expect(forwarded.redirect).toBe("error");
+	expect(await forwarded.text()).toBe('{"a":1}');
+});
+test("rejects loopback origins in production", async () => {
+	vi.stubEnv("NODE_ENV", "production");
+	const upstream = vi.spyOn(globalThis, "fetch");
+	const target = "http://localhost:3006/";
+	const response = await POST(
+		new Request(`http://localhost/api/proxy?url=${encodeURIComponent(target)}`),
+	);
+	expect(response.status).toBe(400);
+	expect(upstream).not.toHaveBeenCalled();
+});

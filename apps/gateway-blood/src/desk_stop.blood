@@ -1,0 +1,57 @@
+/// The end of the process, in the order of `gracefulShutdown` in serve.ts. From the signal on no realtime session begins,
+/// and all other clients are served as before until the last of those sessions is over. Then the door closes: whoever
+/// waits for nothing is hung up on, and the others are when `SHUTDOWN_GRACE_PERIOD_MS` have passed since the signal. What
+/// they had asked for goes on without them, so that it is billed and logged. The reactors end after the last of it, then
+/// the threads with a seat, then the connections to Postgres.
+namespace gateway.desk
+
+/// What sessions that were hung up on get to write their last rows.
+priv const FAREWELL_MS: u64 = 2_000
+
+/// Whether the process was asked to stop.
+pub fn World.is_stopping(w: World) -> bool { w.stop.load(.Acquire) }
+
+/// Whether clients are not let in any more.
+pub fn World.is_closing(w: World) -> bool { w.closing.load(.Acquire) }
+
+/// When the process was asked to stop. All its time limits count from then.
+pub fn World.stopped_ns(w: World) -> u64 { w.asked_ns.load(.Acquire) }
+
+/// Asks the process to stop. Once is enough.
+pub fn World.ask_to_stop(w: World, now_ns: u64) {
+    if w.is_stopping() { return }
+    w.asked_ns.store(now_ns, .Release)
+    w.stop.store(true, .Release)
+    w.ring_all()
+}
+
+/// Takes the next step when its time has come. From the signal on somebody has to call this a few times a second.
+pub fn World.wind_down(w: World, now_ns: u64) needs { std.os.Libc } {
+    let waited_ms = now_ns.saturating_sub(w.stopped_ns()) / 1_000_000
+    if !w.is_closing() {
+        // Sessions still there after their time were hung up on then, see [[gateway.realtime_loop]].
+        let is_awaited = if waited_ms < w.cfg.realtime_grace_ms { w.realtime.sessions() > 0 } else { waited_ms < w.cfg.realtime_grace_ms + FAREWELL_MS }
+        if is_awaited { return }
+        w.closing.store(true, .Release)
+        w.ring_all()
+    }
+    if waited_ms >= w.cfg.shutdown_grace_ms { w.hang_up() }
+}
+
+/// Hangs up on every client a thread is serving, `closeAllConnections`. The thread hears it as it hears any client leave,
+/// and closes the socket itself. The reactors do the same with theirs.
+priv fn World.hang_up(w: World) needs { std.os.Libc } {
+    for i in 0..w.seats.len() {
+        w.seats[i].held.with { mut h =>
+            if h.client >= 0 { shut(h.client) }
+            if i == w.threads.ferry() { for fd in h.sockets { shut(fd) } }
+        }
+    }
+}
+
+priv fn shut(fd: i32) needs { std.os.Libc } {
+    // `SHUT_RDWR`
+    let _ = std.os.Libc.shutdown(fd, 2) ?? 0
+}
+
+priv fn World.ring_all(w: World) { for i in 0..w.boxes.len() { w.boxes[i].ring() } }

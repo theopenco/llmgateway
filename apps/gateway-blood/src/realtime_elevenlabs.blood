@@ -1,0 +1,371 @@
+/// Speech to text of ElevenLabs behind the transcription protocol of OpenAI: the port of
+/// apps/gateway/src/realtime/elevenlabs.ts. ElevenLabs takes its settings as query parameters when the connection
+/// opens, so the gateway keeps OpenAI's session settings and makes the query from them.
+namespace gateway.realtime_elevenlabs
+
+/// Why a parameter or a setting is not taken, in the words the client gets.
+pub struct Refused {
+    pub code: str,
+    pub message: str,
+}
+
+priv fn refused(code: str, message: str) -> Refused { Refused { code: code.clone(), message: message.clone() } }
+
+// ---------------------------------------------------------------------------
+// Query
+// ---------------------------------------------------------------------------
+
+/// What `URLSearchParams` holds: decoded pairs in order.
+pub struct Query { pub pairs: Vec<(str, str)> = [] }
+
+pub fn Query.append(mut q: Query, name: str, value: str) { q.pairs.push((name.clone(), value.clone())) }
+
+/// `set(name, value)`: the first pair of the name keeps its place, the others go.
+pub fn Query.set(mut q: Query, name: str, value: str) {
+    let kept: Vec<(str, str)> = Vec.with_capacity(q.pairs.len() + 1)
+    let placed = false
+    for pair in q.pairs {
+        if pair.0 != name {
+            kept.push(pair.clone())
+        } else if !placed {
+            kept.push((name.clone(), value.clone()))
+            placed = true
+        }
+    }
+    if !placed { kept.push((name.clone(), value.clone())) }
+    q.pairs = move kept
+}
+
+/// `toString()`.
+pub fn Query.to_text(q: Query) -> str {
+    let out: str = ""
+    for pair in q.pairs {
+        if !out.is_empty() { out.push("&") }
+        std.enc.push_percent(mut out, gateway.halves.joined(pair.0), .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, gateway.halves.joined(pair.1), .Form)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Kind { List, Flag, Whole { least: u64, most: u64 } }
+
+/// Settings only ElevenLabs has, taken on the gateway's URL.
+priv fn extension(name: str) -> Option<Kind> {
+    match name {
+        "secondary_languages" => .Some(.List),
+        "no_verbatim" | "multilang_mode" | "enable_logging" => .Some(.Flag),
+        "min_speech_duration_ms" | "min_silence_duration_ms" => .Some(.Whole { least: 50, most: 2000 }),
+        "keepalive_interval_ms" => .Some(.Whole { least: 500, most: 10_000 }),
+        _ => .None,
+    }
+}
+
+/// The setting of OpenAI's session that stands for a parameter of ElevenLabs.
+priv fn session_field(name: str) -> Option<str> {
+    match name {
+        "audio_format" => .Some("audio.input.format"),
+        "language_code" => .Some("audio.input.transcription.language"),
+        "commit_strategy" => .Some("audio.input.turn_detection"),
+        "vad_threshold" => .Some("audio.input.turn_detection.threshold"),
+        "vad_silence_threshold_secs" => .Some("audio.input.turn_detection.silence_duration_ms"),
+        "filter_background_audio" => .Some("audio.input.noise_reduction"),
+        // TypeScript looks the name up in an object, which answers to a few names of its own too.
+        "constructor" => .Some("function Object() { [native code] }"),
+        "__proto__" => .Some("[object Object]"),
+        "toString"
+        | "valueOf"
+        | "toLocaleString"
+        | "hasOwnProperty"
+        | "isPrototypeOf"
+        | "propertyIsEnumerable"
+        | "__defineGetter__"
+        | "__defineSetter__"
+        | "__lookupGetter__"
+        | "__lookupSetter__" => .Some("function $name() { [native code] }"),
+        _ => .None,
+    }
+}
+
+/// `buildElevenLabsRealtimeQuery`: what of the caller's URL goes on to ElevenLabs.
+pub fn extensions(asked: Query) -> Query fails { Refused } {
+    let query = Query {}
+    for at in 0..asked.pairs.len() {
+        let name = asked.pairs[at].0.clone()
+        if came_before(asked, at) { continue }
+        let unsupported: Option<str> = match name {
+            "model" | "intent" | "safety_identifier" | "user" => { continue },
+            "keyterms" | "transcript_edit" | "entity_detection" | "entity_redaction" | "entity_redaction_mode" => {
+                .Some("Query parameter '$name' is billed as a separate add-on and is not supported for realtime sessions on LLMGateway.")
+            },
+            "model_id" => .Some("Select the model with the 'model' query parameter, e.g. model=scribe-v3-live, not 'model_id'."),
+            "include_timestamps" | "include_language_detection" | "diarize" => {
+                .Some("Query parameter '$name' is not supported: its events have no OpenAI realtime equivalent.")
+            },
+            _ => .None,
+        }
+        if unsupported is .Some(message) { fail refused("unsupported_parameter", message) }
+        if session_field(name) is .Some(field) {
+            fail refused("unsupported_parameter", "Query parameter '$name' is not supported; set session.$field with session.update.")
+        }
+        let .Some(kind) = extension(name) else {
+            fail refused("unsupported_parameter", "Unsupported query parameter for ElevenLabs realtime sessions: $name")
+        }
+        let count: u64 = 0
+        for pair in asked.pairs { if pair.0 == name { count += 1 } }
+        if kind != .List && count > 1 { fail refused("invalid_parameter", "Query parameter '$name' may only be set once.") }
+        for pair in asked.pairs {
+            if pair.0 != name { continue }
+            if !fits(kind, pair.1) {
+                if kind is .Whole { least, most } { fail refused("invalid_parameter", "Query parameter '$name' must be between $least and $most.") }
+                fail refused("invalid_parameter", "Invalid value for query parameter '$name'.")
+            }
+            query.append(name, pair.1)
+        }
+    }
+    query
+}
+
+priv fn came_before(asked: Query, at: u64) -> bool {
+    for earlier in 0..at { if asked.pairs[earlier].0 == asked.pairs[at].0 { return true } }
+    false
+}
+
+priv fn fits(kind: Kind, value: str) -> bool {
+    match kind {
+        .Flag => value == "true" || value == "false",
+        .List => value.len() > 0 && gateway.js.utf16_len(value) <= 256,
+        .Whole { least, most } => {
+            if value.is_empty() { return false }
+            let n: u64 = 0
+            for c in std.bytes.of_str(value) {
+                if c < '0' || c > '9' { return false }
+                n = std.num.min(n * 10 + (c - '0').to_u64(), most + 1)
+            }
+            n >= least && n <= most
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session settings
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Format { Pcm(u64), Ulaw }
+
+@derive(Copy, Eq)
+pub enum Turns {
+    /// The client says where a turn ends.
+    Manual,
+    Semantic,
+    Server { threshold: Option<f64>, silence_ms: Option<f64> },
+}
+
+/// The settings a session runs with. Halves of characters in the texts are stand-ins of [[gateway.halves]].
+pub struct Config {
+    pub format: Format = .Pcm(24_000),
+    pub language: Option<str> = .None,
+    /// More languages of the list `languages`, behind the first.
+    pub more_languages: Vec<str> = [],
+    pub prompt: str = "",
+    pub turns: Turns = .Server { threshold: .None, silence_ms: .None },
+    /// An object, or null.
+    pub noise_reduction: gateway.value.Value = .Null,
+}
+
+priv const RATES: [u64; 6] = [8000, 16_000, 22_050, 24_000, 44_100, 48_000]
+
+/// `parseElevenLabsAudioFormat`: the object of today's protocol or the name of the older one.
+pub fn read_format(value: gateway.value.Value) -> Format fails { Refused } {
+    if value is .Text(name) {
+        if name == "pcm16" { return .Pcm(24_000) }
+        if name == "g711_ulaw" { return .Ulaw }
+    }
+    if gateway.value.says(value, "type", "audio/pcmu") { return .Ulaw }
+    if gateway.value.says(value, "type", "audio/pcm") {
+        let .Some(rate) = gateway.value.get(value, "rate") else { return .Pcm(24_000) }
+        if rate is .Null { return .Pcm(24_000) }
+        if rate is .Number(n) { for known in RATES { if n == known.to_f64() { return .Pcm(known) } } }
+        fail refused("unsupported_audio_format", "audio/pcm rate must be one of 8000, 16000, 22050, 24000, 44100, 48000.")
+    }
+    fail refused("unsupported_audio_format", "ElevenLabs realtime transcription supports audio/pcm and audio/pcmu input.")
+}
+
+/// `parseElevenLabsTurnDetection`. What lies outside the ranges of ElevenLabs is moved to their edge, and the client is
+/// told the values that count.
+pub fn read_turns(value: gateway.value.Value) -> Turns fails { Refused } {
+    if value is .Null { return .Manual }
+    if gateway.value.says(value, "type", "semantic_vad") { return .Semantic }
+    if !gateway.value.says(value, "type", "server_vad") {
+        fail refused("invalid_turn_detection", "turn_detection must be null, server_vad or semantic_vad.")
+    }
+    let threshold = Option<f64>.None
+    if gateway.value.get(value, "threshold") is .Some(found) && !gateway.value.is_nullish(found) {
+        let n: f64 = if found is .Number(x) { x } else { -1.0 }
+        if n < 0.0 || n > 1.0 { fail refused("invalid_turn_detection", "turn_detection.threshold must be a number from 0 to 1.") }
+        threshold = .Some(std.num.min(0.9, std.num.max(0.1, n)))
+    }
+    let silence = Option<f64>.None
+    if gateway.value.get(value, "silence_duration_ms") is .Some(found) && !gateway.value.is_nullish(found) {
+        let n: f64 = if found is .Number(x) { x } else { -1.0 }
+        if n < 0.0 || n.floor() != n || n == std.f64.INFINITY {
+            fail refused("invalid_turn_detection", "turn_detection.silence_duration_ms must be a non-negative integer.")
+        }
+        silence = .Some(std.num.min(3000.0, std.num.max(192.0, n)))
+    }
+    .Server { threshold, silence_ms: silence }
+}
+
+/// Samples per second of the audio a client sends.
+pub fn Format.rate(f: Format) -> u64 { if f is .Pcm(rate) { rate } else { 8000 } }
+
+pub fn Format.bytes_per_second(f: Format) -> u64 { if f is .Pcm(rate) { rate * 2 } else { 8000 } }
+
+/// `buildElevenLabsUpstreamQuery`.
+pub fn Config.query(c: Config, extensions: Query) -> Query {
+    let query = extensions.clone()
+    query.set("audio_format", if c.format is .Pcm(rate) { "pcm_$rate" } else { "ulaw_8000" })
+    if c.language is .Some(language) { query.set("language_code", language) }
+    for language in c.more_languages { query.append("secondary_languages", language) }
+    query.set("commit_strategy", match c.turns {
+        .Manual => "manual",
+        .Semantic => "turn_prediction",
+        .Server { .. } => "vad",
+    })
+    if c.turns is .Server { threshold, silence_ms } {
+        if threshold is .Some(n) { query.set("vad_threshold", number(n)) }
+        if silence_ms is .Some(n) { query.set("vad_silence_threshold_secs", number(n / 1000.0)) }
+    }
+    if !(c.noise_reduction is .Null) { query.set("filter_background_audio", "true") }
+    query
+}
+
+priv fn number(n: f64) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    gateway.js.push_number(mut out, n)
+    out.into_str_lossy()
+}
+
+/// The `audio.input` of a session object. `model` is the name the client knows the model by.
+pub fn Config.push(c: Config, mut out: std.bytes.Bytes, model: str) {
+    out.push_str("{\"format\":")
+    if c.format is .Pcm(rate) { out.push_str("{\"type\":\"audio/pcm\",\"rate\":$rate}") } else { out.push_str("{\"type\":\"audio/pcmu\"}") }
+    out.push_str(",\"noise_reduction\":")
+    gateway.value.push(mut out, c.noise_reduction)
+    out.push_str(",\"transcription\":{\"model\":")
+    gateway.js.push_str(mut out, model)
+    out.push_str(",\"language\":")
+    push_language(mut out, c.language)
+    out.push_str(",\"prompt\":")
+    gateway.js.push_str(mut out, c.prompt)
+    if !c.more_languages.is_empty() {
+        out.push_str(",\"languages\":[")
+        push_language(mut out, c.language)
+        for language in c.more_languages {
+            out.push_byte(',')
+            gateway.js.push_str(mut out, language)
+        }
+        out.push_byte(']')
+    }
+    out.push_str("},\"turn_detection\":")
+    match c.turns {
+        .Manual => out.push_str("null"),
+        .Semantic => out.push_str("{\"type\":\"semantic_vad\"}"),
+        .Server { threshold, silence_ms } => {
+            out.push_str("{\"type\":\"server_vad\"")
+            if threshold is .Some(n) {
+                out.push_str(",\"threshold\":")
+                gateway.js.push_number(mut out, n)
+            }
+            if silence_ms is .Some(n) {
+                out.push_str(",\"silence_duration_ms\":")
+                gateway.js.push_number(mut out, n)
+            }
+            out.push_byte('}')
+        },
+    }
+    out.push_byte('}')
+}
+
+priv fn push_language(mut out: std.bytes.Bytes, language: Option<str>) {
+    if language is .Some(text) { gateway.js.push_str(mut out, text) } else { out.push_str("null") }
+}
+
+// ---------------------------------------------------------------------------
+// Audio
+// ---------------------------------------------------------------------------
+
+/// Audio as ElevenLabs gets it.
+pub struct Audio {
+    pub base64: std.bytes.Bytes,
+    /// How many bytes it stands for.
+    pub len: u64,
+}
+
+/// `Buffer.from(text, "base64").toString("base64")` without decoding: Node.js stops at the first `=`, skips what does not
+/// belong and takes both alphabets. Of a UTF-16 unit above 255 it reads the lower byte.
+pub fn read_audio(text: [u8]) -> Audio {
+    if !std.bytes.is_ascii(text) { return read_audio(lower_bytes(text)) }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 4)
+    for given in text {
+        let c = if given == '-' { '+' } else if given == '_' { '/' } else { given }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' {
+            out.push_byte(c)
+        } else if c == '=' {
+            break
+        }
+    }
+    let rest = out.len() % 4
+    let whole = out.len() - rest
+    if rest < 2 {
+        out.truncate(whole)
+        return Audio { base64: out, len: whole / 4 * 3 }
+    }
+    // The bits behind the last byte are dropped.
+    let last = out.view_of()[whole + rest - 1]
+    out.truncate(whole + rest - 1)
+    out.push_byte(digit(value_of(last) & (if rest == 2 { 0x30 } else { 0x3c })))
+    out.push_str(if rest == 2 { "==" } else { "=" })
+    Audio { base64: out, len: whole / 4 * 3 + rest - 1 }
+}
+
+/// The lower byte of each UTF-16 unit of a text, without the units from 128 to 255 and all that is no ASCII then.
+priv fn lower_bytes(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let first = text[at]
+        let width: u64 = if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        let point = if width == 1 { first.to_u64() } else { (first & (if width == 2 { 0x1f } else if width == 3 { 0x0f } else { 0x07 })).to_u64() }
+        for next in (at + 1)..std.num.min(at + width, text.len()) { point = point * 64 + (text[next] & 0x3f).to_u64() }
+        at += width
+        if point >= 0x10000 && !(point >= 0x10d800 && point < 0x10e000) {
+            push_lower(mut out, 0xd800 + (point - 0x10000) / 1024)
+            push_lower(mut out, 0xdc00 + point % 1024)
+        } else {
+            push_lower(mut out, point)
+        }
+    }
+    out
+}
+
+priv fn push_lower(mut out: std.bytes.Bytes, unit: u64) {
+    let low = (unit % 256).to_u8()
+    if (unit < 128 || unit > 255) && low < 128 { out.push_byte(low) }
+}
+
+priv fn value_of(c: u8) -> u8 {
+    if c >= 'a' { return c - 'a' + 26 }
+    if c >= 'A' { return c - 'A' }
+    if c >= '0' { return c - '0' + 52 }
+    if c == '+' { 62 } else { 63 }
+}
+
+priv fn digit(n: u8) -> u8 {
+    if n < 26 { return 'A' + n }
+    if n < 52 { return 'a' + (n - 26) }
+    if n < 62 { return '0' + (n - 52) }
+    if n == 62 { '+' } else { '/' }
+}

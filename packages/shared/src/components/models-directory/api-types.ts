@@ -1,4 +1,5 @@
 import { getChatPlanMinimumTier } from "@/chat-plans.js";
+import { MEDIA_MAPPING_FIELDS } from "@/media-pricing.js";
 import {
 	isPremiumModel,
 	discountLookupFromMappings,
@@ -6,6 +7,7 @@ import {
 
 import { expandVirtualModels } from "@llmgateway/models";
 
+import type { MediaMappingFields } from "@/media-pricing.js";
 import type { BatchEndpoint, InferenceLocation } from "@llmgateway/models";
 
 export interface TimeBasedTokenPrices {
@@ -87,7 +89,7 @@ export interface ApiAirsideProfile {
 	} | null;
 }
 
-export interface ApiModelProviderMapping {
+export interface ApiModelProviderMapping extends MediaMappingFields {
 	id: string;
 	createdAt: string;
 	modelId: string;
@@ -251,6 +253,7 @@ const API_MODEL_KEYS = {
 } satisfies Record<keyof ApiModel, true>;
 
 const API_MAPPING_KEYS = {
+	...MEDIA_MAPPING_FIELDS,
 	id: true,
 	createdAt: true,
 	modelId: true,
@@ -318,7 +321,10 @@ const API_MAPPING_KEYS = {
 	blockedReasons: true,
 } satisfies Record<keyof ApiModelProviderMapping, true>;
 
-function pickKeys<T extends object>(row: T, keys: Record<keyof T, true>): T {
+export function pickKeys<T extends object>(
+	row: T,
+	keys: Record<keyof T, true>,
+): T {
 	const picked: Partial<T> = {};
 	for (const key of Object.keys(keys) as (keyof T)[]) {
 		if (key in row) {
@@ -338,8 +344,12 @@ const modelsMemo = new Map<string, { data: ApiModel[]; fetchedAt: number }>();
 
 export function fetchModelsResponseFromApi(
 	apiBackendUrl: string,
+	signal?: AbortSignal,
 ): Promise<Response> {
-	return fetch(`${apiBackendUrl}/internal/models`, { cache: "no-store" });
+	return fetch(`${apiBackendUrl}/internal/models`, {
+		cache: "no-store",
+		signal,
+	});
 }
 
 export async function fetchModelsFromApi(

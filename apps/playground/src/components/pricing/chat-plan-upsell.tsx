@@ -4,6 +4,7 @@ import { Sparkles } from "lucide-react";
 import { motion } from "motion/react";
 
 import { ChatPricingPlans } from "@/components/pricing/chat-pricing-plans";
+import { OrganizationCreditsNotice } from "@/components/pricing/organization-credits-notice";
 
 import { SELF_REFUND_WINDOW_DAYS } from "@llmgateway/shared";
 
@@ -43,6 +44,13 @@ export function ChatPlanUpsell({
 						"radial-gradient(60% 60% at 50% 40%, color-mix(in oklab, var(--foreground) 9%, transparent), transparent 70%)",
 				}}
 			/>
+
+			{/* Organization credits come first: they work right away, unlike a plan. */}
+			{isAuthenticated && (
+				<div className="relative mx-auto max-w-3xl">
+					<OrganizationCreditsNotice />
+				</div>
+			)}
 
 			<motion.div
 				initial={{ opacity: 0, y: 16 }}

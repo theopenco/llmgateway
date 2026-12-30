@@ -140,7 +140,7 @@ describe("password session revocation", () => {
 	test("password resets revoke every session and allow signing in with the new password", async () => {
 		const sendEmail = vi
 			.spyOn(email, "sendTransactionalEmail")
-			.mockResolvedValue(undefined);
+			.mockResolvedValue(true);
 		const request = await app.request("/auth/request-password-reset", {
 			method: "POST",
 			headers: { "Content-Type": "application/json", Origin: origin },

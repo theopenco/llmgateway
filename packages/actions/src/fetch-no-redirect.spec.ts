@@ -10,6 +10,8 @@ import {
 	vi,
 } from "vitest";
 
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
+
 import { fetchNoRedirect, RedirectError } from "./fetch-no-redirect.js";
 import { prepareRequestBody } from "./prepare-request-body.js";
 
@@ -114,7 +116,7 @@ describe("fetchNoRedirect", () => {
 			args[22] = provider === "openai";
 			await expect(prepareRequestBody(...args)).rejects.toMatchObject({
 				statusCode: 400,
-				message: expect.stringContaining("redirects are not allowed"),
+				message: REFUSED_URL_MESSAGE,
 			});
 			expect(followedRedirects).toBe(0);
 		},

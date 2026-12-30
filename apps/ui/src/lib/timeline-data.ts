@@ -203,7 +203,7 @@ export function buildTimelineFaqs(
 	if (latest?.releasedAt) {
 		faqs.push({
 			question: "What is the newest LLM model on LLM Gateway?",
-			answer: `The most recently released model is ${latest.name} from ${latest.providerName}, released on ${formatDate(latest.releasedAt)}. New flagship models usually appear here within 48 hours of their provider launch.`,
+			answer: `The most recently released model is ${latest.name} from ${latest.providerName}, released on ${formatDate(latest.releasedAt)}.`,
 		});
 	}
 
@@ -211,7 +211,7 @@ export function buildTimelineFaqs(
 		{
 			question: "How quickly are new models added to LLM Gateway?",
 			answer:
-				"New models are typically available on LLM Gateway within 48 hours of their official provider release, so you can switch to the latest model without changing your integration.",
+				"Availability varies by provider. Check the model directory for live endpoints, supported features, and pricing.",
 		},
 		{
 			question: "Where do these LLM release dates come from?",
@@ -407,7 +407,7 @@ export function buildYearFaqs(
 	faqs.push({
 		question: "How soon after release are models added to LLM Gateway?",
 		answer:
-			"New models are typically available on LLM Gateway within 48 hours of their official provider release, so you can switch to them without changing your integration.",
+			"Availability varies by provider. Check the model directory for live endpoints, supported features, and pricing.",
 	});
 
 	return faqs;

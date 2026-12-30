@@ -26,6 +26,7 @@ import {
 	type ProviderCacheControlMode,
 	type ProviderRequestBody,
 	type ReasoningDetail,
+	REASONING_EFFORTS,
 	type ResponsesToolChoice,
 	supportsOpenAIExplicitPromptCache,
 	supportsOpenAIExtendedPromptCache,
@@ -59,10 +60,23 @@ import {
 	isBlankContent,
 } from "./drop-empty-assistant-turns.js";
 import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
+import { toGoogleImageSize } from "./google-image-size.js";
+import {
+	googleInteractionsCover,
+	mappingTakesGoogleInteractions,
+	toGoogleInteractionsBody,
+} from "./google-interactions.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
+import {
+	addsToolsInPlace,
+	filterToolLoads,
+	getForcedToolName,
+	placeAnthropicToolAdditions,
+} from "./mid-conversation-tools.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
 import { parseDataUrl } from "./parse-data-url.js";
 import { parseToolCallArguments } from "./parse-tool-call-arguments.js";
+import { prepareSvgOnlyInput } from "./prepare-svg-only-input.js";
 import { processImageUrl } from "./process-image-url.js";
 import { usesAwsBedrockConverse } from "./provider-api-format.js";
 import { RequestError } from "./request-error.js";
@@ -1231,12 +1245,74 @@ function getGoogleThinkingLevel(
 	);
 }
 
-function mapGoogleImageSize(imageSize: string): string {
-	if (imageSize === "0.5K") {
-		return "512";
+/**
+ * Whether the upstream answers 400 to an effort its mapping does not declare.
+ * Only refusals seen from the provider or documented by it belong here: other
+ * upstreams accept undeclared tiers, and moving those would change requests
+ * that work.
+ */
+function refusesUndeclaredEffort(
+	provider: ProviderId,
+	family: string | undefined,
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): boolean {
+	switch (provider) {
+		case "openai":
+		case "azure":
+		case "mistral":
+			return true;
+		case "zai":
+			// Models that can turn thinking off get a toggle, never an effort.
+			return !declared.includes("none");
+		case "inference.net":
+			// Its DeepSeek chat template takes low, high, xhigh and max.
+			return (
+				family === "deepseek" && (effort === "minimal" || effort === "medium")
+			);
+		default:
+			return false;
 	}
+}
 
-	return imageSize;
+/**
+ * The declared effort closest to `effort`: the next one up, capped at the
+ * highest declared, like `getGoogleThinkingLevel`.
+ */
+function nearestDeclaredEffort(
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): ReasoningEffort {
+	const supported = REASONING_EFFORTS.filter((e) => declared.includes(e));
+	const index = REASONING_EFFORTS.indexOf(effort);
+	return (
+		supported.find((e) => REASONING_EFFORTS.indexOf(e) >= index) ??
+		supported[supported.length - 1] ??
+		effort
+	);
+}
+
+/**
+ * A caller who asks for less reasoning than the model can do is raised to its
+ * lowest effort only up to this one. Above it the request is refused, so nobody
+ * pays for `medium` or `high` reasoning after switching it off.
+ */
+const HIGHEST_RAISED_TO: ReasoningEffort = "low";
+
+/** Whether `effort` is below a lowest declared effort it may not be raised to. */
+function isRefusedRaise(
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): boolean {
+	const rank = (e: ReasoningEffort) => REASONING_EFFORTS.indexOf(e);
+	const lowest = REASONING_EFFORTS.find(
+		(e) => e !== "none" && declared.includes(e),
+	);
+	return (
+		lowest !== undefined &&
+		rank(effort) < rank(lowest) &&
+		rank(lowest) > rank(HIGHEST_RAISED_TO)
+	);
 }
 
 /**
@@ -1258,6 +1334,34 @@ export function mapXaiImageResolution(imageSize: string): string | undefined {
 	if (dimensions) {
 		const longestEdge = Math.max(Number(dimensions[1]), Number(dimensions[2]));
 		return longestEdge > 1536 ? "2k" : "1k";
+	}
+
+	return undefined;
+}
+
+const MEGAPIXEL = 1024 * 1024;
+const FAL_1K_MAX_PIXELS = 2 * MEGAPIXEL;
+const FAL_2K_MAX_PIXELS = 8 * MEGAPIXEL;
+
+/**
+ * Maps `image_config.image_size` to the `1K`/`2K`/`4K` tier of fal models
+ * sized by resolution (FLUX 3.1 Image). Tiers are ~1, 4 and 16 MP, so a
+ * `WIDTHxHEIGHT` size picks the nearest tier by area. Undefined for other
+ * values.
+ */
+export function mapFalImageResolution(imageSize: string): string | undefined {
+	const normalized = imageSize.trim().toUpperCase();
+	if (normalized === "1K" || normalized === "2K" || normalized === "4K") {
+		return normalized;
+	}
+
+	const dimensions = normalized.match(/^(\d+)\s*[X*]\s*(\d+)$/);
+	if (dimensions) {
+		const pixels = Number(dimensions[1]) * Number(dimensions[2]);
+		if (pixels <= FAL_1K_MAX_PIXELS) {
+			return "1K";
+		}
+		return pixels <= FAL_2K_MAX_PIXELS ? "2K" : "4K";
 	}
 
 	return undefined;
@@ -1588,8 +1692,26 @@ function extractEncryptedReasoningItems(
 function transformMessagesForResponsesApi(
 	messages: any[],
 	replayReasoningText = false,
+	/** Tools by name; the ones a message loads move out of it, in place. */
+	loadableTools = new Map<string, unknown>(),
 ): any[] {
 	const items: any[] = [];
+	const loadedNames = new Set<string>();
+	const loadToolsAfter = (msg: { loads_tools?: string[] } | undefined) => {
+		const tools = (msg?.loads_tools ?? []).flatMap((name) => {
+			const tool = loadableTools.get(name);
+			loadableTools.delete(name);
+			return tool ? [{ name, tool }] : [];
+		});
+		if (tools.length > 0) {
+			tools.forEach(({ name }) => loadedNames.add(name));
+			items.push({
+				type: "additional_tools",
+				role: "developer",
+				tools: tools.map(({ tool }) => tool),
+			});
+		}
+	};
 
 	// FIFO of function calls emitted from assistant tool_calls that have not yet
 	// been consumed by a function_call_output. Used to recover the call_id of a
@@ -1627,7 +1749,8 @@ function transformMessagesForResponsesApi(
 		return undefined;
 	};
 
-	for (const msg of messages) {
+	for (const [index, msg] of messages.entries()) {
+		loadToolsAfter(messages[index - 1]);
 		// Tool/function result messages become function_call_output items
 		if (msg.role === "tool" || msg.role === "function") {
 			const callId = resolveCallId(msg);
@@ -1746,6 +1869,11 @@ function transformMessagesForResponsesApi(
 					type: "function_call",
 					call_id: toolCall.id,
 					name: toolCall.function.name,
+					// Models before GPT-5.6 put a tool added in place in a namespace
+					// of its own name and require it back; later ones accept it.
+					...(loadedNames.has(toolCall.function.name) && {
+						namespace: toolCall.function.name,
+					}),
 					arguments: toolCall.function.arguments,
 				});
 				pendingCalls.push({
@@ -1785,6 +1913,7 @@ function transformMessagesForResponsesApi(
 			...(msg.role === "assistant" && msg.phase ? { phase: msg.phase } : {}),
 		});
 	}
+	loadToolsAfter(messages.at(-1));
 
 	return items;
 }
@@ -1994,6 +2123,26 @@ function claudeThinkingMaxTokensFloor(
 	return maxOutput === undefined ? floor : Math.min(floor, maxOutput);
 }
 
+// The Images API derives a ratio from pixel sizes ("3840x2160" → "3840:2160");
+// reduce it ("16:9") so it matches the supported list.
+function reduceAspectRatio(ratio: string | undefined): string | undefined {
+	const match = ratio?.match(/^(\d+):(\d+)$/);
+	if (!match) {
+		return ratio;
+	}
+	const width = Number(match[1]);
+	const height = Number(match[2]);
+	if (width === 0 || height === 0) {
+		return ratio;
+	}
+	let a = width;
+	let b = height;
+	while (b) {
+		[a, b] = [b, a % b];
+	}
+	return `${width / a}:${height / a}`;
+}
+
 export async function prepareRequestBody(
 	usedProvider: ProviderId,
 	usedInternalModel: string,
@@ -2066,8 +2215,15 @@ export async function prepareRequestBody(
 	 * markers. Only read when `usedProvider` is `custom`.
 	 */
 	forwardCacheControl = false,
+	/**
+	 * The caller used `/v1/responses`, where an unset tool `strict` means true,
+	 * so it stays unset upstream.
+	 */
+	keepUnsetToolStrict = false,
 	stop?: string | string[],
 	seed?: number,
+	/** The caller opted in to Google's Interactions API where it can serve. */
+	googleInteractions = false,
 ): Promise<ProviderRequestBody | FormData> {
 	const unnamedToolCalls = dropUnnamedToolCalls(messages);
 	if (unnamedToolCalls.droppedToolCalls > 0) {
@@ -2156,10 +2312,16 @@ export async function prepareRequestBody(
 	const awsBedrockMessages =
 		usedProvider === "anthropic" &&
 		resolvedProviderMapping?.providerId === "aws-bedrock";
+	// Meta Muse on Vertex rides the OpenAI Responses transport.
+	const vertexResponses =
+		usedProvider === "openai" &&
+		resolvedProviderMapping?.providerId === "vertex-openai" &&
+		resolvedProviderMapping.apiFormat === "openai-responses";
 	const optionsProvider =
 		resolvedProviderMapping &&
 		((webSearchTool && resolvedProviderMapping.webSearchApiFormat) ||
-			awsBedrockMessages)
+			awsBedrockMessages ||
+			vertexResponses)
 			? (resolvedProviderMapping.providerId as ProviderId)
 			: usedProvider;
 	const providerMappingForOptions = getProviderMapping(
@@ -2168,6 +2330,37 @@ export async function prepareRequestBody(
 			: modelDef?.providers,
 		optionsProvider,
 		usedRegion,
+	);
+	const toolLoadMapping = resolvedProviderMapping ?? providerMappingForOptions;
+	const usesGoogleInteractions =
+		googleInteractions &&
+		usedProvider === "google-ai-studio" &&
+		toolLoadMapping !== undefined &&
+		mappingTakesGoogleInteractions(toolLoadMapping) &&
+		googleInteractionsCover({
+			// Cache-only search is dropped for Google below.
+			webSearchTool:
+				webSearchTool?.external_web_access === false
+					? undefined
+					: webSearchTool,
+			imageGenerations,
+			image_config,
+			n,
+			reasoning_max_tokens,
+		});
+	const toolsLoadInPlace = usesGoogleInteractions
+		? // Google offers added tools only while the choice is `auto`.
+			tool_choice === undefined || tool_choice === "auto"
+		: addsToolsInPlace(
+				usedProvider,
+				toolLoadMapping,
+				useResponsesApi ??
+					providerMappingForOptions?.supportsResponsesApi === true,
+			);
+	const forcedToolName = getForcedToolName(tool_choice);
+	messages = filterToolLoads(
+		messages,
+		(name) => toolsLoadInPlace && name !== forcedToolName,
 	);
 	// `supportedParameters` lists are partial, so their silence never gates
 	// long-standing fields — but stop/seed were never forwarded before this
@@ -2310,6 +2503,45 @@ export async function prepareRequestBody(
 		usedProvider === "azure-anthropic" ||
 		usesBedrockClaudeConverse ||
 		(providerMappingForOptions?.reasoningEfforts?.includes("none") ?? false);
+	// Tencent thinks on `high` when a request sets no level, DeepInfra not at all.
+	// Ask for `high` there, so the answer does not depend on the route.
+	if (
+		supportsReasoning &&
+		usedProvider === "deepinfra" &&
+		usedInternalModel === "hy4.1-flash" &&
+		reasoning_effort === undefined &&
+		reasoning_max_tokens === undefined
+	) {
+		reasoning_effort = "high";
+	}
+	// Automatic routing skips mappings that do not declare the requested effort,
+	// but a request that names the provider still arrives here. Where the
+	// upstream is known to answer 400 to an undeclared tier, send the nearest
+	// declared one instead; everywhere else tiers are forwarded as-is. Providers
+	// that take a thinking budget instead of an effort enum (Anthropic, Google)
+	// translate each tier to a budget below. Runs before `none` is dropped: a
+	// model that always reasons would then use its default, often its highest.
+	const declaredEfforts = providerMappingForOptions?.reasoningEfforts;
+	if (
+		reasoning_effort !== undefined &&
+		declaredEfforts?.length &&
+		!declaredEfforts.includes(reasoning_effort) &&
+		// The provider serving the request, not the transport it is shaped for:
+		// Meta Muse on Vertex arrives here as "openai".
+		refusesUndeclaredEffort(
+			optionsProvider,
+			modelDef?.family,
+			reasoning_effort,
+			declaredEfforts,
+		)
+	) {
+		if (isRefusedRaise(reasoning_effort, declaredEfforts)) {
+			throw new RequestError(
+				`Model ${usedInternalModel} on ${optionsProvider} does not support reasoning_effort "${reasoning_effort}". Supported values are: ${declaredEfforts.join(", ")}.`,
+			);
+		}
+		reasoning_effort = nearestDeclaredEffort(reasoning_effort, declaredEfforts);
+	}
 	if (reasoning_effort === "none" && !handlesNoneNatively) {
 		reasoning_effort = undefined;
 	}
@@ -2324,13 +2556,6 @@ export async function prepareRequestBody(
 	) {
 		verbosity = undefined;
 	}
-
-	// Effort tiers are forwarded to the provider as-is — there is no
-	// downgrading of unsupported values (e.g. `max` on a model that tops out
-	// at `xhigh`). Providers reject unsupported values with a 4xx, and the
-	// values each mapping accepts are published as `reasoningEfforts` in the
-	// model catalog. Providers that take a thinking budget instead of an
-	// effort enum (Anthropic, Google) translate each tier to a budget below.
 
 	// Handle OpenAI / Azure image generation models (e.g. gpt-image-2)
 	if (
@@ -2538,6 +2763,53 @@ export async function prepareRequestBody(
 		} as unknown as ProviderRequestBody;
 	}
 
+	// Meta's Images API (Muse Image 2). Reference images switch chat.ts to the
+	// JSON /v1/images/edits endpoint; Responses API mappings (Muse Image 1) are
+	// shaped in the switch below instead.
+	if (
+		imageGenerations &&
+		usedProvider === "meta" &&
+		providerMappingForOptions?.supportsResponsesApi !== true
+	) {
+		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
+		const maxInputImages = providerMappingForOptions?.maxInputImages;
+		if (maxInputImages !== undefined && imageUrls.length > maxInputImages) {
+			throw new RequestError(
+				`${usedInternalModel} accepts at most ${maxInputImages} input images`,
+			);
+		}
+		// Meta downloads remote URLs itself and some hosts refuse it, so inline
+		// them through the SSRF-guarded fetch. Data URLs take the same path for
+		// its size limit.
+		const images = await Promise.all(
+			imageUrls.map(async (url) => {
+				const { data, mimeType } = await processImageUrl(
+					url,
+					isProd,
+					maxImageSizeMB,
+					userPlan,
+				);
+				return { image_url: `data:${mimeType};base64,${data}` };
+			}),
+		);
+		const outputFormat = image_config?.output_format;
+		// The gateway accepts 1024X1024 and 1024*1024; Meta takes only WxH.
+		const size = image_config?.image_size?.toLowerCase().replaceAll("*", "x");
+
+		return {
+			model: usedExternalId,
+			prompt,
+			...(images.length > 0 && { images }),
+			...(size && { size }),
+			...(image_config?.n && { n: image_config.n }),
+			...(outputFormat &&
+				["png", "jpeg", "jpg", "webp"].includes(outputFormat) && {
+					output_format: outputFormat,
+				}),
+			...(safety_identifier !== undefined && { safety_identifier }),
+		} as unknown as ProviderRequestBody;
+	}
+
 	// Handle Alibaba image generation models
 	if (imageGenerations && usedProvider === "alibaba") {
 		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
@@ -2664,6 +2936,47 @@ export async function prepareRequestBody(
 	// Handle fal text-to-image models (synchronous fal.run API)
 	if (imageGenerations && usedProvider === "fal-ai") {
 		const { prompt } = extractLastUserPromptAndImages(messages);
+		// FLUX 3.1 Image takes a resolution tier and an aspect ratio instead of
+		// pixel dimensions, and ignores num_images and seed.
+		const resolutions = providerMappingForOptions?.supportedImageResolutions;
+		if (resolutions?.length) {
+			const requestedSize =
+				image_config?.image_size && image_config.image_size !== "auto"
+					? image_config.image_size
+					: "1K";
+			const resolution = mapFalImageResolution(requestedSize);
+			if (!resolution || !resolutions.includes(resolution)) {
+				throw new RequestError(
+					`Unsupported image_size "${requestedSize}". Supported sizes: ${resolutions.join(", ")}, or WIDTHxHEIGHT`,
+				);
+			}
+			const requestedCount = image_config?.n ?? 1;
+			if (requestedCount > 1) {
+				throw new RequestError(
+					`${usedInternalModel} generates one image per request; n=${requestedCount} is not supported`,
+				);
+			}
+			const aspectRatio = reduceAspectRatio(image_config?.aspect_ratio);
+			const aspectRatios = providerMappingForOptions?.supportedAspectRatios;
+			if (
+				aspectRatio !== undefined &&
+				aspectRatios?.length &&
+				!aspectRatios.includes(aspectRatio)
+			) {
+				throw new RequestError(
+					`Unsupported aspect_ratio "${aspectRatio}". Supported aspect ratios: ${aspectRatios.join(", ")}`,
+				);
+			}
+			const format = image_config?.output_format;
+			return {
+				prompt,
+				resolution: resolution.toLowerCase(),
+				...(aspectRatio !== undefined && { aspect_ratio: aspectRatio }),
+				...((format === "png" || format === "jpeg") && {
+					output_format: format,
+				}),
+			} as unknown as ProviderRequestBody;
+		}
 		// Always send a size: fal's defaults differ per model, and billing keys
 		// on the requested size, so only priced presets are accepted.
 		const imageSize = image_config?.image_size ?? "1024x1024";
@@ -2674,7 +2987,7 @@ export async function prepareRequestBody(
 		}
 		const [width, height] = imageSize.split("x").map(Number);
 		// Recraft accepts neither num_images nor output_format.
-		const isRecraft = usedInternalModel === "recraft-v4.1-flash";
+		const isRecraft = usedInternalModel.startsWith("recraft-");
 		const outputFormat = image_config?.output_format;
 		return {
 			prompt,
@@ -2942,10 +3255,13 @@ export async function prepareRequestBody(
 	// or not, so it gets the backfill on all assistant turns.
 	const isDeepseekV4 = usedInternalModel.startsWith("deepseek-v4");
 	const isReflectionBeam = usedInternalModel.startsWith("beam-");
+	const isMiniMaxM4 =
+		usedProvider === "minimax" && usedInternalModel === "minimax-m4";
 	if (
 		usedProvider === "deepseek" ||
 		usedProvider === "moonshot" ||
 		isDeepseekV4 ||
+		isMiniMaxM4 ||
 		isReflectionBeam
 	) {
 		const fallback = usedProvider === "deepseek" ? "" : " ";
@@ -2970,6 +3286,11 @@ export async function prepareRequestBody(
 			) {
 				return m;
 			}
+			// M4's adaptive thinking can omit reasoning on a tool call. Replay
+			// the actual reasoning when present and leave those turns alone.
+			if (isMiniMaxM4 && !reasoning) {
+				return rest;
+			}
 			return { ...rest, reasoning_content: reasoning || fallback };
 		});
 	}
@@ -2977,8 +3298,8 @@ export async function prepareRequestBody(
 	if (
 		(usedProvider === "novita" && usedInternalModel === "glm-5.3-flash") ||
 		(usedProvider === "baidu" && usedInternalModel === "kimi-k3") ||
+		(usedProvider === "moonshot" && usedInternalModel === "kimi-k3.2-flash") ||
 		(usedProvider === "sakana" && usedInternalModel === "sakana-namazu") ||
-		usedProvider === "runpod" ||
 		(usedProvider === "tencent" &&
 			["kimi-k2.8-preview", "glm-5.3-flash", "glm-5.3-flashx"].includes(
 				usedInternalModel,
@@ -3284,11 +3605,13 @@ export async function prepareRequestBody(
 		temperature = 1;
 	}
 
-	// OpenAI family models and Meta's Model API require max_tokens >= 16
+	// OpenAI family models, Meta's Model API and QuiverAI require max_tokens >= 16
 	if (
 		(modelDef?.family === "openai" ||
 			usedProvider === "meta" ||
-			usedProvider === "meta-contributor") &&
+			usedProvider === "meta-contributor" ||
+			usedProvider === "quiver" ||
+			vertexResponses) &&
 		max_tokens !== undefined &&
 		max_tokens < 16
 	) {
@@ -3301,6 +3624,7 @@ export async function prepareRequestBody(
 		case "meta":
 		case "meta-contributor":
 		case "aws-mantle":
+		case "quiver":
 		case "openai": {
 			// Determine whether to use Responses API format.
 			// If useResponsesApi is explicitly passed (derived from endpoint URL), use it.
@@ -3323,10 +3647,59 @@ export async function prepareRequestBody(
 				// - Convert content types (text -> input_text/output_text, image_url -> input_image)
 				// - Convert assistant tool_calls to function_call items
 				// - Convert tool role messages to function_call_output items
-				const transformedMessages = transformMessagesForResponsesApi(
-					messagesWithReasoningDetails,
-					isDeepseekV4,
+				// QuiverAI fails on encrypted reasoning another provider issued, so
+				// drop it, along with turns that carried nothing else.
+				const responsesMessages =
+					usedProvider === "quiver"
+						? messagesWithReasoningDetails.flatMap((m) => {
+								const { reasoning_details: reasoningDetails, ...rest } = m;
+								return reasoningDetails !== undefined &&
+									m.role === "assistant" &&
+									isBlankContent(m.content) &&
+									!m.tool_calls?.length
+									? []
+									: [rest];
+							})
+						: messagesWithReasoningDetails;
+				// Chat Completions treats an unset `strict` as false, the Responses
+				// API as true. Only OpenAI and Azure get the default: carriers on the
+				// "openai" transport keep the omission.
+				const strictHost = resolvedProviderMapping?.providerId ?? usedProvider;
+				const defaultStrict =
+					!keepUnsetToolStrict &&
+					(strictHost === "openai" || strictHost === "azure")
+						? false
+						: undefined;
+				// Only function tools; web_search is handled separately.
+				const responsesTools = (tools ?? [])
+					.filter(isFunctionTool)
+					.map((tool) => {
+						const strict = tool.function.strict ?? defaultStrict;
+						return {
+							type: "function" as const,
+							name: tool.function.name,
+							description: tool.function.description,
+							parameters: tool.function.parameters as FunctionParameter,
+							...(typeof strict === "boolean" && { strict }),
+						};
+					});
+				const toolsToLoad = new Set(
+					responsesMessages.flatMap((m) => m.loads_tools ?? []),
 				);
+				const loadableTools = new Map(
+					responsesTools
+						.filter((tool) => toolsToLoad.has(tool.name))
+						.map((tool) => [tool.name, tool]),
+				);
+				const responsesInput = transformMessagesForResponsesApi(
+					responsesMessages,
+					isDeepseekV4,
+					loadableTools,
+				);
+				const transformedMessages =
+					usedProvider === "quiver"
+						? prepareSvgOnlyInput(responsesInput, image_config)
+						: responsesInput;
 
 				// Bedrock Mantle only accepts `data:` (or `s3://`) image URLs and
 				// rejects remote http(s) references outright, so fetch user-supplied
@@ -3380,13 +3753,16 @@ export async function prepareRequestBody(
 				const reasoningSummaryField =
 					reasoningSummary === "omit" ? {} : { summary: reasoningSummary };
 
-				// Muse Spark reasons adaptively when effort is omitted and rejects
-				// "none", so only forward an effort the caller explicitly set.
+				// Muse Spark and Arrow pick their own effort when it is omitted and
+				// reject "none", so only forward one the caller explicitly set.
 				const responsesBody: OpenAIResponsesRequestBody = {
 					model: usedExternalId,
 					input: transformedMessages,
 					reasoning:
-						usedProvider === "meta" || usedProvider === "meta-contributor"
+						usedProvider === "meta" ||
+						usedProvider === "meta-contributor" ||
+						usedProvider === "quiver" ||
+						vertexResponses
 							? {
 									...(reasoning_effort !== undefined && {
 										effort: reasoning_effort,
@@ -3444,6 +3820,20 @@ export async function prepareRequestBody(
 					}
 				}
 
+				if (usedProvider === "quiver") {
+					responsesBody.store = false;
+					// Effort is Arrow's quality control.
+					const quality = providerMappingForOptions?.reasoningEfforts?.find(
+						(effort) => effort === image_config?.image_quality,
+					);
+					if (quality && reasoning_effort === undefined) {
+						responsesBody.reasoning = {
+							...responsesBody.reasoning,
+							effort: quality,
+						};
+					}
+				}
+
 				if (usedProvider === "openai" || usedProvider === "azure") {
 					if (supportedServiceTier) {
 						responsesBody.service_tier = supportedServiceTier;
@@ -3456,9 +3846,9 @@ export async function prepareRequestBody(
 				// OpenAI, Azure (v1 surface — the Responses API path is always v1),
 				// Bedrock Mantle, and Meta support it. Sakana does not document the
 				// field. Prefer the caller's explicit key, then the salted hash of
-				// the caller's session id, then (Meta only, where the key is
-				// required for hits at all) a key derived from the conversation
-				// prefix.
+				// the caller's session id, then (Meta Muse only, where Meta's API
+				// needs the key for hits at all and Vertex routes on it) a key
+				// derived from the conversation prefix.
 				if (
 					allowProviderCacheWrites &&
 					(usedProvider === "openai" ||
@@ -3470,7 +3860,9 @@ export async function prepareRequestBody(
 					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
 						prompt_cache_key,
 						session_id,
-						usedProvider === "meta" || usedProvider === "meta-contributor"
+						usedProvider === "meta" ||
+							usedProvider === "meta-contributor" ||
+							vertexResponses
 							? processedMessages
 							: undefined,
 					);
@@ -3498,22 +3890,12 @@ export async function prepareRequestBody(
 					responsesBody.stream = true;
 				}
 
-				// Add tools support for responses API (transform format if needed)
-				if (tools && tools.length > 0) {
-					// Filter to only function tools (web_search is handled separately)
-					const functionTools = tools.filter(isFunctionTool);
-					if (functionTools.length > 0) {
-						// Transform tools from chat completions format to responses API format
-						responsesBody.tools = functionTools.map((tool) => ({
-							type: "function" as const,
-							name: tool.function.name,
-							description: tool.function.description,
-							parameters: tool.function.parameters as FunctionParameter,
-							...(typeof tool.function.strict === "boolean" && {
-								strict: tool.function.strict,
-							}),
-						}));
-					}
+				// Tools loaded in place already went into the input.
+				const topLevelTools = responsesTools.filter(
+					(tool) => !toolsToLoad.has(tool.name),
+				);
+				if (topLevelTools.length > 0) {
+					responsesBody.tools = topLevelTools;
 				}
 
 				// Add web search tool for Responses API
@@ -3592,7 +3974,7 @@ export async function prepareRequestBody(
 				if (
 					acceptsParallelToolCalls &&
 					parallel_tool_calls !== undefined &&
-					responsesBody.tools?.length
+					(responsesBody.tools?.length || toolsToLoad.size > 0)
 				) {
 					responsesBody.parallel_tool_calls = parallel_tool_calls;
 				}
@@ -3827,18 +4209,14 @@ export async function prepareRequestBody(
 				// selected via the native `reasoning_effort` field (low/high/max,
 				// default max). A zai mapping whose declared reasoningEfforts
 				// exclude "none" is such an always-on model: keep thinking
-				// enabled, forward the effort tier as-is, and collapse disable
-				// requests (none/minimal) onto the provider default.
+				// enabled and forward the effort tier, which was raised to a
+				// declared one above (none/minimal become low).
 				const declaredEfforts = providerMappingForOptions?.reasoningEfforts;
 				const alwaysThinks =
 					declaredEfforts !== undefined && !declaredEfforts.includes("none");
 				if (alwaysThinks) {
 					requestBody.thinking = { type: "enabled" };
-					if (
-						reasoning_effort !== undefined &&
-						reasoning_effort !== "none" &&
-						reasoning_effort !== "minimal"
-					) {
+					if (reasoning_effort !== undefined) {
 						requestBody.reasoning_effort = reasoning_effort;
 					}
 				} else if (reasoning_effort === "none") {
@@ -3916,7 +4294,18 @@ export async function prepareRequestBody(
 				};
 			}
 			if (response_format) {
-				requestBody.response_format = response_format;
+				requestBody.response_format = response_format.json_schema?.schema
+					? {
+							...response_format,
+							json_schema: {
+								...response_format.json_schema,
+								schema: describeRefusedKeywords(
+									response_format.json_schema.schema,
+									(key) => ALIBABA_REFUSED_KEYWORDS.has(key),
+								),
+							},
+						}
+					: response_format;
 			}
 
 			if (webSearchTool?.forced && !webSearchFormat) {
@@ -3984,16 +4373,21 @@ export async function prepareRequestBody(
 				requestBody.response_format = response_format;
 			}
 
-			applySamplingParams(requestBody);
-			if (supportsReasoning) {
+			applySamplingParams(requestBody, {
+				maxTokensField: isMiniMaxM4 ? "max_completion_tokens" : "max_tokens",
+			});
+			// M4 always returns native `reasoning_content`; `reasoning_split` is a
+			// no-op there.
+			if (supportsReasoning && !isMiniMaxM4) {
 				requestBody.extra_body = {
 					...(requestBody.extra_body ?? {}),
 					reasoning_split: true,
 				};
 			}
 			// Mappings listing `reasoning_effort` in supportedParameters
-			// (MiniMax-M3.1-Flash) take a graduated effort and reject disabling
-			// thinking, so none/minimal collapse onto the lowest declared tier.
+			// (MiniMax-M4, MiniMax-M3.1-Flash) take a graduated effort and reject
+			// disabling thinking, so none/minimal collapse onto the lowest declared
+			// tier.
 			// The older thinking models ignore `reasoning_effort` and take a
 			// binary `thinking` parameter (`{ type: "adaptive" | "disabled" }`)
 			// and think by default. Map `none`/`minimal` to an explicit disable and
@@ -4162,11 +4556,22 @@ export async function prepareRequestBody(
 			// system and message passes spend slots the tools already took, and
 			// Anthropic rejects the fifth breakpoint outright.
 			let toolMarkersKeptSoFar = 0;
+			// A tool added in place, which takes a user turn, is sent without its
+			// marker.
+			const lastUserIndex = nonSystemMessages
+				.map((message) => message.role === "user" || message.role === "tool")
+				.lastIndexOf(true);
+			const toolsToLoad = new Set(
+				nonSystemMessages
+					.slice(0, lastUserIndex + 1)
+					.flatMap((message) => message.loads_tools ?? []),
+			);
 			const toolCacheControlKept = anthropicFunctionTools.map((tool, index) => {
 				const marker = tool.cache_control;
 				if (
 					!allowProviderCacheWrites ||
 					!marker ||
+					toolsToLoad.has(tool.function.name) ||
 					toolMarkersKeptSoFar >= maxCacheControlBlocks
 				) {
 					return false;
@@ -4288,7 +4693,7 @@ export async function prepareRequestBody(
 				}
 			}
 
-			requestBody.messages = await transformAnthropicMessages(
+			const transformedMessages = await transformAnthropicMessages(
 				nonSystemMessages.map((m) => ({
 					...m, // Preserve original properties for transformation
 					role:
@@ -4312,35 +4717,55 @@ export async function prepareRequestBody(
 				automaticCacheTtl,
 				optionsProvider === "deepseek",
 			);
+			const toAnthropicTool = (tool: OpenAIFunctionToolInput) => ({
+				name: tool.function.name,
+				description: tool.function.description,
+				input_schema: tool.function.parameters,
+				...(tool.function.strict === true && { strict: true }),
+				// Bedrock rejects programmatic tool calling.
+				...(tool.allowed_callers &&
+					!awsBedrockMessages && {
+						allowed_callers: tool.allowed_callers,
+					}),
+				...(tool.eager_input_streaming !== undefined && {
+					eager_input_streaming: tool.eager_input_streaming,
+				}),
+			});
+			const { messages: anthropicMessages, placed: toolsAddedInPlace } =
+				placeAnthropicToolAdditions(
+					transformedMessages,
+					new Map(
+						anthropicFunctionTools.map((tool) => [
+							tool.function.name,
+							toAnthropicTool(tool),
+						]),
+					),
+				);
+			requestBody.messages = anthropicMessages;
 
 			// Transform tools from OpenAI format to Anthropic format
 			if (tools && tools.length > 0) {
 				// Filter to only function tools (web_search is handled separately)
 				const functionTools = anthropicFunctionTools;
 				if (functionTools.length > 0) {
-					requestBody.tools = functionTools.map((tool, index) => ({
-						name: tool.function.name,
-						description: tool.function.description,
-						input_schema: tool.function.parameters,
+					const topLevelTools = functionTools.map((tool, index) => ({
+						...toAnthropicTool(tool),
 						// Anthropic strips deferred tools from the rendered tools
 						// section before the cache key is computed, so forwarding this
 						// is what keeps a large tool catalogue out of the cached prefix.
 						...(tool.defer_loading === true && { defer_loading: true }),
-						...(tool.function.strict === true && { strict: true }),
-						// Bedrock rejects programmatic tool calling.
-						...(tool.allowed_callers &&
-							!awsBedrockMessages && {
-								allowed_callers: tool.allowed_callers,
-							}),
-						...(tool.eager_input_streaming !== undefined && {
-							eager_input_streaming: tool.eager_input_streaming,
-						}),
 						// Budget and TTL ordering were both settled above, where the
 						// system pass needed the resulting count.
 						...(toolCacheControlKept[index] && {
 							cache_control: tool.cache_control,
 						}),
 					}));
+					requestBody.tools = topLevelTools.filter(
+						(tool) => !toolsAddedInPlace.has(tool.name),
+					);
+					if (requestBody.tools.length === 0) {
+						delete requestBody.tools;
+					}
 				}
 				// The tool search tool has to come first: Anthropic rejects a request
 				// whose tools are all deferred, and it is the one tool that never is.
@@ -4419,7 +4844,7 @@ export async function prepareRequestBody(
 			// tool_choice, which rejects it alongside type "none".
 			if (
 				parallel_tool_calls === false &&
-				requestBody.tools?.length &&
+				(requestBody.tools?.length || toolsAddedInPlace.size > 0) &&
 				requestBody.tool_choice?.type !== "none"
 			) {
 				requestBody.tool_choice = {
@@ -4533,7 +4958,10 @@ export async function prepareRequestBody(
 					response_format.json_schema
 				) {
 					const schema = {
-						...response_format.json_schema.schema,
+						...describeRefusedKeywords(
+							response_format.json_schema.schema,
+							anthropicRefusesKeyword,
+						),
 						additionalProperties: false,
 					} as Record<string, unknown>;
 					// Keep the effort set above: output_config holds both effort and format.
@@ -5270,7 +5698,10 @@ export async function prepareRequestBody(
 				response_format.json_schema
 			) {
 				const schema = {
-					...response_format.json_schema.schema,
+					...describeRefusedKeywords(
+						response_format.json_schema.schema,
+						anthropicRefusesKeyword,
+					),
 					additionalProperties: false,
 				} as Record<string, unknown>;
 				requestBody.additionalModelRequestFields ??= {};
@@ -5360,6 +5791,7 @@ export async function prepareRequestBody(
 				userPlan,
 				undefined,
 				usedProvider,
+				usesGoogleInteractions,
 			);
 
 			// Transform tools from OpenAI format to Google format
@@ -5542,7 +5974,7 @@ export async function prepareRequestBody(
 				}
 				if (image_config?.image_size !== undefined) {
 					requestBody.generationConfig.imageConfig.imageSize =
-						mapGoogleImageSize(image_config.image_size);
+						toGoogleImageSize(image_config.image_size);
 				}
 				if (googleBackground !== undefined) {
 					requestBody.generationConfig.imageConfig.background =
@@ -5568,6 +6000,14 @@ export async function prepareRequestBody(
 					threshold: "OFF",
 				},
 			];
+
+			if (usesGoogleInteractions) {
+				return toGoogleInteractionsBody(
+					requestBody,
+					usedExternalId,
+					stream,
+				) as unknown as ProviderRequestBody;
+			}
 
 			break;
 		}
@@ -5614,7 +6054,7 @@ export async function prepareRequestBody(
 
 			// Together AI is OpenAI-compatible on `reasoning_effort`, so graded
 			// tiers are forwarded verbatim (unsupported ones surface the provider's
-			// 4xx per the no-downgrade rule). Turning thinking *off* is not uniform:
+			// 4xx). Turning thinking *off* is not uniform:
 			// Together runs reasoning models on two serving stacks, each with its
 			// own switch (verified live against the API). The gpt-oss and Gemma
 			// deployments validate `reasoning_effort` — they name their accepted
@@ -5718,31 +6158,37 @@ export async function prepareRequestBody(
 				// the model unless the search is forced, so force it here to keep
 				// these model ids grounded the way callers already rely on. Verified
 				// live: without a forced tool_choice the same prompt comes back with
-				// no search_results item and no search charge.
-				const webSearch: NonNullable<
-					PerplexityAgentRequestBody["tools"]
-				>[number] = { type: "web_search" };
-				if (webSearchTool?.max_uses !== undefined) {
-					webSearch.max_results = webSearchTool.max_uses;
+				// no search_results item and no search charge. Third-party models on
+				// the Agent API (`webSearch` unset) answer without a search.
+				if (providerMappingForOptions.webSearch) {
+					const webSearch: NonNullable<
+						PerplexityAgentRequestBody["tools"]
+					>[number] = { type: "web_search" };
+					if (webSearchTool?.max_uses !== undefined) {
+						webSearch.max_results = webSearchTool.max_uses;
+					}
+					if (webSearchTool?.user_location) {
+						webSearch.user_location = webSearchTool.user_location;
+					}
+					if (webSearchTool?.search_context_size) {
+						webSearch.search_context_size = webSearchTool.search_context_size;
+					}
+					// Only `allowed_domains` maps cleanly: Perplexity's
+					// `search_domain_filter` takes a "-example.com" entry to exclude, so
+					// blocked domains go through with the documented minus prefix.
+					const domainFilter = [
+						...(webSearchTool?.allowed_domains ?? []),
+						...(webSearchTool?.blocked_domains ?? []).map((d) => `-${d}`),
+					];
+					if (domainFilter.length > 0) {
+						webSearch.filters = { search_domain_filter: domainFilter };
+					}
+					agentBody.tools = [webSearch];
+					agentBody.tool_choice = "required";
 				}
-				if (webSearchTool?.user_location) {
-					webSearch.user_location = webSearchTool.user_location;
+				if (supportsReasoning && reasoning_effort !== undefined) {
+					agentBody.reasoning = { effort: reasoning_effort };
 				}
-				if (webSearchTool?.search_context_size) {
-					webSearch.search_context_size = webSearchTool.search_context_size;
-				}
-				// Only `allowed_domains` maps cleanly: Perplexity's
-				// `search_domain_filter` takes a "-example.com" entry to exclude, so
-				// blocked domains go through with the documented minus prefix.
-				const domainFilter = [
-					...(webSearchTool?.allowed_domains ?? []),
-					...(webSearchTool?.blocked_domains ?? []).map((d) => `-${d}`),
-				];
-				if (domainFilter.length > 0) {
-					webSearch.filters = { search_domain_filter: domainFilter };
-				}
-				agentBody.tools = [webSearch];
-				agentBody.tool_choice = "required";
 
 				if (stream) {
 					agentBody.stream = true;
@@ -5831,7 +6277,7 @@ export async function prepareRequestBody(
 			// live: high consistently thinks longer than low) but rejects every
 			// other tier with a 400, and thinking models think by default. Forward
 			// the native tiers verbatim (unsupported ones surface the provider's
-			// 4xx per the no-downgrade rule) and translate `none` to the documented
+			// 4xx) and translate `none` to the documented
 			// binary disable (`thinking: { type: "disabled" }`, verified to zero
 			// out reasoning tokens).
 			applyBinaryThinkingDisable(requestBody);
@@ -6031,6 +6477,95 @@ const JSON_SCHEMA_SUBSCHEMA_MAP_KEYS = [
 	"definitions",
 ] as const;
 
+/** Copies a schema object with `map` applied to each direct subschema. */
+function mapSubschemas(schema: any, map: (subschema: any) => any): any {
+	const result: any = { ...schema };
+	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
+		if (result[key] !== undefined) {
+			result[key] = map(result[key]);
+		}
+	}
+	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
+		const members = result[key];
+		if (members && typeof members === "object" && !Array.isArray(members)) {
+			result[key] = Object.fromEntries(
+				Object.entries(members).map(([name, member]) => [name, map(member)]),
+			);
+		}
+	}
+	return result;
+}
+
+// Claude's structured outputs answer 400 to numeric constraints and to array
+// constraints beyond `minItems` of 0 or 1:
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules
+const ANTHROPIC_REFUSED_KEYWORDS: ReadonlySet<string> = new Set([
+	"minimum",
+	"maximum",
+	"exclusiveMinimum",
+	"exclusiveMaximum",
+	"multipleOf",
+	"maxItems",
+	"uniqueItems",
+	"contains",
+	"minContains",
+	"maxContains",
+]);
+
+function anthropicRefusesKeyword(key: string, value: unknown): boolean {
+	return (
+		ANTHROPIC_REFUSED_KEYWORDS.has(key) ||
+		(key === "minItems" && value !== 0 && value !== 1)
+	);
+}
+
+// DashScope's JSON Schema mode answers 400 to these array keywords:
+// https://www.alibabacloud.com/help/en/model-studio/qwen-structured-output
+const ALIBABA_REFUSED_KEYWORDS: ReadonlySet<string> = new Set([
+	"uniqueItems",
+	"contains",
+	"minContains",
+	"maxContains",
+]);
+
+/**
+ * Moves schema keywords the upstream answers 400 to into the description, as
+ * the Anthropic SDKs do: the model still sees the constraint, but the upstream
+ * no longer enforces it.
+ */
+function describeRefusedKeywords(
+	schema: any,
+	refuses: (key: string, value: unknown) => boolean,
+): any {
+	if (Array.isArray(schema)) {
+		return schema.map((item) => describeRefusedKeywords(item, refuses));
+	}
+	if (!schema || typeof schema !== "object") {
+		return schema;
+	}
+	const result = mapSubschemas(schema, (subschema) =>
+		describeRefusedKeywords(subschema, refuses),
+	);
+	const refused = Object.entries(result).filter(([key, value]) =>
+		refuses(key, value),
+	);
+	if (refused.length === 0) {
+		return result;
+	}
+	const constraints = refused
+		.map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+		.join(", ");
+	return {
+		...Object.fromEntries(
+			Object.entries(result).filter(([key, value]) => !refuses(key, value)),
+		),
+		description:
+			typeof result.description === "string" && result.description
+				? `${result.description} (${constraints})`
+				: constraints,
+	};
+}
+
 function pinJsonSchemaConst(schema: any): any {
 	if (Array.isArray(schema)) {
 		return schema.map((item) => pinJsonSchemaConst(item));
@@ -6038,23 +6573,7 @@ function pinJsonSchemaConst(schema: any): any {
 	if (!schema || typeof schema !== "object") {
 		return schema;
 	}
-	const result: any = { ...schema };
-	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
-		if (result[key] !== undefined) {
-			result[key] = pinJsonSchemaConst(result[key]);
-		}
-	}
-	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
-		const members = result[key];
-		if (members && typeof members === "object" && !Array.isArray(members)) {
-			result[key] = Object.fromEntries(
-				Object.entries(members).map(([name, member]) => [
-					name,
-					pinJsonSchemaConst(member),
-				]),
-			);
-		}
-	}
+	const result = mapSubschemas(schema, pinJsonSchemaConst);
 	const constType = pinnableConstType(result.const);
 	const declaredTypes: unknown[] = [result.type ?? constType].flat();
 	if (

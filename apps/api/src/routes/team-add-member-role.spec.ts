@@ -13,7 +13,7 @@ describe("POST /team/:organizationId/members role check", () => {
 
 	beforeEach(async () => {
 		token = await createTestUser();
-		vi.spyOn(emailUtils, "sendTransactionalEmail").mockResolvedValue(undefined);
+		vi.spyOn(emailUtils, "sendTransactionalEmail").mockResolvedValue(true);
 
 		await db.insert(tables.organization).values({
 			id: ORG_ID,

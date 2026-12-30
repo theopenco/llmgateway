@@ -66,6 +66,8 @@ export default async function ContentFilterClassifiersPage({
 		return <SignInPrompt />;
 	}
 
+	// An API of the previous release, during a rollout, does not send it.
+	const fallback = data.fallback ?? [];
 	const sampledByKey = new Map(
 		data.classifiers.map((row) => [classifierSeriesKey(row), row.sampledCount]),
 	);
@@ -119,8 +121,9 @@ export default async function ContentFilterClassifiersPage({
 								A classifier counts the same whether it decided or ran as a
 								shadow, so its rate stays comparable across setups. While
 								several run in parallel they score the same requests. Sampled
-								leaves out checks whose moderation call failed; only the
-								deciding classifier blocks.
+								leaves out checks whose moderation call failed; blocks are the
+								deciding classifier&apos;s. Requests a fallback verdict decided
+								are listed separately below.
 							</CardDescription>
 						</div>
 						<div className="flex shrink-0 flex-wrap items-center gap-1">
@@ -200,6 +203,58 @@ export default async function ContentFilterClassifiersPage({
 					)}
 				</CardContent>
 			</Card>
+
+			{fallback.length > 0 && (
+				<Card>
+					<CardHeader>
+						<CardTitle>Decided by the fallback</CardTitle>
+						<CardDescription>
+							Requests where the deciding classifier returned no verdict and a
+							shadow classifier&apos;s stood in, per the fallback setting. Not
+							part of the deciding numbers; the same verdicts also count as
+							shadow runs above.
+						</CardDescription>
+					</CardHeader>
+					<CardContent>
+						<Table>
+							<TableHeader>
+								<TableRow>
+									<TableHead>Classifier</TableHead>
+									<TableHead className="text-right">Decided</TableHead>
+									<TableHead className="text-right">Flagged</TableHead>
+									<TableHead className="text-right">Flag rate</TableHead>
+									<TableHead className="text-right">Blocked</TableHead>
+									<TableHead className="text-right">Organizations</TableHead>
+								</TableRow>
+							</TableHeader>
+							<TableBody>
+								{fallback.map((row) => (
+									<TableRow key={classifierSeriesKey(row)}>
+										<TableCell className="font-medium">
+											{classifierLabel(row)}
+										</TableCell>
+										<TableCell className="text-right tabular-nums">
+											{formatNumber(row.decidedCount)}
+										</TableCell>
+										<TableCell className="text-right tabular-nums">
+											{formatNumber(row.violationCount)}
+										</TableCell>
+										<TableCell className="text-right font-semibold tabular-nums">
+											{rate(row.violationCount, row.decidedCount)}
+										</TableCell>
+										<TableCell className="text-right tabular-nums">
+											{formatNumber(row.blockedCount)}
+										</TableCell>
+										<TableCell className="text-right tabular-nums">
+											{formatNumber(row.organizationCount)}
+										</TableCell>
+									</TableRow>
+								))}
+							</TableBody>
+						</Table>
+					</CardContent>
+				</Card>
+			)}
 
 			{data.classifiers.length > 0 && (
 				<Card>

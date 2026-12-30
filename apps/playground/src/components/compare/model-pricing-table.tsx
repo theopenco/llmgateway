@@ -27,9 +27,7 @@ export function ModelPricingTable({
 	plusMultiplier,
 }: ModelPricingTableProps) {
 	const showPlus = plusMultiplier !== undefined;
-	const hasCompetitorRates = pricing.rows.some(
-		(row) => row.them !== null && row.us !== null,
-	);
+
 	const themName = pricing.themName ?? competitor;
 	const columns = showPlus
 		? "grid-cols-[1.5fr_1fr_1fr_1fr]"
@@ -93,7 +91,7 @@ export function ModelPricingTable({
 									className={cn(
 										"border-l px-4 py-3.5 font-mono sm:px-5",
 										cheaper &&
-											"font-semibold text-emerald-600 dark:text-emerald-400",
+											"font-semibold text-emerald-700 dark:text-emerald-400",
 									)}
 								>
 									{us !== null ? (
@@ -105,7 +103,15 @@ export function ModelPricingTable({
 									)}
 								</div>
 								{showPlus ? (
-									<div className="border-l px-4 py-3.5 font-mono text-foreground sm:px-5">
+									<div
+										className={cn(
+											"border-l px-4 py-3.5 font-mono sm:px-5",
+											plusRate !== null &&
+												them !== null &&
+												plusRate < them &&
+												"font-semibold text-emerald-700 dark:text-emerald-400",
+										)}
+									>
 										{plusRate !== null ? formatRate(plusRate) : "—"}
 									</div>
 								) : null}
@@ -140,7 +146,6 @@ export function ModelPricingTable({
 				{plusMultiplier !== undefined
 					? ` On Plus is that rate spread over the membership's ${plusMultiplier}× credit value.`
 					: ""}
-				{hasCompetitorRates ? " Green means the Lounge rate is lower." : ""}
 			</p>
 		</div>
 	);

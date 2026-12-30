@@ -16,10 +16,15 @@ import {
 	type SmartRoutingWorkChange,
 } from "@llmgateway/shared/smart-routing";
 
-import { resolveContentFilterCredential } from "./content-filter-credential.js";
+import {
+	countInternalCall,
+	reportContentFilterCredentialResult,
+	resolveContentFilterCredential,
+} from "./content-filter-credential.js";
 import { extractErrorCause } from "./extract-error-cause.js";
 import { logClassifierUsage } from "./log-classifier-usage.js";
 
+import type { ContentFilterCredential } from "./content-filter-credential.js";
 import type { ClassifierRequestContext } from "./log-classifier-usage.js";
 import type { BaseMessage } from "@llmgateway/models";
 
@@ -404,13 +409,17 @@ export async function classifyRequest(
 			])
 		: AbortSignal.timeout(JEV_CLASSIFIER_TIMEOUT_MS);
 
+	// Set while the call has no answer yet, so a failure is still counted.
+	let pending: ContentFilterCredential | undefined;
 	try {
 		const credential = await resolveContentFilterCredential(
 			"typesafe",
 			JEV_SYSTEMONE_PATH,
 			JEV_CLASSIFIER_MODEL,
+			context.project.organizationId,
 		);
 
+		pending = credential;
 		const upstreamResponse = await fetch(credential.url, {
 			method: "POST",
 			redirect: "error",
@@ -442,6 +451,13 @@ export async function classifyRequest(
 		});
 
 		const upstreamText = await upstreamResponse.text();
+		pending = undefined;
+		reportContentFilterCredentialResult(
+			credential,
+			JEV_CLASSIFIER_MODEL,
+			upstreamResponse.status,
+			upstreamText,
+		);
 		let responseJson: unknown = null;
 		if (upstreamText.length > 0) {
 			try {
@@ -573,6 +589,9 @@ export async function classifyRequest(
 	} catch (error) {
 		if (requestSignal?.aborted || isCancellationError(error)) {
 			throw error;
+		}
+		if (pending) {
+			countInternalCall(pending, JEV_CLASSIFIER_MODEL, 0);
 		}
 		logClassifierError(
 			context,

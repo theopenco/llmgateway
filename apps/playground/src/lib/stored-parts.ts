@@ -1,7 +1,7 @@
+import { parseImageFile } from "@/lib/image-utils";
+
 export interface StoredImagePart {
-	image_url?: {
-		url?: string;
-	};
+	image_url: { url: string };
 }
 
 export interface StoredImageFilePart {
@@ -14,13 +14,12 @@ export function isStoredImagePart(value: unknown): value is StoredImagePart {
 	return (
 		typeof value === "object" &&
 		value !== null &&
-		(!("image_url" in value) ||
-			value.image_url === undefined ||
-			(typeof value.image_url === "object" &&
-				value.image_url !== null &&
-				(!("url" in value.image_url) ||
-					value.image_url.url === undefined ||
-					typeof value.image_url.url === "string")))
+		"image_url" in value &&
+		typeof value.image_url === "object" &&
+		value.image_url !== null &&
+		"url" in value.image_url &&
+		typeof value.image_url.url === "string" &&
+		value.image_url.url.trim().length > 0
 	);
 }
 
@@ -30,20 +29,20 @@ export function parseStoredImages(images: string): StoredImageFilePart[] {
 		return [];
 	}
 
-	return parsedImages.filter(isStoredImagePart).map((image) => {
-		const dataUrl = image.image_url?.url ?? "";
-		if (dataUrl.startsWith("data:")) {
-			const [header, base64] = dataUrl.split(",");
-			return {
-				type: "file",
-				mediaType: header.match(/data:([^;]+)/)?.[1] ?? "image/png",
-				url: base64,
-			};
+	const parts: StoredImageFilePart[] = [];
+	for (const image of parsedImages) {
+		if (!isStoredImagePart(image)) {
+			continue;
 		}
-		return {
+		const { dataUrl } = parseImageFile({ url: image.image_url.url });
+		if (!URL.canParse(dataUrl)) {
+			continue;
+		}
+		parts.push({
 			type: "file",
-			mediaType: "image/png",
+			mediaType: dataUrl.match(/^data:([^;,]+)/)?.[1] ?? "image/png",
 			url: dataUrl,
-		};
-	});
+		});
+	}
+	return parts;
 }

@@ -11,26 +11,25 @@ import {
 } from "@/auth/password-policy.js";
 import {
 	findSoleMemberOrganizations,
+	deleteUserUnlessLegalHold,
+	hasLegalHoldMembership,
+	LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
 	tearDownSoleMemberOrganizations,
 } from "@/lib/account-deletion.js";
 import { requestEmailChange } from "@/lib/email-change.js";
+import { loungeLeaderboardKey } from "@/lib/lounge-leaderboard-key.js";
 import {
 	deleteResendContact,
 	updateResendContact,
 } from "@/lib/resend-contacts.js";
+import { evictMemberAccess } from "@/lib/revoke-member-api-keys.js";
+import { assertMayAct } from "@/lib/unverified-account-gate.js";
 import { getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 import { notifyUserAccountDeleted } from "@/utils/discord.js";
 import { computeProfileData, profileSchema } from "@/utils/profile.js";
 
-import {
-	and,
-	db,
-	drizzleCache,
-	eq,
-	getTableName,
-	tables,
-} from "@llmgateway/db";
+import { and, db, eq, isNotNull, tables, type SQL } from "@llmgateway/db";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
 import type { AdminRole } from "@/middleware/admin.js";
@@ -50,6 +49,7 @@ const publicUserSchema = z.object({
 	adminRole: z.enum(["admin", "support", "viewer"]).nullable(),
 	username: z.string().nullable(),
 	profilePublic: z.boolean(),
+	leaderboardKey: z.string().optional(),
 	profileHidePicture: z.boolean(),
 	bio: z.string().nullable(),
 	githubUsername: z.string().nullable(),
@@ -129,6 +129,14 @@ function toPublicUser(
 		adminRole,
 		username: userRecord.username,
 		profilePublic: userRecord.profilePublic,
+		...(userRecord.profilePublic && userRecord.username
+			? {
+					leaderboardKey: loungeLeaderboardKey(
+						userRecord.id,
+						userRecord.username,
+					),
+				}
+			: {}),
 		profileHidePicture: userRecord.profileHidePicture,
 		bio: userRecord.bio,
 		githubUsername: userRecord.githubUsername,
@@ -404,8 +412,36 @@ user.openapi(updateUser, async (c) => {
 		});
 	}
 
-	// Block email changes for users without password authentication
-	if (email && !authInfo.hasCredentialAccount) {
+	// Forms resend the other fields as they are. Those are not written, as they
+	// may have changed since, except to take the profile or its picture down.
+	const changes = Object.fromEntries(
+		Object.entries(updateData).filter(
+			([field, value]) =>
+				(field === "profilePublic" && value === false) ||
+				(field === "profileHidePicture" && value === true) ||
+				(value || null) !==
+					(userRecord[field as keyof typeof updateData] || null),
+		),
+	) as Partial<typeof updateData>;
+
+	// Before verification only the email itself may change, and a public profile
+	// or its picture may be taken down.
+	const { profilePublic, profileHidePicture, ...otherChanges } = changes;
+	if (
+		profilePublic ||
+		profileHidePicture === false ||
+		Object.keys(otherChanges).length > 0
+	) {
+		await assertMayAct(c, userRecord);
+	}
+
+	// Without a password the email comes from the sign-in provider. It can only
+	// be corrected while nobody has proven it, and never for a company's SSO.
+	if (
+		email &&
+		!authInfo.hasCredentialAccount &&
+		(userRecord.emailVerified || authInfo.isSsoUser)
+	) {
 		throw new HTTPException(400, {
 			message:
 				"Email cannot be changed for accounts without password authentication",
@@ -452,17 +488,32 @@ user.openapi(updateUser, async (c) => {
 			email,
 			currentPassword,
 			c.req.raw.headers,
+			c.get("session")?.id,
 		);
+	}
+
+	// A save in between must not leave a public profile without a username.
+	let publicity: { username?: string; profilePublic?: SQL | boolean } = {};
+	if (changes.profilePublic) {
+		publicity = updateData.username
+			? { username: updateData.username }
+			: { profilePublic: isNotNull(tables.user.username) };
+	} else if ("username" in changes && !changes.username) {
+		publicity = { profilePublic: false };
 	}
 
 	const [updatedUser] = await db
 		.update(tables.user)
-		.set({ ...updateData, updatedAt: new Date() })
+		.set({
+			...changes,
+			...publicity,
+			updatedAt: new Date(),
+		})
 		.where(eq(tables.user.id, authUser.id))
 		.returning();
 
-	if (updateData.name !== undefined) {
-		await updateResendContact(updatedUser, { name: updateData.name });
+	if (changes.name !== undefined) {
+		await updateResendContact(updatedUser, { name: changes.name });
 	}
 
 	const adminRole = getAdminRole(updatedUser);
@@ -703,6 +754,16 @@ const deleteUser = createRoute({
 			},
 			description: "User not found.",
 		},
+		409: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						message: z.string(),
+					}),
+				},
+			},
+			description: "An organization of the user is on legal hold.",
+		},
 	},
 });
 
@@ -724,6 +785,12 @@ user.openapi(deleteUser, async (c) => {
 	if (!userRecord) {
 		throw new HTTPException(404, {
 			message: "User not found",
+		});
+	}
+
+	if (await hasLegalHoldMembership(authUser.id)) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
 		});
 	}
 
@@ -756,17 +823,15 @@ user.openapi(deleteUser, async (c) => {
 		returnHeaders: true,
 	});
 
-	await db.delete(tables.user).where(eq(tables.user.id, authUser.id));
+	// Re-checks the hold under a row lock: a report can place one meanwhile.
+	if (!(await deleteUserUnlessLegalHold(authUser.id))) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
+		});
+	}
 
-	// The delete cascades the user's API keys and memberships without touching
-	// the query cache; evict the gateway's copies so they stop authorizing now.
-	await drizzleCache.onMutate({
-		tables: [
-			getTableName(tables.apiKey),
-			getTableName(tables.userOrganization),
-			getTableName(tables.userProject),
-		],
-	});
+	// The delete cascades the user's API keys and memberships.
+	await evictMemberAccess();
 
 	await notifyUserAccountDeleted(userRecord.email, userRecord.name, {
 		closedOrganizations: closedOrganizations.length,

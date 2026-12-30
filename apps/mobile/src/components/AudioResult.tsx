@@ -1,11 +1,25 @@
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
 import { Dirs, FileSystem } from "react-native-file-access";
 
+import { savedError } from "@/api/errors";
 import { AudioPlayer } from "@/components/AudioPlayer";
-import { Button, ErrorNotice, Loading, styles } from "@/components/ui";
+import { ReportSheet } from "@/components/ReportSheet";
+import { ResultHeading } from "@/components/studio/Studio";
+import { toast } from "@/components/Toast";
+import {
+	Card,
+	Chip,
+	ErrorNotice,
+	Icon,
+	Loading,
+	Menu,
+	styles,
+} from "@/components/ui";
 import { exportFile } from "@/lib/export-file";
+
+import { voiceDetails } from "@llmgateway/shared/voice-samples";
 
 import type { AudioResult as Result } from "@/api/audio";
 
@@ -27,7 +41,8 @@ function audioExtension(mediaType: string) {
 	return "mp3";
 }
 
-function LocalAudio({ audio }: { audio: NonNullable<Result["audio"]> }) {
+/** Plays audio that lives in memory by keeping it in a temporary file. */
+export function LocalAudio({ audio }: { audio: NonNullable<Result["audio"]> }) {
 	const [uri, setUri] = useState<string>();
 	const [error, setError] = useState<unknown>();
 	useEffect(() => {
@@ -70,43 +85,106 @@ function LocalAudio({ audio }: { audio: NonNullable<Result["audio"]> }) {
 	);
 }
 
-export function AudioResult({ result }: { result: Result }) {
+export function AudioResult({
+	result,
+	prompt,
+	reference,
+	onHidden,
+}: {
+	result: Result;
+	prompt: string;
+	/** Identifies the recording when it is reported. */
+	reference: string;
+	onHidden: () => void;
+}) {
 	const file = result.audio;
+	const [reporting, setReporting] = useState(false);
 	const exportAudio = useMutation({
-		mutationFn: async (action: "save" | "share") => {
+		mutationFn: async (target: "files" | "share") => {
 			if (!file) {
 				throw new Error("There is no audio to export.");
 			}
-			await exportFile(
-				{
-					base64: file.base64,
-					name: `audio.${audioExtension(file.mediaType)}`,
-				},
-				action,
-			);
+			if (
+				(await exportFile(
+					{
+						base64: file.base64,
+						name: `audio.${audioExtension(file.mediaType)}`,
+					},
+					target,
+				)) &&
+				target === "files"
+			) {
+				toast("Saved to Files");
+			}
 		},
 	});
 	return (
-		<View style={styles.card}>
-			<Text style={styles.heading}>{result.modelName}</Text>
-			<ErrorNotice error={result.error ? new Error(result.error) : undefined} />
+		<Card>
+			<ResultHeading
+				model={result.modelId}
+				detail={result.voice ? voiceDetails(result.voice).label : undefined}
+				trailing={
+					file && (
+						<Menu
+							label="Audio options"
+							actions={[
+								{
+									title: "Report",
+									icon: "flag",
+									destructive: true,
+									onPress: () => setReporting(true),
+								},
+							]}
+						>
+							<View
+								style={{
+									width: 40,
+									height: 36,
+									alignItems: "center",
+									justifyContent: "center",
+								}}
+							>
+								<Icon name="more" size={18} color="muted" />
+							</View>
+						</Menu>
+					)
+				}
+			/>
+			<ErrorNotice error={savedError(result.error)} />
 			{file && <LocalAudio audio={file} />}
 			{file && (
-				<View style={styles.row}>
-					<Button
-						title="Save audio"
+				<View style={styles.wrap}>
+					<Chip
+						icon="download"
+						title="Save"
+						accessibilityLabel="Save audio"
 						disabled={exportAudio.isPending}
-						onPress={() => exportAudio.mutate("save")}
+						onPress={() => exportAudio.mutate("files")}
 					/>
-					<Button
-						title="Share audio"
-						secondary
+					<Chip
+						icon="share"
+						title="Share"
+						accessibilityLabel="Share audio"
 						disabled={exportAudio.isPending}
 						onPress={() => exportAudio.mutate("share")}
 					/>
 				</View>
 			)}
 			<ErrorNotice error={exportAudio.error} />
-		</View>
+			<ReportSheet
+				subject={
+					reporting
+						? {
+								kind: "audio",
+								name: result.modelName,
+								reference,
+								excerpt: `Prompt: ${prompt}`,
+							}
+						: undefined
+				}
+				onClose={() => setReporting(false)}
+				onHidden={onHidden}
+			/>
+		</Card>
 	);
 }

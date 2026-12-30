@@ -24,7 +24,7 @@ afterEach(() => {
 describe("isCredentialEnvName", () => {
 	test("treats the LLM_ namespace as secret by default", () => {
 		// Neither name contains API_KEY, TOKEN or SECRET.
-		expect(isCredentialEnvName("LLM_RUNPOD_KEY")).toBe(true);
+		expect(isCredentialEnvName("LLM_ATRIA_KEY")).toBe(true);
 		expect(isCredentialEnvName("LLM_SOMETHING_NEW")).toBe(true);
 	});
 

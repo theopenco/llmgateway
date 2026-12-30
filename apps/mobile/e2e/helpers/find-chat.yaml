@@ -1,0 +1,10 @@
+appId: io.llmgateway.lounge
+---
+- runFlow:
+    file: navigate.yaml
+    env:
+      DESTINATION: "Search conversations"
+- tapOn:
+    id: "field-search-conversations"
+- inputText: ${QUERY}
+- pressKey: Enter

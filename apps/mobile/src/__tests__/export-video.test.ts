@@ -30,7 +30,7 @@ test("downloads directly to disk and keeps the file until saving finishes", asyn
 	});
 	await exportRemoteFile(
 		{ url: "https://example.com/video", name: "video.mp4" },
-		"save",
+		"files",
 	);
 	expect(FileSystem.fetch).toHaveBeenCalledWith("https://example.com/video", {
 		path: expect.stringMatching(/\/cache\/Lounge-.*\.mp4$/),
@@ -47,7 +47,7 @@ test("cleans up partial downloads and never exports an HTTP error body", async (
 	await expect(
 		exportRemoteFile(
 			{ url: "https://example.com/expired", name: "video.mp4" },
-			"save",
+			"files",
 		),
 	).rejects.toThrow("403");
 	expect(saveDocuments).not.toHaveBeenCalled();

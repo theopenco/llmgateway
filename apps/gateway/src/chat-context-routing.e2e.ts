@@ -54,7 +54,7 @@ import {
  */
 const enabled = process.env.CONTEXT_ROUTING_TEST === "true";
 
-const MODEL_IDS = ["glm-5.3-flash", "glm-5.3", "deepseek-v4.1-flash"];
+const MODEL_IDS = ["glm-5.3-flash", "glm-5.3", "deepseek-v4.1-flash-1214"];
 
 // The short window reported for these models in production (Reka AI).
 const SHORT_WINDOW = 262_144;
@@ -116,7 +116,7 @@ const ROUTING_CASES: {
 		shortContextSize: SHORT_WINDOW,
 	},
 	{
-		modelId: "deepseek-v4.1-flash",
+		modelId: "deepseek-v4.1-flash-1214",
 		shortProviderId: "deepseek",
 		shortContextSize: SHORT_WINDOW,
 	},

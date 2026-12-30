@@ -20,7 +20,11 @@ interface Fixture {
 	transactions?: Partial<typeof tables.transaction.$inferInsert>[];
 }
 
-const paid = { type: "dev_plan_start", status: "completed", amount: "79" } as const;
+const paid = {
+	type: "dev_plan_start",
+	status: "completed",
+	amount: "79",
+} as const;
 
 const fixtures: Fixture[] = [
 	{ name: "left", transactions: [paid] },
@@ -41,7 +45,11 @@ const fixtures: Fixture[] = [
 		organization: { status: "deleted" },
 		transactions: [paid],
 	},
-	{ name: "disabled", organization: { status: "inactive" }, transactions: [paid] },
+	{
+		name: "disabled",
+		organization: { status: "inactive" },
+		transactions: [paid],
+	},
 	{ name: "unverified", user: { emailVerified: false }, transactions: [paid] },
 	{ name: "failed", transactions: [{ ...paid, status: "failed" }] },
 	{ name: "pending", transactions: [{ ...paid, status: "pending" }] },
@@ -61,6 +69,18 @@ const fixtures: Fixture[] = [
 				status: "completed",
 				amount: "79",
 				relatedTransactionId: ids("refunded-charge"),
+			},
+		],
+	},
+	{
+		name: "plan-refunded",
+		transactions: [
+			{ ...paid, id: ids("plan-refunded-charge") },
+			{
+				type: "subscription_refund",
+				status: "completed",
+				amount: "79",
+				relatedTransactionId: ids("plan-refunded-charge"),
 			},
 		],
 	},
@@ -124,7 +144,9 @@ afterEach(async () => {
 	await db
 		.delete(tables.userOrganization)
 		.where(inArray(tables.userOrganization.organizationId, all));
-	await db.delete(tables.organization).where(inArray(tables.organization.id, all));
+	await db
+		.delete(tables.organization)
+		.where(inArray(tables.organization.id, all));
 	await db.delete(tables.user).where(inArray(tables.user.id, all));
 });
 

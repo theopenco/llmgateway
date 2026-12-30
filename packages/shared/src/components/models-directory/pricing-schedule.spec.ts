@@ -8,11 +8,8 @@ import {
 	getInputAudioHourPrice,
 	getInputCharacterPricePer1K,
 	getMaxPerSecondPrice,
-	getMinPerImagePrice,
 	getMinPerSecondPrice,
-	hasPaidTier,
-	maxUnitPrice,
-	minUnitPrice,
+	unitPriceRange,
 } from "./pricing-schedule";
 
 import type { ApiModelProviderMapping } from "./api-types";
@@ -117,38 +114,67 @@ describe("compareSortValues", () => {
 	});
 });
 
-describe("getMinPerImagePrice", () => {
-	test("keeps 0 tier discounted", () => {
+describe("unitPriceRange", () => {
+	const mapping = (overrides: Partial<ApiModelProviderMapping>) =>
+		({
+			modelId: "model",
+			providerId: "acme",
+			...overrides,
+		}) as ApiModelProviderMapping;
+
+	test("spans the discounted flat tiers of an image model", () => {
 		expect(
-			getMinPerImagePrice({ perImagePrice: { "512": "0", "1024": "0.075" } }),
-		).toBe(0);
+			unitPriceRange(
+				mapping({
+					perImagePrice: { "1K": "0.04", "2K": "0.075" },
+					discount: "0.5",
+				}),
+				"perImagePrice",
+				["image"],
+			),
+		).toEqual({ min: 0.02, max: 0.0375 });
 	});
-	test("discount halves min", () => {
+	test("covers image models billed per request or by tokens", () => {
 		expect(
-			getMinPerImagePrice({
-				perImagePrice: { "1K": "0.04", "2K": "0.075" },
-				discount: "0.5",
-			}),
-		).toBe(0.02);
-	});
-	test("bad discount ignored", () => {
+			unitPriceRange(mapping({ requestPrice: "0.018" }), "perImagePrice", [
+				"text",
+				"image",
+			]),
+		).toEqual({ min: 0.018, max: 0.018 });
 		expect(
-			getMinPerImagePrice({
-				perImagePrice: { "1024": "0.075" },
-				discount: "1.5",
-			}),
-		).toBe(0.075);
+			unitPriceRange(
+				mapping({
+					imageOutputPrice: "60e-6",
+					imageOutputTokensByResolution: { "0.5K": 747, "4K": 2520 },
+				}),
+				"perImagePrice",
+				["text", "image"],
+			),
+		).toEqual({ min: 0.0448, max: 0.1512 });
 	});
-	test("token-priced image models have no per-image price", () => {
-		const tokenPriced: Pick<
-			ApiModelProviderMapping,
-			"perImagePrice" | "imageOutputPrice" | "imageOutputTokensByResolution"
-		> = {
-			perImagePrice: null,
-			imageOutputPrice: "30e-6",
-			imageOutputTokensByResolution: { "1K": 1120 },
-		};
-		expect(getMinPerImagePrice(tokenPriced)).toBeNull();
+	test("a request price is not an image price on other models", () => {
+		expect(
+			unitPriceRange(mapping({ requestPrice: "0.005" }), "perImagePrice", [
+				"search",
+			]),
+		).toBeNull();
+	});
+	test("a unit only matches its own kind of model", () => {
+		const clip = mapping({ perSecondPrice: { default: "0.1" } });
+		expect(unitPriceRange(clip, "perSecondPrice", ["video"])).toEqual({
+			min: 0.1,
+			max: 0.1,
+		});
+		expect(unitPriceRange(clip, "perImagePrice", ["video"])).toBeNull();
+	});
+	test("resolves the hour field", () => {
+		expect(
+			unitPriceRange(
+				mapping({ inputAudioHourPrice: "4.80" }),
+				"inputAudioHourPrice",
+				["transcription"],
+			),
+		).toEqual({ min: 4.8, max: 4.8 });
 	});
 });
 
@@ -204,18 +230,5 @@ describe("getInputAudioHourPrice", () => {
 	});
 	test("free 0 is 0 not null", () => {
 		expect(getInputAudioHourPrice({ inputAudioHourPrice: "0" })).toBe(0);
-	});
-	test("price unit switches resolve the hour field", () => {
-		const mapping = { inputAudioHourPrice: "4.80" };
-		expect(minUnitPrice(mapping, "inputAudioHourPrice")).toBe(4.8);
-		expect(maxUnitPrice(mapping, "inputAudioHourPrice")).toBe(4.8);
-	});
-});
-
-describe("hasPaidTier", () => {
-	test("any priced tier counts, before discount", () => {
-		expect(hasPaidTier({ "512": "0", "1024": "0.075" })).toBe(true);
-		expect(hasPaidTier({ default: "0" })).toBe(false);
-		expect(hasPaidTier(null)).toBe(false);
 	});
 });

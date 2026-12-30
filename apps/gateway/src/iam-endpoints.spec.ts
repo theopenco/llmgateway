@@ -302,10 +302,10 @@ describe("IAM rule evaluation per endpoint", () => {
 		await seedApiKey("iam-transcription-token");
 		await seedProviderKeys(["xai"]);
 		await seedTeamRule("iam-transcription-rule", "deny_models", {
-			models: ["grok-stt-1-0"],
+			models: ["grok-stt-2-0"],
 		});
 		const form = new FormData();
-		form.append("model", "grok-stt-1-0");
+		form.append("model", "grok-stt-2-0");
 		form.append(
 			"file",
 			new File([Buffer.from("MOCK_AUDIO_BYTES")], "audio.mp3", {

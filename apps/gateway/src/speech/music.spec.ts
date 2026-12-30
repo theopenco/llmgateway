@@ -76,6 +76,7 @@ describe("Lyria music", () => {
 			"lyria-3-clip-preview",
 			"lyria-3-pro-preview",
 			"lyria-3.5",
+			"lyria-4",
 		]);
 		for (const { mapping } of lyria) {
 			expect(mapping).toMatchObject({

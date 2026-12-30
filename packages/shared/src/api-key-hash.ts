@@ -29,6 +29,11 @@ export const MASTER_KEY_PREFIX_DEV = "llmgmkdev_";
  * Gateway API-key, master-key, and SCIM authentication check every keyring
  * entry. Only log.usedApiKeyHash uses the current secret alone; historical log
  * fingerprints are not used for authentication.
+ *
+ * The keyring also hashes the mailboxes and directory ids of removed members
+ * (getMailboxHashes, getExternalIdHashes). These hashes cannot be renewed: once
+ * a secret is dropped, a removal hashed with it only holds the person through
+ * their account or the audit log.
  */
 export function getApiKeyHashSecrets(): string[] {
 	const secrets = (process.env[API_KEY_HASH_SECRET_ENV] ?? "")

@@ -11,6 +11,7 @@ import {
 import { isRedirectedModelId } from "@/lib/model-redirects";
 import { listedProviders } from "@/lib/providers-catalog";
 import { slugify } from "@/lib/slugify";
+import { STATE_OF_AI_2026_UPDATED } from "@/lib/state-of-ai-2026";
 import { USAGE_REPORT_PATH, usageReportYears } from "@/lib/usage-report";
 
 import {
@@ -104,6 +105,11 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 			priority: 0.6,
 		},
 		{
+			url: `${baseUrl}/report-abuse`,
+			changeFrequency: "yearly",
+			priority: 0.3,
+		},
+		{
 			url: `${baseUrl}/blog`,
 			changeFrequency: "daily",
 			priority: 0.8,
@@ -130,6 +136,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 		},
 		{
 			url: `${baseUrl}/state-of-ai/2026`,
+			lastModified: new Date(STATE_OF_AI_2026_UPDATED),
 			changeFrequency: "yearly",
 			priority: 0.7,
 		},
@@ -140,6 +147,11 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 		},
 		{
 			url: `${baseUrl}/partners/morph`,
+			changeFrequency: "monthly",
+			priority: 0.7,
+		},
+		{
+			url: `${baseUrl}/partners/corvex`,
 			changeFrequency: "monthly",
 			priority: 0.7,
 		},
@@ -416,10 +428,16 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 				]
 			: []),
 		{
-			url: `${baseUrl}/mcp`,
+			url: `${baseUrl}/integrations/slack`,
 			changeFrequency: "monthly",
 			priority: 0.7,
 		},
+		{
+			url: `${baseUrl}/integrations/discord`,
+			changeFrequency: "monthly",
+			priority: 0.7,
+		},
+		{ url: `${baseUrl}/mcp`, changeFrequency: "monthly", priority: 0.7 },
 		{
 			url: `${baseUrl}/agents`,
 			changeFrequency: "monthly",
@@ -631,7 +649,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 		.filter((blog) => !blog.draft)
 		.map((blog) => ({
 			url: `${baseUrl}/blog/${blog.slug}`,
-			lastModified: new Date(blog.date),
+			lastModified: new Date(blog.updatedAt ?? blog.date),
 			changeFrequency: "monthly" as const,
 			priority: 0.6,
 		}));

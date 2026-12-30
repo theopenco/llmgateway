@@ -26,13 +26,17 @@ Choose from supported image generation models in the dropdown. Each model has di
 3. Click send to generate
 4. Generated images appear in the conversation
 
+In a comparison, the model with the lowest reference limit determines how many images you can attach. Remove extra references before generating. Turning off comparison keeps all the saved images visible but sends new prompts only to the selected model, even after reloading.
+
+**New Generation** clears the editor without cancelling requests already sent. Images that arrive later are saved to the original organization’s history without interrupting the new run.
+
 ## Image Count
 
 You can generate 1 to 4 images at once. Multiple images are displayed in a grid layout.
 
 ## Resolution Options
 
-Available resolutions depend on the selected model. Common options include 1K, 2K, and 4K.
+Available resolutions depend on the selected model. Opening a new saved generation restores its resolution if the model still supports it. Common options include 1K, 2K, and 4K.
 
 The gallery shows downscaled previews so a batch of high-resolution images
 stays responsive; hover a tile to see its dimensions and file size. Click an

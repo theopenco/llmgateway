@@ -20,7 +20,9 @@ import {
 	estimateTokensFromText,
 } from "@llmgateway/shared";
 
+import { fromGoogleImageSize } from "./google-image-size.js";
 import {
+	mapFalImageResolution,
 	mapXaiImageQuality,
 	mapXaiImageResolution,
 } from "./prepare-request-body.js";
@@ -248,6 +250,31 @@ function getPricingForTokenCount(
 		tierName: tier.name,
 		pricingPeriod: tierPricing.pricingPeriod,
 	};
+}
+
+/**
+ * Resolves the value for an image size from a resolution-keyed map, falling
+ * back to the "default" key. Own-property lookups only: the size is
+ * caller-controlled, so keys like "constructor" must not resolve to inherited
+ * Object.prototype members.
+ */
+export function resolveByResolution<T>(
+	byResolution: Record<string, T> | undefined,
+	size: string | undefined,
+): T | undefined {
+	if (!byResolution) {
+		return undefined;
+	}
+	const own = (key: string) =>
+		Object.hasOwn(byResolution, key) ? byResolution[key] : undefined;
+	// Tier keys are uppercase ("2K"); requests may send "2k". Only Google's
+	// tables have the tier its "512" names.
+	return (
+		own(size ?? "default") ??
+		(size ? own(size.toUpperCase()) : undefined) ??
+		(size ? own(fromGoogleImageSize(size)) : undefined) ??
+		own("default")
+	);
 }
 
 /**
@@ -637,27 +664,6 @@ export async function calculateCosts(
 		serviceTierMultiplier,
 	);
 
-	// Resolve the value for the given imageSize from a resolution-keyed map,
-	// falling back to the "default" key. Own-property lookups only: imageSize
-	// is caller-controlled, so keys like "constructor" must not resolve to
-	// inherited Object.prototype members.
-	function resolveByResolution<T>(
-		byResolution: Record<string, T> | undefined,
-		size: string | undefined,
-	): T | undefined {
-		if (!byResolution) {
-			return undefined;
-		}
-		const own = (key: string) =>
-			Object.hasOwn(byResolution, key) ? byResolution[key] : undefined;
-		// Tier keys are uppercase ("2K"); requests may send "2k".
-		return (
-			own(size ?? "default") ??
-			(size ? own(size.toUpperCase()) : undefined) ??
-			own("default")
-		);
-	}
-
 	// Prices a `WIDTHxHEIGHT` size by the first pixel-area band that fits it.
 	function resolvePerImagePriceByPixels(
 		bands: Array<{ upToPixels: number; price: string }> | undefined,
@@ -866,12 +872,19 @@ export async function calculateCosts(
 		// Both knobs go through the same mappers the request body used, so a value
 		// the gateway dropped as unsupported (e.g. quality "auto") bills at the
 		// tier xAI actually served rather than missing the map entirely.
+		// fal models sized by resolution tier bill a WIDTHxHEIGHT size at the tier
+		// the request body mapped it to.
 		const perImageTier =
 			provider === "xai"
 				? `${(imageQuality ? mapXaiImageQuality(imageQuality) : undefined) ?? "medium"}/${
 						(imageSize ? mapXaiImageResolution(imageSize) : undefined) ?? "1k"
 					}`
-				: imageSize;
+				: provider === "fal-ai" &&
+					  providerInfo.supportedImageResolutions?.length
+					? imageSize
+						? mapFalImageResolution(imageSize)
+						: undefined
+					: imageSize;
 		// A map without a "default" key falls back to its most expensive tier so
 		// a lookup miss can only overcharge, never bill a generated image at $0
 		// (same stance as the unknown-size → "default" fallback).

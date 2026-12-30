@@ -4,9 +4,9 @@ import { Plus, X } from "lucide-react";
 
 import { ModelSelector } from "@/components/model-selector";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
 import { SidebarTrigger } from "@/components/ui/sidebar";
-import { Switch } from "@/components/ui/switch";
+
+import { ComparisonToggle } from "./comparison-toggle";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 
@@ -19,7 +19,7 @@ interface AudioHeaderProps {
 	onRemoveModel: (index: number) => void;
 	comparisonMode: boolean;
 	onComparisonModeChange: (enabled: boolean) => void;
-	hideCompare?: boolean;
+	comparisonDisabled?: boolean;
 }
 
 export function AudioHeader({
@@ -31,7 +31,7 @@ export function AudioHeader({
 	onRemoveModel,
 	comparisonMode,
 	onComparisonModeChange,
-	hideCompare = false,
+	comparisonDisabled = false,
 }: AudioHeaderProps) {
 	return (
 		<header className="bg-background flex items-center border-b p-4">
@@ -56,6 +56,7 @@ export function AudioHeader({
 										variant="ghost"
 										size="icon"
 										className="h-7 w-7 shrink-0"
+										aria-label={`Remove model ${index + 1}`}
 										onClick={() => onRemoveModel(index)}
 									>
 										<X className="h-3.5 w-3.5" />
@@ -88,31 +89,11 @@ export function AudioHeader({
 					</div>
 				)}
 			</div>
-			{(!hideCompare || comparisonMode) && (
-				<div className="ml-3 flex items-center gap-3">
-					<div className="hidden items-center gap-2 md:flex">
-						{hideCompare ? (
-							<span className="text-muted-foreground text-xs">
-								Comparison Mode
-							</span>
-						) : (
-							<>
-								<Label
-									htmlFor="comparison-mode-audio"
-									className="text-muted-foreground text-xs"
-								>
-									Comparison Mode
-								</Label>
-								<Switch
-									id="comparison-mode-audio"
-									checked={comparisonMode}
-									onCheckedChange={onComparisonModeChange}
-								/>
-							</>
-						)}
-					</div>
-				</div>
-			)}
+			<ComparisonToggle
+				checked={comparisonMode}
+				disabled={comparisonDisabled}
+				onChange={onComparisonModeChange}
+			/>
 		</header>
 	);
 }

@@ -35,7 +35,10 @@ export function videoProxyResponse(
 		"Content-Type",
 		upstream.headers.get("Content-Type") ?? contentType ?? "video/mp4",
 	);
-	return new Response(upstream.body, { status: upstream.status, headers });
+	const body =
+		upstream.body?.pipeThrough(new TransformStream<Uint8Array, Uint8Array>()) ??
+		null;
+	return new Response(body, { status: upstream.status, headers });
 }
 
 export function inlineVideoResponse(

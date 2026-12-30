@@ -35,6 +35,9 @@ export async function postDiscordWebhook(
 
 	if (!response.ok) {
 		const errorText = await response.text();
-		throw new Error(`Discord webhook error: ${response.status} - ${errorText}`);
+		throw Object.assign(
+			new Error(`Discord webhook error: ${response.status} - ${errorText}`),
+			{ status: response.status },
+		);
 	}
 }

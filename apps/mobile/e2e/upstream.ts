@@ -111,6 +111,22 @@ mockOpenAIServer.post("/v1/images/edits", async (context) => {
 	);
 });
 
+// Dictation arrives as one recording, which has to be a WAV with sound in it.
+mockOpenAIServer.post("/v1/audio/transcriptions", async (context) => {
+	const { file } = await context.req.parseBody();
+	const wav =
+		file instanceof File
+			? Buffer.from(await file.arrayBuffer())
+			: Buffer.alloc(0);
+	if (wav.toString("ascii", 0, 4) !== "RIFF" || wav.length <= 44) {
+		return context.json({ error: { message: "The recording is empty." } }, 400);
+	}
+	return context.json({
+		text: "Welcome to the Lounge.",
+		duration: (wav.length - 44) / wav.readUInt32LE(28),
+	});
+});
+
 const voiceFixture = Buffer.concat(Array<Buffer>(4).fill(voicePcm));
 
 void startMockServer(

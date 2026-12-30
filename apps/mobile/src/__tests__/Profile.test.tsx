@@ -4,17 +4,20 @@ import {
 	useMutation,
 } from "@tanstack/react-query";
 import {
+	act,
 	fireEvent,
 	render,
 	screen,
 	userEvent,
 	waitFor,
 } from "@testing-library/react-native";
+import { Alert } from "react-native";
 
 import { api } from "@/api/client";
-import { ProfileProgress } from "@/components/ProfileProgress";
 import { PublicProfile } from "@/components/PublicProfile";
+import { unblockPerson } from "@/lib/safety";
 import { Leaderboard } from "@/screens/Leaderboard";
+import { Points } from "@/screens/Points";
 
 import type { PropsWithChildren } from "react";
 
@@ -105,8 +108,16 @@ beforeEach(() => {
 	);
 });
 
+async function makePrivate() {
+	await fireEvent(
+		screen.getByRole("switch", { name: "Public profile" }),
+		"valueChange",
+		false,
+	);
+}
+
 test("joining requires a valid username and explicit consent, then refreshes privacy and ranks", async () => {
-	await render(<PublicProfile onLeaderboard={jest.fn()} />, {
+	await render(<PublicProfile />, {
 		wrapper: Wrapper,
 	});
 	const user = userEvent.setup();
@@ -120,9 +131,7 @@ test("joining requires a valid username and explicit consent, then refreshes pri
 	await user.press(
 		screen.getByRole("button", { name: "Join the leaderboard" }),
 	);
-	expect(
-		await screen.findByText("Your profile is public as @native-member."),
-	).toBeOnTheScreen();
+	expect(await screen.findByText("Public as @native-member")).toBeOnTheScreen();
 	expect(patch.mock.calls[0][0]).toEqual({
 		body: { username: "native-member", profilePublic: true },
 	});
@@ -135,7 +144,7 @@ test("joining requires a valid username and explicit consent, then refreshes pri
 
 test("keeps a rejected username draft and lets the member correct it", async () => {
 	patch.mockRejectedValueOnce(new Error("That username is already taken"));
-	await render(<PublicProfile onLeaderboard={jest.fn()} />, {
+	await render(<PublicProfile />, {
 		wrapper: Wrapper,
 	});
 	const user = userEvent.setup();
@@ -155,15 +164,13 @@ test("keeps a rejected username draft and lets the member correct it", async () 
 	await user.press(
 		screen.getByRole("button", { name: "Join the leaderboard" }),
 	);
-	expect(
-		await screen.findByText("Your profile is public as @new-name."),
-	).toBeOnTheScreen();
+	expect(await screen.findByText("Public as @new-name")).toBeOnTheScreen();
 	expect(screen.queryByRole("alert")).not.toBeOnTheScreen();
 });
 
 test("hides the picture, leaves the leaderboard, and rejoins with the existing username", async () => {
 	member = { ...member, username: "returning-member", profilePublic: true };
-	await render(<PublicProfile onLeaderboard={jest.fn()} />, {
+	await render(<PublicProfile />, {
 		wrapper: Wrapper,
 	});
 	const user = userEvent.setup();
@@ -180,17 +187,17 @@ test("hides the picture, leaves the leaderboard, and rejoins with the existing u
 	expect(patch.mock.calls[0][0]).toEqual({
 		body: { profileHidePicture: true },
 	});
-	await user.press(
-		screen.getByRole("button", { name: "Make profile private" }),
-	);
-	expect(await screen.findByText("Your profile is private.")).toBeOnTheScreen();
+	await makePrivate();
+	expect(
+		await screen.findByRole("button", { name: "Join the leaderboard" }),
+	).toBeOnTheScreen();
 	expect(patch.mock.calls[1][0]).toEqual({ body: { profilePublic: false } });
 	expect(screen.queryByLabelText("Public username")).not.toBeOnTheScreen();
 	await user.press(
 		screen.getByRole("button", { name: "Join the leaderboard" }),
 	);
 	expect(
-		await screen.findByText("Your profile is public as @returning-member."),
+		await screen.findByText("Public as @returning-member"),
 	).toBeOnTheScreen();
 	expect(patch.mock.calls[2][0]).toEqual({ body: { profilePublic: true } });
 });
@@ -198,44 +205,65 @@ test("hides the picture, leaves the leaderboard, and rejoins with the existing u
 test("reports failed privacy changes without claiming the profile became private", async () => {
 	member = { ...member, username: "public-member", profilePublic: true };
 	patch.mockRejectedValueOnce(new Error("Network unavailable"));
-	await render(<PublicProfile onLeaderboard={jest.fn()} />, {
+	await render(<PublicProfile />, {
 		wrapper: Wrapper,
 	});
-	await userEvent
-		.setup()
-		.press(screen.getByRole("button", { name: "Make profile private" }));
+	await makePrivate();
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"Network unavailable",
 	);
-	expect(
-		screen.getByText("Your profile is public as @public-member."),
-	).toBeOnTheScreen();
+	expect(screen.getByText("Public as @public-member")).toBeOnTheScreen();
 	expect(invalidate).not.toHaveBeenCalled();
 });
 
 test("shows progress within the current level and activity/streak details", async () => {
-	await render(<ProfileProgress />, { wrapper: Wrapper });
+	await render(<Points onLeaderboard={jest.fn()} />, { wrapper: Wrapper });
 	expect(
 		screen.getByRole("progressbar", { name: "Progress to next level" }),
 	).toHaveAccessibilityValue({ now: 25, min: 0, max: 100 });
-	expect(screen.getByLabelText("Today: +25 points")).toBeOnTheScreen();
+	expect(screen.getByLabelText("Today: +25")).toBeOnTheScreen();
 	expect(screen.getByLabelText("Global rank: #3")).toBeOnTheScreen();
 	expect(screen.getByLabelText("Longest streak: 5 days")).toBeOnTheScreen();
 	expect(screen.getByText("225 points to level 3")).toBeOnTheScreen();
 	expect(screen.getByText("Sandbox escapes")).toBeOnTheScreen();
-	expect(screen.getByText("7 activities · 175 points")).toBeOnTheScreen();
+	expect(screen.getByText("7 so far")).toBeOnTheScreen();
+	expect(screen.getAllByText("175 points")).toHaveLength(2);
 });
 
 test("preserves server tie ranks and requests the full web leaderboard", async () => {
 	await render(<Leaderboard />, { wrapper: Wrapper });
-	expect(screen.getByText("#1 · Member One")).toBeOnTheScreen();
-	expect(screen.getByText("#1 · member-two")).toBeOnTheScreen();
+	expect(
+		screen.getByLabelText("Rank 1, Member One, 200 points, level 2"),
+	).toBeOnTheScreen();
+	expect(
+		screen.getByLabelText("Rank 1, member-two, 200 points, level 2"),
+	).toBeOnTheScreen();
 	expect(api.useQuery).toHaveBeenCalledWith(
 		"get",
 		"/public/lounge-leaderboard",
 		{ params: { query: { limit: 100 } } },
 		{ refetchOnMount: "always" },
 	);
+});
+
+test("a blocked person leaves the ranking until unblocked", async () => {
+	const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
+	await render(<Leaderboard />, { wrapper: Wrapper });
+	const user = userEvent.setup();
+	await user.press(
+		screen.getByRole("button", { name: "Options for @member-two" }),
+	);
+	await user.press(screen.getByRole("menuitem", { name: "Block @member-two" }));
+	expect(screen.getByText("member-two")).toBeOnTheScreen();
+	const confirm = alert.mock.calls[0][2]!.find(
+		(button) => button.text === "Block",
+	)!;
+	await act(() => confirm.onPress!());
+	expect(screen.queryByText("member-two")).not.toBeOnTheScreen();
+	expect(screen.getByText("Member One")).toBeOnTheScreen();
+	await act(() => unblockPerson("member-two"));
+	expect(screen.getByText("member-two")).toBeOnTheScreen();
+	alert.mockRestore();
 });
 
 test("an unavailable leaderboard shows a retry instead of an empty ranking", async () => {

@@ -1,9 +1,25 @@
 import { randomBytes } from "node:crypto";
 
 import { OpenAPIHono } from "@hono/zod-openapi";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	assertNoAuditedCertifications,
+	AUDIT_REPORT_METADATA,
+	AUDIT_REPORT_TOO_LARGE,
+	auditReportKindSchema,
+	type AuditReportMetadata,
+	auditReportResponse,
+	auditReportSchema,
+	auditReportUploadsSchema,
+	MAX_PROFILE_BODY_BYTES,
+	missingAuditReports,
+	readAuditReports,
+	serializeAuditReport,
+	syncAuditReports,
+} from "@/lib/airside-audit-reports.js";
 import {
 	ICON_MAX_BYTES,
 	imageDataUrl,
@@ -43,6 +59,13 @@ import {
 	carrierAutoApprovesFares,
 } from "@/lib/airside-fares.js";
 import {
+	assertNoCatalogueImageLimit,
+	carrierImageLimitValue,
+	imageLimitSchema,
+	serializeImageLimit,
+	setCarrierImageLimit,
+} from "@/lib/airside-image-limit.js";
+import {
 	airsideModelMetadataSchema,
 	type AirsideModelMetadataInput,
 	diffMetadataChanges,
@@ -75,6 +98,10 @@ import {
 	staticCarrierProfile,
 } from "@/lib/airside-profile.js";
 import { lockRelistableListing } from "@/lib/airside-relist.js";
+import {
+	isConfirmedByPasswordReset,
+	isEmailConfirmed,
+} from "@/lib/email-confirmed.js";
 import {
 	incidentErrorTypesSchema,
 	incidentsResponseSchema,
@@ -120,6 +147,7 @@ import {
 	hasPostQuantumTlsVerification,
 	DAILY_MODEL_VERIFICATION_PREFIX,
 	autoApprovedFilingFields,
+	isFullVerification,
 	materializeAirsideModel,
 	requiresInlineImages,
 	setAirsideModelServing,
@@ -139,7 +167,9 @@ import {
 	computeAirsideAdjustment,
 	db,
 	desc,
+	drizzleCache,
 	eq,
+	getTableName,
 	gte,
 	inArray,
 	isNotNull,
@@ -166,7 +196,10 @@ import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 import { getStripe } from "./payments.js";
 
 import type { ServerTypes } from "@/vars.js";
-import type { ProviderModelVerificationTarget } from "@llmgateway/db";
+import type {
+	ProviderModelVerificationTarget,
+	SQLWrapper,
+} from "@llmgateway/db";
 import type { ProviderModelMapping } from "@llmgateway/models";
 
 /**
@@ -359,6 +392,10 @@ const claimSchema = z.object({
 	profileMissing: z.array(z.string()),
 	profileRecommendedMissing: z.array(z.string()),
 	profileUpdatedAt: z.string().nullable(),
+	// The auditor's documents behind the stated certifications.
+	auditReports: z.array(auditReportSchema),
+	// Documents missing behind the ones the carrier states itself.
+	auditReportsMissing: z.array(auditReportKindSchema),
 	createdAt: z.string(),
 });
 
@@ -482,6 +519,20 @@ const modelSchema = z.object({
 	currentPricing: filingSchema.nullable(),
 	pendingFiling: filingSchema.nullable(),
 	latestVerification: modelVerificationSchema.nullable(),
+	// Images one chat request may carry.
+	imageLimit: imageLimitSchema,
+	inferenceProof: z
+		.object({
+			status: z.enum(tables.INFERENCE_PROOF_STATUSES),
+			checkpoint: z.string(),
+			commitment: z.string(),
+			probeCount: z.number(),
+			createdAt: z.string(),
+			proofLatencyMs: z.number().nullable(),
+			passed: z.number(),
+			total: z.number(),
+		})
+		.nullable(),
 });
 
 const routingFilingSchema = z.object({
@@ -558,7 +609,7 @@ type DraftModelRow = typeof tables.providerDraftModel.$inferSelect;
 type CarrierKeySummary = z.infer<typeof carrierKeySchema>;
 
 function serializeClaim(
-	row: ProviderClaimRow,
+	row: ProviderClaimRow & { auditReports: AuditReportMetadata[] },
 	providerNames: Map<string, string>,
 	credentialedProviders?: Set<string>,
 	carrierKeys?: Map<string, CarrierKeySummary>,
@@ -590,6 +641,8 @@ function serializeClaim(
 			? (carrierKeys?.get(row.pendingProviderKeyId) ?? null)
 			: null,
 		...serializeClaimProfile(row),
+		auditReports: row.auditReports.map(serializeAuditReport),
+		auditReportsMissing: missingAuditReports(row, row.auditReports),
 		createdAt: row.createdAt.toISOString(),
 	};
 }
@@ -640,6 +693,8 @@ async function credentialedProviderIds(
 			managed: { eq: true },
 			status: { notIn: [...REMOVED_PROVIDER_KEY_STATUSES] },
 			provider: { in: providerIds },
+			// The gateway's own checks only; serves no customer.
+			trafficScope: { ne: "internal" },
 		},
 		columns: { provider: true },
 	});
@@ -740,10 +795,68 @@ function serializeFiling(row: PriceFilingRow) {
 	};
 }
 
+function modelEvidence() {
+	return {
+		inferenceProofs: {
+			where: {
+				createdAt: { gte: new Date(Date.now() - 86_400_000) },
+			},
+			orderBy: { createdAt: "desc" },
+			limit: 17,
+		},
+		modelVerifications: {
+			where: {
+				RAW: (run: { target: SQLWrapper }) => isFullVerification(run.target),
+			},
+			orderBy: { createdAt: "desc" },
+			limit: 1,
+		},
+		imageLimitVerification: true,
+	} as const;
+}
+function summarizeInferenceProofs(
+	proofs: (typeof tables.providerInferenceProof.$inferSelect)[] = [],
+) {
+	const cutoff = Date.now() - 4_200_000;
+	const latest = proofs[0];
+	if (!latest) {
+		return null;
+	}
+	const {
+		status,
+		checkpoint,
+		commitment,
+		probeCount,
+		createdAt,
+		proofLatencyMs,
+	} = latest;
+	const groups = proofs.filter(
+		(p) =>
+			p.commitment === commitment &&
+			p.checkpoint === checkpoint &&
+			p.status !== "pending" &&
+			p.completedAt !== null,
+	);
+	return {
+		status:
+			status === "pending" && createdAt.getTime() < cutoff
+				? ("unavailable" as const)
+				: status,
+		checkpoint,
+		commitment,
+		probeCount,
+		createdAt: createdAt.toISOString(),
+		proofLatencyMs,
+		passed: groups.filter((p) => p.status === "passed").length,
+		total: groups.length,
+	};
+}
 function serializeModel(
 	row: DraftModelRow & {
 		priceFilings?: PriceFilingRow[];
 		modelVerifications?: ModelVerificationRow[];
+		imageLimitVerification?: ModelVerificationRow | null;
+		inferenceProofs?: (typeof tables.providerInferenceProof.$inferSelect)[];
 	},
 ) {
 	const filings = [...(row.priceFilings ?? [])].sort(
@@ -798,6 +911,8 @@ function serializeModel(
 		updatedAt: row.updatedAt.toISOString(),
 		currentPricing: approved ? serializeFiling(approved) : null,
 		pendingFiling: pending ? serializeFiling(pending) : null,
+		imageLimit: serializeImageLimit(row),
+		inferenceProof: summarizeInferenceProofs(row.inferenceProofs),
 		latestVerification: (() => {
 			const latest = [...(row.modelVerifications ?? [])].sort(
 				(a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
@@ -959,7 +1074,7 @@ const listCompanies = createRoute({
 });
 
 /**
- * Attach crew invites addressed to this verified email: the invitee just
+ * Attach crew invites addressed to this confirmed email: the invitee just
  * signs up and opens the portal — no invite-email round trip. Safe to run on
  * every listing; the pending status and unique member index make it a no-op
  * after the first time.
@@ -969,7 +1084,7 @@ async function attachPendingCrewInvites(user: {
 	email: string;
 	emailVerified: boolean;
 }) {
-	if (!user.emailVerified) {
+	if (!isEmailConfirmed(user)) {
 		return;
 	}
 	const invites = await db.query.providerCompanyInvite.findMany({
@@ -1009,7 +1124,14 @@ airside.openapi(listCompanies, async (c) => {
 	await attachPendingCrewInvites(user);
 	const memberships = await db.query.providerCompanyMember.findMany({
 		where: { userId: { eq: user.id } },
-		with: { providerCompany: { with: { claims: true, domains: true } } },
+		with: {
+			providerCompany: {
+				with: {
+					claims: { with: { auditReports: AUDIT_REPORT_METADATA } },
+					domains: true,
+				},
+			},
+		},
 		orderBy: { createdAt: "asc" },
 	});
 	const providerNames = providerNamesById;
@@ -1826,7 +1948,7 @@ const inviteCrewMember = createRoute({
 				"application/json": {
 					schema: z.object({
 						// Exactly one is set: `member` when an account with that
-						// email already exists, `invite` when it has to wait.
+						// email exists and is confirmed, `invite` when it has to wait.
 						member: crewMemberSchema.nullable(),
 						invite: crewInviteSchema.nullable(),
 					}),
@@ -1903,6 +2025,23 @@ airside.openapi(inviteCrewMember, async (c) => {
 		existingUser ? "/login" : "/signup",
 		process.env.AIRSIDE_URL ?? "https://airside.llmgateway.io",
 	).toString();
+	// Like a new signup, an unverified account joins once its email is verified.
+	const verifiedUser =
+		existingUser && isEmailConfirmed(existingUser) ? existingUser : null;
+	let inviteAction = "Create an account and verify your email";
+	let resetHint = "";
+	if (verifiedUser) {
+		inviteAction = "Sign in";
+	} else if (existingUser) {
+		inviteAction = "Sign in and verify your email";
+		const resetEffect = isConfirmedByPasswordReset(existingUser)
+			? ", which also verifies your email"
+			: "";
+		resetHint = `
+
+Don't remember this account? Reset its password${resetEffect}, then sign in:
+${process.env.UI_URL ?? "https://llmgateway.io"}/forgot-password`;
+	}
 	const sendInvite = async () => {
 		try {
 			await sendTransactionalEmail({
@@ -1910,8 +2049,8 @@ airside.openapi(inviteCrewMember, async (c) => {
 				subject: `You've been invited to ${company.name} on AirSide`,
 				text: `You've been invited to join ${company.name} on AirSide.
 
-${existingUser ? "Sign in" : "Create an account and verify your email"} with ${email} to access the crew:
-${inviteUrl}
+${inviteAction} with ${email} to access the crew:
+${inviteUrl}${resetHint}
 
 If you weren't expecting this invitation, you can ignore this email.`,
 				strict: true,
@@ -1926,12 +2065,12 @@ If you weren't expecting this invitation, you can ignore this email.`,
 	};
 	try {
 		return await db.transaction(async (tx) => {
-			if (existingUser) {
+			if (verifiedUser) {
 				const [member] = await tx
 					.insert(tables.providerCompanyMember)
 					.values({
 						providerCompanyId: id,
-						userId: existingUser.id,
+						userId: verifiedUser.id,
 						role: "member",
 					})
 					.returning();
@@ -1941,8 +2080,8 @@ If you weren't expecting this invitation, you can ignore this email.`,
 						member: {
 							id: member.id,
 							role: member.role,
-							email: existingUser.email,
-							name: existingUser.name ?? null,
+							email: verifiedUser.email,
+							name: verifiedUser.name ?? null,
 							createdAt: member.createdAt.toISOString(),
 						},
 						invite: null,
@@ -1970,7 +2109,7 @@ If you weren't expecting this invitation, you can ignore this email.`,
 	} catch (err) {
 		if (isUniqueViolation(err)) {
 			throw new HTTPException(409, {
-				message: existingUser
+				message: verifiedUser
 					? "That person is already a crew member."
 					: "That email has already been invited.",
 			});
@@ -2180,6 +2319,7 @@ airside.openapi(createClaim, async (c) => {
 	await requireCompanyMembership(user.id, providerCompanyId);
 	assertEditableProfile("catalogue", profile);
 	assertRequiredProfile(profile, staticCarrierProfile(providerId));
+	assertNoAuditedCertifications(profile);
 
 	if (airsideListingFeeRequired()) {
 		const company = await db.query.providerCompany.findFirst({
@@ -2252,8 +2392,12 @@ airside.openapi(createClaim, async (c) => {
 		user.email,
 	);
 	await notifyAirsideFiling({ kind: "claim", id: claim.id, providerId });
-	const providerNames = providerNamesById;
-	return c.json({ claim: serializeClaim(claim, providerNames) }, 201);
+	return c.json(
+		{
+			claim: serializeClaim({ ...claim, auditReports: [] }, providerNamesById),
+		},
+		201,
+	);
 });
 
 // ---------------------------------------------------------------------------
@@ -2315,6 +2459,7 @@ airside.openapi(registerCarrier, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const body = c.req.valid("json");
 	await requireCompanyMembership(user.id, body.providerCompanyId);
+	assertNoAuditedCertifications(body.profile);
 
 	if (airsideListingFeeRequired()) {
 		const company = await db.query.providerCompany.findFirst({
@@ -2435,7 +2580,12 @@ airside.openapi(registerCarrier, async (c) => {
 		user.email,
 	);
 	await notifyAirsideFiling({ kind: "claim", id: claim.id, providerId });
-	return c.json({ claim: serializeClaim(claim, providerNamesById) }, 201);
+	return c.json(
+		{
+			claim: serializeClaim({ ...claim, auditReports: [] }, providerNamesById),
+		},
+		201,
+	);
 });
 
 // Names and images on active claims only go public after admin approval.
@@ -2475,6 +2625,7 @@ airside.openapi(updateClaimBranding, async (c) => {
 	const body = c.req.valid("json");
 	const claim = await db.query.providerClaim.findFirst({
 		where: { id: { eq: id } },
+		with: { auditReports: AUDIT_REPORT_METADATA },
 	});
 	if (!claim) {
 		throw new HTTPException(404, { message: "Claim not found" });
@@ -2523,19 +2674,38 @@ airside.openapi(updateClaimBranding, async (c) => {
 		id: claim.id,
 		providerId: claim.providerId,
 	});
-	return c.json({ claim: serializeClaim(updated, providerNamesById) });
+	return c.json({
+		claim: serializeClaim(
+			{ ...updated, auditReports: claim.auditReports },
+			providerNamesById,
+		),
+	});
 });
 
-// Profile edits apply immediately: they are self-declared display info, not
-// branding, and never feed compliance routing.
+// Profile edits apply immediately, without review, on the provider page and in
+// compliance routing. Stating SOC 2 or ISO 27001 takes the auditor's report.
 const updateClaimProfile = createRoute({
 	method: "patch",
 	path: "/claims/{id}/profile",
+	middleware: [
+		bodyLimit({
+			maxSize: MAX_PROFILE_BODY_BYTES,
+			onError: () => {
+				throw new HTTPException(413, { message: AUDIT_REPORT_TOO_LARGE });
+			},
+		}),
+	] as const,
 	request: {
 		params: z.object({ id: z.string() }),
 		body: {
 			content: {
-				"application/json": { schema: carrierProfilePatchSchema },
+				"application/json": {
+					schema: carrierProfilePatchSchema.extend({
+						// Reports to store with this save. One replaces the report on
+						// file; a certification no longer stated loses its report.
+						auditReports: auditReportUploadsSchema.optional(),
+					}),
+				},
 			},
 		},
 	},
@@ -2554,37 +2724,119 @@ const updateClaimProfile = createRoute({
 airside.openapi(updateClaimProfile, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const { id } = c.req.valid("param");
-	const body = c.req.valid("json");
+	const { auditReports: uploads, ...body } = c.req.valid("json");
+	const existing = await db.query.providerClaim.findFirst({
+		where: { id: { eq: id } },
+	});
+	if (!existing) {
+		throw new HTTPException(404, { message: "Claim not found" });
+	}
+	await requireCompanyMembership(user.id, existing.providerCompanyId);
+	assertNoRequiredCleared(body);
+	const attached = await readAuditReports(uploads);
+	const edited = Object.keys(profileColumns(body)).length > 0;
+	await db.transaction(async (tx) => {
+		// Saves take turns, so each sees the reports the other left on file.
+		const [claim] = await tx
+			.select()
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.id, id))
+			.for("update");
+		if (!claim) {
+			throw new HTTPException(404, { message: "Claim not found" });
+		}
+		if (claim.status !== "pending" && claim.status !== "active") {
+			throw new HTTPException(409, {
+				message: "Only pending or active claims can change their profile.",
+			});
+		}
+		assertEditableProfile(effectiveClaimKind(claim), body);
+		const changes = edited
+			? {
+					...(effectiveClaimKind(claim) === "catalogue"
+						? catalogueProfileColumns(effectiveCarrierProfile(claim), body)
+						: profileColumns(body)),
+					profileUpdatedAt: new Date(),
+				}
+			: {};
+		await syncAuditReports(tx, {
+			claimId: id,
+			profile: effectiveCarrierProfile({ ...claim, ...changes }),
+			stated: body,
+			attached,
+			uploadedBy: user.id,
+		});
+		if (edited) {
+			await tx
+				.update(tables.providerClaim)
+				.set(changes)
+				.where(eq(tables.providerClaim.id, id));
+		}
+	});
+	if (edited) {
+		// After the commit: until then compliance routing can cache the old
+		// certifications again.
+		await drizzleCache.onMutate({
+			tables: [getTableName(tables.providerClaim)],
+		});
+	}
+	if (attached.length > 0) {
+		await notifyAirsideFiling({
+			kind: "audit-report",
+			id,
+			providerId: existing.providerId,
+			page:
+				existing.status === "active"
+					? "airside-certification"
+					: "airside-filings",
+		});
+	}
+	const updated = await db.query.providerClaim.findFirst({
+		where: { id: { eq: id } },
+		with: { auditReports: AUDIT_REPORT_METADATA },
+	});
+	if (!updated) {
+		throw new HTTPException(404, { message: "Claim not found" });
+	}
+	return c.json({ claim: serializeClaim(updated, providerNamesById) });
+});
+
+const downloadAuditReport = createRoute({
+	method: "get",
+	path: "/claims/{id}/audit-reports/{reportId}",
+	request: {
+		params: z.object({ id: z.string(), reportId: z.string() }),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/pdf": {
+					schema: z.any().openapi({ type: "string", format: "binary" }),
+				},
+			},
+			description: "The report on file, for the carrier's crew only.",
+		},
+	},
+});
+
+airside.openapi(downloadAuditReport, async (c) => {
+	const user = requireUser(c.get("user"));
+	const { id, reportId } = c.req.valid("param");
 	const claim = await db.query.providerClaim.findFirst({
 		where: { id: { eq: id } },
+		columns: { providerCompanyId: true },
 	});
 	if (!claim) {
 		throw new HTTPException(404, { message: "Claim not found" });
 	}
 	await requireCompanyMembership(user.id, claim.providerCompanyId);
-	if (claim.status !== "pending" && claim.status !== "active") {
-		throw new HTTPException(409, {
-			message: "Only pending or active claims can change their profile.",
-		});
+	const report = await db.query.providerAuditReport.findFirst({
+		where: { id: { eq: reportId }, providerClaimId: { eq: id } },
+	});
+	if (!report) {
+		throw new HTTPException(404, { message: "Report not found" });
 	}
-	assertNoRequiredCleared(body);
-	assertEditableProfile(effectiveClaimKind(claim), body);
-	if (Object.keys(profileColumns(body)).length === 0) {
-		return c.json({ claim: serializeClaim(claim, providerNamesById) });
-	}
-	const changes =
-		effectiveClaimKind(claim) === "catalogue"
-			? catalogueProfileColumns(effectiveCarrierProfile(claim), body)
-			: profileColumns(body);
-	const [updated] = await cdb
-		.update(tables.providerClaim)
-		.set({ ...changes, profileUpdatedAt: new Date() })
-		.where(eq(tables.providerClaim.id, id))
-		.returning();
-	if (!updated) {
-		throw new HTTPException(404, { message: "Claim not found" });
-	}
-	return c.json({ claim: serializeClaim(updated, providerNamesById) });
+	return auditReportResponse(c, report);
 });
 
 // A custom carrier's provider key serves live traffic, so a replacement only
@@ -2687,7 +2939,8 @@ const withdrawProviderKey = createRoute({
 });
 
 airside.openapi(withdrawProviderKey, async (c) => {
-	const user = requireVerifiedUser(c.get("user"));
+	// Open before the email is verified: it only takes a filed key back.
+	const user = requireUser(c.get("user"));
 	const { id } = c.req.valid("param");
 	const claim = await requireOwnedCustomClaim(user.id, id);
 	if (claim.pendingProviderKeyId) {
@@ -3092,13 +3345,7 @@ airside.openapi(listModels, async (c) => {
 	await requireCompanyMembership(user.id, providerCompanyId);
 	const rows = await db.query.providerDraftModel.findMany({
 		where: { providerCompanyId: { eq: providerCompanyId } },
-		with: {
-			priceFilings: true,
-			modelVerifications: {
-				orderBy: { createdAt: "desc" },
-				limit: 1,
-			},
-		},
+		with: { priceFilings: true, ...modelEvidence() },
 		orderBy: { createdAt: "desc" },
 	});
 	return c.json({ models: rows.map(serializeModel) });
@@ -3579,9 +3826,7 @@ airside.openapi(updateModel, async (c) => {
 	const body = c.req.valid("json");
 	const model = await db.query.providerDraftModel.findFirst({
 		where: { id: { eq: id } },
-		with: {
-			modelVerifications: { orderBy: { createdAt: "desc" }, limit: 1 },
-		},
+		with: modelEvidence(),
 	});
 	if (!model) {
 		throw new HTTPException(404, { message: "Model not found" });
@@ -3762,11 +4007,92 @@ airside.openapi(updateModel, async (c) => {
 	});
 	return c.json({
 		model: serializeModel({
+			...model,
 			...updated,
 			priceFilings: filings,
-			modelVerifications: model.modelVerifications,
 		}),
 	});
+});
+
+const updateImageLimit = createRoute({
+	method: "put",
+	path: "/models/{id}/image-limit",
+	request: {
+		params: z.object({ id: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z
+						.object({ maxChatInputImages: carrierImageLimitValue.nullable() })
+						.strict(),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({ model: modelSchema }),
+				},
+			},
+			description:
+				"The model. A new limit is tested with one request carrying that many images and applies once it passes, without review; until then the previous limit stays. Null removes the carrier's limit at once.",
+		},
+	},
+});
+
+airside.openapi(updateImageLimit, async (c) => {
+	const user = requireVerifiedUser(c.get("user"));
+	const { id } = c.req.valid("param");
+	const { maxChatInputImages } = c.req.valid("json");
+	const model = await db.query.providerDraftModel.findFirst({
+		where: { id: { eq: id } },
+	});
+	if (!model) {
+		throw new HTTPException(404, { message: "Model not found" });
+	}
+	await requireCompanyMembership(user.id, model.providerCompanyId);
+	assertNoCatalogueImageLimit(model.providerId, model.modelName);
+	const target = draftVerificationTarget(model);
+	if (maxChatInputImages !== null) {
+		if (!model.vision || model.decisions) {
+			throw new HTTPException(400, {
+				message: "Only chat listings with vision take an image limit.",
+			});
+		}
+		const claim = await db.query.providerClaim.findFirst({
+			where: {
+				providerCompanyId: { eq: model.providerCompanyId },
+				providerId: { eq: model.providerId },
+				status: { eq: "active" },
+			},
+		});
+		if (!claim) {
+			throw new HTTPException(403, {
+				message: "The provider must have an active claim before verification.",
+			});
+		}
+		await resolveVerificationCredential(target, claim);
+	}
+	let updated: DraftModelRow;
+	try {
+		updated = await setCarrierImageLimit(
+			model,
+			maxChatInputImages,
+			target,
+			user.id,
+		);
+	} catch (error) {
+		if (isUniqueViolation(error)) {
+			throw new HTTPException(409, {
+				message:
+					"A verification for this mapping is already in progress. Set the limit once it finishes.",
+			});
+		}
+		throw error;
+	}
+	return c.json({ model: await serializeModelById(updated) });
 });
 
 const deleteModel = createRoute({
@@ -3830,6 +4156,7 @@ async function requirePassingPreflight(
 		where: {
 			draftModelId: { eq: model.id },
 			id: { notLike: dailyIds },
+			RAW: (run) => isFullVerification(run.target),
 			...(since ? { createdAt: { gte: since } } : {}),
 		},
 		orderBy: { createdAt: "desc" },
@@ -4053,12 +4380,10 @@ async function setModelPaused(
 async function serializeModelById(row: DraftModelRow) {
 	const withRelations = await db.query.providerDraftModel.findFirst({
 		where: { id: { eq: row.id } },
-		with: {
-			priceFilings: true,
-			modelVerifications: { orderBy: { createdAt: "desc" }, limit: 1 },
-		},
+		with: { priceFilings: true, ...modelEvidence() },
 	});
-	return serializeModel({ ...withRelations, ...row });
+	// The fresh row wins: the worker may have settled a test since the write.
+	return serializeModel({ ...row, ...withRelations });
 }
 
 airside.openapi(modelServiceRoute("pause"), async (c) => {
@@ -4161,12 +4486,7 @@ airside.openapi(deleteModelRegion, async (c) => {
 			.returning();
 		await updateAirsideMappingPrices(locked, filing, tx);
 	});
-	const updatedFilings = await db.query.providerPriceFiling.findMany({
-		where: { draftModelId: { eq: id } },
-	});
-	return c.json({
-		model: serializeModel({ ...model, priceFilings: updatedFilings }),
-	});
+	return c.json({ model: await serializeModelById(model) });
 });
 
 const createPriceFiling = createRoute({

@@ -10,9 +10,19 @@ import type { ProviderModelMapping } from "@llmgateway/models";
 // nowhere to carry either half, so they ride on `anthropic_safeguards` and are
 // restored here for providers that run the review: as-is on Messages API
 // transports, inside the model request fields on Bedrock Converse. Without them
-// Claude Code falls back to its own classifier requests, which bill as ordinary
-// token usage.
-// https://code.claude.com/docs/en/auto-mode-classifier-billing
+// Claude Code falls back to its own classifier requests until February 16,
+// 2027, and after that auto mode asks for manual approval instead.
+// https://code.claude.com/docs/en/llm-gateway-protocol#debug-auto-mode-checks
+
+// Transports that speak the Messages API and take `safeguards` plus the
+// `anthropic-beta` header unchanged. Google Cloud's Agent Platform
+// (`rawPredict`) and Microsoft Foundry return `safeguard_results` the same way
+// Anthropic does, on both non-streaming and streaming responses.
+const MESSAGES_API_TRANSPORTS = new Set([
+	"anthropic",
+	"vertex-anthropic",
+	"azure-anthropic",
+]);
 
 // Beta families that pair with the `safeguards` field, matched by family and
 // date so a new dated revision keeps working without a gateway release while
@@ -87,9 +97,10 @@ export function extractAnthropicSafeguards(
 	};
 }
 
-// Restores the pair on an outgoing request to Anthropic or Claude on AWS
-// Bedrock (Messages API or Converse) and strips it everywhere else. Routing
-// excludes other providers when this pair is requested.
+// Restores the pair on an outgoing request to a provider that runs the review
+// (Anthropic, Claude on AWS Bedrock, Google Cloud's Agent Platform, Microsoft
+// Foundry) and strips it everywhere else. Routing excludes other providers when
+// this pair is requested.
 export function applyAnthropicSafeguards(
 	usedProvider: string,
 	transportProvider: string,
@@ -111,11 +122,13 @@ export function applyAnthropicSafeguards(
 			? passthrough.safeguards
 			: undefined;
 
-	// Anthropic, or Bedrock's Messages endpoint: same body field and header.
+	// Messages API transports (Anthropic, Bedrock's Messages endpoint, Google
+	// Cloud's Agent Platform `rawPredict`, Microsoft Foundry): same body field
+	// and `anthropic-beta` header.
 	if (
 		safeguards &&
-		transportProvider === "anthropic" &&
-		(usedProvider === "anthropic" || usedProvider === "aws-bedrock")
+		MESSAGES_API_TRANSPORTS.has(transportProvider) &&
+		providerSupportsAnthropicSafeguards(usedProvider)
 	) {
 		body.safeguards = safeguards;
 		headers["anthropic-beta"] = mergeValues(

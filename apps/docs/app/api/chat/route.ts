@@ -255,12 +255,15 @@ export async function POST(req: Request) {
 	});
 	// Ask AI is text-only. File parts carry arbitrary URLs that the AI SDK
 	// would fetch from inside the cluster (SSRF), so reject them outright.
+	// System messages are server-only; streamText fails on them mid-stream.
 	if (
 		!validated.success ||
-		validated.data.some((message) =>
-			message.parts.some(
-				(part) => isFileUIPart(part) || isReasoningFileUIPart(part),
-			),
+		validated.data.some(
+			(message) =>
+				message.role === "system" ||
+				message.parts.some(
+					(part) => isFileUIPart(part) || isReasoningFileUIPart(part),
+				),
 		)
 	) {
 		return Response.json({ error: "Invalid conversation" }, { status: 400 });

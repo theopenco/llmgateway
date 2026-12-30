@@ -1,5 +1,6 @@
 import Clipboard from "@react-native-clipboard/clipboard";
 import { useIsFocused } from "@react-navigation/native";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
 import { AppState } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -13,7 +14,10 @@ import type { RealtimeSocket } from "@/lib/transcription-session";
 jest.mock("@react-native-clipboard/clipboard", () => ({
 	setString: jest.fn(),
 }));
-jest.mock("@react-navigation/native", () => ({ useIsFocused: jest.fn() }));
+jest.mock("@/components/Toast", () => ({
+	toast: jest.fn(),
+	ToastHost: () => null,
+}));
 jest.mock("@/lib/microphone", () => ({ createMicrophone: jest.fn() }));
 jest.mock("@/api/realtime", () => ({ mintTranscriptionSession: jest.fn() }));
 jest.mock("@/api/client", () => ({
@@ -109,10 +113,16 @@ async function setup() {
 				insets: { top: 60, bottom: 30, left: 0, right: 0 },
 			}}
 		>
-			<Transcription projectId="project" />
+			<QueryClientProvider client={new QueryClient()}>
+				<Transcription projectId="project" />
+			</QueryClientProvider>
 		</SafeAreaProvider>,
 	);
-	await fireEvent.press(screen.getByRole("button", { name: "Model: Choose" }));
+	await fireEvent.press(
+		screen.getByRole("button", {
+			name: "Transcription model: Transcription model",
+		}),
+	);
 	expect(screen.queryByRole("button", { name: "Auto route" })).toBeNull();
 	expect(
 		screen.queryByRole("button", { name: "Choose Voice model" }),
@@ -130,10 +140,8 @@ async function event(type: string, fields: Record<string, unknown> = {}) {
 		socket.onmessage?.({ data: JSON.stringify({ type, ...fields }) }),
 	);
 }
-async function start() {
-	await fireEvent.press(
-		screen.getByRole("button", { name: "Start transcription" }),
-	);
+async function start(name = "Start transcription") {
+	await fireEvent.press(screen.getByRole("button", { name }));
 	await act(() => socket.onopen?.());
 	await event("session.created");
 	await event("session.updated");
@@ -215,7 +223,7 @@ test("shows microphone permission errors with a Settings recovery action", async
 	).toBeVisible();
 });
 
-test("copying again is offered when new transcript text arrives", async () => {
+test("keeps earlier turns when transcribing again", async () => {
 	await setup();
 	await start();
 	await event("conversation.item.input_audio_transcription.completed", {
@@ -223,22 +231,21 @@ test("copying again is offered when new transcript text arrives", async () => {
 		transcript: "First turn.",
 	});
 	await fireEvent.press(
-		screen.getByRole("button", { name: "Copy transcript" }),
+		screen.getByRole("button", { name: "Stop transcription" }),
 	);
-	expect(
-		screen.getByRole("button", { name: "Transcript copied" }),
-	).toBeVisible();
+	await start("Keep transcribing");
+	expect(screen.getByText("First turn.")).toBeOnTheScreen();
 	await event("conversation.item.input_audio_transcription.completed", {
 		item_id: "two",
 		transcript: "Second turn.",
 	});
 	await fireEvent.press(
+		screen.getByRole("button", { name: "Stop transcription" }),
+	);
+	await fireEvent.press(
 		screen.getByRole("button", { name: "Copy transcript" }),
 	);
 	expect(Clipboard.setString).toHaveBeenLastCalledWith(
 		"First turn.\n\nSecond turn.",
-	);
-	await fireEvent.press(
-		screen.getByRole("button", { name: "Stop transcription" }),
 	);
 });

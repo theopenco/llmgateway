@@ -41,6 +41,9 @@ import {
 	encryptProviderKey,
 } from "./provider-key/crypto.js";
 import { redactToken } from "./provider-key/redact.js";
+import { readProbeText } from "./read-probe-text.js";
+import { logRefusedUrl } from "./refused-url-log.js";
+import { requestProviderUrl } from "./request-provider-url.js";
 import { RED_IMAGE_DATA_URL, RED_IMAGE_URL } from "./verification-image.js";
 import {
 	promptTokensShowSearchContext,
@@ -71,6 +74,7 @@ export type ModelVerificationCheckId =
 	| "message_content"
 	| "streaming"
 	| "vision"
+	| "image_limit"
 	| "audio"
 	| "tools"
 	| "json_output"
@@ -191,6 +195,29 @@ export function createVisionVerificationRequest(
 				],
 			},
 		],
+	};
+}
+
+/** One request with exactly the declared number of images. */
+export function createImageLimitVerificationRequest(
+	model: string,
+	imageCount: number,
+): ModelVerificationRequest {
+	return {
+		model,
+		messages: [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "Reply with exactly OK." },
+					...Array.from({ length: imageCount }, () => ({
+						type: "image_url" as const,
+						image_url: { url: RED_IMAGE_DATA_URL },
+					})),
+				],
+			},
+		],
+		max_tokens: 64,
 	};
 }
 
@@ -556,6 +583,16 @@ function verificationDefinitions(
 			request: createVisionVerificationRequest(target.modelName),
 		});
 	}
+	if (target.vision && target.maxChatInputImages) {
+		definitions.push({
+			id: "image_limit",
+			label: "Images per request",
+			request: createImageLimitVerificationRequest(
+				target.modelName,
+				target.maxChatInputImages,
+			),
+		});
+	}
 	if (target.audio) {
 		definitions.push({
 			id: "audio",
@@ -660,7 +697,10 @@ function verificationDefinitions(
 			request: createBasicVerificationRequest(target.modelName),
 		});
 	}
-	return definitions;
+	const { onlyChecks } = target;
+	return onlyChecks
+		? definitions.filter((definition) => onlyChecks.includes(definition.id))
+		: definitions;
 }
 
 /**
@@ -1143,16 +1183,24 @@ function reportedInputTokens(body: unknown): number | undefined {
 	return reportedUsage(body).input;
 }
 
+/** A 200 can still carry a failed operation, e.g. a Responses envelope. */
+function failedOperation(body: unknown): string | null {
+	if (!isRecord(body) || !(body.error || body.status === "failed")) {
+		return null;
+	}
+	const message = isRecord(body.error) ? body.error.message : body.error;
+	return typeof message === "string" && message
+		? message.slice(0, 500)
+		: "The provider reported a failed response.";
+}
+
 function validateContextSize(
 	body: unknown,
 	contextSize: number,
 ): string | null {
-	// A 200 can still carry a failed operation, e.g. a Responses envelope.
-	if (isRecord(body) && (body.error || body.status === "failed")) {
-		const message = isRecord(body.error) ? body.error.message : body.error;
-		return typeof message === "string" && message
-			? message.slice(0, 500)
-			: "The provider reported a failed response.";
+	const failed = failedOperation(body);
+	if (failed) {
+		return failed;
 	}
 	const reported = reportedInputTokens(body);
 	const expected = Math.floor(
@@ -1176,6 +1224,8 @@ function validateResponse(
 		// reasoning model with no visible text.
 		case "context_size":
 			return validateContextSize(body, target.contextSize ?? 0);
+		case "image_limit":
+			return failedOperation(body);
 		case "prompt_caching":
 			return null;
 		case "vision":
@@ -1447,6 +1497,7 @@ async function attemptCheck(
 		} catch (error) {
 			const timedOut = isTimeoutError(error);
 			const configuration = error instanceof ProviderConfigError;
+			logRefusedUrl(error);
 			if (timedOut && attempt < CHECK_TIMEOUT_ATTEMPTS) {
 				await onTimeout?.(attempt);
 				continue;
@@ -1673,6 +1724,8 @@ function explainLimitRefusal(
 				: `a test prompt filling about ${CONTEXT_FILL_RATIO * 100}% of the declared ${tokens(target.contextSize)}-token context size`;
 	} else if (id === "max_output" && target.maxOutput) {
 		probe = `a request for the declared max output of ${tokens(target.maxOutput)} tokens`;
+	} else if (id === "image_limit" && target.maxChatInputImages) {
+		probe = `a test request with ${tokens(target.maxChatInputImages)} ${target.maxChatInputImages === 1 ? "image" : "images"}`;
 	} else {
 		return failure;
 	}
@@ -1904,14 +1957,17 @@ async function executeCheck(
 			definition.id === "reasoning_budget" ? 256 : undefined,
 		);
 	context.secrets.add(requestToken);
-	const response = await (options.fetchImplementation ?? fetch)(endpoint, {
+	const init: RequestInit = {
 		method: "POST",
 		redirect: "error",
 		headers,
 		body: payload instanceof FormData ? payload : JSON.stringify(payload),
 		signal: AbortSignal.timeout(checkTimeoutMs(definition)),
-	});
-	const bodyText = await response.text();
+	};
+	const response = await requestProviderUrl(endpoint, options.baseUrl, (send) =>
+		(options.fetchImplementation ?? send)(endpoint, init),
+	);
+	const bodyText = await readProbeText(response);
 	if (!response.ok) {
 		return {
 			message: redactSecrets(
@@ -2186,6 +2242,7 @@ async function runPostQuantumTlsCheck(
 				break;
 		}
 	} catch (error) {
+		logRefusedUrl(error);
 		failure = redactSecrets(
 			(error instanceof Error
 				? error.message
@@ -2535,6 +2592,10 @@ export async function prepareProviderModelVerificationRequest(
 	};
 	requestOptions[40] =
 		options.target.webSearchFormat ?? catalogueMapping?.webSearchFormat;
+	// Slot [36] carries the transport id, so a carrier on another provider's
+	// transport opts out of the OpenAI/Azure tool `strict` default here, as
+	// the gateway does for it.
+	requestOptions[42] = transportProvider !== provider;
 	let payload = await prepareRequestBody(...requestOptions);
 	// The OpenAI Responses body always carries a reasoning block (every OpenAI
 	// model on that surface reasons). A carrier listing that declares no

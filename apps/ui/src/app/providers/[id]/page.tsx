@@ -15,6 +15,7 @@ import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import { pageTitle } from "@/lib/page-title";
 
 import {
+	getOwnKeyTrainingNote,
 	models as modelDefinitions,
 	providers as providerDefinitions,
 	type ModelDefinition,
@@ -520,11 +521,15 @@ function buildProviderFaqs(
 		provider.dataPolicy.apiTraining !== null &&
 		provider.dataPolicy.apiTraining !== undefined
 	) {
+		const ownKeyNote = getOwnKeyTrainingNote(
+			providerDefinitions.find((entry) => entry.id === provider.id),
+		);
 		faqs.push({
 			question: `Does ${provider.name} train on API data?`,
 			answer: provider.dataPolicy.apiTraining
 				? `Yes. ${provider.name}'s published policy allows training on API traffic. Use provider routing rules in LLM Gateway to keep sensitive workloads on providers that do not.`
-				: `No. ${provider.name}'s published policy states that API traffic is not used for model training.`,
+				: (ownKeyNote ??
+					`No. ${provider.name}'s published policy states that API traffic is not used for model training.`),
 		});
 	}
 	if (provider.headquarters) {

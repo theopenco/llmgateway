@@ -185,9 +185,11 @@ export default async function AudioPage({
 				<LastUsedProjectTracker
 					orgId={selectedOrganization.id}
 					projectId={selectedProject.id}
+					rememberOrg={selectedOrganization.kind === "default"}
 				/>
 			) : null}
 			<AudioPageClient
+				key={selectedOrganization?.id ?? "personal"}
 				models={speechModels(models)}
 				providers={providers}
 				organizations={organizations}

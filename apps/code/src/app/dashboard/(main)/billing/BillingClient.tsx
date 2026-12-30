@@ -155,9 +155,12 @@ export default function BillingClient({
 		for (let attempt = 0; attempt < 15; attempt++) {
 			await new Promise((resolve) => setTimeout(resolve, 2000));
 			try {
-				const status = await queryClient.fetchQuery(
-					api.queryOptions("get", "/dev-plans/status"),
-				);
+				// staleTime: 0 overrides the 5-minute default, which would make
+				// every later attempt re-read the cached pre-upgrade tier.
+				const status = await queryClient.fetchQuery({
+					...api.queryOptions("get", "/dev-plans/status"),
+					staleTime: 0,
+				});
 				if (status?.devPlan === newTier) {
 					return true;
 				}
