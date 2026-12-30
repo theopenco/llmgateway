@@ -301,7 +301,9 @@ the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
 once and a 429 up to twice, preferring another key and honoring its retry delay.
 A rejected internal-only key is swapped once. An incomplete OpenAI check logs
-once per request, with reasons only. `content_filter_moderation_outcome_total`
+once per request and again only if a later check escalates from warning to error.
+The log carries organization, input type, status and known codes, not upstream
+messages. `content_filter_moderation_outcome_total`
 counts outcomes per text batch or picture, not per attempt. Text chunks and
 complete inline picture verdicts live in Redis for an hour, keyed by org-scoped
 HMAC. Picture keys include the image bytes, MIME type, model and moderation

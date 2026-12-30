@@ -106,6 +106,7 @@ export async function readModerationCache(
 	if (keys.length === 0) {
 		return [];
 	}
+	const input_type = isImage ? "image" : "text";
 	try {
 		if (redisClient.status !== "ready") {
 			throw new Error("Moderation cache is not ready");
@@ -139,20 +140,20 @@ export async function readModerationCache(
 			logger.warn("Ignoring unreadable moderation cache entries", { corrupt });
 		}
 		const hits = results.filter((result) => result !== undefined).length;
-		if (isImage) {
-			return results;
-		}
-		contentFilterModerationCacheTotal.inc({ result: "hit" }, hits);
+		contentFilterModerationCacheTotal.inc({ result: "hit", input_type }, hits);
 		contentFilterModerationCacheTotal.inc(
-			{ result: "miss" },
+			{ result: "miss", input_type },
 			results.length - hits,
 		);
 		return results;
 	} catch (error) {
+		contentFilterModerationCacheTotal.inc(
+			{ result: "error", input_type },
+			keys.length,
+		);
 		if (isImage) {
 			return null;
 		}
-		contentFilterModerationCacheTotal.inc({ result: "error" }, keys.length);
 		logger.warn("Moderation cache unavailable; moderating every chunk", {
 			error,
 		});

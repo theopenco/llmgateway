@@ -23,6 +23,10 @@ pub struct State {
 
 pub fn State.new() -> State { State {} }
 
+pub fn failure_scope_of(c: gateway.chat.Chat) -> str {
+    if c.inner is .Some(inner) && inner.moderation_scope is .Some(scope) { scope.clone() } else { c.log_id.clone() }
+}
+
 // The operator's own filter, before a provider is chosen
 
 /// Has the operator's filter look at the request if there is one. Answers whether the request waits for it.
@@ -44,7 +48,7 @@ pub fn screen(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -
     }
     if c.media.is_blocked || (r.cfg.is_eu && !(classifier is .Internal)) { return false }
     let job = gateway.safety.Screening {
-        failure_scope: c.log_id.clone(),
+        failure_scope: failure_scope_of(c),
         classifier,
         messages_json: c.request.messages_json.clone(),
         request_id: c.request_id.clone(),
@@ -176,7 +180,7 @@ priv fn start(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, m
     let waits = plan.holds()
     let asker: gateway.safety.Asker = if waits { .Flight(gateway.errands.Slip { reactor: r.id, flight: f, gen: r.flights[f].gen }) } else { .Nobody }
     let ask = gateway.safety.Ask {
-        failure_scope: .Some(c.log_id.clone()),
+        failure_scope: .Some(failure_scope_of(c)),
         case: number,
         asker,
         plan,

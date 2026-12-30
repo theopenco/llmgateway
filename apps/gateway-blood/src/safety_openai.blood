@@ -70,8 +70,12 @@ priv enum Try {
 pub fn moderate(mut d: gateway.desk.Desk, about: About, input: Input, until_ns: u64) -> Said needs { gateway.desk.Host } fails { gateway.desk.Left } {
     let spreads = gateway.svc_keys.is_moderation_key_spread_enabled(mut d)
     let model = d.catalogue.moderation.openai_model.clone()
-    let key = key_for(mut d, about, model, spreads, []) catch { gateway.safety_keys.Missing { message } => return ending(gateway.safety_calls.thrown(.OpenAi, .None, false, .None, message)) }
-    let cache_keys: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    let probed: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    let picked = pick(mut d, about, model, spreads, input, [], until_ns, mut probed) catch {
+        gateway.safety_keys.Missing { message, code } => return ending(gateway.safety_calls.thrown(.OpenAi, .Some(input.kind()), false, .Some(code), message)),
+    }
+    if picked is .Known(said) { return said.clone() }
+    let .Use { key, write_key } = picked else { return ending(gateway.safety_calls.timed_out(.OpenAi, .Some(input.kind()))) }
     // Keys that answered 429 and when they may be asked again, and keys of ours that were refused.
     let retry_at: Vec<(str, i64)> = []
     let refused: Vec<str> = []
@@ -79,21 +83,12 @@ pub fn moderate(mut d: gateway.desk.Desk, about: About, input: Input, until_ns: 
     let others_left: u64 = 1
     let attempt: u64 = 1
     loop {
-        if input is .Picture(url) && !cache_keys.contains(key.url) {
-            let name = picture_cache_key(d.cfg.hash_secrets.get_cloned(0) ?? "", about.organization_id, model, key.url, url)
-            let cached: Option<Vec<Option<Result>>> = if name is .Some(found) { read_cache(mut d, [found.clone()], true) } else { .None }
-            if gateway.desk.now_ns(d) >= until_ns { return ending(gateway.safety_calls.timed_out(.OpenAi, .None)) }
-            if cached is .Some(values) && values.get_cloned(0) is .Some(.Some(hit)) { return cached_picture(model, hit) }
-            cache_keys.insert(key.url.clone(), if cached.is_some() { name } else { .None })
-        }
         let (error, wait_ms): (gateway.safety_verdict.Failed, Option<i64>) = match move ask(mut d, about, model, input, key, until_ns)? {
             .Answered(said) => {
-                if cache_keys.get_cloned(key.url) is .Some(.Some(name)) && said.results.len() == 1 && complete_picture(said.results[0].json) {
-                    gateway.desk.later(d, .Redis([["set", name, said.results[0].kept.clone(), "EX", CACHE_SECONDS.clone()]]))
-                }
+                if write_key is .Some(name) && picture_write(name, said) is .Some(command) { gateway.desk.later(d, .Redis([command])) }
                 return said
             },
-            .Late => return ending(gateway.safety_calls.timed_out(.OpenAi, .None)),
+            .Late => return ending(gateway.safety_calls.timed_out(.OpenAi, .Some(input.kind()))),
             .Failed { error, wait_ms } => (error, wait_ms),
         }
         // Another try goes by the keys as they are then.
@@ -113,9 +108,12 @@ pub fn moderate(mut d: gateway.desk.Desk, about: About, input: Input, until_ns: 
             let avoid = refused.clone()
             for (id, _) in retry_at { avoid.push(id.clone()) }
             // Without another key the call ends with what it was told.
-            let next = key_for(mut d, about, model, spreads, avoid) catch { gateway.safety_keys.Missing { .. } => return failed(error) }
+            let picked = pick(mut d, about, model, spreads, input, avoid, until_ns, mut probed) catch { gateway.safety_keys.Missing { .. } => return failed(error) }
+            if picked is .Known(said) { return said.clone() }
+            let .Use { key: next, write_key: name } = picked else { return ending(gateway.safety_calls.timed_out(.OpenAi, .Some(input.kind()))) }
             if refused.contains(next.id) { return failed(error) }
             key = next
+            write_key = name
         }
         let again: Option<i64> = .None
         for (id, at) in retry_at { if id == key.id { again = .Some(std.num.max(0i64, at - gateway.desk.now_ms(d))) } }
@@ -139,9 +137,34 @@ pub fn moderate(mut d: gateway.desk.Desk, about: About, input: Input, until_ns: 
     }
 }
 
-priv fn key_for(mut d: gateway.desk.Desk, about: About, model: str, spreads: bool, avoid: Vec<str>) -> gateway.safety_keys.Key needs { gateway.desk.Host } fails { gateway.safety_keys.Missing } {
+priv enum Pick { Known(Said), Use { key: gateway.safety_keys.Key, write_key: Option<str> = .None }, Late }
+
+priv fn pick(mut d: gateway.desk.Desk, about: About, model: str, spreads: bool, input: Input, avoid: Vec<str>, until_ns: u64, mut probed: Map<str, Option<str>>) -> Pick needs { gateway.desk.Host } fails { gateway.safety_keys.Missing } {
+    let .Picture(url) = input else { return .Use { key: key_for(mut d, about, model, spreads, avoid, true)? } }
+    if !url.starts_with("data:image/") {
+        return .Use { key: key_for(mut d, about, model, spreads, avoid, true)? }
+    }
+    let preview = key_for(mut d, about, model, spreads, avoid, false)?
+    let secret = d.cfg.hash_secrets.get_cloned(0) ?? ""
+    let name: Option<str> = if probed.get_cloned(preview.url) is .Some(known) { known } else {
+        let .Some(key) = picture_cache_key(secret, about.organization_id, model, preview.url, url) else {
+            return .Use { key: key_for(mut d, about, model, spreads, avoid, true)? }
+        }
+        let cached = read_cache(mut d, [key.clone()], true)
+        if gateway.desk.now_ns(d) >= until_ns { return .Late }
+        if cached is .Some(values) && values.get_cloned(0) is .Some(.Some(hit)) { return .Known(cached_picture(model, hit)) }
+        let writable: Option<str> = if cached.is_some() { .Some(key) } else { .None }
+        probed.insert(preview.url.clone(), writable.clone())
+        writable
+    }
+    let key = key_for(mut d, about, model, spreads, avoid, true)?
+    let write_key: Option<str> = if name.is_none() || key.url == preview.url { name } else { picture_cache_key(secret, about.organization_id, model, key.url, url) }
+    .Use { key, write_key }
+}
+
+priv fn key_for(mut d: gateway.desk.Desk, about: About, model: str, spreads: bool, avoid: Vec<str>, advances: bool) -> gateway.safety_keys.Key needs { gateway.desk.Host } fails { gateway.safety_keys.Missing } {
     let limited: Option<Vec<str>> = if spreads { .Some(gateway.svc_keys.resting(d)) } else { .None }
-    gateway.safety_keys.resolve(mut d, gateway.safety_keys.Wanted { provider: PROVIDER, path: PATH, model: model.clone(), organization_id: about.organization_id.clone(), avoid: avoid.clone(), spread_past: limited })?
+    gateway.safety_keys.resolve(mut d, gateway.safety_keys.Wanted { provider: PROVIDER, path: PATH, model: model.clone(), organization_id: about.organization_id.clone(), avoid: avoid.clone(), spread_past: limited, advances })?
 }
 
 /// `attemptOpenAIContentFilterRequest`.
@@ -360,19 +383,58 @@ priv fn cached_picture(model: str, hit: Result) -> Said {
     Said { is_ok: true, cached: true, results: [hit.clone()], responses: [out.into_str_lossy()] }
 }
 
+priv fn picture_write(name: str, said: Said) -> Option<Vec<str>> {
+    if !said.is_ok || said.results.len() != 1 || !complete_picture(said.results[0].json) { return .None }
+    .Some(["set", name.clone(), said.results[0].kept.clone(), "EX", CACHE_SECONDS.clone()])
+}
+
 /// What the cache has for each piece, or nothing when it does not answer in time.
 priv fn read_cache(mut d: gateway.desk.Desk, keys: Vec<str>, is_image: bool) -> Option<Vec<Option<Result>>> needs { gateway.desk.Host } {
     let command: Vec<str> = ["mget"]
     for key in keys { command.push(key.clone()) }
-    let reply = gateway.desk.redis_within(mut d, command, CACHE_PATIENCE_MS) catch { gateway.desk.Unavailable {} => return .None }
-    if reply is .Error(_) { return .None }
+    let reply: gateway.desk.Reply = gateway.desk.redis_within(mut d, command, CACHE_PATIENCE_MS) catch { gateway.desk.Unavailable {} => .Error("unavailable") }
+    let found = decode_cache(reply, keys.len(), is_image)
+    let kind = if is_image { "image" } else { "text" }
+    if found is .Some(values) {
+        let hits = values.filter { entry => entry.is_some() }.len()
+        gateway.desk.count(d, .More { name: .ModerationCache, values: gateway.metrics.all_of(["hit", kind]), by: hits.to_f64() })
+        gateway.desk.count(d, .More { name: .ModerationCache, values: gateway.metrics.all_of(["miss", kind]), by: (keys.len() - hits).to_f64() })
+    } else {
+        gateway.desk.count(d, .More { name: .ModerationCache, values: gateway.metrics.all_of(["error", kind]), by: keys.len().to_f64() })
+    }
+    found
+}
+
+priv fn decode_cache(reply: gateway.desk.Reply, count: u64, is_image: bool) -> Option<Vec<Option<Result>>> {
+    if !(reply is .List(_)) { return .None }
     let values = reply.items()
     let found: Vec<Option<Result>> = []
-    for i in 0..keys.len() {
+    for i in 0..count {
         let text: Option<str> = if values.get_view(i) is .Some(value) { value.text() } else { .None }
         found.push(if text is .Some(json) && (!is_image || complete_picture(json)) { kept_result(json, is_image) } else { .None })
     }
     .Some(found)
+}
+
+test "a picture verdict is remembered with expiry and answers a cache hit" {
+    let answer = r#"{"results":[{"flagged":true,"category_scores":{"violence":0.9},"extra":"ignored"}]}"#
+    let .Some(said) = read_answer(answer, true) else { assert false; return }
+    let .Some(command) = picture_write("key", said) else { assert false; return }
+    assert command == ["set", "key", r#"{"flagged":true,"category_scores":{"violence":0.9}}"#, "EX", "3600"]
+    let reply: gateway.desk.Reply = .List([.Text(std.bytes.of_str(command[2]))])
+    let .Some(values) = decode_cache(reply, 1, true) else { assert false; return }
+    let .Some(hit) = values[0] else { assert false; return }
+    let warm = cached_picture("model", hit)
+    assert warm.is_ok && warm.cached && warm.results[0].scored.is_image && warm.results[0].scored.flagged
+    assert warm.results[0].scored.scores == [("violence", 0.9)]
+    assert picture_write("key", Said {}).is_none()
+}
+
+test "a broken picture cache entry misses and a Redis failure is unavailable" {
+    let broken: gateway.desk.Reply = .List([.Text(std.bytes.of_str(r#"{"category_scores":{}}"#))])
+    let .Some(values) = decode_cache(broken, 1, true) else { assert false; return }
+    assert values[0].is_none()
+    assert decode_cache(.Error("unavailable"), 1, true).is_none()
 }
 
 priv fn kept_result(json: str, is_image: bool) -> Option<Result> {
@@ -392,12 +454,6 @@ pub fn read_text(mut d: gateway.desk.Desk, about: About, pieces: Vec<str>, until
     let known: Vec<Option<Result>> = cached.clone() ?? Vec.filled<Option<Result>>(pieces.len(), .None)
     let missing: Vec<u64> = []
     for i in 0..pieces.len() { if known[i] is .None { missing.push(i) } }
-    if cached is .Some(_) {
-        gateway.desk.count(d, .More { name: .ModerationCache, values: "hit", by: (pieces.len() - missing.len()).to_f64() })
-        gateway.desk.count(d, .More { name: .ModerationCache, values: "miss", by: missing.len().to_f64() })
-    } else {
-        gateway.desk.count(d, .More { name: .ModerationCache, values: "error", by: pieces.len().to_f64() })
-    }
     let has_hits = missing.len() < pieces.len()
     let fresh: Option<Said> = .None
     if !missing.is_empty() {

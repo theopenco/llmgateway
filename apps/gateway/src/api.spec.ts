@@ -7600,7 +7600,9 @@ describe("api", () => {
 				expect.objectContaining({
 					mode: "openai",
 					requestId,
-					reasons: ["unexpected"],
+					reasons: [
+						{ reason: "unexpected", inputType: "text", code: "unexpected" },
+					],
 				}),
 			);
 
@@ -7698,7 +7700,13 @@ describe("api", () => {
 				expect.objectContaining({
 					mode: "openai",
 					requestId,
-					reasons: ["unexpected"],
+					reasons: [
+						{
+							reason: "no_credential",
+							inputType: "text",
+							code: "no_credential",
+						},
+					],
 				}),
 			);
 

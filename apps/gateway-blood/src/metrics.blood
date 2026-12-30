@@ -100,7 +100,7 @@ priv fn family(name: Name) -> Family {
         .DegradedSelections => counter("managed_key_selection_degraded_total", "Round-robin selections degraded to ordered keys after cursor errors", []),
         .ResponsesArchive => counter("responses_archive_total", "Stored-response object storage operations by result", ["operation", "result"]),
         .ModerationOutcome => counter("content_filter_moderation_outcome_total", "OpenAI content filter outcomes per text batch or image", ["input_type", "outcome", "reason"]),
-        .ModerationCache => counter("content_filter_moderation_cache_total", "Moderation text chunks by cache result (hit, miss, error)", ["result"]),
+        .ModerationCache => counter("content_filter_moderation_cache_total", "Moderation inputs by cache result (hit, miss, error)", ["result", "input_type"]),
         .SkippedChecks => counter("content_filter_checks_skipped_total", "Content checks skipped for lack of a credential, by organization kind", ["classifier", "check", "organization_kind"]),
         .Shed => counter("gateway_requests_shed_total", "Total number of requests shed due to an in-flight concurrency cap", ["scope"]),
         .Holds => counter("gateway_spend_holds_total", "In-flight spend hold reservations by result and limiting headroom", ["result", "reason"]),

@@ -14,7 +14,7 @@ pub struct Key {
 }
 
 /// There is no key for the call.
-pub struct Missing { pub message: str }
+pub struct Missing { pub message: str, pub code: str = "no_credential" }
 
 /// What calls remember for each other.
 pub struct Memory {
@@ -73,6 +73,7 @@ pub struct Wanted {
     pub avoid: Vec<str> = [],
     /// With the setting that spreads calls evenly: the keys at a limit of their own.
     pub spread_past: Option<Vec<str>> = .None,
+    pub advances: bool = true,
 }
 
 @derive(Copy, Eq)
@@ -122,9 +123,9 @@ priv fn looks_for(mut d: gateway.desk.Desk, provider: str, organization_id: str)
 /// `resolveContentFilterCredential`.
 pub fn resolve(mut d: gateway.desk.Desk, wanted: Wanted) -> Key needs { gateway.desk.Host } fails { Missing } {
     find(mut d, wanted) catch {
-        Missing { message } => fail Missing { message },
-        gateway.auth.Refusal { message, .. } => fail Missing { message },
-        gateway.desk.Unavailable {} => fail Missing { message: "The keys of ${wanted.provider} cannot be read" },
+        Missing { message, code } => fail Missing { message, code },
+        gateway.auth.Refusal { message, .. } => fail Missing { message, code: "unexpected" },
+        gateway.desk.Unavailable {} => fail Missing { message: "The keys of ${wanted.provider} cannot be read", code: "unexpected" },
     }
 }
 
@@ -143,7 +144,7 @@ priv fn find(mut d: gateway.desk.Desk, wanted: Wanted) -> Key needs { gateway.de
     if !wanted.avoid.is_empty() { preferences.push([]) }
     let variable: str = if has_shared { "" } else if gateway.svc_keys.access_of(d, provider) is .Some(access) { d.cfg.environment.key_variable(access) } else { "" }
     let count = if has_shared { 0 } else { d.cfg.environment.key_count(variable) }
-    let start = if has_shared { 0 } else { d.world.state.filter_keys.with { mut m => m.next_turn() } }
+    let start = if has_shared { 0 } else { d.world.state.filter_keys.with { mut m => if wanted.advances { m.next_turn() } else { m.turn } } }
 
     if wanted.spread_past is .Some(limited) && !limited.is_empty() {
         let passed = with(preferences[0], limited)
@@ -168,6 +169,7 @@ priv fn find(mut d: gateway.desk.Desk, wanted: Wanted) -> Key needs { gateway.de
             }
         }
         if !has_shared {
+            if count == 0 { fail Missing { message: "No API key set in environment for provider: $provider" } }
             let credential = gateway.svc_keys.get_provider_env(d, provider, .Default, "")?
             return Key { id: "env:${credential.index}", url: url_of(d, wanted, credential), credential }
         }
@@ -208,6 +210,7 @@ priv fn stored(mut d: gateway.desk.Desk, wanted: Wanted, known: Known, passed: V
         scope: wanted.model.clone(),
         excluded_ids: passed.clone(),
         rotation: if wanted.spread_past is .Some(_) { .Evenly } else { .EveryCall },
+        advances: wanted.advances,
         own_call: true,
         on_behalf_of: known.kind,
     }

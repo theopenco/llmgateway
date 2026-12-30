@@ -868,7 +868,16 @@ describe("checkOpenAIContentFilter", () => {
 		expect(errorSpy).not.toHaveBeenCalled();
 		expect(warnSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({ reasons: ["upstream_4xx"] }),
+			expect.objectContaining({
+				reasons: [
+					expect.objectContaining({
+						reason: "bad_image",
+						inputType: "image",
+						status: 400,
+						code: "invalid_image_format",
+					}),
+				],
+			}),
 		);
 	});
 
@@ -906,7 +915,11 @@ describe("checkOpenAIContentFilter", () => {
 		]);
 		expect(errorSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({ reasons: ["upstream_5xx"] }),
+			expect.objectContaining({
+				reasons: [
+					expect.objectContaining({ reason: "upstream_5xx", status: 504 }),
+				],
+			}),
 		);
 	});
 
@@ -1009,7 +1022,11 @@ describe("checkOpenAIContentFilter", () => {
 			expect(errorSpy).toHaveBeenCalledTimes(1);
 			expect(errorSpy).toHaveBeenCalledWith(
 				"gateway_content_filter_error",
-				expect.objectContaining({ reasons: ["upstream_5xx"] }),
+				expect.objectContaining({
+					reasons: [
+						expect.objectContaining({ reason: "upstream_5xx", status: 503 }),
+					],
+				}),
 			);
 		});
 
@@ -1081,7 +1098,15 @@ describe("checkOpenAIContentFilter", () => {
 			expect(warnSpy).not.toHaveBeenCalled();
 			expect(errorSpy).toHaveBeenCalledWith(
 				"gateway_content_filter_error",
-				expect.objectContaining({ reasons: ["upstream_4xx"] }),
+				expect.objectContaining({
+					reasons: [
+						expect.objectContaining({
+							reason: "credential_rejected",
+							status: 401,
+							code: "invalid_api_key",
+						}),
+					],
+				}),
 			);
 		});
 	});
@@ -1127,7 +1152,15 @@ describe("checkOpenAIContentFilter", () => {
 		});
 		expect(loggerErrorSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({ reasons: ["network"] }),
+			expect.objectContaining({
+				reasons: [
+					expect.objectContaining({
+						reason: "network",
+						inputType: "text",
+						code: "ETIMEDOUT",
+					}),
+				],
+			}),
 		);
 	});
 
@@ -1165,7 +1198,15 @@ describe("checkOpenAIContentFilter", () => {
 		});
 		expect(loggerErrorSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({ reasons: ["unexpected"] }),
+			expect.objectContaining({
+				reasons: [
+					expect.objectContaining({
+						reason: "unexpected",
+						inputType: "text",
+						code: "unexpected",
+					}),
+				],
+			}),
 		);
 	});
 
@@ -1199,7 +1240,15 @@ describe("checkOpenAIContentFilter", () => {
 
 		expect(loggerErrorSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({ reasons: ["network"] }),
+			expect.objectContaining({
+				reasons: [
+					expect.objectContaining({
+						reason: "network",
+						inputType: "text",
+						code: "network",
+					}),
+				],
+			}),
 		);
 	});
 
@@ -1235,7 +1284,15 @@ describe("checkOpenAIContentFilter", () => {
 		});
 		expect(loggerErrorSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({ reasons: ["unexpected"] }),
+			expect.objectContaining({
+				reasons: [
+					expect.objectContaining({
+						reason: "no_credential",
+						inputType: "text",
+						code: "no_credential",
+					}),
+				],
+			}),
 		);
 	});
 });
@@ -1421,7 +1478,11 @@ describe("moderation throughput", () => {
 			expect(warnSpy).toHaveBeenCalledTimes(1);
 			expect(warnSpy).toHaveBeenCalledWith(
 				"gateway_content_filter_error",
-				expect.objectContaining({ reasons: ["rate_limit"] }),
+				expect.objectContaining({
+					reasons: [
+						expect.objectContaining({ reason: "rate_limit", status: 429 }),
+					],
+				}),
 			);
 		});
 
@@ -1589,6 +1650,21 @@ describe("moderation throughput", () => {
 			);
 			await vi.waitFor(async () => expect(await keys()).toHaveLength(1));
 			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			const turns = vi
+				.mocked(findManagedProviderKey)
+				.mock.calls.filter(
+					([, options]) => options?.advanceRoundRobin !== false,
+				).length;
+			const warm = await checkOpenAIContentFilter([first], CONTEXT);
+			expect(warm.responses[0]?.cached).toBe(true);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			expect(
+				vi
+					.mocked(findManagedProviderKey)
+					.mock.calls.filter(
+						([, options]) => options?.advanceRoundRobin !== false,
+					),
+			).toHaveLength(turns);
 			resetContentFilterCredentialCooldowns();
 			const hit = await checkOpenAIContentFilter([first], CONTEXT);
 			expect(hit.responses[0]?.cached).toBe(true);
@@ -1666,6 +1742,121 @@ describe("moderation throughput", () => {
 			expect(fetchSpy).toHaveBeenCalledTimes(3);
 		});
 
+		it("moderates and replaces a broken picture cache entry", async () => {
+			const first = picture("broken entry");
+			const url = first.content[0]!.image_url.url;
+			const key = imageModerationCacheKey(
+				CONTEXT.organizationId,
+				"omni-moderation-latest",
+				"https://api.openai.com/v1/moderations",
+				url,
+			)!;
+			await redisClient.set(
+				key,
+				JSON.stringify({ flagged: false, category_scores: {} }),
+			);
+			const upstream = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () =>
+					moderationResponse([{ violence: 0.9 }]),
+				);
+			expect((await checkOpenAIContentFilter([first], CONTEXT)).flagged).toBe(
+				true,
+			);
+			expect(upstream).toHaveBeenCalledTimes(1);
+			await vi.waitFor(async () =>
+				expect(await redisClient.ttl(key)).toBeGreaterThan(0),
+			);
+			expect(
+				(await checkOpenAIContentFilter([first], CONTEXT)).responses[0]?.cached,
+			).toBe(true);
+			expect(upstream).toHaveBeenCalledTimes(1);
+		});
+
+		it("collects all reasons in a check and escalates after an earlier warning", async () => {
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const error = vi.spyOn(logger, "error").mockImplementation(() => {});
+			const first = picture("reason fixture");
+			const imageReason = {
+				reason: "bad_image",
+				inputType: "image",
+				status: 400,
+				code: "bad_image",
+			};
+			const keyReason = {
+				reason: "credential_rejected",
+				inputType: "text",
+				status: 401,
+				code: "invalid_api_key",
+			};
+			vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) =>
+				typeof bodyInput(init)[0] === "string"
+					? Response.json(
+							{ error: { code: "invalid_api_key", message: "do not log" } },
+							{ status: 401 },
+						)
+					: Response.json(
+							{ error: { code: "untrusted value", message: "do not log" } },
+							{ status: 400 },
+						),
+			);
+			contentFilterModerationOutcomeTotal.reset();
+			await requestLogContext.run({ logged: false }, async () => {
+				await checkOpenAIContentFilter([first], CONTEXT);
+				await checkOpenAIContentFilter(
+					[first, { role: "user", content: "request with text" }],
+					CONTEXT,
+				);
+				await checkOpenAIContentFilter([first], CONTEXT);
+			});
+			const logContext = {
+				provider: "openai",
+				mode: "openai",
+				requestId: CONTEXT.requestId,
+				organizationId: CONTEXT.organizationId,
+			};
+			expect(
+				warn.mock.calls.filter(
+					([name]) => name === "gateway_content_filter_error",
+				),
+			).toEqual([
+				[
+					"gateway_content_filter_error",
+					{ ...logContext, reasons: [imageReason] },
+				],
+			]);
+			expect(
+				error.mock.calls.filter(
+					([name]) => name === "gateway_content_filter_error",
+				),
+			).toEqual([
+				[
+					"gateway_content_filter_error",
+					{ ...logContext, reasons: [keyReason, imageReason] },
+				],
+			]);
+			expect((await contentFilterModerationOutcomeTotal.get()).values).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						value: 3,
+						labels: {
+							input_type: "image",
+							outcome: "no_verdict",
+							reason: "bad_image",
+						},
+					}),
+					expect.objectContaining({
+						value: 1,
+						labels: {
+							input_type: "text",
+							outcome: "no_verdict",
+							reason: "credential_rejected",
+						},
+					}),
+				]),
+			);
+		});
+
 		it("fails open after three real HTTP 429s, logs once and counts final outcomes", async () => {
 			let refuse = true;
 			let calls = 0;
@@ -1718,7 +1909,15 @@ describe("moderation throughput", () => {
 							provider: "openai",
 							mode: "openai",
 							requestId: CONTEXT.requestId,
-							reasons: ["rate_limit"],
+							organizationId: CONTEXT.organizationId,
+							reasons: [
+								{
+									reason: "rate_limit",
+									inputType: "image",
+									status: 429,
+									code: "rate_limit",
+								},
+							],
 						},
 					],
 				]);
