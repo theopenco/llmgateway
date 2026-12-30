@@ -1,11 +1,11 @@
 import {
 	and,
-	db,
 	eq,
 	gte,
 	inArray,
 	log,
 	providerKey,
+	readUntil,
 	sql,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -31,22 +31,34 @@ export interface MutedCredential {
 // Separate from the time for counting, so neither can use up the other's.
 const MUTED_LOOKUP_TIMEOUT_MS = 2_000;
 
-let lastKnownMuted: MutedCredential[] = [];
+// How long the last list read may stand in. Bounded so that a lookup that keeps
+// failing, or a worker whose turn comes round rarely, cannot hide failures of a
+// credential included again long ago.
+const LAST_KNOWN_MAX_AGE_MS = 10 * 60_000;
+
+export interface MutedCredentials {
+	credentials: MutedCredential[];
+	/** False when the setting could not be read, so `credentials` may be wrong. */
+	current: boolean;
+}
+
+let lastKnown: { credentials: MutedCredential[]; readAt: number } | undefined;
 
 export function resetLastKnownMutedCredentials(): void {
-	lastKnownMuted = [];
+	lastKnown = undefined;
 }
 
 /**
  * The managed credentials excluded from error alerts, of any status: a key
- * turned off since still has requests in the window. When they cannot be read in
- * time, those this process read last stand in, so every mapping is still judged.
- * A process that has read none yet excludes none.
+ * turned off since still has requests in the window. Every mapping is judged even
+ * when they cannot be read in time: with the list this process read last if that
+ * is recent, else with none excluded. An unwanted alert beats a missed one.
  */
-export async function readMutedCredentials(): Promise<MutedCredential[]> {
+export async function readMutedCredentials(): Promise<MutedCredentials> {
+	const now = Date.now();
 	try {
-		lastKnownMuted = await readUntil(
-			Date.now() + MUTED_LOOKUP_TIMEOUT_MS,
+		const credentials = await readUntil(
+			now + MUTED_LOOKUP_TIMEOUT_MS,
 			async (tx) =>
 				await tx
 					.select({ id: providerKey.id, provider: providerKey.provider })
@@ -58,36 +70,25 @@ export async function readMutedCredentials(): Promise<MutedCredential[]> {
 						),
 					),
 		);
+		lastKnown = { credentials, readAt: now };
+		return { credentials, current: true };
 	} catch (error) {
+		const recent =
+			lastKnown && now - lastKnown.readAt <= LAST_KNOWN_MAX_AGE_MS
+				? lastKnown
+				: undefined;
 		logger.error(
-			"Could not read which credentials are excluded from error alerts; using the last known ones",
+			recent
+				? "Could not read which credentials are excluded from error alerts; using the last known ones"
+				: "Could not read which credentials are excluded from error alerts; excluding none",
 			error instanceof Error ? error : new Error(String(error)),
-			{ credentials: lastKnownMuted.length },
+			{ credentials: recent?.credentials.length ?? 0 },
 		);
+		return { credentials: recent?.credentials ?? [], current: false };
 	}
-	return lastKnownMuted;
 }
 
 const mappingOf = (usedModel: string) => usedModel.split(":")[0];
-
-/** One statement that Postgres cancels at `deadline` (epoch ms). */
-async function readUntil<T>(
-	deadline: number,
-	read: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>,
-): Promise<T> {
-	return await db.transaction(async (tx) => {
-		// Taken here, as waiting for a connection uses up time as well. Postgres
-		// reads 0 as no timeout.
-		const left = Math.floor(deadline - Date.now());
-		if (left < 1) {
-			throw new Error("No time left in this alert check");
-		}
-		await tx.execute(
-			sql`select set_config('statement_timeout', ${String(left)}, true)`,
-		);
-		return await read(tx);
-	});
-}
 
 /**
  * Every `used_model` of the mappings the credentials served since `start`. The

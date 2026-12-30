@@ -29,7 +29,7 @@ import {
 	withoutMutedCredentials,
 } from "./muted-credentials.js";
 
-import type { MutedCredential } from "./muted-credentials.js";
+import type { MutedCredential, MutedCredentials } from "./muted-credentials.js";
 import type {
 	DiscordWebhookPayload,
 	ModelErrorRateAlertRule,
@@ -112,6 +112,7 @@ export function buildAlertPayload(
 	rule: ModelErrorRateAlertRule,
 	hits: MappingErrorRateHit[],
 	adminUrl: string | undefined,
+	exclusionsCurrent = true,
 ): DiscordWebhookPayload {
 	const listed = hits.slice(0, MAX_LISTED_MAPPINGS);
 	const lines = [
@@ -119,6 +120,11 @@ export function buildAlertPayload(
 	];
 	if (hits.length > listed.length) {
 		lines.push(`+${hits.length - listed.length} more not listed.`);
+	}
+	if (!exclusionsCurrent) {
+		lines.push(
+			"Which credentials are excluded from alerts could not be read, so this may count one that is.",
+		);
 	}
 	return {
 		embeds: [
@@ -352,19 +358,19 @@ export async function queryAdminAlertCounts(
 			muted,
 		);
 	} finally {
-		budget.leftMs -= Math.min(Date.now() - startedAt, shareMs);
+		budget.leftMs -= Date.now() - startedAt;
 	}
 }
 
 async function alertRule(
 	rule: ModelErrorRateAlertRule,
 	webhookUrl: string,
-	muted: MutedCredential[],
+	muted: MutedCredentials,
 	budget: CountBudget,
 ): Promise<void> {
 	const hits = findMappingsOverThreshold(
 		rule,
-		await queryAdminAlertCounts(rule.windowMinutes, muted, budget),
+		await queryAdminAlertCounts(rule.windowMinutes, muted.credentials, budget),
 	);
 	if (hits.length === 0) {
 		return;
@@ -390,7 +396,7 @@ async function alertRule(
 	try {
 		await postDiscordWebhook(
 			webhookUrl,
-			buildAlertPayload(rule, fresh, process.env.ADMIN_URL),
+			buildAlertPayload(rule, fresh, process.env.ADMIN_URL, muted.current),
 			{ timeoutMs: DISCORD_TIMEOUT_MS },
 		);
 	} catch (error) {

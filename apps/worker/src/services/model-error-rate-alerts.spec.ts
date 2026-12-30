@@ -7,6 +7,8 @@ import {
 	inArray,
 	MAPPING_HISTORY_CUTOVER_SETTING_ID,
 	modelProviderMappingHistory,
+	pool,
+	readUntil,
 	sql,
 	systemSetting,
 	tables,
@@ -478,7 +480,7 @@ describe("credentials excluded from error alerts", () => {
 		return row && [row.logsCount, row.upstreamErrorsCount];
 	};
 	const adminCounts = async (leftMs = 20_000) =>
-		await queryAdminAlertCounts(5, await readMutedCredentials(), {
+		await queryAdminAlertCounts(5, (await readMutedCredentials()).credentials, {
 			leftMs,
 			rulesLeft: 1,
 		});
@@ -500,11 +502,12 @@ describe("credentials excluded from error alerts", () => {
 		await serve("mer-plain-key", 17, 3);
 		await serve("mer-muted-key", 0, 10);
 		await rollUp();
-		const transaction = vi.spyOn(db, "transaction");
+		const connect = vi.spyOn(pool, "connect");
+		const reads = () => connect.mock.calls.filter((args) => !args.length);
 		expect(await adminCounts()).toEqual(await queryMappingErrorCounts(5));
 		// Nothing but the look at the setting is added.
-		expect(transaction).toHaveBeenCalledTimes(1);
-		transaction.mockRestore();
+		expect(reads()).toHaveLength(1);
+		connect.mockRestore();
 		expect(await alerted()).toEqual([`${providerId} 13/30 requests`]);
 	});
 
@@ -646,8 +649,12 @@ describe("credentials excluded from error alerts", () => {
 			expect((await alertedWhileLocked()).sort()).toEqual(
 				[`${providerId} 13/30 requests`, unrelated].sort(),
 			);
+			const note = "could not be read, so this may count one that is";
+			const bodies = () => JSON.stringify(fetchMock.mock.calls);
+			expect(bodies()).toContain(note);
 			// The last known ones stay excluded.
 			expect(await alerted()).toEqual([unrelated]);
+			expect(bodies()).not.toContain(note);
 			expect(await alertedWhileLocked()).toEqual([unrelated]);
 			// The current setting applies again once it can be read.
 			await mute(false);
@@ -656,6 +663,148 @@ describe("credentials excluded from error alerts", () => {
 			);
 		},
 	);
+
+	/** Takes every pool connection but `spare`; returns how to give them back. */
+	async function exhaustPool(spare = 0) {
+		const clients = await Promise.all(
+			Array.from({ length: pool.options.max - spare }, () => pool.connect()),
+		);
+		return {
+			clients,
+			release: () => clients.splice(0).forEach((client) => client.release()),
+		};
+	}
+
+	it("ends a read on time without a pool connection and never starts it later", async () => {
+		const held = await exhaustPool();
+		const read = vi.fn(async () => 1);
+		try {
+			const startedAt = Date.now();
+			await expect(readUntil(startedAt + 300, read)).rejects.toThrow(
+				"ran out of time",
+			);
+			expect(Date.now() - startedAt).toBeLessThan(1_000);
+		} finally {
+			held.release();
+		}
+		// The late connection went back to the pool, unused.
+		await vi.waitFor(() => {
+			expect(pool.waitingCount).toBe(0);
+			expect(pool.idleCount).toBe(pool.totalCount);
+		});
+		expect(read).not.toHaveBeenCalled();
+		expect(await readUntil(Date.now() + 5_000, read)).toBe(1);
+	});
+
+	it("closes a connection whose read is still running at the deadline", async () => {
+		const startedAt = Date.now();
+		const later = vi.fn();
+		await expect(
+			readUntil(startedAt + 300, async (tx) => {
+				// As if Postgres never cancelled it.
+				await tx.execute(sql`set local statement_timeout = 0`);
+				await tx.execute(sql`select pg_sleep(2)`);
+				later();
+			}),
+		).rejects.toThrow("ran out of time");
+		expect(Date.now() - startedAt).toBeLessThan(1_000);
+		await vi.waitFor(() => expect(pool.idleCount).toBe(pool.totalCount));
+		expect(later).not.toHaveBeenCalled();
+	});
+
+	it(
+		"falls back on time when the lookup gets no pool connection",
+		{ timeout: 20_000 },
+		async () => {
+			await mute(true);
+			await serve("mer-plain-key", 17, 3);
+			await serve("mer-muted-key", 0, 10);
+			await serve(null, 0, 25, { usedProvider: otherProviderId });
+			await rollUp();
+			const muted = [{ id: "mer-muted-key", provider: providerId }];
+			const whileExhausted = async () => {
+				const held = await exhaustPool();
+				const startedAt = Date.now();
+				try {
+					return await readMutedCredentials();
+				} finally {
+					held.release();
+					expect(Date.now() - startedAt).toBeLessThan(3_000);
+				}
+			};
+			expect(await whileExhausted()).toEqual({
+				credentials: [],
+				current: false,
+			});
+			expect(await readMutedCredentials()).toEqual({
+				credentials: muted,
+				current: true,
+			});
+			expect(await whileExhausted()).toEqual({
+				credentials: muted,
+				current: false,
+			});
+			// The last list is not used for longer than 10 minutes.
+			const readAt = Date.now();
+			const clock = vi
+				.spyOn(Date, "now")
+				.mockImplementation(() => readAt + 660_000);
+			const held = await exhaustPool();
+			try {
+				expect(await readMutedCredentials()).toEqual({
+					credentials: [],
+					current: false,
+				});
+			} finally {
+				held.release();
+				clock.mockRestore();
+			}
+		},
+	);
+
+	it("charges a rule the time it waited for a pool connection", async () => {
+		await mute(true);
+		await serve("mer-plain-key", 0, 30);
+		await serve("mer-muted-key", 0, 1);
+		await serve(null, 0, 25, { usedProvider: otherProviderId });
+		await rollUp();
+		const { credentials } = await readMutedCredentials();
+		const budget = { leftMs: 4_000, rulesLeft: 2 };
+
+		// The history gets the last connection; the count then finds none.
+		const held = await exhaustPool(1);
+		pool.once("release", () => {
+			void pool.connect().then((client) => held.clients.push(client));
+		});
+		let rows: MappingErrorCounts[];
+		const startedAt = Date.now();
+		try {
+			rows = await queryAdminAlertCounts(5, credentials, budget);
+		} finally {
+			held.release();
+		}
+		expect(Date.now() - startedAt).toBeLessThan(3_000);
+		expect(countsOf(rows)).toBeUndefined();
+		expect(countsOf(rows, other.id)).toEqual([25, 25]);
+		expect(budget.leftMs).toBeLessThanOrEqual(2_001);
+		expect(budget.leftMs).toBeGreaterThan(1_500);
+
+		// The next rule still has its share.
+		rows = await queryAdminAlertCounts(5, credentials, budget);
+		expect(countsOf(rows)).toEqual([30, 30]);
+		expect(countsOf(rows, other.id)).toEqual([25, 25]);
+
+		// Overspent time is not made up: nothing is read, unrelated ones stay.
+		const connect = vi.spyOn(pool, "connect");
+		rows = await queryAdminAlertCounts(5, credentials, {
+			leftMs: -50,
+			rulesLeft: 1,
+		});
+		expect(connect.mock.calls.filter((args) => !args.length)).toEqual([]);
+		connect.mockRestore();
+		expect(countsOf(rows)).toBeUndefined();
+		expect(countsOf(rows, other.id)).toEqual([25, 25]);
+	});
 
 	it(
 		"leaves later rules their time when an early one runs out of it",
