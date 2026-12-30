@@ -36,6 +36,7 @@ import {
 	useState,
 } from "react";
 
+import { bindDictation } from "@/components/ai-elements/dictation";
 import { Button } from "@/components/ui/button";
 import {
 	DropdownMenu,
@@ -64,6 +65,7 @@ import {
 import { cn } from "@/lib/utils";
 
 import type { ChatStatus, FileUIPart } from "ai";
+
 // ============================================================================
 // Provider Context & Types
 // ============================================================================
@@ -1084,7 +1086,6 @@ export const PromptInputSpeechButton = ({
 	const [recognition, setRecognition] = useState<SpeechRecognition | null>(
 		null,
 	);
-	const recognitionRef = useRef<SpeechRecognition | null>(null);
 	// Latest-ref so a new callback identity (parents pass inline setters that
 	// change on every render) does not tear down and rebuild the recognizer,
 	// which would also stop an in-progress dictation.
@@ -1094,7 +1095,7 @@ export const PromptInputSpeechButton = ({
 		onTranscriptionChangeRef.current = onTranscriptionChange;
 	}, [onTranscriptionChange]);
 
-	useEffect(() => {
+	useLayoutEffect(() => {
 		if (
 			typeof window !== "undefined" &&
 			("SpeechRecognition" in window || "webkitSpeechRecognition" in window)
@@ -1115,7 +1116,7 @@ export const PromptInputSpeechButton = ({
 				setIsListening(false);
 			};
 
-			speechRecognition.onresult = (event) => {
+			const dispose = bindDictation(speechRecognition, (event) => {
 				let finalTranscript = "";
 
 				// Start at resultIndex: with a continuous session, earlier entries
@@ -1137,25 +1138,17 @@ export const PromptInputSpeechButton = ({
 					textarea.dispatchEvent(new Event("input", { bubbles: true }));
 					onTranscriptionChangeRef.current?.(newValue);
 				}
-			};
+			});
 
 			speechRecognition.onerror = (event) => {
 				console.error("Speech recognition error:", event.error);
 				setIsListening(false);
 			};
 
-			recognitionRef.current = speechRecognition;
 			setRecognition(speechRecognition);
+			return dispose;
 		}
-
-		return () => {
-			if (recognitionRef.current) {
-				// Detach before stop(): a final result for already-captured audio
-				// can still arrive after stop() and must not reach the draft.
-				recognitionRef.current.onresult = null;
-				recognitionRef.current.stop();
-			}
-		};
+		return undefined;
 	}, [textareaRef]);
 
 	const toggleListening = useCallback(() => {

@@ -15,6 +15,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 
+import { dictationKey } from "@/components/ai-elements/dictation";
 // Removed API key manager for playground; we rely on server-set cookie
 import { ModelSelector } from "@/components/model-selector";
 import { AuthDialog } from "@/components/playground/auth-dialog";
@@ -897,6 +898,7 @@ export default function ChatPageClient({
 	const turns = useLoungeTurns();
 
 	const {
+		id: sessionId,
 		messages,
 		setMessages,
 		sendMessage,
@@ -2675,6 +2677,8 @@ export default function ChatPageClient({
 		router.push(params.toString() ? `/?${params.toString()}` : "/");
 	};
 
+	const speechKey = dictationKey(sessionId, currentChatId, isTemporaryChat);
+
 	return (
 		<SidebarProvider>
 			<a
@@ -2907,6 +2911,7 @@ export default function ChatPageClient({
 								)}
 								<div className="min-h-0 flex-1">
 									<ChatUI
+										speechKey={speechKey}
 										models={models}
 										savedMessages={
 											isTemporaryChat ? undefined : currentChatData?.messages
@@ -2993,6 +2998,7 @@ export default function ChatPageClient({
 										>
 											<div className="flex flex-col min-w-0 h-full min-h-0">
 												<ExtraChatPanel
+													speechKey={speechKey}
 													heroSuggestions={
 														initialComparisonPanels[index]?.heroSuggestions
 													}
@@ -3137,6 +3143,7 @@ interface ExtraChatPanelProps {
 	onModelChange?: (model: string) => void;
 	/** Offers the studio for a model the chat cannot serve; true if offered. */
 	offerStudio?: (modelId: string) => boolean;
+	speechKey: string;
 	resetToken: number;
 	primaryChatId: string | null;
 	primaryChatIdRef: React.RefObject<string | null>;
@@ -3170,6 +3177,7 @@ function ExtraChatPanel({
 	onRegisterStop,
 	onModelChange,
 	offerStudio,
+	speechKey,
 	resetToken,
 	primaryChatId,
 	primaryChatIdRef,
@@ -3930,6 +3938,7 @@ function ExtraChatPanel({
 			</div>
 			<div className="flex-1 min-h-0">
 				<ChatUI
+					speechKey={speechKey}
 					models={models}
 					savedMessages={comparisonChatData?.messages}
 					heroSuggestions={heroSuggestions}
