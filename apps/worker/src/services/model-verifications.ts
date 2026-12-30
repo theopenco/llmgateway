@@ -26,7 +26,10 @@ import {
 	managedVerificationProviderKey,
 } from "./daily-model-verifications.js";
 
-import type { RunModelVerificationOptions } from "@llmgateway/actions";
+import type {
+	RunModelVerificationOptions,
+	CatalogueTransaction,
+} from "@llmgateway/actions";
 import type {
 	AirsideModelMetadataChanges,
 	ProviderModelVerificationCheck,
@@ -342,6 +345,7 @@ async function narrowToolChoiceSupport(
 			.update(tables.providerDraftModel)
 			.set({ supportedToolChoices })
 			.where(eq(tables.providerDraftModel.id, model.id));
+		await refreshInitialFilingMetadata(tx, model.id, { supportedToolChoices });
 		if (model.status !== "active") {
 			return;
 		}
@@ -392,6 +396,9 @@ async function requireInlineImages(
 			.set({ requiresBase64Images: true })
 			.where(eq(tables.providerDraftModel.id, model.id))
 			.returning({ status: tables.providerDraftModel.status });
+		await refreshInitialFilingMetadata(tx, model.id, {
+			requiresBase64Images: true,
+		});
 		if (current?.status !== "active") {
 			return;
 		}
@@ -475,6 +482,7 @@ async function narrowReasoningEfforts(
 				.update(tables.providerDraftModel)
 				.set({ reasoningEfforts })
 				.where(eq(tables.providerDraftModel.id, model.id));
+			await refreshInitialFilingMetadata(tx, model.id, { reasoningEfforts });
 			if (model.status === "active") {
 				await tx
 					.update(tables.modelProviderMapping)
@@ -826,6 +834,27 @@ export async function processNextModelVerification(
 	}
 	return true;
 }
+
+async function refreshInitialFilingMetadata(
+	tx: CatalogueTransaction,
+	modelId: string,
+	changes: AirsideModelMetadataChanges,
+) {
+	const filing = tables.providerPriceFiling;
+	await tx
+		.update(filing)
+		.set({
+			metadata: sql`coalesce(${filing.metadata}, '{}'::jsonb) || ${JSON.stringify(changes)}::jsonb`,
+		})
+		.where(
+			and(
+				eq(filing.draftModelId, modelId),
+				eq(filing.kind, "initial"),
+				eq(filing.status, "pending"),
+			),
+		);
+}
+
 function resolvedProviderKey(
 	key: typeof tables.providerKey.$inferSelect,
 	baseUrl?: string | null,

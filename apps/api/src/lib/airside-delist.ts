@@ -3,7 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { dematerializeAirsideModel } from "@llmgateway/actions";
 import { and, eq, tables } from "@llmgateway/db";
 
-import { recordApproval } from "./airside-approval-records.js";
+import { recordApproval, platformActor } from "./airside-approval-records.js";
 
 import type { CatalogueTransaction } from "@llmgateway/actions";
 
@@ -42,10 +42,23 @@ export async function delistAirsideListing(
 		)
 		.returning({ id: tables.providerDraftModel.id });
 	if (!delisted) {
+		if (reason === "removed") {
+			const [current] = await tx
+				.select({ status: tables.providerDraftModel.status })
+				.from(tables.providerDraftModel)
+				.where(eq(tables.providerDraftModel.id, model.id))
+				.$withCache(false);
+			if (current?.status === "delisted") {
+				return;
+			}
+		}
 		throw new HTTPException(409, {
 			message: "Only listings in service can be delisted.",
 		});
 	}
+	const staff = reason === "admin" || (await platformActor(tx, reviewedBy));
+	const carrierWithdrawal =
+		reason === "removed" ? { userId: reviewedBy, platform: staff } : null;
 	await recordApproval(tx, {
 		providerCompanyId: model.providerCompanyId,
 		providerId: model.providerId,
@@ -53,7 +66,7 @@ export async function delistAirsideListing(
 		subjectId: model.id,
 		type: "delisting",
 		status: "approved",
-		requestedByPlatform: reason === "admin" ? true : undefined,
+		requestedByPlatform: staff,
 		requestedBy: reason === "removed" ? reviewedBy : null,
 		requestedAt: reason === "removed" ? now : null,
 		decidedAt: now,
@@ -69,7 +82,8 @@ export async function delistAirsideListing(
 			status: "rejected",
 			reviewedBy,
 			reviewNote,
-			reviewedAt: new Date(),
+			reviewedAt: now,
+			carrierWithdrawal,
 		})
 		.where(
 			and(
@@ -91,10 +105,15 @@ export async function delistAirsideListing(
 			status: "rejected",
 			reviewedBy,
 			reviewNote,
-			reviewedAt: new Date(),
+			reviewedAt: now,
+			carrierWithdrawal,
 		})
 		.where(
 			and(
+				eq(
+					tables.providerRoutingFiling.providerCompanyId,
+					model.providerCompanyId,
+				),
 				eq(tables.providerRoutingFiling.providerId, model.providerId),
 				eq(tables.providerRoutingFiling.modelId, model.modelName),
 				eq(tables.providerRoutingFiling.status, "pending"),

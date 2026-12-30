@@ -8,6 +8,7 @@ import {
 	finishApproval,
 	relistHistory,
 	preserveListingHistory,
+	settleApprovalHistory,
 } from "./airside-approval-records.js";
 import {
 	assertActivationKind,
@@ -141,6 +142,8 @@ export async function relistAirsideListing(
 		},
 		{ activate: true },
 	);
+	const { subject, prior } = relistHistory(locked);
+	await settleApprovalHistory(tx, subject);
 	try {
 		const [relisted] = await tx
 			.update(tables.providerDraftModel)
@@ -157,7 +160,6 @@ export async function relistAirsideListing(
 			.where(eq(tables.providerDraftModel.id, model.id))
 			.returning();
 		await preserveListingHistory(tx, locked, "delisting");
-		const { subject, prior } = relistHistory(locked);
 		await finishApproval(
 			tx,
 			subject,

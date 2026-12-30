@@ -28,6 +28,7 @@ const STATUSES = {
 	rejected: { label: "Rejected", variant: "destructive" },
 	withdrawn: { label: "Withdrawn", variant: "outline" },
 	revoked: { label: "Revoked", variant: "destructive" },
+	closed: { label: "Closed · outcome unavailable", variant: "outline" },
 } as const;
 
 const UTC = new Intl.DateTimeFormat("en-GB", {
@@ -55,6 +56,7 @@ const VALUE_LABELS: Record<string, string> = {
 	requestPrice: "Per request (USD)",
 	regionPrices: "Regional prices",
 	landingFee: "Landing fee",
+	trafficDiscount: "Traffic discount",
 	clearsOverride: "Inherit carrier fee",
 };
 
@@ -66,7 +68,7 @@ function formatValue(key: string, value: unknown): string {
 		return value ? "Yes" : "No";
 	}
 	if (typeof value === "string") {
-		if (key === "landingFee") {
+		if (key === "landingFee" || key === "trafficDiscount") {
 			return new Intl.NumberFormat("en", {
 				style: "percent",
 				maximumFractionDigits: 4,
@@ -80,6 +82,9 @@ function formatValue(key: string, value: unknown): string {
 			return formatPerMillion(value);
 		}
 		return value;
+	}
+	if (Array.isArray(value)) {
+		return value.length ? value.map(String).join(", ") : "None";
 	}
 	return typeof value === "number" ? String(value) : JSON.stringify(value);
 }
@@ -102,7 +107,11 @@ function Values({
 								{VALUE_LABELS[key] ?? key.replace(/([a-z])([A-Z])/g, "$1 $2")}:
 							</dt>
 							<dd className="min-w-0 [overflow-wrap:anywhere]">
-								{formatValue(key, val)}
+								{key === "regionPrices" && Array.isArray(val) ? (
+									<RegionalPrices entries={val} />
+								) : (
+									formatValue(key, val)
+								)}
 							</dd>
 						</div>
 					))}
@@ -173,6 +182,14 @@ function HistoryEntry({ filing }: { filing: Filing }) {
 				<Values label="Previous value" value={filing.oldValue} />
 				<Values label="Requested or applied value" value={filing.newValue} />
 			</div>
+			{filing.requestNote && (
+				<p className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
+					<span className="text-muted-foreground font-semibold">
+						Request note:{" "}
+					</span>
+					{filing.requestNote}
+				</p>
+			)}
 			{filing.note && (
 				<p className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
 					<span className="text-muted-foreground font-semibold">
@@ -248,6 +265,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 					"Model",
 					"Requested at (UTC)",
 					"Requested by",
+					"Request note",
 					"Previous value (JSON)",
 					"Requested or applied value (JSON)",
 					"Decision",
@@ -281,6 +299,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 							item.modelName,
 							item.requestedAt,
 							item.requestedBy,
+							item.requestNote,
 							item.oldValue ? JSON.stringify(item.oldValue) : null,
 							item.newValue ? JSON.stringify(item.newValue) : null,
 							item.status,
@@ -294,7 +313,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 				cursor = data.nextCursor ?? undefined;
 			} while (cursor);
 			const url = URL.createObjectURL(
-				new Blob(rows, { type: "text/csv;charset=utf-8" }),
+				new Blob(["\uFEFF", ...rows], { type: "text/csv;charset=utf-8" }),
 			);
 			const link = document.createElement("a");
 			link.href = url;
@@ -474,5 +493,46 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 				</nav>
 			)}
 		</div>
+	);
+}
+
+function RegionalPrices({ entries }: { entries: unknown[] }) {
+	const prices = entries.flatMap((entry) => {
+		if (
+			!entry ||
+			typeof entry !== "object" ||
+			!("region" in entry) ||
+			typeof entry.region !== "string"
+		) {
+			return [];
+		}
+		const details = [
+			"inputPrice" in entry &&
+				typeof entry.inputPrice === "string" &&
+				`input ${formatPerMillion(entry.inputPrice)}`,
+			"outputPrice" in entry &&
+				typeof entry.outputPrice === "string" &&
+				`output ${formatPerMillion(entry.outputPrice)}`,
+			"cachedInputPrice" in entry &&
+				typeof entry.cachedInputPrice === "string" &&
+				`cached input ${formatPerMillion(entry.cachedInputPrice)}`,
+			"requestPrice" in entry &&
+				typeof entry.requestPrice === "string" &&
+				`$${entry.requestPrice} per request`,
+		]
+			.filter(Boolean)
+			.join(" · ");
+		return [{ region: entry.region, details }];
+	});
+	return prices.length ? (
+		<ul className="space-y-1">
+			{prices.map(({ region, details }) => (
+				<li key={region}>
+					{region}: {details}
+				</li>
+			))}
+		</ul>
+	) : (
+		"None"
 	);
 }

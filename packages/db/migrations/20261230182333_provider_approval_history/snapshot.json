@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "c3e1b0bd-1672-49fd-a407-986d391fcbde",
+  "id": "b8e35645-1622-4157-8202-3c4351d8f8aa",
   "prevIds": [
     "0fcf9faa-4d15-4939-8b08-864a7cc0d33f"
   ],
@@ -85,6 +85,42 @@
       "statementTarget": [
         "column",
         "public",
+        "provider_price_filing",
+        "from_models_endpoint"
+      ],
+      "writes": [
+        "s|col|public.provider_price_filing.from_models_endpoint",
+        "n|col|public.provider_price_filing.from_models_endpoint",
+        "e|col|public.provider_price_filing.from_models_endpoint"
+      ],
+      "reads": [
+        "n|tbl|public.provider_price_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_price_filing",
+        "carrier_withdrawal"
+      ],
+      "writes": [
+        "s|col|public.provider_price_filing.carrier_withdrawal",
+        "n|col|public.provider_price_filing.carrier_withdrawal",
+        "e|col|public.provider_price_filing.carrier_withdrawal"
+      ],
+      "reads": [
+        "n|tbl|public.provider_price_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
         "provider_routing_filing",
         "previous_margin_percent"
       ],
@@ -104,12 +140,48 @@
         "column",
         "public",
         "provider_routing_filing",
+        "previous_discount_percent"
+      ],
+      "writes": [
+        "s|col|public.provider_routing_filing.previous_discount_percent",
+        "n|col|public.provider_routing_filing.previous_discount_percent",
+        "e|col|public.provider_routing_filing.previous_discount_percent"
+      ],
+      "reads": [
+        "n|tbl|public.provider_routing_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_routing_filing",
         "requested_by_platform"
       ],
       "writes": [
         "s|col|public.provider_routing_filing.requested_by_platform",
         "n|col|public.provider_routing_filing.requested_by_platform",
         "e|col|public.provider_routing_filing.requested_by_platform"
+      ],
+      "reads": [
+        "n|tbl|public.provider_routing_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_routing_filing",
+        "carrier_withdrawal"
+      ],
+      "writes": [
+        "s|col|public.provider_routing_filing.carrier_withdrawal",
+        "n|col|public.provider_routing_filing.carrier_withdrawal",
+        "e|col|public.provider_routing_filing.carrier_withdrawal"
       ],
       "reads": [
         "n|tbl|public.provider_routing_filing",
@@ -484,6 +556,22 @@
       "op": "create",
       "row": {
         "schema": "public",
+        "table": "provider_approval_history",
+        "name": "request_note",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
         "table": "provider_claim",
         "name": "requested_by_platform",
         "type": "boolean",
@@ -532,6 +620,38 @@
       "op": "create",
       "row": {
         "schema": "public",
+        "table": "provider_price_filing",
+        "name": "from_models_endpoint",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_price_filing",
+        "name": "carrier_withdrawal",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
         "table": "provider_routing_filing",
         "name": "previous_margin_percent",
         "type": "numeric",
@@ -549,8 +669,40 @@
       "row": {
         "schema": "public",
         "table": "provider_routing_filing",
+        "name": "previous_discount_percent",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_routing_filing",
         "name": "requested_by_platform",
         "type": "boolean",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_routing_filing",
+        "name": "carrier_withdrawal",
+        "type": "jsonb",
         "typeSchema": null,
         "notNull": false,
         "dimensions": 0,

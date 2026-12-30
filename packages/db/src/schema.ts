@@ -7684,9 +7684,14 @@ export const providerPriceFiling = snakeCase.table(
 		note: text(),
 		// Approved without review under the claim's `autoApproveFares`.
 		autoApproved: boolean().notNull().default(false),
+		fromModelsEndpoint: boolean(),
 		reviewedBy: text(),
 		reviewNote: text(),
 		reviewedAt: timestamp(),
+		carrierWithdrawal: jsonb().$type<{
+			userId: string | null;
+			platform: boolean;
+		}>(),
 	},
 	(table) => [
 		// One filing can be in flight per model at a time.
@@ -7751,6 +7756,7 @@ export const providerRoutingFiling = snakeCase.table(
 		discountPercent: decimal().notNull(),
 		marginPercent: decimal().notNull(),
 		previousMarginPercent: decimal(),
+		previousDiscountPercent: decimal(),
 		status: text({ enum: ["pending", "approved", "rejected"] })
 			.notNull()
 			.default("pending"),
@@ -7769,6 +7775,10 @@ export const providerRoutingFiling = snakeCase.table(
 		reviewedBy: text(),
 		reviewNote: text(),
 		reviewedAt: timestamp(),
+		carrierWithdrawal: jsonb().$type<{
+			userId: string | null;
+			platform: boolean;
+		}>(),
 	},
 	(table) => [
 		uniqueIndex("provider_routing_filing_pending_default_uidx")
@@ -7810,7 +7820,14 @@ export const providerApprovalHistory = snakeCase.table(
 			],
 		}).notNull(),
 		status: text({
-			enum: ["pending", "approved", "rejected", "withdrawn", "revoked"],
+			enum: [
+				"pending",
+				"approved",
+				"rejected",
+				"withdrawn",
+				"revoked",
+				"closed",
+			],
 		}).notNull(),
 		requestedAt: timestamp(),
 		requestedBy: text(),
@@ -7822,6 +7839,7 @@ export const providerApprovalHistory = snakeCase.table(
 		oldValue: jsonb().$type<Record<string, unknown>>(),
 		newValue: jsonb().$type<Record<string, unknown>>(),
 		note: text(),
+		requestNote: text(),
 	},
 	(table) => [
 		index("provider_approval_history_company_idx").on(table.providerCompanyId),

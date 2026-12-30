@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { OpenAPIHono } from "@hono/zod-openapi";
 import { bodyLimit } from "hono/body-limit";
@@ -20,6 +21,7 @@ import {
 	recordBrandingRequest,
 	recordRelistRequest,
 	syncInitialFilingMetadata,
+	settleApprovalHistory,
 } from "@/lib/airside-approval-records.js";
 import {
 	assertNoAuditedCertifications,
@@ -2684,7 +2686,7 @@ airside.openapi(updateClaimBranding, async (c) => {
 	}
 	// A pending claim is still under review, so its branding is part of what
 	// gets approved. Once live, the public pages only change after we approve.
-	const updated = await cdb.transaction(async (tx) => {
+	const { row: updated, notify } = await cdb.transaction(async (tx) => {
 		const [locked] = await tx
 			.select()
 			.from(tables.providerClaim)
@@ -2708,24 +2710,29 @@ airside.openapi(updateClaimBranding, async (c) => {
 						...(body.logoUrl !== undefined ? { logoUrl: body.logoUrl } : {}),
 						...(body.iconUrl !== undefined ? { iconUrl: body.iconUrl } : {}),
 					};
+		if (locked.status === "active") {
+			if (isDeepStrictEqual(locked.pendingBranding, pendingBranding)) {
+				return { row: locked, notify: false };
+			}
+			await recordBrandingRequest(tx, locked, pendingBranding, user.id);
+		}
 		const [row] = await tx
 			.update(tables.providerClaim)
 			.set(changes)
 			.where(eq(tables.providerClaim.id, id))
 			.returning();
-		if (locked.status === "active") {
-			await recordBrandingRequest(tx, locked, pendingBranding, user.id);
-		}
-		return row;
+		return { row, notify: true };
 	});
 	if (!updated) {
 		throw new HTTPException(404, { message: "Claim not found" });
 	}
-	await notifyAirsideFiling({
-		kind: "branding",
-		id: claim.id,
-		providerId: claim.providerId,
-	});
+	if (notify) {
+		await notifyAirsideFiling({
+			kind: "branding",
+			id: claim.id,
+			providerId: claim.providerId,
+		});
+	}
 	return c.json({
 		claim: serializeClaim(
 			{ ...updated, auditReports: claim.auditReports },
@@ -3984,17 +3991,25 @@ airside.openapi(updateModel, async (c) => {
 		if (pending) {
 			const [replaced] = await cdb.transaction(async (tx) => {
 				const [prior] = await tx
-					.delete(tables.providerPriceFiling)
+					.select()
+					.from(tables.providerPriceFiling)
 					.where(
 						and(
 							eq(tables.providerPriceFiling.id, pending.id),
 							eq(tables.providerPriceFiling.status, "pending"),
 						),
 					)
-					.returning();
+					.for("update")
+					.$withCache(false);
 				if (!prior) {
 					return [];
 				}
+				if (isDeepStrictEqual(prior.metadata, updates)) {
+					return [prior];
+				}
+				await tx
+					.delete(tables.providerPriceFiling)
+					.where(eq(tables.providerPriceFiling.id, prior.id));
 				await archivePriceFiling(tx, model, prior, user.id);
 				return await tx
 					.insert(tables.providerPriceFiling)
@@ -4016,12 +4031,14 @@ airside.openapi(updateModel, async (c) => {
 						"The pending change was reviewed in the meantime — reload and edit again.",
 				});
 			}
-			await notifyAirsideFiling({
-				kind: "metadata",
-				id: replaced.id,
-				providerId: model.providerId,
-				modelName: model.modelName,
-			});
+			if (replaced.id !== pending.id) {
+				await notifyAirsideFiling({
+					kind: "metadata",
+					id: replaced.id,
+					providerId: model.providerId,
+					modelName: model.modelName,
+				});
+			}
 			return c.json({
 				model: serializeModel({
 					...model,
@@ -4357,6 +4374,7 @@ airside.openapi(relistModel, async (c) => {
 				);
 			},
 		);
+		await settleApprovalHistory(tx, relistHistory(locked).subject);
 		await preserveListingHistory(tx, locked, "relisting");
 		const [requested] = await tx
 			.update(tables.providerDraftModel)
@@ -4420,12 +4438,13 @@ airside.openapi(withdrawRelist, async (c) => {
 				message: "This model has no relist request under review.",
 			});
 		}
+		const { subject, prior } = relistHistory(locked);
+		await settleApprovalHistory(tx, subject);
 		const [updated] = await tx
 			.update(tables.providerDraftModel)
 			.set({ relistRequestedAt: null, relistRequestedBy: null })
 			.where(eq(tables.providerDraftModel.id, id))
 			.returning();
-		const { subject, prior } = relistHistory(locked);
 		await finishApproval(
 			tx,
 			subject,
@@ -5617,6 +5636,7 @@ airside.openapi(updateRoutingSettings, async (c) => {
 					discountPercent: String(body.discountPercent),
 					marginPercent: String(body.marginPercent),
 					previousMarginPercent: currentMargin,
+					previousDiscountPercent: current?.discountPercent ?? "0",
 					requestedBy: user.id,
 					requestedByPlatform: isAdminAllowlistedEmail(user.email),
 					...(activeClaim.autoApproveFares ? autoApprovedFilingFields() : {}),

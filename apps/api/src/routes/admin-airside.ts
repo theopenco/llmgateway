@@ -11,6 +11,7 @@ import {
 	recordAdminChange,
 	recordApproval,
 	relistHistory,
+	settleApprovalHistory,
 } from "@/lib/airside-approval-records.js";
 import {
 	adminAuditReportsByClaim,
@@ -36,6 +37,7 @@ import {
 	airsideModelMetadataSchema,
 	type AirsideModelMetadataInput,
 	currentMetadataFor,
+	listingMetadataSnapshot,
 } from "@/lib/airside-metadata.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import { relistAirsideListing } from "@/lib/airside-relist.js";
@@ -621,7 +623,9 @@ adminAirside.openapi(approveFiling, async (c) => {
 	const filing = await getPendingFiling(id);
 	const proposed = buildVerificationTarget({
 		...filing.draftModel,
-		...pickCapabilities(filing.metadata ?? {}),
+		...(filing.kind === "metadata"
+			? pickCapabilities(filing.metadata ?? {})
+			: {}),
 	});
 	const metadataWidening =
 		filing.kind === "metadata" &&
@@ -704,6 +708,9 @@ adminAirside.openapi(approveFiling, async (c) => {
 			.update(tables.providerPriceFiling)
 			.set({
 				status: "approved",
+				...(filing.kind === "initial"
+					? { metadata: listingMetadataSnapshot(model) }
+					: {}),
 				reviewedBy: user?.id ?? null,
 				reviewedAt: new Date(),
 			})
@@ -1149,6 +1156,8 @@ adminAirside.openapi(approveBranding, async (c) => {
 				message: "This branding change is no longer awaiting review.",
 			});
 		}
+		const { subject, oldValue, newValue } = brandingHistory(locked, pending);
+		await settleApprovalHistory(tx, subject);
 		const [row] = await tx
 			.update(tables.providerClaim)
 			.set({
@@ -1159,7 +1168,6 @@ adminAirside.openapi(approveBranding, async (c) => {
 			})
 			.where(eq(tables.providerClaim.id, id))
 			.returning();
-		const { subject, oldValue, newValue } = brandingHistory(locked, pending);
 		await finishApproval(
 			tx,
 			subject,
@@ -1210,6 +1218,8 @@ adminAirside.openapi(rejectBranding, async (c) => {
 				message: "This branding change is no longer awaiting review.",
 			});
 		}
+		const { subject, oldValue, newValue } = brandingHistory(locked, pending);
+		await settleApprovalHistory(tx, subject);
 		const [row] = await tx
 			.update(tables.providerClaim)
 			.set({
@@ -1217,7 +1227,6 @@ adminAirside.openapi(rejectBranding, async (c) => {
 			})
 			.where(eq(tables.providerClaim.id, id))
 			.returning();
-		const { subject, oldValue, newValue } = brandingHistory(locked, pending);
 		await finishApproval(
 			tx,
 			subject,
@@ -1902,6 +1911,8 @@ adminAirside.openapi(rejectRelist, async (c) => {
 				message: "This listing has no relist request under review.",
 			});
 		}
+		const { subject, prior } = relistHistory(locked);
+		await settleApprovalHistory(tx, subject);
 		const decidedAt = new Date();
 		const note = reviewNote?.trim() || null;
 		await tx
@@ -1913,7 +1924,6 @@ adminAirside.openapi(rejectRelist, async (c) => {
 				relistReviewNote: note,
 			})
 			.where(eq(tables.providerDraftModel.id, id));
-		const { subject, prior } = relistHistory(locked);
 		await finishApproval(
 			tx,
 			subject,
@@ -1983,6 +1993,11 @@ adminAirside.openapi(revokeClaim, async (c) => {
 				message: "Only active claims can be revoked.",
 			});
 		}
+		await settleApprovalHistory(tx, {
+			providerCompanyId: before.providerCompanyId,
+			type: "branding",
+			subjectId: before.id,
+		});
 		const decidedAt = new Date();
 		await tx
 			.update(tables.providerClaim)
@@ -2110,6 +2125,7 @@ adminAirside.openapi(revokeClaim, async (c) => {
 			.$withCache(false);
 		for (const model of relists) {
 			const { subject, prior } = relistHistory(model);
+			await settleApprovalHistory(tx, subject);
 			await finishApproval(tx, subject, outcome, prior);
 			await tx
 				.update(tables.providerDraftModel)
@@ -3404,6 +3420,7 @@ adminAirside.openapi(setRoutingSettings, async (c) => {
 		const existing = await tx
 			.select({
 				marginPercent: tables.providerRoutingSettings.marginPercent,
+				discountPercent: tables.providerRoutingSettings.discountPercent,
 				modelId: tables.providerRoutingSettings.modelId,
 			})
 			.from(tables.providerRoutingSettings)
@@ -3423,10 +3440,18 @@ adminAirside.openapi(setRoutingSettings, async (c) => {
 			)
 			.for("update")
 			.$withCache(false);
+		const current =
+			existing.find((row) => row.modelId === modelId) ??
+			existing.find((row) => row.modelId === null);
 		const previousMarginPercent =
-			existing.find((row) => row.modelId === modelId)?.marginPercent ??
-			existing.find((row) => row.modelId === null)?.marginPercent ??
-			String(AIRSIDE_BASELINE_MARGIN);
+			current?.marginPercent ?? String(AIRSIDE_BASELINE_MARGIN);
+		const previousDiscountPercent = current?.discountPercent ?? "0";
+		if (
+			Number(previousMarginPercent) === body.marginPercent &&
+			Number(previousDiscountPercent) === body.discountPercent
+		) {
+			return;
+		}
 		const updated = await tx
 			.update(tables.providerRoutingSettings)
 			.set(values)
@@ -3441,6 +3466,7 @@ adminAirside.openapi(setRoutingSettings, async (c) => {
 			...values,
 			...adminFilingFields(userId),
 			previousMarginPercent,
+			previousDiscountPercent,
 			providerId,
 			modelId,
 		});
@@ -3501,6 +3527,7 @@ adminAirside.openapi(deleteRoutingOverride, async (c) => {
 			marginPercent: fallback?.marginPercent ?? String(AIRSIDE_BASELINE_MARGIN),
 			clearsOverride: true,
 			previousMarginPercent: deleted[0].marginPercent,
+			previousDiscountPercent: deleted[0].discountPercent,
 		});
 	});
 	return c.json({ ok: true });

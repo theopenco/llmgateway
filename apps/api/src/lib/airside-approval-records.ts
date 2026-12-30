@@ -2,14 +2,21 @@ import { createHash } from "node:crypto";
 
 import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
-import { and, eq, tables } from "@llmgateway/db";
+import { and, eq, tables, sql } from "@llmgateway/db";
 
+import {
+	legacyListingEventId,
+	staleApprovalHistory,
+} from "./airside-approval-state.js";
 import { listingMetadataSnapshot } from "./airside-metadata.js";
 
 import type { CatalogueTransaction } from "@llmgateway/actions";
 import type { AirsidePendingBranding } from "@llmgateway/db";
 
-type HistoryWrite = Pick<CatalogueTransaction, "insert" | "select" | "update">;
+type HistoryWrite = Pick<
+	CatalogueTransaction,
+	"execute" | "insert" | "select" | "update"
+>;
 type RecordInput = typeof tables.providerApprovalHistory.$inferInsert;
 type Subject = Pick<
 	RecordInput,
@@ -24,7 +31,7 @@ interface Outcome {
 	withdrawnBy?: string;
 }
 
-async function platformActor(tx: HistoryWrite, id?: string | null) {
+export async function platformActor(tx: HistoryWrite, id?: string | null) {
 	if (!id) {
 		return false;
 	}
@@ -37,14 +44,39 @@ async function platformActor(tx: HistoryWrite, id?: string | null) {
 	return Boolean(actor && isAdminAllowlistedEmail(actor.email));
 }
 
-export async function recordApproval(tx: HistoryWrite, entry: RecordInput) {
-	await tx.insert(tables.providerApprovalHistory).values({
+export async function recordApproval(
+	tx: HistoryWrite,
+	entry: RecordInput,
+	preserveExisting = false,
+) {
+	const write = tx.insert(tables.providerApprovalHistory).values({
 		...entry,
 		requestedByPlatform:
 			entry.requestedByPlatform ?? (await platformActor(tx, entry.requestedBy)),
 		withdrawnByPlatform:
 			entry.withdrawnByPlatform ?? (await platformActor(tx, entry.withdrawnBy)),
 	});
+	if (preserveExisting) {
+		const inserted = await write
+			.onConflictDoNothing({ target: tables.providerApprovalHistory.id })
+			.returning({ id: tables.providerApprovalHistory.id });
+		return inserted.length > 0;
+	}
+	await write;
+	return true;
+}
+
+export async function settleApprovalHistory(
+	tx: HistoryWrite,
+	subject: Pick<Subject, "providerCompanyId" | "type" | "subjectId">,
+) {
+	await tx.execute(sql`
+		UPDATE provider_approval_history h
+		SET status = stale.status, decided_at = stale.decided_at, note = stale.note,
+			decision_mode = CASE WHEN stale.status IN ('approved', 'rejected') THEN 'manual' END
+		FROM (${staleApprovalHistory(subject.providerCompanyId, subject)}) stale
+		WHERE h.id = stale.id AND h.status = 'pending'
+	`);
 }
 
 export async function finishApproval(
@@ -70,25 +102,29 @@ export async function finishApproval(
 				eq(t.type, subject.type),
 				eq(t.subjectId, subject.subjectId),
 				eq(t.status, "pending"),
+				subject.type === "relisting" && prior?.requestedAt
+					? eq(t.requestedAt, prior.requestedAt)
+					: undefined,
+				subject.type === "branding" && prior?.newValue
+					? eq(t.newValue, prior.newValue)
+					: undefined,
 			),
 		)
 		.returning({ id: t.id });
 	if (rows.length === 0 && prior) {
-		const prefix = {
-			relisting: "relist",
-			provider_key: "key",
-			branding: "branding",
-		} as const;
-		const legacyType = subject.type as keyof typeof prefix;
-		await recordApproval(tx, {
-			...subject,
-			...decision,
-			...prior,
-			requestedBy: null,
-			...(Object.hasOwn(prefix, legacyType)
-				? { id: `${prefix[legacyType]}:${subject.subjectId}` }
-				: {}),
-		});
+		const id =
+			subject.type === "relisting" && prior.requestedAt
+				? legacyListingEventId("relist", subject.subjectId, prior.requestedAt)
+				: subject.type === "provider_key"
+					? `key:${subject.subjectId}`
+					: subject.type === "branding"
+						? `branding:${subject.subjectId}`
+						: undefined;
+		const entry = { ...subject, ...decision, ...prior, requestedBy: null };
+		const inserted = await recordApproval(tx, { ...entry, id }, Boolean(id));
+		if (!inserted && subject.type === "branding") {
+			await recordApproval(tx, entry);
+		}
 	}
 }
 
@@ -250,6 +286,7 @@ export async function archivePriceFiling(
 				? { ...filing.metadata }
 				: { ...priceSnapshot(filing), ...filing.metadata },
 		note: filing.reviewNote,
+		requestNote: filing.note,
 	});
 }
 
@@ -272,7 +309,7 @@ export async function preserveListingHistory(
 				eq(t.providerCompanyId, model.providerCompanyId),
 				eq(t.type, type),
 				eq(t.subjectId, model.id),
-				eq(t.decidedAt, decidedAt),
+				sql`date_trunc('milliseconds', ${t.decidedAt}) = ${decidedAt.toISOString()}::timestamp`,
 			),
 		)
 		.limit(1)
@@ -281,22 +318,30 @@ export async function preserveListingHistory(
 		return;
 	}
 	const relist = type === "relisting";
-	await recordApproval(tx, {
-		id: `${relist ? "relist" : "delist"}:${model.id}`,
-		providerCompanyId: model.providerCompanyId,
-		providerId: model.providerId,
-		modelName: model.modelName,
-		subjectId: model.id,
-		type,
-		status: relist ? "rejected" : "approved",
-		decidedAt,
-		decisionMode:
-			!relist && model.delistReason === "removed" ? "automatic" : "manual",
-		requestedByPlatform: !relist && model.delistReason !== "removed",
-		oldValue: relist ? { status: "delisted" } : null,
-		newValue: { status: relist ? "active" : "delisted" },
-		note: relist ? model.relistReviewNote : null,
-	});
+	await recordApproval(
+		tx,
+		{
+			id: legacyListingEventId(
+				relist ? "relist" : "delist",
+				model.id,
+				decidedAt,
+			),
+			providerCompanyId: model.providerCompanyId,
+			providerId: model.providerId,
+			modelName: model.modelName,
+			subjectId: model.id,
+			type,
+			status: relist ? "rejected" : "approved",
+			decidedAt,
+			decisionMode:
+				!relist && model.delistReason === "removed" ? "automatic" : "manual",
+			requestedByPlatform: !relist && model.delistReason !== "removed",
+			oldValue: relist ? { status: "delisted" } : null,
+			newValue: { status: relist ? "active" : "delisted" },
+			note: relist ? model.relistReviewNote : null,
+		},
+		true,
+	);
 }
 
 export async function recordBrandingRequest(
@@ -310,6 +355,7 @@ export async function recordBrandingRequest(
 		claim,
 		pendingBranding,
 	);
+	await settleApprovalHistory(tx, subject);
 	if (claim.pendingBranding) {
 		const prior = brandingHistory(claim, claim.pendingBranding);
 		await finishApproval(

@@ -333,6 +333,7 @@ async function applyPublishedPrices(
 					regionPrices: current.regionPrices,
 				},
 				note: MODELS_ENDPOINT_FILING_NOTE,
+				fromModelsEndpoint: true,
 				...autoApprovedFilingFields(),
 			})
 			.returning();
