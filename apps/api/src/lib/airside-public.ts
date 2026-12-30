@@ -115,6 +115,7 @@ const NAMES_CREDENTIAL = new RegExp(
 		"\\b(?:access|auth|secret|security|private)[\\s_-](?:key|token)\\b(?!\\s+exchange)",
 		// Alone or "provided", so an unknown JSON key is not taken for ours.
 		"\\b(?:invalid|incorrect|wrong|unknown|expired)\\s+(?:key|token)(?=\\s*(?:[.,;!)]|$)|\\s+(?:provided|supplied|given)\\b)",
+		"\\b(?:invalid|incorrect|wrong|expired)\\s+(?:key|token)\\s*:",
 	].join("|"),
 	"i",
 );

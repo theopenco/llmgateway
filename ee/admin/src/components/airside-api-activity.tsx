@@ -154,18 +154,23 @@ export function AirsideApiActivity({ companyId }: { companyId: string }) {
 							<Button
 								size="sm"
 								variant="outline"
-								disabled={cursors.length === 0 || isFetching}
-								onClick={() => setCursors((all) => all.slice(0, -1))}
+								disabled={cursors.length === 0}
+								onClick={() => {
+									// Disabled while loading, it would lose the focus.
+									if (!isFetching) {
+										setCursors((all) => all.slice(0, -1));
+									}
+								}}
 							>
 								Newer
 							</Button>
 							<Button
 								size="sm"
 								variant="outline"
-								disabled={!data.pagination.nextCursor || isFetching}
+								disabled={!data.pagination.nextCursor}
 								onClick={() => {
 									const next = data.pagination.nextCursor;
-									if (next) {
+									if (next && !isFetching) {
 										setCursors((all) => [...all, next]);
 									}
 								}}
