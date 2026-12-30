@@ -24,6 +24,8 @@ import {
 	decryptProviderKey,
 } from "@llmgateway/shared/provider-key-crypto";
 
+const suppressEmbeds = 4;
+const ephemeral = 64;
 export const channelCommands = new Hono();
 function fresh(time: string) {
 	return (
@@ -365,7 +367,11 @@ channelCommands.post("/discord", async (c) => {
 	return message
 		? c.json({
 				type: 4,
-				data: { flags: 64, content: message, allowed_mentions: { parse: [] } },
+				data: {
+					flags: ephemeral | suppressEmbeds,
+					content: message,
+					allowed_mentions: { parse: [] },
+				},
 			})
-		: c.json({ type: 5, data: { flags: 64 } });
+		: c.json({ type: 5, data: { flags: ephemeral } });
 });
