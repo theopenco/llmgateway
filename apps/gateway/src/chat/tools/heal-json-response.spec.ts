@@ -87,6 +87,9 @@ describe("healJsonResponse", () => {
 		it.each([
 			`From the '90s: "items[0]": {"a":1}`,
 			`José's "items[0]": {"a":1}`,
+			`Use '"' before "items[0]": {"a":1}`,
+			`The '5"' size: "items[0]": {"a":1}`,
+			`The "'90s" list 'items[0]': {"a":1}`,
 			'[Result: {"a":1}]',
 			`[Here's the answer: {"a":1}]`,
 			`{'items[0]': prose before {"a":1}`,

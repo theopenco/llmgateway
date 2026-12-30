@@ -75,8 +75,12 @@ function extractJsonFromMixedContent(
 		const quote = content[i];
 		if (startsJsonString(content, i) && i >= scannedUntil[quote]) {
 			const end = findStringEnd(content, i, quote);
-			scannedUntil[quote] = end === -1 ? content.length : end;
-			if (end !== -1) {
+			if (end === -1) {
+				scannedUntil[quote] = content.length;
+			} else {
+				// Quotes inside a closed string cannot start another label.
+				scannedUntil["'"] = Math.max(scannedUntil["'"], end);
+				scannedUntil['"'] = Math.max(scannedUntil['"'], end);
 				let after = end;
 				while (after < content.length && WHITESPACE.test(content[after])) {
 					after++;
