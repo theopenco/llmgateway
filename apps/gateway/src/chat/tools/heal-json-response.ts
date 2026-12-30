@@ -70,8 +70,8 @@ function extractJsonFromMixedContent(
 	let scannedUntil = 0;
 	for (let i = 0; i < content.length && attempts < MAX_START_POSITIONS; i++) {
 		// Even a prose wrapper can have a quoted label that looks like JSON.
-		if (i >= scannedUntil && content[i] === '"') {
-			const end = findStringEnd(content, i, '"');
+		if (i >= scannedUntil && startsJsonString(content, i)) {
+			const end = findStringEnd(content, i, content[i]);
 			scannedUntil = end === -1 ? content.length : end;
 			if (end !== -1) {
 				let after = end;
@@ -129,28 +129,18 @@ function extractBalancedJson(content: string, start: number): string | null {
 
 	// Use a stack to track nested structures properly
 	const stack: string[] = [];
-	let inString = false;
-	let escapeNext = false;
-
 	for (let i = start; i < content.length; i++) {
 		const char = content[i];
-
-		if (escapeNext) {
-			escapeNext = false;
-			continue;
-		}
-
 		if (char === "\\") {
-			escapeNext = true;
+			i++;
 			continue;
 		}
-
-		if (char === '"') {
-			inString = !inString;
-			continue;
-		}
-
-		if (inString) {
+		if (startsJsonString(content, i)) {
+			const end = findStringEnd(content, i, char);
+			if (end === -1) {
+				return null;
+			}
+			i = end - 1;
 			continue;
 		}
 
@@ -189,6 +179,17 @@ function findStringEnd(content: string, start: number, quote: string): number {
 		}
 	}
 	return -1;
+}
+
+function startsJsonString(content: string, index: number): boolean {
+	if (content[index] === '"') {
+		return true;
+	}
+	// Apostrophes in words like "here's" do not delimit a string.
+	return (
+		content[index] === "'" &&
+		(index === 0 || !WORD_CHAR.test(content[index - 1]))
+	);
 }
 
 function scanBareKey(content: string, start: number) {

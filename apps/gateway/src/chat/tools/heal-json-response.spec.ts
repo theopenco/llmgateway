@@ -70,6 +70,8 @@ describe("healJsonResponse", () => {
 	describe("mixed content extraction", () => {
 		it.each([
 			"[Note]",
+			"[Editor's note]",
+			`{'note':'a}b',"user":{"name":"x"},"ok":True}`,
 			"  {Note}",
 			"[True]",
 			"[False]",
@@ -84,6 +86,8 @@ describe("healJsonResponse", () => {
 
 		it.each([
 			'[Result: {"a":1}]',
+			`[Here's the answer: {"a":1}]`,
+			`{'items[0]': prose before {"a":1}`,
 			'[{"a":1} is the answer]',
 			'[{"a":1} is the answer',
 			'[{"a":1}, followed by prose]',
@@ -324,6 +328,9 @@ describe("healJsonResponse", () => {
 			'[{"id":1} {"id":2}]',
 			'{"items":[{"id":1} {"id":2}]}',
 			"[[1] [2]]",
+			`{'note':'a}b',"user":{"name":"x"},"ok":True}`,
+			String.raw`{'note':'it\'s } here',"user":{"name":"x"},"ok":True}`,
+			`['a]b',{"name":"x"},True]`,
 			'{user:{"name":"a"},items',
 			`{"user":{"name":"a"},'items':'ab`,
 			'{"user":{"name":"a"},"ok":True}',
