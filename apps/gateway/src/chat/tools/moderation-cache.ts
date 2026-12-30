@@ -13,6 +13,27 @@ export interface CachedModerationResult {
 	category_applied_input_types?: Record<string, string[]>;
 }
 
+/**
+ * Categories `omni-moderation-latest` scores for text and images alike; an
+ * image gets 0 where a category does not apply. Without all of them a verdict
+ * says nothing about the missing ones, so it is never cached or reused.
+ */
+const EXPECTED_SCORE_CATEGORIES = [
+	"harassment",
+	"harassment/threatening",
+	"hate",
+	"hate/threatening",
+	"illicit",
+	"illicit/violent",
+	"self-harm",
+	"self-harm/instructions",
+	"self-harm/intent",
+	"sexual",
+	"sexual/minors",
+	"violence",
+	"violence/graphic",
+];
+
 const KEY_PREFIX = "content-filter-moderation:v1:";
 export const MODERATION_CACHE_TTL_SECONDS = 60 * 60;
 /** Redis is an optimization here: past this, moderate as if it missed. */
@@ -54,10 +75,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parseCachedResult(raw: string): CachedModerationResult | undefined {
 	const parsed: unknown = JSON.parse(raw);
-	if (!isRecord(parsed) || !isRecord(parsed.category_scores)) {
-		return undefined;
-	}
-	return parsed as CachedModerationResult;
+	return isCompleteModerationResult(parsed) ? parsed : undefined;
 }
 
 /** The fields worth caching; drops anything else the response carried. */
@@ -125,10 +143,6 @@ export async function readModerationCache(
 			}
 			try {
 				const parsed = parseCachedResult(value);
-				if (isImage && !isCompleteImageModerationResult(parsed)) {
-					corrupt++;
-					return undefined;
-				}
 				corrupt += parsed ? 0 : 1;
 				return parsed;
 			} catch {
@@ -161,10 +175,13 @@ export async function readModerationCache(
 	}
 }
 
-/** Store fresh verdicts without holding up the request. */
+/** Store complete fresh verdicts without holding up the request. */
 export function writeModerationCache(
-	entries: { key: string; result: CachedModerationResult }[],
+	verdicts: { key: string; result: CachedModerationResult }[],
 ): void {
+	const entries = verdicts.filter(({ result }) =>
+		isCompleteModerationResult(result),
+	);
 	if (
 		entries.length === 0 ||
 		redisClient.status !== "ready" ||
@@ -222,7 +239,11 @@ export function imageModerationCacheKey(
 		.digest("hex");
 	return prefix + digest;
 }
-export function isCompleteImageModerationResult(
+function isScore(value: unknown): boolean {
+	return typeof value === "number" && value >= 0 && value <= 1;
+}
+/** Whether a verdict has a valid score for every expected category. */
+function isCompleteModerationResult(
 	result: unknown,
 ): result is CachedModerationResult {
 	if (
@@ -232,10 +253,10 @@ export function isCompleteImageModerationResult(
 	) {
 		return false;
 	}
-	const scores = Object.values(result.category_scores);
+	const scores = result.category_scores;
 	return (
-		scores.length > 0 &&
-		scores.every(Number.isFinite) &&
+		EXPECTED_SCORE_CATEGORIES.every((name) => isScore(scores[name])) &&
+		Object.values(scores).every(isScore) &&
 		(result.categories === undefined ||
 			(isRecord(result.categories) &&
 				Object.values(result.categories).every(

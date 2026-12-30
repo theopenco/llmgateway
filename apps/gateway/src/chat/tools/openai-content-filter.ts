@@ -31,7 +31,6 @@ import {
 	writeModerationCache,
 	type CachedModerationResult,
 	imageModerationCacheKey,
-	isCompleteImageModerationResult,
 } from "./moderation-cache.js";
 import { SharedImageModeration } from "./shared-image-moderation.js";
 
@@ -707,8 +706,8 @@ async function runOpenAIContentFilterRequest(
 			if (
 				writeKey &&
 				!signal.aborted &&
-				result.response.results.length === 1 &&
-				isCompleteImageModerationResult(verdict)
+				verdict &&
+				result.response.results.length === 1
 			) {
 				writeModerationCache([{ key: writeKey, result: verdict }]);
 			}

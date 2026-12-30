@@ -214,6 +214,8 @@ for (const [name, [settings, body, options = {}]] of Object.entries({
 	],
 	"answered-before": [OPENAI, say("judge:harmful"), { coldOnly: false }],
 	"picture-answered-before": [OPENAI, show("", "sexual"), { coldOnly: false }],
+	"partial-before": [OPENAI, say("judge:partial"), { coldOnly: false }],
+	"picture-partial-before": [OPENAI, show("", "partial"), { coldOnly: false }],
 	"answered-in-part": [
 		OPENAI,
 		say(`${LONG}judge:middling`),

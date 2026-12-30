@@ -345,16 +345,25 @@ pub fn picture_cache_key(secret: str, organization_id: str, model: str, endpoint
     .Some("$prefix${std.enc.hex_32(mac.finish())}")
 }
 
-priv fn complete_picture(json: str) -> bool {
+/// The categories `omni-moderation-latest` scores, for texts and pictures alike: a picture gets 0 where one does not apply.
+/// Without all of them a verdict says nothing about the missing ones, so it is neither kept nor used again.
+priv const EXPECTED_SCORES: [str; 13] = [
+    "harassment", "harassment/threatening", "hate", "hate/threatening", "illicit", "illicit/violent", "self-harm",
+    "self-harm/instructions", "self-harm/intent", "sexual", "sexual/minors", "violence", "violence/graphic",
+]
+
+/// `isCompleteModerationResult`
+priv fn is_complete(json: str) -> bool {
     let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return false }
     let item = doc.root()
     let .Some(flagged) = item.get("flagged") else { return false }
     let .Some(scores) = item.get("category_scores") else { return false }
-    if !flagged.is_bool() || !scores.is_object() || scores.len() == 0 { return false }
+    if !flagged.is_bool() || !scores.is_object() { return false }
+    for i in 0..EXPECTED_SCORES.len() { if scores.get(EXPECTED_SCORES[i]) is .None { return false } }
     let fields = scores.fields()
     while fields.next(scores) is .Some(field) {
-        if !field.value.is_number() || field.value.as_f64() is .None { return false }
-        if field.value.as_f64() is .Some(number) && !number.is_finite() { return false }
+        let .Some(score) = field.value.as_f64() else { return false }
+        if !field.value.is_number() || !(score >= 0.0 && score <= 1.0) { return false }
     }
     if item.get("categories") is .Some(categories) {
         if !categories.is_object() { return false }
@@ -384,7 +393,7 @@ priv fn cached_picture(model: str, hit: Result) -> Said {
 }
 
 priv fn picture_write(name: str, said: Said) -> Option<Vec<str>> {
-    if !said.is_ok || said.results.len() != 1 || !complete_picture(said.results[0].json) { return .None }
+    if !said.is_ok || said.results.len() != 1 || !is_complete(said.results[0].json) { return .None }
     .Some(["set", name.clone(), said.results[0].kept.clone(), "EX", CACHE_SECONDS.clone()])
 }
 
@@ -411,37 +420,76 @@ priv fn decode_cache(reply: gateway.desk.Reply, count: u64, is_image: bool) -> O
     let found: Vec<Option<Result>> = []
     for i in 0..count {
         let text: Option<str> = if values.get_view(i) is .Some(value) { value.text() } else { .None }
-        found.push(if text is .Some(json) && (!is_image || complete_picture(json)) { kept_result(json, is_image) } else { .None })
+        found.push(if text is .Some(json) && is_complete(json) { kept_result(json, is_image) } else { .None })
     }
     .Some(found)
 }
 
+priv const WHOLE: str = r#"{"flagged":true,"category_scores":{"harassment":0,"harassment/threatening":0,"hate":0,"hate/threatening":0,"illicit":0,"illicit/violent":0,"self-harm":0,"self-harm/instructions":0,"self-harm/intent":0,"sexual":0,"sexual/minors":0,"violence":0.9,"violence/graphic":1}}"#
+
+priv fn answer_with(results: Vec<str>) -> Said {
+    let list = std.bytes.Bytes.new()
+    for result in results {
+        if list.len() > 0 { list.push_byte(',') }
+        list.push_str(result)
+    }
+    read_answer("{\"results\":[${list.into_str_lossy()}]}", true) ?? Said {}
+}
+
+priv fn cache_reply(json: str) -> gateway.desk.Reply { .List([.Text(std.bytes.of_str(json))]) }
+
 test "a picture verdict is remembered with expiry and answers a cache hit" {
-    let answer = r#"{"results":[{"flagged":true,"category_scores":{"violence":0.9},"extra":"ignored"}]}"#
-    let .Some(said) = read_answer(answer, true) else { assert false; return }
+    let said = answer_with([WHOLE.replace("{\"flagged\"", "{\"extra\":\"ignored\",\"flagged\"")])
     let .Some(command) = picture_write("key", said) else { assert false; return }
-    assert command == ["set", "key", r#"{"flagged":true,"category_scores":{"violence":0.9}}"#, "EX", "3600"]
-    let reply: gateway.desk.Reply = .List([.Text(std.bytes.of_str(command[2]))])
-    let .Some(values) = decode_cache(reply, 1, true) else { assert false; return }
+    assert command == ["set", "key", WHOLE.clone(), "EX", "3600"]
+    let .Some(values) = decode_cache(cache_reply(command[2]), 1, true) else { assert false; return }
     let .Some(hit) = values[0] else { assert false; return }
     let warm = cached_picture("model", hit)
     assert warm.is_ok && warm.cached && warm.results[0].scored.is_image && warm.results[0].scored.flagged
-    assert warm.results[0].scored.scores == [("violence", 0.9)]
+    assert warm.results[0].scored.scores.len() == 13 && warm.results[0].scored.scores[11] == ("violence", 0.9)
     assert picture_write("key", Said {}).is_none()
 }
 
-test "a broken picture cache entry misses and a Redis failure is unavailable" {
-    let broken: gateway.desk.Reply = .List([.Text(std.bytes.of_str(r#"{"category_scores":{}}"#))])
-    let .Some(values) = decode_cache(broken, 1, true) else { assert false; return }
-    assert values[0].is_none()
+test "a verdict without every valid score is neither kept nor used again" {
+    let broken: Vec<str> = [
+        "{}", "null", "{", r#"{"category_scores":{}}"#, r#"{"flagged":false,"category_scores":{"violence":0.01}}"#,
+        WHOLE.replace("\"flagged\":true,", ""),
+        WHOLE.replace("\"sexual/minors\":0,", ""),
+        WHOLE.replace("\"sexual/minors\"", "\"other\""),
+        WHOLE.replace("0.9", "null"), WHOLE.replace("0.9", "\"0.9\""), WHOLE.replace("0.9", "-0.1"), WHOLE.replace("0.9", "1.1"), WHOLE.replace("0.9", "1e999"),
+    ]
+    for json in broken {
+        for is_image in [true, false] {
+            let .Some(values) = decode_cache(cache_reply(json), 1, is_image) else { assert false; return }
+            assert values[0].is_none()
+        }
+        if json == "{" { continue }
+        assert picture_write("key", answer_with([json.clone()])).is_none()
+        let said = answer_with([WHOLE.clone(), json.clone(), WHOLE.clone()])
+        let commands = text_writes(["a", "b", "c", "d"], [0, 2, 3], said.results)
+        assert commands.len() == 2 && commands[0][1] == "a" && commands[1][1] == "d"
+    }
     assert decode_cache(.Error("unavailable"), 1, true).is_none()
+}
+
+test "a whole verdict on a text answers from the cache" {
+    let .Some(values) = decode_cache(cache_reply(WHOLE), 1, false) else { assert false; return }
+    let .Some(hit) = values[0] else { assert false; return }
+    assert hit.json == WHOLE && !hit.scored.is_image && hit.scored.flagged && hit.scored.scores.len() == 13
 }
 
 priv fn kept_result(json: str, is_image: bool) -> Option<Result> {
     let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .None }
-    if !doc.root().is_object() { return .None }
-    let scores = doc.root().get("category_scores")?
-    if scores.is_object() { .Some(result_of(doc.root(), is_image)) } else { .None }
+    .Some(result_of(doc.root(), is_image))
+}
+
+/// What to keep of fresh verdicts on the pieces the cache did not know, which stand in the order of `missing`.
+priv fn text_writes(keys: Vec<str>, missing: Vec<u64>, results: Vec<Result>) -> Vec<Vec<str>> {
+    let commands: Vec<Vec<str>> = []
+    for at in 0..missing.len() {
+        if is_complete(results[at].json) { commands.push(["set", keys[missing[at]].clone(), results[at].kept.clone(), "EX", CACHE_SECONDS.clone()]) }
+    }
+    commands
 }
 
 /// `runCachedTextModeration`: only the pieces the cache does not know go out, in one call.
@@ -464,9 +512,8 @@ pub fn read_text(mut d: gateway.desk.Desk, about: About, pieces: Vec<str>, until
         if has_hits && said.ends is .Some(error) && error.kind == "timeout" { said = failed(gateway.safety_calls.timed_out(.OpenAi, .Some("text"))) }
         let is_aligned = said.results.len() == missing.len()
         if cached is .Some(_) && said.is_ok && is_aligned {
-            let commands: Vec<Vec<str>> = []
-            for at in 0..missing.len() { commands.push(["set", keys[missing[at]].clone(), said.results[at].kept.clone(), "EX", CACHE_SECONDS.clone()]) }
-            gateway.desk.later(d, .Redis(commands))
+            let commands = text_writes(keys, missing, said.results)
+            if !commands.is_empty() { gateway.desk.later(d, .Redis(commands)) }
         }
         if !has_hits || said.ends is .Some(_) { return said }
         fresh = .Some(said)

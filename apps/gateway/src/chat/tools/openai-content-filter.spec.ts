@@ -1356,6 +1356,37 @@ describe("moderation throughput", () => {
 		);
 	}
 
+	function completeScores(
+		scores: Record<string, number> = {},
+	): Record<string, number> {
+		return {
+			harassment: 0,
+			"harassment/threatening": 0,
+			hate: 0,
+			"hate/threatening": 0,
+			illicit: 0,
+			"illicit/violent": 0,
+			"self-harm": 0,
+			"self-harm/instructions": 0,
+			"self-harm/intent": 0,
+			sexual: 0,
+			"sexual/minors": 0,
+			violence: 0,
+			"violence/graphic": 0,
+			...scores,
+		};
+	}
+	const { "sexual/minors": _missing, ...withoutMinors } = completeScores();
+	const INCOMPLETE_SCORES: [string, Record<string, number>][] = [
+		["one score", { violence: 0.01 }],
+		["one category missing", withoutMinors],
+		["an unknown category for a missing one", { ...withoutMinors, other: 0 }],
+		["a null score", completeScores({ sexual: Number.NaN })],
+		["a text score", completeScores({ sexual: "0.1" as unknown as number })],
+		["a negative score", completeScores({ sexual: -0.1 })],
+		["a score above one", completeScores({ sexual: 1.1 })],
+	];
+
 	function rateLimited(headers: Record<string, string> = {}) {
 		return new Response(
 			JSON.stringify({
@@ -1600,7 +1631,7 @@ describe("moderation throughput", () => {
 			const fetchSpy = vi
 				.spyOn(globalThis, "fetch")
 				.mockImplementation(async () =>
-					moderationResponse([{ violence: 0.9 }]),
+					moderationResponse([completeScores({ violence: 0.9 })]),
 				);
 			const first = picture("first picture");
 			const fresh = await checkOpenAIContentFilter([first], CONTEXT);
@@ -1616,7 +1647,7 @@ describe("moderation throughput", () => {
 				JSON.stringify({
 					flagged: false,
 					categories: {},
-					category_scores: { violence: 0.9 },
+					category_scores: completeScores({ violence: 0.9 }),
 				}),
 			);
 			expect(fresh.flagged).toBe(true);
@@ -1657,7 +1688,7 @@ describe("moderation throughput", () => {
 				.mockImplementation(async (_input, init) =>
 					bearer(init) === "Bearer token-key-a"
 						? rateLimited({ "retry-after-ms": "30000" })
-						: moderationResponse([{ violence: 0.9 }]),
+						: moderationResponse([completeScores({ violence: 0.9 })]),
 				);
 			const first = picture("retry picture");
 			expect((await checkOpenAIContentFilter([first], CONTEXT)).flagged).toBe(
@@ -1726,7 +1757,7 @@ describe("moderation throughput", () => {
 				.spyOn(globalThis, "fetch")
 				.mockImplementationOnce(async () => moderationResponse([]))
 				.mockImplementation(async () =>
-					moderationResponse([{ violence: 0.9 }]),
+					moderationResponse([completeScores({ violence: 0.9 })]),
 				);
 			const first = picture("incomplete verdict");
 			await checkOpenAIContentFilter([first], CONTEXT);
@@ -1773,7 +1804,7 @@ describe("moderation throughput", () => {
 			const upstream = vi
 				.spyOn(globalThis, "fetch")
 				.mockImplementation(async () =>
-					moderationResponse([{ violence: 0.9 }]),
+					moderationResponse([completeScores({ violence: 0.9 })]),
 				);
 			expect((await checkOpenAIContentFilter([first], CONTEXT)).flagged).toBe(
 				true,
@@ -1787,6 +1818,43 @@ describe("moderation throughput", () => {
 			).toBe(true);
 			expect(upstream).toHaveBeenCalledTimes(1);
 		});
+
+		it.each(INCOMPLETE_SCORES)(
+			"neither reuses nor remembers a picture verdict with %s",
+			async (_name, scores) => {
+				const first = picture("incomplete scores");
+				const key = imageModerationCacheKey(
+					CONTEXT.organizationId,
+					"omni-moderation-latest",
+					"https://api.openai.com/v1/moderations",
+					first.content[0]!.image_url.url,
+				)!;
+				const stored = JSON.stringify({
+					flagged: false,
+					category_scores: scores,
+				});
+				await redisClient.set(key, stored);
+				const upstream = vi
+					.spyOn(globalThis, "fetch")
+					.mockImplementation(async () => moderationResponse([scores]));
+				const checks = [
+					await checkOpenAIContentFilter([first], CONTEXT),
+					await checkOpenAIContentFilter([first], CONTEXT),
+				];
+				expect(upstream).toHaveBeenCalledTimes(2);
+				expect(checks.every(({ responses }) => !responses[0]?.cached)).toBe(
+					true,
+				);
+				expect(await redisClient.get(key)).toBe(stored);
+				upstream.mockImplementation(async () =>
+					moderationResponse([completeScores({ sexual: 0.9 })]),
+				);
+				expect((await checkOpenAIContentFilter([first], CONTEXT)).flagged).toBe(
+					true,
+				);
+				expect(upstream).toHaveBeenCalledTimes(3);
+			},
+		);
 
 		it("collects all reasons in a check and escalates after an earlier warning", async () => {
 			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
@@ -1947,7 +2015,10 @@ describe("moderation throughput", () => {
 							? { error: { message: "must not be logged" } }
 							: {
 									results: [
-										{ flagged: false, category_scores: { violence: 0.1 } },
+										{
+											flagged: false,
+											category_scores: completeScores({ violence: 0.1 }),
+										},
 									],
 								},
 					),
@@ -2046,7 +2117,7 @@ describe("moderation throughput", () => {
 			const fetchSpy = vi
 				.spyOn(globalThis, "fetch")
 				.mockImplementation(async () =>
-					moderationResponse([{ violence: 0.9 }]),
+					moderationResponse([completeScores({ violence: 0.9 })]),
 				);
 			const first = await checkOpenAIContentFilter(
 				[{ role: "user", content: "cache me" }],
@@ -2092,12 +2163,18 @@ describe("moderation throughput", () => {
 					"omni-moderation-latest",
 					chunks[1]!,
 				),
-				JSON.stringify({ flagged: true, category_scores: { marker: 1 } }),
+				JSON.stringify({
+					flagged: true,
+					category_scores: completeScores({ violence: 0.9 }),
+				}),
 			);
 			const fetchSpy = vi
 				.spyOn(globalThis, "fetch")
 				.mockImplementation(async () =>
-					moderationResponse([{ marker: 0 }, { marker: 2 }]),
+					moderationResponse([
+						completeScores({ violence: 0.1 }),
+						completeScores({ violence: 0.2 }),
+					]),
 				);
 
 			const result = await checkOpenAIContentFilter(LONG_MESSAGES, CONTEXT);
@@ -2107,13 +2184,57 @@ describe("moderation throughput", () => {
 				chunks[0],
 				chunks[2],
 			]);
-			expect(result.results.map((r) => r.category_scores?.marker)).toEqual([
-				0, 1, 2,
+			expect(result.results.map((r) => r.category_scores?.violence)).toEqual([
+				0.1, 0.9, 0.2,
 			]);
 			expect(result.flagged).toBe(true);
 			expect(result.upstreamRequestId).toBe("req-upstream");
 			await vi.waitFor(async () => expect(await cacheKeys()).toHaveLength(3));
 		});
+
+		it.each(INCOMPLETE_SCORES)(
+			"neither reuses nor remembers a chunk verdict with %s",
+			async (_name, scores) => {
+				const [first, second, third] = buildOpenAIContentFilterTextChunks(
+					LONG_MESSAGES,
+					"latest_turn",
+				);
+				const keyOf = (chunk: string) =>
+					moderationCacheKey(
+						CONTEXT.organizationId,
+						"omni-moderation-latest",
+						chunk,
+					);
+				await redisClient.set(
+					keyOf(first!),
+					JSON.stringify({ flagged: false, category_scores: scores }),
+				);
+				const fetchSpy = vi
+					.spyOn(globalThis, "fetch")
+					.mockImplementationOnce(async () =>
+						moderationResponse([completeScores(), scores, completeScores()]),
+					)
+					.mockImplementation(async () =>
+						moderationResponse([completeScores({ sexual: 0.9 })]),
+					);
+
+				await checkOpenAIContentFilter(LONG_MESSAGES, CONTEXT);
+				expect(bodyInput(fetchSpy.mock.calls[0]![1])).toEqual([
+					first,
+					second,
+					third,
+				]);
+				await vi.waitFor(async () =>
+					expect((await cacheKeys()).sort()).toEqual(
+						[keyOf(first!), keyOf(third!)].sort(),
+					),
+				);
+
+				const again = await checkOpenAIContentFilter(LONG_MESSAGES, CONTEXT);
+				expect(bodyInput(fetchSpy.mock.calls[1]![1])).toEqual([second]);
+				expect(again.flagged).toBe(true);
+			},
+		);
 
 		it("keeps a cached violation when the misses run out of time", async () => {
 			vi.spyOn(logger, "error").mockImplementation(() => {});
@@ -2127,7 +2248,10 @@ describe("moderation throughput", () => {
 					"omni-moderation-latest",
 					chunks[1]!,
 				),
-				JSON.stringify({ category_scores: { violence: 0.99 } }),
+				JSON.stringify({
+					flagged: true,
+					category_scores: completeScores({ violence: 0.99 }),
+				}),
 			);
 			vi.spyOn(globalThis, "fetch").mockRejectedValue(
 				new DOMException("signal timed out", "TimeoutError"),
@@ -2149,7 +2273,7 @@ describe("moderation throughput", () => {
 					"omni-moderation-latest",
 					"user: all cached",
 				),
-				JSON.stringify({ category_scores: {} }),
+				JSON.stringify({ flagged: false, category_scores: completeScores() }),
 			);
 			const fetchSpy = vi.spyOn(globalThis, "fetch");
 			const controller = new AbortController();
@@ -2211,7 +2335,7 @@ describe("moderation throughput", () => {
 			).toBe(true);
 
 			vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
-				moderationResponse([{ violence: 0.2 }]),
+				moderationResponse([completeScores({ violence: 0.2 })]),
 			);
 			await checkOpenAIContentFilter([{ role: "user", content: text }], {
 				...CONTEXT,

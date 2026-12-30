@@ -611,7 +611,22 @@ describe("content filter image calls", () => {
 		test("a cached flagged image still blocks another request", async () => {
 			await configure(SETUPS[0][1]);
 			const repeat = image("repeat flagged image");
-			images[repeat] = scored(VIOLENT_IMAGE);
+			// Only a verdict with every category is cached.
+			images[repeat] = scored({
+				harassment: 0,
+				"harassment/threatening": 0,
+				hate: 0,
+				"hate/threatening": 0,
+				illicit: 0,
+				"illicit/violent": 0,
+				"self-harm": 0,
+				"self-harm/instructions": 0,
+				"self-harm/intent": 0,
+				sexual: 0,
+				"sexual/minors": 0,
+				"violence/graphic": 0,
+				...VIOLENT_IMAGE,
+			});
 			expect(await finishReason(await chat("image-cache-cold", [repeat]))).toBe(
 				"content_filter",
 			);

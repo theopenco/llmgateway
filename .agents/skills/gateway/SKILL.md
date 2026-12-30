@@ -304,9 +304,9 @@ A rejected internal-only key is swapped once. An incomplete OpenAI check logs
 once per request and again only if a later check escalates from warning to error.
 The log carries organization, input type, status and known codes, not upstream
 messages. `content_filter_moderation_outcome_total`
-counts outcomes per text batch or picture, not per attempt. Text chunks and
-complete inline picture verdicts live in Redis for an hour, keyed by org-scoped
-HMAC. Picture keys include the image bytes, MIME type, model and moderation
+counts outcomes per text batch or picture, not per attempt. Text chunk and
+inline picture verdicts live in Redis for an hour, keyed by org-scoped HMAC. Only
+a verdict with a valid score for every category is stored or reused. Picture keys include the image bytes, MIME type, model and moderation
 endpoint. Cache hits apply current thresholds; mutable image URLs aren't cached.
 
 The env filter, the deciding check and the shadows of a request share one OpenAI
