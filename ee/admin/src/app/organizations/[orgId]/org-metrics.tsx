@@ -275,7 +275,7 @@ export function OrgMetricsSection({ orgId }: { orgId: string }) {
 					accent="purple"
 				/>
 				<MetricCard
-					label="Most Used Model (by cost)"
+					label="Most Used Mapping (by cost)"
 					value={metrics.mostUsedModel ?? "—"}
 					subtitle={
 						metrics.mostUsedModel

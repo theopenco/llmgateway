@@ -283,7 +283,7 @@ export function ProjectMetricsSection({
 					accent="purple"
 				/>
 				<MetricCard
-					label="Most Used Model (by cost)"
+					label="Most Used Mapping (by cost)"
 					value={metrics.mostUsedModel ?? "—"}
 					subtitle={
 						metrics.mostUsedModel
