@@ -135,7 +135,7 @@ const imageGenerationsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure), Seedream 5.5 and Gemini Nano Banana 3. `transparent` requires `png` output (or `webp` on GPT Image). QuiverAI Arrow receives it as a prompt hint. Ignored by other models.",
+				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure), Seedream 5.5, Gemini Nano Banana 3 and Qwen Image 3.5. `transparent` requires `png` output (or `webp` on GPT Image). QuiverAI Arrow receives it as a prompt hint. Ignored by other models.",
 			example: "transparent",
 		}),
 		output_format: z
@@ -1336,7 +1336,7 @@ const imageEditsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Seedream 5.5 applies it natively; `transparent` requires `png`. Gemini Nano Banana 3 applies it natively: `transparent` returns a PNG, `auto` a PNG or JPEG. Other providers only receive it as a prompt hint.",
+				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Seedream 5.5 applies it natively; `transparent` requires `png`. Gemini Nano Banana 3 applies it natively: `transparent` returns a PNG, `auto` a PNG or JPEG. Qwen Image 3.5 returns an RGBA PNG for `transparent`. Other providers only receive it as a prompt hint.",
 			example: "transparent",
 		}),
 		input_fidelity: z.enum(["high", "low"]).optional().openapi({
