@@ -14,7 +14,10 @@ import {
 
 import { db, eq, shortid, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
+import {
+	getClientIpFromContext,
+	getIpRateLimitBucket,
+} from "@llmgateway/shared/client-ip";
 import { getRateLimitHeaders } from "@llmgateway/shared/rate-limit-headers";
 
 import type { AirsideActor } from "@/lib/airside-api-keys.js";
@@ -200,7 +203,7 @@ async function limitWrongKeys(
 			WRONG_KEY_CODES.has(error.code)
 		) {
 			const { state, reset } = await consumeRateLimitWindow(
-				rateLimitKey(`wrong_key:${address}`),
+				rateLimitKey(`wrong_key:${getIpRateLimitBucket(address)}`),
 				AIRSIDE_API_LIMITS.wrongKeysPerMinute,
 				MINUTE_SECONDS,
 			);

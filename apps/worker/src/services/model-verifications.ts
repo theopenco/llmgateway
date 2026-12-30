@@ -788,14 +788,15 @@ export async function processNextModelVerification(
 			});
 			return true;
 		}
-		const reason = redactToken(
-			(error instanceof Error ? error.message : String(error)).slice(0, 500),
-			token,
-		);
+		const messageOf = (cause: unknown) =>
+			redactToken(
+				(cause instanceof Error ? cause.message : String(cause)).slice(0, 500),
+				token,
+			);
 		// Carriers read this: any other error may tell about our systems.
 		const feedback =
 			infrastructureError || error instanceof ProviderConfigError
-				? reason
+				? messageOf(infrastructureError ?? error)
 				: INTERNAL_FAILURE_FEEDBACK;
 		checks =
 			infrastructureError || (isDailyModelVerification(job) && !token)
@@ -834,7 +835,7 @@ export async function processNextModelVerification(
 		logger.warn("Airside model verification failed", {
 			verificationId: job.id,
 			providerId: job.target.providerId,
-			error: reason,
+			error: messageOf(error),
 		});
 	}
 	return true;

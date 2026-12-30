@@ -112,25 +112,33 @@ const checkStatus = z.enum([
 const NAMES_CREDENTIAL = new RegExp(
 	[
 		"api[\\s_-]?key|credential|bearer|unauthori[sz]ed|authenticat",
-		"\\b(?:access|auth|secret|security|private)[\\s_-](?:key|token)\\b",
+		"\\b(?:access|auth|secret|security|private)[\\s_-](?:key|token)\\b(?!\\s+exchange)",
 		// Alone or "provided", so an unknown JSON key is not taken for ours.
 		"\\b(?:invalid|incorrect|wrong|unknown|expired)\\s+(?:key|token)(?=\\s*(?:[.,;!)]|$)|\\s+(?:provided|supplied|given)\\b)",
 	].join("|"),
 	"i",
 );
-/** Common key prefixes, JWTs, keys masked with stars, and long random text. */
+/**
+ * Common key prefixes, JWTs, keys masked with stars, and long random text. Some
+ * prefixes also start model names, so those need a random part behind them.
+ */
 const KEY_SHAPED = new RegExp(
 	[
-		"\\b(?:sk|pk|rk|key|gsk|xai|nvapi|hf)[-_](?=[\\w.…*-]*\\d)[\\w.…*-]{6,}",
+		"\\b(?:sk|pk|rk|gsk|nvapi)[-_](?=[\\w.…*-]*\\d)[\\w.…*-]{6,}",
+		"\\b(?:key|xai|hf)[-_](?=[a-z]*[A-Z\\d])[A-Za-z0-9]{24,}",
 		"\\bAIza[\\w-]{8,}",
 		"\\beyJ[\\w-]{4,}(?:\\.[\\w-]+){1,2}",
 		"[\\w-]{2,}\\*{3,}[\\w-]*|\\*{3,}[\\w-]{2,}",
-		"\\b(?=[A-Za-z]*\\d)(?=\\d*[A-Za-z])[A-Za-z0-9]{24,}\\b",
+		"\\b(?=[a-z\\d]*[A-Z])(?=[A-Z\\d]*[a-z])(?=[A-Za-z]*\\d)[A-Za-z0-9]{24,}\\b",
+		"\\b[0-9a-f]{32,}\\b",
 	].join("|"),
 	"g",
 );
 const CREDENTIAL_REFUSED =
 	"Your API refused our credential. Your own logs hold its answer.";
+
+/** Outcomes are shorter; the patterns are slow on very long text. */
+const MAX_OUTCOME_LENGTH = 1000;
 
 /**
  * The outcome of one of our test requests may quote the provider's answer. The
@@ -141,9 +149,10 @@ function testOutcome<T extends string | null | undefined>(text: T): T | string {
 	if (!text) {
 		return text;
 	}
-	return NAMES_CREDENTIAL.test(text)
+	const outcome = text.slice(0, MAX_OUTCOME_LENGTH);
+	return NAMES_CREDENTIAL.test(outcome)
 		? CREDENTIAL_REFUSED
-		: text.replace(KEY_SHAPED, "[hidden]");
+		: outcome.replace(KEY_SHAPED, "[hidden]");
 }
 
 export const publicPreflightSchema = z.object({

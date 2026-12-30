@@ -1211,6 +1211,7 @@ it.each([401, 402, 404])(
 				Response.json({ error: "operator rejection" }, { status }),
 			),
 		);
+		let breaks = false;
 		const runner = async (options: RunModelVerificationOptions) => {
 			await expect(
 				options.fetchImplementation!(
@@ -1218,6 +1219,9 @@ it.each([401, 402, 404])(
 					{ method: "POST", body: JSON.stringify({ messages: [] }) },
 				),
 			).rejects.toThrow("Airside gateway inference is unavailable");
+			if (breaks) {
+				throw new Error("The runner broke afterwards");
+			}
 			return {
 				passed: false,
 				summary: "Failed",
@@ -1242,6 +1246,7 @@ it.each([401, 402, 404])(
 				.set({ attempts: 2 })
 				.where(eq(tables.providerModelVerification.id, verificationId));
 			await resetModelVerificationGatewayPause();
+			breaks = true;
 			await processNextModelVerification(runner);
 			const job = (await db.query.providerModelVerification.findFirst({
 				where: { id: { eq: verificationId } },

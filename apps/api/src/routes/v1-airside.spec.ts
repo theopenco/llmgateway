@@ -79,6 +79,26 @@ afterEach(async () => {
 	await deleteAll();
 });
 
+const failedPreflight = (text: string) =>
+	publicPreflight({
+		id: "run",
+		status: "failed",
+		checks: [
+			{
+				id: "basic",
+				label: "Basic completion",
+				status: "failed",
+				feedback: text,
+				optionalWarnings: [text],
+			},
+		],
+		summary: text,
+		demotedCapabilities: null,
+		createdAt: "",
+		startedAt: null,
+		completedAt: null,
+	});
+
 /** The largest number, which stands for every stored price beyond it. */
 const HUGEST = `17976931348623157${"0".repeat(292)}`;
 const HUGEST_PER_MILLION = `${HUGEST}000000`;
@@ -535,7 +555,15 @@ describe("Airside API keys at the door", () => {
 		expect((await from("203.0.113.8", "llmgair_unknown")).status).toBe(401);
 		const created = await seedAirsideKey(own);
 		expect((await from("203.0.113.7", created.token)).status).toBe(200);
-		await redisClient.del(counter, "airside_api:wrong_key:203.0.113.8");
+		await from("2001:db8:1:2::1", "llmgair_unknown");
+		await from("2001:db8:1:2::2", "llmgair_unknown");
+		const network = "airside_api:wrong_key:2001:db8:1:2::/64";
+		expect(await redisClient.get(network)).toBe("2");
+		await redisClient.del(
+			counter,
+			network,
+			"airside_api:wrong_key:203.0.113.8",
+		);
 	});
 
 	it("limits writes, error details and preflights apart", async () => {
@@ -1711,26 +1739,26 @@ describe("changes through the public Airside API", () => {
 			"Model not enabled for account [hidden]",
 		],
 		["No access for sk-proj-Ab12Cd34Ef56", "No access for [hidden]"],
+		["No access for hf_aBcDeFgHiJkLmNoPqRsTuVwX1234", "No access for [hidden]"],
+		[
+			"The model `xai-grok-4-fast` does not exist",
+			"The model `xai-grok-4-fast` does not exist",
+		],
+		[
+			"Unknown model hf_meta-llama-3, or key_frame_2x",
+			"Unknown model hf_meta-llama-3, or key_frame_2x",
+		],
+		[
+			"Unknown model deepseekr1distillqwen3235bthinking",
+			"Unknown model deepseekr1distillqwen3235bthinking",
+		],
+		[
+			"This model requires a private key exchange",
+			"This model requires a private key exchange",
+		],
 		["Rejected 9fK2mQ7xT4bN8cV1zR6wL3pD", "Rejected [hidden]"],
 	])("shows a preflight outcome of %j without keys", (text, shown) => {
-		const { checks, summary } = publicPreflight({
-			id: "run",
-			status: "failed",
-			checks: [
-				{
-					id: "basic",
-					label: "Basic completion",
-					status: "failed",
-					feedback: text,
-					optionalWarnings: [text],
-				},
-			],
-			summary: text,
-			demotedCapabilities: null,
-			createdAt: "",
-			startedAt: null,
-			completedAt: null,
-		});
+		const { checks, summary } = failedPreflight(text);
 		const expected =
 			shown ??
 			"Your API refused our credential. Your own logs hold its answer.";
@@ -1739,6 +1767,10 @@ describe("changes through the public Airside API", () => {
 			expected,
 			[expected],
 		]);
+	});
+
+	it("cuts a very long preflight outcome", () => {
+		expect(failedPreflight("x".repeat(200_000)).summary).toHaveLength(1000);
 	});
 
 	it("keeps keys, bank details and upstream credentials out of answers and logs", async () => {
