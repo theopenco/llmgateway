@@ -2908,6 +2908,17 @@ export const deepseekModels = [
 		],
 	},
 	{
+		id: "deepseek-v4.1-flash-1214-abliterated",
+		aliases: ["deepseek-v4.1-flash-abliterated-latest"],
+		aliasesAreVirtual: true,
+		name: "DeepSeek V4.1 Flash 1214 Abliterated",
+		description:
+			"DeepSeek V4.1 Flash 1214 with its refusal directions ablated, served by Morph with prefix reuse. 1M context window.",
+		family: "deepseek",
+		releasedAt: new Date("2026-12-17"),
+		providers: [],
+	},
+	{
 		id: "deepseek-v4.1-flash-1214-cyber",
 		aliases: ["deepseek-v4.1-flash-cyber-latest"],
 		aliasesAreVirtual: true,
