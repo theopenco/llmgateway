@@ -39,6 +39,7 @@ import { adminSdkAccess } from "./admin-sdk-access.js";
 import { adminSdk } from "./admin-sdk.js";
 import { adminUserLimits } from "./admin-user-limits.js";
 import admin from "./admin.js";
+import { airsideRankings } from "./airside-rankings.js";
 import { airside } from "./airside.js";
 import { analytics } from "./analytics.js";
 import { assistant } from "./assistant.js";
@@ -178,6 +179,7 @@ routes.route("/admin", adminBloodGateway);
 routes.route("/admin", adminUserLimits);
 
 routes.route("/airside", airside);
+routes.route("/airside", airsideRankings);
 
 routes.route("/analytics", analytics);
 
