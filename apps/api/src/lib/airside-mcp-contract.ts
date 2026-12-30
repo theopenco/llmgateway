@@ -1,3 +1,5 @@
+import { STATUS_CODES } from "node:http";
+
 import { z } from "zod";
 
 import { AIRSIDE_API_PATH, v1Airside } from "@/routes/v1-airside.js";
@@ -48,7 +50,13 @@ export function queryOf(id: string) {
 			if (!("in" in parameter) || parameter.in !== "query") {
 				return [];
 			}
-			const field = schema(parameter.schema);
+			const input = schema(parameter.schema);
+			const field =
+				parameter.name === "cursor"
+					? input.describe(
+							"untrustedData.pagination.nextCursor from the previous page.",
+						)
+					: input;
 			return [[parameter.name, parameter.required ? field : field.optional()]];
 		}),
 	);
@@ -119,6 +127,7 @@ const codeSchema = z.object({ code: z.string().regex(/^[a-z][a-z_]{0,80}$/) });
 export function airsideMcpApi(
 	request: (path: string, init: RequestInit) => Response | Promise<Response>,
 	authorization: string | undefined,
+	clientIpHeaders: Record<string, string> = {},
 ) {
 	return async (id: string, args: ApiArguments = {}) => {
 		const route = operation(id);
@@ -139,7 +148,7 @@ export function airsideMcpApi(
 				search.set(name, String(value));
 			}
 		}
-		const headers = new Headers();
+		const headers = new Headers(clientIpHeaders);
 		if (authorization) {
 			headers.set("Authorization", authorization);
 		}
@@ -197,13 +206,10 @@ export function airsideMcpApi(
 				response.headers.get("Idempotency-Replayed") === "true",
 			raw,
 			data: csv
-				? {
-						report: quoted(
-							"api_report",
-							scrub(String(raw).slice(0, 64 * 1024), authorization),
-						),
-						truncated: String(raw).length > 64 * 1024,
-					}
+				? csvPreview(
+						scrub(String(raw), authorization),
+						`${AIRSIDE_API_PATH}${path}`,
+					)
 				: project(
 						raw,
 						content.content?.["application/json"]?.schema,
@@ -227,6 +233,7 @@ function quoted(source: string, value: unknown) {
 
 const carrierText = new Set([
 	"name",
+	"providerName",
 	"note",
 	"displayName",
 	"description",
@@ -288,20 +295,89 @@ function scrubValues(
 	return value;
 }
 
+const sourceOf = (field: string) =>
+	carrierText.has(field)
+		? "carrier"
+		: staffText.has(field)
+			? "llm_gateway"
+			: undefined;
+const identifiers = new Set([
+	"id",
+	"filingId",
+	"listingId",
+	"modelId",
+	"providerId",
+	"region",
+]);
+const httpPhrases = new Set(Object.values(STATUS_CODES));
+
+function structuredText(field: string, value: string, shape: unknown) {
+	return Boolean(
+		(shape &&
+			typeof shape === "object" &&
+			"enum" in shape &&
+			Array.isArray(shape.enum) &&
+			shape.enum.includes(value)) ||
+		(identifiers.has(field) && /^[a-z\d][a-z\d_.:/-]*$/i.test(value)) ||
+		(field === "nextCursor" && /^[a-z\d_+/=-]+$/i.test(value)) ||
+		(/At$|Since$|^period(Start|End)$|^date$|^day$/.test(field) &&
+			/^\d{4}-\d{2}-\d{2}(T[\d:.]+Z)?$/.test(value)) ||
+		(/Amount$|PerMillion$|^perRequest$/.test(field) &&
+			/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value)) ||
+		(field === "statusPhrase" && httpPhrases.has(value)),
+	);
+}
+
+function csvPreview(csv: string, fullReportPath: string) {
+	const limit = 64 * 1024;
+	if (Buffer.byteLength(csv) <= limit) {
+		return { report: quoted("api_report", csv), truncated: false };
+	}
+	let quotedField = false;
+	let end = 0;
+	let bytes = 0;
+	for (let index = 0; index < csv.length; index++) {
+		if (csv[index] === '"') {
+			quotedField = !quotedField;
+		} else if (csv[index] === "\n" && !quotedField) {
+			bytes += Buffer.byteLength(csv.slice(end, index + 1));
+			if (bytes > limit) {
+				break;
+			}
+			end = index + 1;
+		}
+	}
+	return {
+		report: quoted("api_report", csv.slice(0, end)),
+		truncated: true,
+		fullReportPath,
+		message:
+			"More rows exist. Download the complete CSV from the Airside API using this path.",
+	};
+}
+
 function project(
 	value: unknown,
 	shape: unknown,
 	authorization: string | undefined,
+	field = "",
 ): unknown {
+	if (typeof value === "string") {
+		const text = scrub(value, authorization);
+		const source = sourceOf(field);
+		return !source && structuredText(field, text, shape)
+			? text
+			: quoted(source ?? "airside_api", text);
+	}
 	if (value === null || typeof value !== "object") {
-		return typeof value === "string" ? scrub(value, authorization) : value;
+		return value;
 	}
 	if (!shape || typeof shape !== "object") {
 		return undefined;
 	}
 	if (Array.isArray(value)) {
 		return "items" in shape
-			? value.map((item) => project(item, shape.items, authorization))
+			? value.map((item) => project(item, shape.items, authorization, field))
 			: [];
 	}
 	if (
@@ -329,14 +405,12 @@ function project(
 					[field, quoted("approval_record", scrubValues(safe, authorization))],
 				];
 			}
-			const clean = project(original, fieldShape, authorization);
-			const source = carrierText.has(field)
-				? "carrier"
-				: staffText.has(field)
-					? "llm_gateway"
-					: undefined;
+			const clean = project(original, fieldShape, authorization, field);
 			return [
-				[field, source && clean !== null ? quoted(source, clean) : clean],
+				[
+					field,
+					field === "profile" && clean ? quoted("carrier", clean) : clean,
+				],
 			];
 		}),
 	);

@@ -15,6 +15,8 @@ import {
 } from "@/lib/airside-mcp-tools.js";
 import { AIRSIDE_API_PATH } from "@/routes/v1-airside.js";
 
+import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
+
 import type { ServerTypes } from "@/vars.js";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { Context } from "hono";
@@ -36,6 +38,26 @@ function rpcError(
 			error: { code, message, ...(data ? { data } : {}) },
 		},
 		status,
+	);
+}
+
+function apiRefusal(c: Context, error: AirsideMcpRefusal) {
+	const { status, code, requestId, retryAfterSeconds } = error.data;
+	if (status === 401) {
+		c.header("WWW-Authenticate", 'Bearer realm="Airside"');
+	}
+	if (requestId) {
+		c.header("X-Request-Id", requestId);
+	}
+	if (typeof retryAfterSeconds === "number") {
+		c.header("Retry-After", String(retryAfterSeconds));
+	}
+	return rpcError(
+		c,
+		status as ContentfulStatusCode,
+		status === 401 ? -32001 : -32000,
+		refusalMessage(status, code),
+		error.data,
 	);
 }
 
@@ -64,6 +86,7 @@ export function mountAirsideMcp(app: OpenAPIHono<ServerTypes>) {
 			const api = airsideMcpApi(
 				(path, init) => app.request(path, init),
 				authorization,
+				forwardedIpHeaders(c.req.raw.headers),
 			);
 			const getAccount = () => api("airside_key_retrieve");
 			const account = await getAccount();
@@ -72,8 +95,15 @@ export function mountAirsideMcp(app: OpenAPIHono<ServerTypes>) {
 			}
 			const access = accountAccess(account.raw);
 			c.set("recheckSignIn", async () => {
-				await getAccount();
-				return {};
+				try {
+					await getAccount();
+					return {};
+				} catch (error) {
+					if (error instanceof AirsideMcpRefusal) {
+						return { refusal: apiRefusal(c, error) };
+					}
+					throw error;
+				}
 			});
 			return await bodyLimit({
 				maxSize: 1024 * 1024,
@@ -128,23 +158,7 @@ export function mountAirsideMcp(app: OpenAPIHono<ServerTypes>) {
 			});
 		} catch (error) {
 			if (error instanceof AirsideMcpRefusal) {
-				const { status, code, requestId, retryAfterSeconds } = error.data;
-				if (status === 401) {
-					c.header("WWW-Authenticate", 'Bearer realm="Airside"');
-				}
-				if (requestId) {
-					c.header("X-Request-Id", requestId);
-				}
-				if (typeof retryAfterSeconds === "number") {
-					c.header("Retry-After", String(retryAfterSeconds));
-				}
-				return rpcError(
-					c,
-					status as ContentfulStatusCode,
-					-32000,
-					refusalMessage(status, code),
-					error.data,
-				);
+				return apiRefusal(c, error);
 			}
 			if (error instanceof HTTPException && error.status < 500) {
 				return rpcError(c, error.status, -32600, "Invalid MCP request.");

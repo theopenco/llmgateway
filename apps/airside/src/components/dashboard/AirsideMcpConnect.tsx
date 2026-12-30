@@ -15,7 +15,7 @@ import {
 import { useAppConfig } from "@/lib/config";
 
 function clientSetups(baseUrl: string) {
-	const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp`;
+	const endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/airside/mcp`;
 	return [
 		{
 			name: "Claude Code",
@@ -44,9 +44,9 @@ function clientSetups(baseUrl: string) {
 }
 
 export function AirsideMcpConnect() {
-	const { airsideApiBaseUrl, docsUrl } = useAppConfig();
+	const { apiUrl, docsUrl } = useAppConfig();
 	const [selected, setSelected] = useState(0);
-	const setups = clientSetups(airsideApiBaseUrl);
+	const setups = clientSetups(apiUrl);
 	const setup = setups[selected];
 
 	async function copy() {
@@ -77,7 +77,8 @@ export function AirsideMcpConnect() {
 				</div>
 				<CardDescription>
 					Use your Airside API key to manage models and filings from an MCP
-					client. Start with a read key.
+					client. Start with a read key. For writes that need confirmation,
+					review the preview before approving.
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="min-w-0 space-y-3">

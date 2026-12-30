@@ -1,7 +1,9 @@
+// eslint-disable-next-line import/order
+import "dotenv/config";
+
 import { swaggerUI } from "@hono/swagger-ui";
 import { OpenAPIHono } from "@hono/zod-openapi";
 import { APICallError, ToolChoiceViolationError } from "ai";
-import "dotenv/config";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";

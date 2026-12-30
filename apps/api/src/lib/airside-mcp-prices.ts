@@ -19,35 +19,46 @@ const comparablePrice = z.object({
 	cachedInputPerMillion: z.string().nullish(),
 	perRequest: z.string().nullish(),
 });
-const prices = comparablePrice.extend({
+const schedule = comparablePrice.extend({
 	regions: z.array(comparablePrice.extend({ region: z.string() })).optional(),
 });
 
-export function priceChanges(currentPrices: unknown, proposedPrices: unknown) {
-	const live = prices.nullish().parse(currentPrices);
-	const proposed = prices.parse(proposedPrices);
+export function priceImpact(currentPrices: unknown, proposedPrices: unknown) {
+	const current = schedule.nullish().parse(currentPrices);
+	const proposed = schedule.parse(proposedPrices);
+	const regions = new Set([
+		null,
+		...(current?.regions?.map(({ region }) => region) ?? []),
+		...(proposed.regions?.map(({ region }) => region) ?? []),
+	]);
 	const changes = [];
-	for (const next of [
-		{ region: null, ...proposed },
-		...(proposed.regions ?? []),
-	]) {
-		const prior =
-			live?.regions?.find(({ region }) => region === next.region) ?? live;
+	const removedRegions = [];
+	for (const region of regions) {
+		const before = current?.regions?.find((entry) => entry.region === region);
+		const after = proposed.regions?.find((entry) => entry.region === region);
+		if (before && !after) {
+			removedRegions.push({
+				region,
+				...Object.fromEntries(
+					fields.map((field) => [
+						field,
+						before[field] ?? current?.[field] ?? null,
+					]),
+				),
+			});
+		}
 		for (const field of fields) {
-			const current = new Decimal(prior?.[field] ?? live?.[field] ?? 0);
-			const proposedPrice = new Decimal(next[field] ?? proposed[field] ?? 0);
-			if (
-				current.gt(proposedPrice.mul(MAX_PRICE_FACTOR)) ||
-				proposedPrice.gt(current.mul(MAX_PRICE_FACTOR))
-			) {
-				changes.push({
-					region: next.region,
-					field,
-					current: current.toFixed(),
-					proposed: proposedPrice.toFixed(),
-				});
+			const old = before?.[field] ?? current?.[field] ?? null;
+			const next = after?.[field] ?? proposed[field] ?? null;
+			const large =
+				old !== null && next !== null
+					? new Decimal(old).gt(new Decimal(next).mul(MAX_PRICE_FACTOR)) ||
+						new Decimal(next).gt(new Decimal(old).mul(MAX_PRICE_FACTOR))
+					: old !== next;
+			if (large) {
+				changes.push({ region, field, current: old, proposed: next });
 			}
 		}
 	}
-	return changes;
+	return { removedRegions, changes };
 }
