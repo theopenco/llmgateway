@@ -68,14 +68,19 @@ describe("healJsonResponse", () => {
 	});
 
 	describe("mixed content extraction", () => {
-		it.each(["[Note]", "  {Note}"])(
-			"should extract JSON after %s",
-			(prefix) => {
-				const result = healJsonResponse(`${prefix} here is {"a":1}`);
-				expect(result.healingMethod).toBe("mixed_content_extraction");
-				expect(JSON.parse(result.content)).toEqual({ a: 1 });
-			},
-		);
+		it.each([
+			"[Note]",
+			"  {Note}",
+			"[True]",
+			"[False]",
+			"[Null]",
+			'[{"id":1} {"id":2}]',
+			'{"user":{"name":"a"},"ok":True}',
+		])("should extract JSON after %s", (prefix) => {
+			const result = healJsonResponse(`${prefix} here is {"a":1}`);
+			expect(result.healingMethod).toBe("mixed_content_extraction");
+			expect(JSON.parse(result.content)).toEqual({ a: 1 });
+		});
 
 		it.each([
 			'[Result: {"a":1}]',
@@ -316,6 +321,9 @@ describe("healJsonResponse", () => {
 		});
 
 		it.each([
+			'[{"id":1} {"id":2}]',
+			'{"items":[{"id":1} {"id":2}]}',
+			"[[1] [2]]",
 			'{user:{"name":"a"},items',
 			`{"user":{"name":"a"},'items':'ab`,
 			'{"user":{"name":"a"},"ok":True}',

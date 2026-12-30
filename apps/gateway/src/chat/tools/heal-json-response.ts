@@ -102,8 +102,15 @@ function extractJsonFromMixedContent(
 			const root = extracted ?? content;
 			const fixed = fixJsonSyntax(root);
 			const repaired = repairJsonValue(root, originalContent, fixed);
-			if (repaired || isJsonRootPrefix(fixed)) {
+			if (repaired) {
 				return repaired;
+			}
+			if (isJsonRootPrefix(fixed)) {
+				// Suppress children, but keep looking outside the damaged root.
+				if (!extracted) {
+					return null;
+				}
+				i += extracted.length - 1;
 			}
 		}
 	}
@@ -218,12 +225,14 @@ function isJsonRootPrefix(content: string): boolean {
 				nextToken = closer === "}" ? "key" : "value";
 				continue;
 			}
-			// A second object key can signal a missing comma. Recognize it
-			// without inserting punctuation or changing the returned content.
-			if (closer !== "}") {
+			// Recognize a missing comma without inserting one.
+			if (closer === "}") {
+				nextToken = "key";
+			} else if (closer === "]" && (char === "{" || char === "[")) {
+				nextToken = "value";
+			} else {
 				return false;
 			}
-			nextToken = "key";
 		}
 		if (nextToken === "colon") {
 			if (char !== ":") {
