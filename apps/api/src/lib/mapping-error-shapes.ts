@@ -438,6 +438,7 @@ export async function queryIncidentMappings({
 	windowHours,
 	mapping,
 	model,
+	models = model ? [model] : undefined,
 	includeByok,
 	errorScope = "non_client",
 }: {
@@ -445,6 +446,8 @@ export async function queryIncidentMappings({
 	windowHours: number;
 	mapping: string | null;
 	model?: string;
+	/** Several of `model`: `provider/model`, in every region. */
+	models?: string[];
 	includeByok: boolean;
 	errorScope?: ErrorScope;
 }): Promise<z.infer<typeof incidentsResponseSchema>["mappings"]> {
@@ -496,13 +499,13 @@ export async function queryIncidentMappings({
 				inArray(mph.usedProvider, providerIds),
 				gte(mph.hourTimestamp, since),
 				mapping !== null ? eq(mph.usedModel, mapping) : undefined,
-				model
-					? sql`split_part(${mph.usedModel}, ':', 1) = ${model}`
+				models
+					? inArray(sql`split_part(${mph.usedModel}, ':', 1)`, models)
 					: undefined,
 			),
 		)
 		.groupBy(mph.usedProvider, mph.usedModel)
-		.having(mapping !== null || model ? undefined : sql`${errorExpr} > 0`)
+		.having(mapping !== null || models ? undefined : sql`${errorExpr} > 0`)
 		.orderBy(desc(sql`COALESCE(${errorRateExpr}, 0)`), desc(sql`${errorExpr}`))
 		.limit(200);
 
@@ -525,7 +528,7 @@ export async function queryIncidentMappings({
 					errorRate: row.requestCount > 0 ? errorCount / row.requestCount : 0,
 				};
 			})
-			.filter((row) => mapping !== null || model || row.errorCount > 0)
+			.filter((row) => mapping !== null || models || row.errorCount > 0)
 			.sort((a, b) => b.errorRate - a.errorRate || b.errorCount - a.errorCount);
 	}
 	return result;

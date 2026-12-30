@@ -1,6 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { AirsideError } from "@/lib/airside-errors.js";
 import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
 import { db, sql } from "@llmgateway/db";
@@ -116,9 +117,11 @@ export async function listAirsideApprovalHistory(
 	}: z.infer<typeof approvalHistoryQuery> = {},
 ): Promise<z.infer<typeof approvalHistoryPage>> {
 	if (from && to && Date.parse(from) >= Date.parse(to)) {
-		throw new HTTPException(400, {
-			message: "The filing period must end after it starts.",
-		});
+		throw new AirsideError(
+			"invalid_request",
+			"`to` must be later than `from`.",
+			"The filing period must end after it starts.",
+		);
 	}
 	const after = cursor ? parseCursor(cursor) : null;
 	const [result, coverage] = await Promise.all([

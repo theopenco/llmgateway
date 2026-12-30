@@ -63,26 +63,43 @@ import {
 	payoutCarrierIds,
 } from "@/lib/airside-payouts.js";
 import {
+	publicIncidentErrors,
+	publicIncidentErrorsSchema,
+	publicIncidents,
+	publicIncidentsSchema,
+	publicIncidentsWindowSchema,
+	publicStats,
+	publicStatsSchema,
+	statsWindowDays,
+	statsWindowSchema,
+} from "@/lib/airside-public-traffic.js";
+import {
 	ARCHIVED_FILING_TYPES,
 	filingKinds,
+	filingStatus,
 	filingTypeSchema,
 	landingFeesSchema,
 	pricingInputSchema,
 	publicApproval,
 	publicApprovalSchema,
+	publicApprovalTypeSchema,
 	publicArchivedFiling,
 	publicFilingSchema,
-	publicIncidentErrors,
 	publicLandingFees,
 	publicModel,
 	publicModelSchema,
 	publicPayout,
 	publicPayoutSchema,
+	publicPreflight,
+	publicPreflightRun,
+	publicPreflightRunSchema,
+	publicPreflightSchema,
 	publicPriceFiling,
 	publicPricing,
 	publicProvider,
 	publicProviderSchema,
 	publicRoutingFiling,
+	storedApprovalType,
 	toFiledPrices,
 } from "@/lib/airside-public.js";
 import {
@@ -90,7 +107,7 @@ import {
 	queryRoutingSettings,
 	routingChangeSchema,
 } from "@/lib/airside-routing.js";
-import { companyStatsSchema, queryCompanyStats } from "@/lib/airside-stats.js";
+import { queryCompanyStats } from "@/lib/airside-stats.js";
 import {
 	decodeCursor,
 	inPageOrder,
@@ -98,13 +115,7 @@ import {
 	toPage,
 } from "@/lib/keyset-page.js";
 import {
-	incidentErrorTypesSchema,
-	incidentsResponseSchema,
-	incidentsWindowSchema,
-} from "@/lib/mapping-error-shapes.js";
-import {
 	declaresPromptCaching,
-	modelVerificationSchema,
 	serializeVerification,
 } from "@/lib/model-verification.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -183,8 +194,14 @@ v1Airside.use("*", airsideWriteLog(operationOf));
 const errorSchema = z.object({
 	error: z.literal(true),
 	status: z.number().int(),
-	code: z.string(),
-	message: z.string(),
+	code: z.string().openapi({
+		description:
+			"The reason, stable. See [Errors](/features/airside-api#errors) for all of them.",
+		example: "filing_pending",
+	}),
+	message: z.string().openapi({
+		description: "The reason in words. The wording may change.",
+	}),
 	requestId: z.string(),
 });
 
@@ -196,6 +213,7 @@ const ERROR_RESPONSES = Object.fromEntries(
 		404: "Your company has no such resource.",
 		409: "The current state does not allow this.",
 		429: "Too many requests. Wait for `Retry-After` seconds.",
+		503: "We cannot do this now. Retry shortly.",
 	}).map(([status, description]) => [
 		status,
 		{ content: { "application/json": { schema: errorSchema } }, description },
@@ -223,7 +241,9 @@ function curl(method: string, path: string, sample: Sample): string {
 	const command = [
 		`curl ${method === "get" ? "" : `-X ${method.toUpperCase()} `}"${AIRSIDE_API_URL}${url}${sample.query ? `?${sample.query}` : ""}"`,
 		'-H "Authorization: Bearer $AIRSIDE_API_KEY"',
-		...(method === "post" ? ['-H "Idempotency-Key: $(uuidgen)"'] : []),
+		...(method === "post" || method === "patch"
+			? ['-H "Idempotency-Key: $(uuidgen)"']
+			: []),
 		...(body === undefined
 			? []
 			: [
@@ -256,7 +276,9 @@ function endpoint<
 		security: [{ airsideApiKey: [] }],
 		request: {
 			...config.request,
-			...(config.method === "post" ? { headers: idempotencyHeader } : {}),
+			...(config.method === "post" || config.method === "patch"
+				? { headers: idempotencyHeader }
+				: {}),
 		},
 		responses: { ...config.responses, ...ERROR_RESPONSES },
 		"x-access-level": access,
@@ -432,7 +454,7 @@ v1Airside.openapi(getProvider, async (c) => {
 // Preflights
 // ---------------------------------------------------------------------------
 
-const preflightResponse = z.object({ preflight: modelVerificationSchema });
+const preflightResponse = z.object({ preflight: publicPreflightSchema });
 
 const newPreflightBody = verificationMappingSchema
 	.omit({ providerCompanyId: true, modelName: true, promptCaching: true })
@@ -489,7 +511,7 @@ v1Airside.openapi(createPreflight, async (c) => {
 		}),
 	);
 	noteWrite(c, { resourceId: preflight.id });
-	return c.json({ preflight }, 202);
+	return c.json({ preflight: publicPreflight(preflight) }, 202);
 });
 
 const getPreflight = endpoint(
@@ -515,7 +537,7 @@ v1Airside.openapi(getPreflight, async (c) => {
 	if (!row) {
 		throw new HTTPException(404, { message: "Preflight not found" });
 	}
-	return c.json({ preflight: serializeVerification(row) });
+	return c.json({ preflight: publicPreflight(serializeVerification(row)) });
 });
 
 // ---------------------------------------------------------------------------
@@ -686,7 +708,7 @@ const updateModel = endpoint(
 		operationId: "airside_models_update",
 		summary: "Change a model",
 		description:
-			"Changes metadata, capabilities or request caps; send only the fields that change. A draft changes at once. On an active model the change is filed for review and shows as `pendingFiling`: a new change withdraws it and files another, and sending the live values takes it back. Claiming more than the listing does needs a passed preflight of the change first. Prices have their own endpoint.",
+			"Changes metadata, capabilities or request caps; send only the fields that change. A draft changes at once. On an active model the change is filed for review and shows as `pendingFiling`: a new change withdraws it and files another, sending the same change again does nothing, and sending the live values takes it back. Claiming more than the listing does needs a passed preflight of the change first. Prices have their own endpoint.",
 		request: {
 			params: listingParams,
 			body: jsonBody(airsideModelMetadataSchema.strict()),
@@ -718,6 +740,9 @@ v1Airside.openapi(updateModel, async (c) => {
 			filingId: open.id,
 			changes: { filing: { old: "pending", new: "withdrawn" } },
 		});
+	} else if (listing.status === "active") {
+		// The same change again: it is on file already.
+		noteWrite(c, { changes: {} });
 	}
 	return c.json({ model: publicModel(model) });
 });
@@ -820,11 +845,11 @@ const resumeModel = endpoint(
 );
 
 async function pauseListing(c: Context, id: string, paused: boolean) {
+	noteWrite(c, { resourceId: id });
+	const { pausedAt } = await findListing(id, airsideActor(c).providerCompanyId);
 	noteWrite(c, {
-		resourceId: id,
-		changes: { paused: { old: !paused, new: paused } },
+		changes: { paused: { old: pausedAt !== null, new: paused } },
 	});
-	await findListing(id, airsideActor(c).providerCompanyId);
 	return publicModel(await setListingPaused(id, paused));
 }
 
@@ -892,13 +917,7 @@ const listModelPreflights = endpoint(
 		responses: {
 			200: json(
 				z.object({
-					preflights: z.array(
-						modelVerificationSchema.extend({
-							initiatedBy: z.enum(["carrier", "admin"]).openapi({
-								description: "`admin` is a run by LLM Gateway.",
-							}),
-						}),
-					),
+					preflights: z.array(publicPreflightRunSchema),
 					pagination: paginationSchema,
 				}),
 				"A page of preflights.",
@@ -931,10 +950,9 @@ v1Airside.openapi(listModelPreflights, async (c) => {
 			})
 		: [];
 	return c.json({
-		preflights: inPageOrder(rows, runs).map((run) => ({
-			...serializeVerification(run),
-			initiatedBy: run.initiatedBy,
-		})),
+		preflights: inPageOrder(rows, runs).map((run) =>
+			publicPreflightRun(serializeVerification(run), run.initiatedBy),
+		),
 		pagination,
 	});
 });
@@ -972,7 +990,7 @@ v1Airside.openapi(createModelPreflight, async (c) => {
 	const preflight = await withPreflightLimit(c, () =>
 		queueListingPreflight(userId, listing, proposed),
 	);
-	return c.json({ preflight }, 202);
+	return c.json({ preflight: publicPreflight(preflight) }, 202);
 });
 
 // ---------------------------------------------------------------------------
@@ -988,7 +1006,7 @@ const createPriceFiling = endpoint(
 		operationId: "airside_models_price_filings_create",
 		summary: "File new prices",
 		description:
-			"Prices never change silently: they apply once we approve the filing, or at once if your provider's price changes are approved automatically. One filing per model can be under review.",
+			"The new prices apply once we approve the filing. If we agreed with your provider that prices filed through the API need no review, they apply at once. The answer says which: `status` is `pending` or `approved`, with the reason in `statusReason`. One filing per model can be under review.",
 		request: {
 			params: listingParams,
 			body: jsonBody(
@@ -1088,7 +1106,7 @@ const createLandingFeeFiling = endpoint(
 		operationId: "airside_landing_fee_filings_create",
 		summary: "File a landing fee",
 		description:
-			"Files a new landing fee and traffic discount for a provider, or for one of its models. It applies once we approve it, or at once if your provider's changes are approved automatically.",
+			"Files a new landing fee and traffic discount for a provider, or for one of its models. It applies once we approve it, or at once if we agreed that with your provider. The answer's `status` and `statusReason` say which.",
 		request: {
 			params: z.object({ providerId: z.string() }),
 			body: jsonBody(
@@ -1166,9 +1184,14 @@ async function findFilings(
 		id: { in: ids },
 		providerCompanyId: { eq: providerCompanyId },
 	};
-	const outcome = (row: Parameters<typeof filingOutcome>[0]) => {
+	const outcome = (
+		row: Parameters<typeof filingOutcome>[0] & { autoApproved: boolean },
+	) => {
 		const status = filingOutcome(row);
-		return status === "withdrawn" ? { status, reviewNote: null } : { status };
+		return {
+			...filingStatus(status, row.autoApproved),
+			...(status === "withdrawn" ? { reviewNote: null } : {}),
+		};
 	};
 	const [prices, landingFees] = await Promise.all([
 		db.query.providerPriceFiling.findMany({
@@ -1342,9 +1365,11 @@ const listApprovalHistory = endpoint(
 		operationId: "airside_approval_history_list",
 		summary: "List the approval history",
 		description:
-			"Every request and decision on the console's Filings page, newest first: claims, new models, prices, landing fees, model details, branding, delisting, relisting, certification, your upstream credential, settings and ownership. Each names who asked, with which API key, and who decided. Never holds a credential.",
+			"Every request and decision on the console's Filings page, newest first: claims, new models, prices, landing fees, model details, branding, delisting, relisting, certification, your upstream credential, settings and ownership. Each names who asked, with which API key, and who decided. `filingId` leads to the filing in `/filings`. Never holds a credential.",
 		request: {
-			query: approvalHistoryQuery.extend({
+			query: z.object({
+				type: publicApprovalTypeSchema.optional(),
+				status: publicApprovalSchema.shape.status.optional(),
 				from: approvalHistoryQuery.shape.from.openapi({
 					description: "Requests from this time on, in UTC.",
 					example: "2026-12-01T00:00:00Z",
@@ -1369,14 +1394,14 @@ const listApprovalHistory = endpoint(
 			),
 		},
 	},
-	{ query: "type=price&status=approved" },
+	{ query: "type=prices&status=approved" },
 );
 
 v1Airside.openapi(listApprovalHistory, async (c) => {
-	const query = c.req.valid("query");
+	const { type, ...query } = c.req.valid("query");
 	const { items, nextCursor, recordedSince } = await listAirsideApprovalHistory(
 		airsideActor(c).providerCompanyId,
-		query,
+		{ ...query, type: type && storedApprovalType(type) },
 	);
 	return c.json({
 		approvals: items.map(publicApproval),
@@ -1404,35 +1429,42 @@ const getStats = endpoint(
 		request: {
 			query: z.object({
 				providerId: z.string().optional(),
-				days: z.coerce.number().int().min(1).max(90).default(30).openapi({
-					description: "How many days back to count.",
+				window: statsWindowSchema.default("30d").openapi({
+					description: "How far back to count.",
 				}),
 			}),
 		},
-		responses: { 200: json(companyStatsSchema, "The traffic.") },
+		responses: { 200: json(publicStatsSchema, "The traffic.") },
 	},
-	{ query: "days=7" },
+	{ query: "window=7d" },
 );
 
 v1Airside.openapi(getStats, async (c) => {
 	const { providerCompanyId } = airsideActor(c);
-	const { providerId, days } = c.req.valid("query");
+	const { providerId, window } = c.req.valid("query");
 	if (providerId) {
 		await requireActiveProvider(providerCompanyId, providerId);
 	}
-	return c.json(
-		await queryCompanyStats(providerCompanyId, { days, providerId }),
-	);
+	const stats = await queryCompanyStats(providerCompanyId, {
+		days: statsWindowDays(window),
+		providerId,
+	});
+	return c.json(publicStats(window, stats));
 });
 
 const booleanQuery = z.enum(["true", "false"]).optional();
 
 const incidentQuery = {
 	providerId: z.string().optional(),
-	mapping: z.string().optional().openapi({
-		description: "One model as `provider/model[:region]`.",
+	modelId: z.string().optional().openapi({
+		description: "Only this model, by its public model ID.",
 	}),
-	window: incidentsWindowSchema.default("24h"),
+	region: z.string().optional().openapi({
+		description: "Only this region, for example `eu`.",
+	}),
+	window: publicIncidentsWindowSchema.default("24h").openapi({
+		description: "How far back to look.",
+	}),
 	includeByok: booleanQuery.openapi({
 		description: "Also count requests customers sent with their own keys.",
 	}),
@@ -1447,19 +1479,21 @@ const listIncidents = endpoint(
 		description:
 			"Failed requests per model in the window. Only upstream and gateway errors count.",
 		request: { query: z.object(incidentQuery) },
-		responses: { 200: json(incidentsResponseSchema, "The failing models.") },
+		responses: { 200: json(publicIncidentsSchema, "The failing models.") },
 	},
 	{ query: "window=24h" },
 );
 
-v1Airside.openapi(listIncidents, async (c) =>
-	c.json(
-		await queryCompanyIncidents(
-			airsideActor(c).providerCompanyId,
-			c.req.valid("query"),
+v1Airside.openapi(listIncidents, async (c) => {
+	const query = c.req.valid("query");
+	const { providerCompanyId } = airsideActor(c);
+	return c.json(
+		publicIncidents(
+			query.window,
+			await queryCompanyIncidents(providerCompanyId, query),
 		),
-	),
-);
+	);
+});
 
 const listIncidentErrors = endpoint(
 	{
@@ -1481,19 +1515,19 @@ const listIncidentErrors = endpoint(
 				}),
 			}),
 		},
-		responses: { 200: json(incidentErrorTypesSchema, "The top errors.") },
+		responses: { 200: json(publicIncidentErrorsSchema, "The top errors.") },
 	},
 	{ query: "window=24h" },
 );
 
 v1Airside.openapi(listIncidentErrors, async (c) => {
 	await limitErrorDetails(c);
+	const query = c.req.valid("query");
+	const { providerCompanyId } = airsideActor(c);
 	return c.json(
 		publicIncidentErrors(
-			await queryCompanyIncidentErrors(
-				airsideActor(c).providerCompanyId,
-				c.req.valid("query"),
-			),
+			query.window,
+			await queryCompanyIncidentErrors(providerCompanyId, query),
 		),
 	);
 });

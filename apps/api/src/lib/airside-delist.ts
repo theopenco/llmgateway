@@ -1,5 +1,3 @@
-import { HTTPException } from "hono/http-exception";
-
 import { dematerializeAirsideModel } from "@llmgateway/actions";
 import { and, eq, tables } from "@llmgateway/db";
 
@@ -8,6 +6,7 @@ import {
 	platformActor,
 	settleApprovalHistory,
 } from "./airside-approval-records.js";
+import { AirsideError } from "./airside-errors.js";
 
 import type { CatalogueTransaction } from "@llmgateway/actions";
 
@@ -41,9 +40,11 @@ export async function delistAirsideListing(
 		return;
 	}
 	if (current?.status !== "active") {
-		throw new HTTPException(409, {
-			message: "Only listings in service can be delisted.",
-		});
+		throw new AirsideError(
+			"model_not_active",
+			"Only an active model can be delisted.",
+			"Only listings in service can be delisted.",
+		);
 	}
 	await settleApprovalHistory(tx, {
 		providerCompanyId: model.providerCompanyId,

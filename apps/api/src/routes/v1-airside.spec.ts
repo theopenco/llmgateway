@@ -2,13 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
-import { publicIncidentErrors, publicProvider } from "@/lib/airside-public.js";
+import { AIRSIDE_ERRORS } from "@/lib/airside-errors.js";
+import {
+	publicIncidentErrors,
+	publicIncidents,
+	publicStats,
+} from "@/lib/airside-public-traffic.js";
+import { publicApproval, publicProvider } from "@/lib/airside-public.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { AIRSIDE_API_PATH, v1Airside } from "@/routes/v1-airside.js";
 import {
 	secretsOf,
 	seedAirsideCompany,
 	seedAirsideKey,
+	seedTraffic,
 	type SeededCompany,
 	setAutoApprove,
 } from "@/testing-airside.js";
@@ -540,7 +547,7 @@ describe("changes through the public Airside API", () => {
 		expect(filing).toMatchObject({
 			type: "prices",
 			status: "pending",
-			autoApproved: false,
+			statusReason: "review_required",
 			listingId: own.listingId,
 			modelId: own.modelId,
 			note: "Cheaper now",
@@ -615,8 +622,140 @@ describe("changes through the public Airside API", () => {
 		);
 		expect((await res.json()).filing).toMatchObject({
 			status: "approved",
-			autoApproved: true,
+			statusReason: "automatic_approval",
 		});
+	});
+
+	it.each([
+		{ console: true, api: false, inConsole: "approved", inApi: "pending" },
+		{ console: true, api: true, inConsole: "approved", inApi: "approved" },
+		{ console: false, api: true, inConsole: "pending", inApi: "pending" },
+		{ console: false, api: false, inConsole: "pending", inApi: "pending" },
+	])(
+		"with automatic approval $console and for the API $api: console $inConsole, API $inApi",
+		async ({ console: first, api, inConsole, inApi }) => {
+			const admin = async (method: string, path: string, body: object) => {
+				const res = await app.request(`/admin/airside${path}`, {
+					method,
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+				});
+				expect(res.status, path).toBe(200);
+				return await res.json();
+			};
+			const viaConsole = async (method: string, path: string, body: object) => {
+				const res = await app.request(`/airside${path}`, {
+					method,
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+				});
+				expect(res.status, path).toBe(201);
+				return (await res.json()).filing.status;
+			};
+			const viaApi = async (path: string, body: object) => {
+				const res = await call(token, "post", path, body);
+				expect(res.status, path).toBe(201);
+				const { filing } = await res.json();
+				expect(filing.statusReason).toBe(
+					filing.status === "pending"
+						? "review_required"
+						: "automatic_approval",
+				);
+				return filing;
+			};
+			const { claim } = await admin(
+				"PATCH",
+				`/claims/${own.claimId}/settings`,
+				{ autoApproveFares: first, autoApproveApiFares: api },
+			);
+			expect(claim).toMatchObject({
+				autoApproveFares: first,
+				autoApproveApiFares: api,
+			});
+			const { provider } = await (
+				await call(token, "get", "/providers/mistral")
+			).json();
+			expect(provider).toMatchObject({
+				autoApprovesPrices: first,
+				autoApprovesApiPrices: first && api,
+			});
+
+			const price = await viaApi(
+				`/models/${own.listingId}/price-filings`,
+				PRICES,
+			);
+			expect(price.status).toBe(inApi);
+			const { model } = await (
+				await call(token, "get", `/models/${own.listingId}`)
+			).json();
+			expect(model.pricing.inputPerMillion).toBe(
+				inApi === "approved" ? "0.4" : "0.5",
+			);
+			const fee = await viaApi("/providers/mistral/landing-fee-filings", {
+				landingFee: 0.3,
+				trafficDiscount: 0,
+			});
+			expect(fee.status).toBe(inApi);
+			if (inApi === "pending") {
+				await admin("POST", `/filings/${price.id}/reject`, {});
+				await admin("POST", `/routing-filings/${fee.id}/reject`, {});
+			}
+
+			expect(
+				await viaConsole("POST", `/models/${own.listingId}/price-filings`, {
+					inputPrice: "0.3e-6",
+					outputPrice: "1e-6",
+				}),
+			).toBe(inConsole);
+			expect(
+				await viaConsole("PUT", "/routing-settings/mistral", {
+					providerCompanyId: own.id,
+					discountPercent: 0,
+					marginPercent: 0.4,
+				}),
+			).toBe(inConsole);
+		},
+	);
+
+	it("records who of us changed the switches, for our admins only", async () => {
+		const res = await app.request(
+			`/admin/airside/claims/${own.claimId}/settings`,
+			{
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ autoApproveApiFares: true }),
+			},
+		);
+		expect(res.status).toBe(200);
+		const row = await db.query.providerApprovalHistory.findFirst({
+			where: { type: { eq: "carrier_settings" } },
+		});
+		expect(row).toMatchObject({
+			decidedByUserId: OWNER_ID,
+			oldValue: { automaticApiFareApproval: false },
+			newValue: { automaticApiFareApproval: true },
+		});
+		const inApi = await (
+			await call(token, "get", "/approval-history?type=provider_settings")
+		).text();
+		const inConsole = await (
+			await app.request(
+				`/airside/filings?providerCompanyId=${own.id}&type=carrier_settings`,
+				{ headers: { Cookie: cookie } },
+			)
+		).text();
+		expect(JSON.parse(inApi).approvals).toMatchObject([
+			{
+				decidedBy: "LLM Gateway",
+				oldValue: { autoApprovesApiPrices: false },
+				newValue: { autoApprovesApiPrices: true },
+			},
+		]);
+		for (const text of [inApi, inConsole]) {
+			expect(text).toContain("LLM Gateway");
+			expect(text).not.toContain(OWNER_ID);
+			expect(text).not.toContain("admin@example.com");
+		}
 	});
 
 	it("does not file twice when a request is repeated", async () => {
@@ -712,7 +851,11 @@ describe("changes through the public Airside API", () => {
 			vision: true,
 		});
 		expect(res.status).toBe(409);
-		expect((await res.json()).message).toMatch(/preflight/i);
+		expect(await res.json()).toMatchObject({
+			code: "preflight_required",
+			message:
+				"Run a preflight of the model with these capabilities and let it pass first.",
+		});
 		expect((await newestWrite()).statusCode).toBe(409);
 	});
 
@@ -795,7 +938,14 @@ describe("changes through the public Airside API", () => {
 		const path = `/models/${own.listingId}`;
 		const paused = await call(token, "post", `${path}/pause`);
 		expect((await paused.json()).model.pausedAt).not.toBeNull();
-		expect((await call(token, "post", `${path}/pause`)).status).toBe(409);
+		expect((await newestWrite()).changes).toEqual({
+			paused: { old: false, new: true },
+		});
+		const again = await call(token, "post", `${path}/pause`);
+		expect(again.status).toBe(409);
+		expect(await again.json()).toMatchObject({ code: "already_paused" });
+		// Nothing changed, and the log does not claim it did.
+		expect((await newestWrite()).changes).toEqual({});
 		const resumed = await call(token, "post", `${path}/resume`);
 		expect((await resumed.json()).model.pausedAt).toBeNull();
 		const removed = await call(token, "delete", path);
@@ -973,7 +1123,7 @@ describe("changes through the public Airside API", () => {
 			}
 			const { filing } = await read(`/filings/${own.liveFilingId}`);
 			expect(filing.pricing).toEqual(pricing);
-			const { approvals } = await read("/approval-history?type=listing");
+			const { approvals } = await read("/approval-history?type=new_model");
 			expect(approvals).toHaveLength(2);
 			for (const approval of approvals) {
 				expect(approval.newValue).toEqual({ pricing });
@@ -1081,13 +1231,211 @@ describe("changes through the public Airside API", () => {
 			await call(token, "patch", path, { maxRpm: 60 })
 		).json();
 		const { id } = filed.model.pendingFiling;
-		await call(token, "patch", path, {});
-		expect(await newestWrite()).toMatchObject({ filingId: null, changes: {} });
+		for (const again of [{}, { maxRpm: 60 }]) {
+			await call(token, "patch", path, again);
+			expect(await newestWrite()).toMatchObject({
+				filingId: null,
+				changes: {},
+			});
+		}
 		await call(token, "patch", path, { maxRpm: null });
 		expect(await newestWrite()).toMatchObject({
 			filingId: id,
 			changes: { filing: { old: "pending", new: "withdrawn" } },
 		});
+	});
+
+	it("changes nothing when a live model gets the same change again", async () => {
+		const path = `/models/${own.listingId}`;
+		const body = {
+			description: "Fast",
+			maxRpm: 60,
+			supportedToolChoices: ["auto", "none"],
+		};
+		const patch = async (value: object, headers = {}) =>
+			(await (await call(token, "patch", path, value, headers)).json()).model;
+		const first = await patch(body);
+		const again = await patch(
+			Object.fromEntries(Object.entries(body).reverse()),
+		);
+		expect(again).toEqual(first);
+		expect(discordUtils.notifyAirsideFiling).toHaveBeenCalledTimes(1);
+		const filings = await (await call(token, "get", "/filings")).json();
+		expect(filings.filings).toHaveLength(3);
+	});
+
+	it("takes an Idempotency-Key for a change as for a POST", async () => {
+		const path = `/models/${own.listingId}`;
+		const headers = { "Idempotency-Key": "patch-1" };
+		const first = await call(token, "patch", path, { maxRpm: 60 }, headers);
+		await call(token, "patch", path, { maxRpm: null });
+		// A late repeat of the first request must not file it again.
+		const late = await call(token, "patch", path, { maxRpm: 60 }, headers);
+		expect(late.headers.get("idempotency-replayed")).toBe("true");
+		expect(await late.text()).toBe(await first.text());
+		const { model } = await (await call(token, "get", path)).json();
+		expect(model.pendingFiling).toBeNull();
+		const other = await call(token, "patch", path, { maxRpm: 70 }, headers);
+		expect(other.status).toBe(422);
+	});
+
+	it("refuses writes while it cannot count them, and still answers reads", async () => {
+		vi.spyOn(redisClient, "eval").mockRejectedValue(new Error("down"));
+		const path = `/models/${own.listingId}`;
+		const write = await call(token, "post", `${path}/pause`);
+		expect(write.status).toBe(503);
+		expect(await write.json()).toMatchObject({
+			code: "temporarily_unavailable",
+		});
+		const read = await call(token, "get", path);
+		expect(read.status).toBe(200);
+		expect((await read.json()).model.pausedAt).toBeNull();
+	});
+
+	it("names the reason of a refusal in words that need no console", async () => {
+		const live = `/models/${own.listingId}`;
+		const draft = `/models/${own.draftId}`;
+		const fees = "/providers/mistral/landing-fee-filings";
+		const code = async (method: string, path: string, body?: unknown) => {
+			const res = await call(token, method, path, body);
+			const answer = await res.json();
+			expect(AIRSIDE_ERRORS).toHaveProperty(answer.code, res.status);
+			expect(answer.message).not.toMatch(
+				/reload|fare|carrier|settings|verification|mapping|—/i,
+			);
+			return answer.code;
+		};
+		expect(await code("post", `${draft}/price-filings`, PRICES)).toBe(
+			"filing_pending",
+		);
+		expect(await code("post", `${live}/resume`)).toBe("not_paused");
+		expect(await code("post", `${draft}/pause`)).toBe("model_not_active");
+		expect(await code("post", `${live}/relist`)).toBe("model_not_delisted");
+		expect(
+			await code("put", `${draft}/image-limit`, { maxChatInputImages: 2 }),
+		).toBe("invalid_request");
+		expect(await code("delete", `${live}/regions/eu`)).toBe("not_found");
+		expect(
+			await code("post", fees, { landingFee: 0.2, trafficDiscount: 0 }),
+		).toBe("no_change");
+		const fee = { landingFee: 0.3, trafficDiscount: 0 };
+		expect((await call(token, "post", fees, fee)).status).toBe(201);
+		expect(await code("post", fees, fee)).toBe("filing_pending");
+		await call(token, "post", `${live}/preflights`, {});
+		expect(await code("post", `${live}/preflights`, {})).toBe(
+			"preflight_running",
+		);
+		expect(
+			await code("post", "/models", {
+				providerId: "mistral",
+				modelId: own.modelId,
+				preflightId: own.preflightId,
+				family: "example",
+				pricing: PRICES,
+			}),
+		).toBe("model_exists");
+		expect((await call(token, "delete", live)).status).toBe(200);
+		expect(await code("patch", live, { maxRpm: 1 })).toBe("model_delisted");
+		expect(await code("delete", `${live}/relist`)).toBe("no_relist_request");
+		expect(await code("post", `${live}/relist`)).toMatch(/^preflight_/);
+		expect(
+			await code(
+				"get",
+				"/approval-history?from=2026-02-01T00:00:00Z&to=2026-01-01T00:00:00Z",
+			),
+		).toBe("invalid_request");
+	});
+
+	it("reports traffic with one name for models, windows and money", () => {
+		const counts = { requestCount: 3, errorCount: 1, outputTokens: 5 };
+		const report = publicStats("7d", {
+			days: 7,
+			providerIds: ["mistral"],
+			totals: {
+				...counts,
+				cacheCount: 0,
+				inputTokens: 4,
+				totalTokens: 9,
+				cost: 0.1 + 0.2,
+			},
+			byModel: [
+				{
+					...counts,
+					providerId: "mistral",
+					model: "live-1:eu",
+					inputTokens: 4,
+					cost: 1e-7,
+				},
+			],
+			daily: [{ ...counts, day: "2026-12-01T00:00:00.000Z", cost: 1e21 }],
+		});
+		expect(report.window).toBe("7d");
+		expect(report.totals.billedAmount).toBe("0.3");
+		expect(report.models[0]).toMatchObject({
+			modelId: "live-1",
+			region: "eu",
+			billedAmount: "0",
+		});
+		expect(report.daily[0].billedAmount).toBe(`1${"0".repeat(21)}`);
+		const incidents = publicIncidents("3d", {
+			windowHours: 72,
+			providerIds: ["mistral"],
+			mapping: null,
+			mappings: [
+				{
+					providerId: "mistral",
+					providerName: "Mistral",
+					usedModel: "mistral/live-1:eu",
+					modelId: "live-1",
+					region: "eu",
+					requestCount: 2,
+					errorCount: 1,
+					upstreamErrorCount: 1,
+					gatewayErrorCount: 0,
+					errorRate: 0.5,
+				},
+			],
+		});
+		expect(incidents).toMatchObject({
+			window: "3d",
+			models: [{ modelId: "live-1", region: "eu", errorRate: 0.5 }],
+		});
+		expect(JSON.stringify(incidents)).not.toContain("usedModel");
+	});
+
+	it("finds incidents and traffic of one model and region", async () => {
+		const hour = new Date();
+		hour.setMinutes(0, 0, 0);
+		await seedTraffic(own.providerId, hour, [
+			`mistral/${own.modelId}`,
+			`mistral/${own.modelId}:eu`,
+			"mistral/another-1",
+		]);
+		const models = async (query: string) =>
+			(
+				await (await call(token, "get", `/incidents?${query}`)).json()
+			).models.map(
+				({ modelId, region }: { modelId: string; region: string | null }) => [
+					modelId,
+					region,
+				],
+			);
+		expect(await models("window=4h")).toHaveLength(3);
+		expect((await models(`modelId=${own.modelId}`)).sort()).toEqual([
+			[own.modelId, null],
+			[own.modelId, "eu"],
+		]);
+		expect(await models(`modelId=${own.modelId}&region=eu`)).toEqual([
+			[own.modelId, "eu"],
+		]);
+		expect((await call(token, "get", "/incidents?window=7h")).status).toBe(400);
+		const stats = await (await call(token, "get", "/stats?window=24h")).json();
+		expect(stats.window).toBe("24h");
+		expect(stats.totals).toMatchObject({
+			requestCount: 6,
+			billedAmount: "0.75",
+		});
+		expect(stats.models).toHaveLength(3);
 	});
 
 	it("withholds what a provider says about a credential", () => {
@@ -1098,7 +1446,7 @@ describe("changes through the public Airside API", () => {
 			streamedCount: 0,
 			models: [],
 		};
-		const { errors } = publicIncidentErrors({
+		const { errors } = publicIncidentErrors("24h", {
 			sampledErrors: 3,
 			sampleLimit: 100,
 			cappedMappings: 0,
@@ -1201,13 +1549,15 @@ describe("the approval history of the public Airside API", () => {
 		});
 		const [asked] = (await read("/approval-history")).approvals;
 		expect(asked).toMatchObject({
-			type: "price",
+			type: "prices",
+			filingId: filing.id,
 			status: "pending",
 			providerId: other.providerId,
 			modelId: other.modelId,
 			requestedBy: MEMBER,
 			requestedApiKey: KEY,
-			requestNote: "Lower serving cost",
+			note: "Lower serving cost",
+			reviewNote: null,
 			decidedAt: null,
 			decidedBy: null,
 			decidedApiKey: null,
@@ -1220,14 +1570,15 @@ describe("the approval history of the public Airside API", () => {
 		});
 
 		await admin(`/filings/${filing.id}/reject`, { reviewNote: "Too low" });
-		const history = await read("/approval-history?type=price&status=rejected");
+		const history = await read("/approval-history?type=prices&status=rejected");
 		expect(history.approvals).toEqual([
 			expect.objectContaining({
 				id: asked.id,
 				decidedBy: "LLM Gateway",
 				decidedApiKey: null,
 				decisionMode: "manual",
-				note: "Too low",
+				note: "Lower serving cost",
+				reviewNote: "Too low",
 			}),
 		]);
 		for (const hidden of [OWNER_ID, OTHER_OWNER_ID, "@example.com"]) {
@@ -1261,6 +1612,10 @@ describe("the approval history of the public Airside API", () => {
 				(entry: { id: string }) => entry.id,
 			);
 		expect(await ids("status=withdrawn")).toEqual([second.id, first.id]);
+		const recorded = await read("/approval-history?type=model_details");
+		expect(
+			recorded.approvals.map(({ filingId }: { filingId: string }) => filingId),
+		).toEqual([second.id, first.id]);
 		expect(await ids("status=rejected")).toEqual([]);
 		expect(await ids("type=model_details")).toEqual([second.id, first.id]);
 		const all = await ids(`listingId=${other.listingId}`);
@@ -1276,7 +1631,7 @@ describe("the approval history of the public Airside API", () => {
 		} while (cursor);
 		expect(paged).toEqual(all);
 
-		const { approvals } = await read("/approval-history?type=metadata");
+		const { approvals } = await read("/approval-history?type=model_details");
 		expect(approvals).toHaveLength(2);
 		for (const approval of approvals) {
 			expect(approval).toMatchObject({
@@ -1307,6 +1662,30 @@ describe("the approval history of the public Airside API", () => {
 		expect(second.pagination.hasMore).toBe(false);
 	});
 
+	it("shows a company its owners by name, never by address", () => {
+		const { oldValue, newValue, requestedBy } = publicApproval({
+			id: "history:1",
+			type: "ownership",
+			status: "approved",
+			providerId: null,
+			modelName: null,
+			requestedAt: null,
+			requestedBy: "someone@example.com",
+			requestedApiKey: null,
+			decidedAt: null,
+			decidedBy: "LLM Gateway",
+			decidedApiKey: null,
+			decisionMode: "manual",
+			oldValue: { owners: ["Ada", "ada@example.com"], internal: "x" },
+			newValue: { owners: ["Bo"] },
+			note: null,
+			requestNote: null,
+		});
+		expect(oldValue).toEqual({ owners: ["Ada", "Company member"] });
+		expect(newValue).toEqual({ owners: ["Bo"] });
+		expect(requestedBy).toBe("Company member");
+	});
+
 	it("shows a filing of a deleted draft as withdrawn", async () => {
 		await change("delete", `/models/${other.draftId}`);
 		const { filing } = await read(`/filings/${other.draftFilingId}`);
@@ -1331,7 +1710,7 @@ describe("the approval history of the public Airside API", () => {
 		const shown = async () => {
 			const { status, reviewNote } = (await read(`/filings/${filing.id}`))
 				.filing;
-			const { approvals } = await read("/approval-history?type=price");
+			const { approvals } = await read("/approval-history?type=prices");
 			const listed = await read(`/filings?status=${status}`);
 			expect(listed.filings.map(({ id }: { id: string }) => id)).toContain(
 				filing.id,
@@ -1348,12 +1727,14 @@ describe("the approval history of the public Airside API", () => {
 		expect(approvals.slice(0, 2)).toEqual([
 			expect.objectContaining({
 				type: "delisting",
+				filingId: null,
 				status: "approved",
 				requestedBy: MEMBER,
 				requestedApiKey: KEY,
 			}),
 			expect.objectContaining({
-				type: "price",
+				type: "prices",
+				filingId: filing.id,
 				decidedBy: MEMBER,
 				decidedApiKey: KEY,
 			}),
@@ -1386,6 +1767,8 @@ describe("the approval history of the public Airside API", () => {
 		});
 		const { approvals } = await read("/approval-history?type=landing_fee");
 		expect(approvals).toHaveLength(2);
+		const { filing } = await read(`/filings/${approvals[0].filingId}`);
+		expect(filing).toMatchObject({ type: "landing_fee", landingFee: 0.25 });
 		expect(approvals[0]).toMatchObject({
 			status: "approved",
 			decisionMode: "automatic",

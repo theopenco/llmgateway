@@ -1,4 +1,3 @@
-import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
@@ -9,7 +8,12 @@ import {
 	type AirsideRequester,
 	requesterFields,
 } from "@/lib/airside-approval-records.js";
-import { applyRoutingFiling, lockAirsideFares } from "@/lib/airside-fares.js";
+import { AirsideError } from "@/lib/airside-errors.js";
+import {
+	applyRoutingFiling,
+	claimAutoApproves,
+	lockAirsideFares,
+} from "@/lib/airside-fares.js";
 import {
 	routingFilingSchema,
 	serializeRoutingFiling,
@@ -166,7 +170,8 @@ export async function queryRoutingSettings(providerCompanyId: string) {
 
 /**
  * Files a fare or landing fee change. It reaches routing once an admin approves
- * it, or at once for a carrier with automatic fare approval.
+ * it, or at once for a carrier with automatic fare approval; with an API key only
+ * if that covers the API too.
  */
 export async function fileRoutingChange(
 	requester: AirsideRequester,
@@ -181,9 +186,11 @@ export async function fileRoutingChange(
 		},
 	});
 	if (!claim) {
-		throw new HTTPException(403, {
-			message: "This provider is not claimed by the company.",
-		});
+		throw new AirsideError(
+			"provider_not_active",
+			"Your company does not run this provider at the moment.",
+			"This provider is not claimed by the company.",
+		);
 	}
 	const modelId = body.modelId ?? null;
 	if (modelId) {
@@ -197,7 +204,11 @@ export async function fileRoutingChange(
 			columns: { id: true },
 		});
 		if (!model) {
-			throw new HTTPException(404, { message: "Active model not found." });
+			throw new AirsideError(
+				"not_found",
+				"The provider has no active model with this ID.",
+				"Active model not found.",
+			);
 		}
 	}
 
@@ -209,7 +220,10 @@ export async function fileRoutingChange(
 		const filing = await cdb.transaction(async (tx) => {
 			await lockAirsideFares(tx, providerId);
 			const [activeClaim] = await tx
-				.select({ autoApproveFares: tables.providerClaim.autoApproveFares })
+				.select({
+					autoApproveFares: tables.providerClaim.autoApproveFares,
+					autoApproveApiFares: tables.providerClaim.autoApproveApiFares,
+				})
 				.from(tables.providerClaim)
 				.where(
 					and(
@@ -220,10 +234,13 @@ export async function fileRoutingChange(
 				.limit(1)
 				.$withCache(false);
 			if (!activeClaim) {
-				throw new HTTPException(403, {
-					message: "This provider is not claimed by the company.",
-				});
+				throw new AirsideError(
+					"provider_not_active",
+					"Your company does not run this provider at the moment.",
+					"This provider is not claimed by the company.",
+				);
 			}
+			const autoApprove = claimAutoApproves(activeClaim, requester);
 			const t = tables.providerRoutingSettings;
 			const settings = await tx
 				.select({
@@ -251,11 +268,13 @@ export async function fileRoutingChange(
 				body.discountPercent === Number(current?.discountPercent ?? 0) &&
 				body.marginPercent === Number(currentMargin)
 			) {
-				throw new HTTPException(400, {
-					message: "These are already your live fares.",
-				});
+				throw new AirsideError(
+					"no_change",
+					"These are already the live values.",
+					"These are already your live fares.",
+				);
 			}
-			if (activeClaim.autoApproveFares) {
+			if (autoApprove) {
 				// A filing still awaiting review would overwrite this one once
 				// approved, so it has to be decided first.
 				const f = tables.providerRoutingFiling;
@@ -272,11 +291,13 @@ export async function fileRoutingChange(
 					.limit(1)
 					.$withCache(false);
 				if (pending) {
-					throw new HTTPException(409, {
-						message: modelId
+					throw new AirsideError(
+						"filing_pending",
+						`A landing fee filing for this ${modelId ? "model" : "provider"} is already under review. Wait for our decision.`,
+						modelId
 							? "A fare change for this model is already awaiting approval."
 							: "A fare change for this carrier is already awaiting approval.",
-					});
+					);
 				}
 			}
 			const [created] = await tx
@@ -290,7 +311,7 @@ export async function fileRoutingChange(
 					previousMarginPercent: currentMargin,
 					previousDiscountPercent: current?.discountPercent ?? "0",
 					...(await requesterFields(tx, requester)),
-					...(activeClaim.autoApproveFares ? autoApprovedFilingFields() : {}),
+					...(autoApprove ? autoApprovedFilingFields() : {}),
 				})
 				.returning();
 			if (created.autoApproved) {
@@ -309,11 +330,13 @@ export async function fileRoutingChange(
 		return serializeRoutingFiling(filing);
 	} catch (err) {
 		if (isUniqueViolation(err)) {
-			throw new HTTPException(409, {
-				message: modelId
+			throw new AirsideError(
+				"filing_pending",
+				`A landing fee filing for this ${modelId ? "model" : "provider"} is already under review. Wait for our decision.`,
+				modelId
 					? "A fare change for this model is already awaiting approval."
 					: "A fare change for this carrier is already awaiting approval.",
-			});
+			);
 		}
 		throw err;
 	}

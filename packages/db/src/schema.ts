@@ -7191,6 +7191,9 @@ export const providerClaim = snakeCase.table(
 		// files are approved on arrival, and the worker applies the prices the
 		// carrier publishes on its /v1/models the same way.
 		autoApproveFares: boolean().notNull().default(false),
+		// Extends `autoApproveFares` to changes filed with an Airside API key;
+		// has no effect without it.
+		autoApproveApiFares: boolean().notNull().default(false),
 		// Self-declared public profile, shown on the provider page and read by
 		// compliance routing. SOC 2 and ISO 27001 need a `providerAuditReport`.
 		website: text(),
@@ -7915,6 +7918,8 @@ export const providerApprovalHistory = snakeCase.table(
 		withdrawnBy: text(),
 		withdrawnByPlatform: boolean().notNull().default(false),
 		withdrawnViaApiKeyId: text(),
+		// Who of us decided it. For admins only, never shown to the company.
+		decidedByUserId: text(),
 		decisionMode: text({ enum: ["manual", "automatic", "withdrawn"] }),
 		oldValue: jsonb().$type<Record<string, unknown>>(),
 		newValue: jsonb().$type<Record<string, unknown>>(),

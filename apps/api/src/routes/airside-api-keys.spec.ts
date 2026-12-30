@@ -97,7 +97,16 @@ describe("Airside API keys in the console", () => {
 		expect((await call("DELETE", `${keysOf(own)}/${id}`)).status).toBe(200);
 		expect((await use()).status).toBe(401);
 		expect((await call("DELETE", `${keysOf(own)}/${id}`)).status).toBe(404);
-		expect((await (await call("GET", keysOf(own))).json()).apiKeys).toEqual([]);
+		const { apiKeys } = await (await call("GET", keysOf(own))).json();
+		expect(apiKeys).toEqual([
+			expect.objectContaining({
+				id,
+				name: "read_write key",
+				status: "revoked",
+				revokedAt: expect.any(String),
+			}),
+		]);
+		expect(JSON.stringify(apiKeys)).not.toContain(token);
 	});
 
 	it("is for owners only", async () => {

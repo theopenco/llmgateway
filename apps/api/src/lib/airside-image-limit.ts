@@ -10,6 +10,7 @@ import {
 import { and, cdb, eq, gte, sql, tables } from "@llmgateway/db";
 import { models as catalogueModels } from "@llmgateway/models";
 
+import { AirsideError } from "./airside-errors.js";
 import { enqueueModelVerification } from "./model-verification.js";
 
 import type { ModelVerificationRow } from "./model-verification.js";
@@ -64,9 +65,11 @@ export function assertNoCatalogueImageLimit(
 ) {
 	const limit = catalogueImageLimit(providerId, modelName);
 	if (limit !== undefined) {
-		throw new HTTPException(409, {
-			message: `The model catalogue sets this limit to ${limit}. Change it there.`,
-		});
+		throw new AirsideError(
+			"limit_set_by_catalogue",
+			`Our model catalogue sets this limit to ${limit}.`,
+			`The model catalogue sets this limit to ${limit}. Change it there.`,
+		);
 	}
 }
 
@@ -208,18 +211,22 @@ export async function setCarrierImageLimit(
 			.for("no key update")
 			.$withCache(false);
 		if (!locked || locked.status === "delisted") {
-			throw new HTTPException(409, {
-				message: "Delisted models cannot be edited.",
-			});
+			throw new AirsideError(
+				"model_delisted",
+				"A delisted model cannot be changed. Request a relist first.",
+				"Delisted models cannot be edited.",
+			);
 		}
 		let imageLimitVerificationId: string | null = null;
 		if (maxChatInputImages !== null) {
 			// Deleting a draft deletes its runs, which the allowance counts. Active
 			// listings are only ever delisted, so theirs stay.
 			if (locked.status !== "active") {
-				throw new HTTPException(409, {
-					message: "An image limit can be set once the listing is active.",
-				});
+				throw new AirsideError(
+					"model_not_active",
+					"Only an active model takes an image limit.",
+					"An image limit can be set once the listing is active.",
+				);
 			}
 			await assertTestAllowance(tx, locked);
 			const run = await enqueueModelVerification(

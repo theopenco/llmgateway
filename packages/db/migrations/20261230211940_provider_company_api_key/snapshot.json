@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "3cb4f5ae-0bcd-4681-aeaa-80dc31c32040",
+  "id": "da512848-f6a1-4cde-9a6b-27ac9305dd9e",
   "prevIds": [
     "b8e35645-1622-4157-8202-3c4351d8f8aa"
   ],
@@ -97,6 +97,42 @@
       ],
       "reads": [
         "n|tbl|public.provider_approval_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_approval_history",
+        "decided_by_user_id"
+      ],
+      "writes": [
+        "s|col|public.provider_approval_history.decided_by_user_id",
+        "n|col|public.provider_approval_history.decided_by_user_id",
+        "e|col|public.provider_approval_history.decided_by_user_id"
+      ],
+      "reads": [
+        "n|tbl|public.provider_approval_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_claim",
+        "auto_approve_api_fares"
+      ],
+      "writes": [
+        "s|col|public.provider_claim.auto_approve_api_fares",
+        "n|col|public.provider_claim.auto_approve_api_fares",
+        "e|col|public.provider_claim.auto_approve_api_fares"
+      ],
+      "reads": [
+        "n|tbl|public.provider_claim",
         "n|sch|public"
       ]
     },
@@ -378,6 +414,38 @@
         "notNull": false,
         "dimensions": 0,
         "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "decided_by_user_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_claim",
+        "name": "auto_approve_api_fares",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
         "generated": null,
         "identity": null,
         "entityType": "columns"

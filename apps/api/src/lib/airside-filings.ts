@@ -1,4 +1,3 @@
-import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
@@ -7,6 +6,7 @@ import {
 	requesterFields,
 } from "@/lib/airside-approval-records.js";
 import { assertDecisionPricing } from "@/lib/airside-decisions.js";
+import { AirsideError } from "@/lib/airside-errors.js";
 import { carrierAutoApprovesFares } from "@/lib/airside-fares.js";
 import {
 	airsideModelMetadataSchema,
@@ -241,7 +241,8 @@ export function hasFilingOutcome(filing: Filings, outcome: FilingOutcome) {
 
 /**
  * Files new prices for a listing. They apply once an admin approves them, or at
- * once on a live listing whose carrier has automatic fare approval.
+ * once on a live listing whose carrier has automatic fare approval; with an API
+ * key only if that covers the API too.
  */
 export async function fileListingPrices(
 	requester: AirsideRequester,
@@ -264,9 +265,11 @@ export async function fileListingPrices(
 			// A cached read would skip the row lock entirely.
 			.$withCache(false);
 		if (!locked || locked.status === "delisted") {
-			throw new HTTPException(409, {
-				message: "Delisted models cannot receive price filings.",
-			});
+			throw new AirsideError(
+				"model_delisted",
+				"A delisted model cannot be changed. Request a relist first.",
+				"Delisted models cannot receive price filings.",
+			);
 		}
 		assertDecisionPricing(locked.decisions, body);
 		const pending = await tx
@@ -281,9 +284,11 @@ export async function fileListingPrices(
 			.limit(1)
 			.$withCache(false);
 		if (pending.length > 0) {
-			throw new HTTPException(409, {
-				message: "A filing for this model is already pending review.",
-			});
+			throw new AirsideError(
+				"filing_pending",
+				"A filing for this model is already under review. Wait for our decision.",
+				"A filing for this model is already pending review.",
+			);
 		}
 		const kind = locked.status === "active" ? "update" : "initial";
 		const [current] =
@@ -312,6 +317,7 @@ export async function fileListingPrices(
 				tx,
 				locked.providerCompanyId,
 				locked.providerId,
+				requester,
 			));
 		if (locked.status === "rejected") {
 			await tx

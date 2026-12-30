@@ -20,9 +20,8 @@ import {
 	hashApiKeyForStorage,
 } from "@llmgateway/shared/api-key-hash";
 
+import { AirsideError } from "./airside-errors.js";
 import { errorClass } from "./log-safe.js";
-
-import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 /** Usable keys a company may hold; revoked and expired ones do not count. */
 export const MAX_AIRSIDE_API_KEYS = 10;
@@ -46,20 +45,6 @@ export interface AirsideActor {
 	userId: string;
 }
 
-/** An answer of the public Airside API with its own stable `code`. */
-export class AirsideApiError extends HTTPException {
-	public readonly code: string;
-
-	public constructor(
-		status: ContentfulStatusCode,
-		code: string,
-		message: string,
-	) {
-		super(status, { message });
-		this.code = code;
-	}
-}
-
 type KeyRow = typeof tables.providerCompanyApiKey.$inferSelect;
 
 function isLive(row: Pick<KeyRow, "revokedAt" | "expiresAt">): boolean {
@@ -76,8 +61,7 @@ export async function authenticateAirsideKey(
 ): Promise<AirsideActor> {
 	const token = /^Bearer\s+(\S+)$/i.exec(authorization ?? "")?.[1];
 	if (!token) {
-		throw new AirsideApiError(
-			401,
+		throw new AirsideError(
 			"invalid_api_key",
 			"Send your Airside API key as `Authorization: Bearer <key>`.",
 		);
@@ -103,15 +87,13 @@ export async function authenticateAirsideKey(
 		},
 	});
 	if (!row?.providerCompany || row.revokedAt) {
-		throw new AirsideApiError(
-			401,
+		throw new AirsideError(
 			"invalid_api_key",
 			"This Airside API key is not valid.",
 		);
 	}
 	if (!isLive(row)) {
-		throw new AirsideApiError(
-			401,
+		throw new AirsideError(
 			"api_key_expired",
 			"This Airside API key has expired.",
 		);
@@ -123,15 +105,13 @@ export async function authenticateAirsideKey(
 		!creator.emailVerified ||
 		!providerCompany.members.some((member) => member.userId === creator.id)
 	) {
-		throw new AirsideApiError(
-			403,
+		throw new AirsideError(
 			"key_creator_not_owner",
 			"The person who created this key no longer owns the company. Ask an owner for a new key.",
 		);
 	}
 	if (providerCompany.claims.length === 0) {
-		throw new AirsideApiError(
-			403,
+		throw new AirsideError(
 			"no_active_provider",
 			"The company has no approved provider.",
 		);
@@ -300,17 +280,16 @@ export const airsideKeySchema = z.object({
 	createdByEmail: z.string().nullable(),
 });
 
-/** The company's keys, newest first, never with a token or its hash. */
+/**
+ * The company's keys, newest first and revoked ones included, never with a
+ * token or its hash.
+ */
 export async function listAirsideKeys(
 	providerCompanyId: string,
-	{ includeRevoked = false }: { includeRevoked?: boolean } = {},
 ): Promise<z.infer<typeof airsideKeySchema>[]> {
 	const [rows, owners] = await Promise.all([
 		db.query.providerCompanyApiKey.findMany({
-			where: {
-				providerCompanyId: { eq: providerCompanyId },
-				...(includeRevoked ? {} : { revokedAt: { isNull: true } }),
-			},
+			where: { providerCompanyId: { eq: providerCompanyId } },
 			columns: { tokenHash: false },
 			with: { creator: { columns: { email: true } } },
 			orderBy: { createdAt: "desc", id: "desc" },

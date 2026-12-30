@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
-import { and, eq, tables, sql } from "@llmgateway/db";
+import { and, db, desc, eq, tables, sql } from "@llmgateway/db";
 import { getProviderDefinition } from "@llmgateway/models";
 
 import {
@@ -177,6 +177,7 @@ export async function recordAdminChange(
 	subject: Subject,
 	oldValue: Snapshot,
 	newValue: Snapshot,
+	decidedByUserId: string | null = null,
 ) {
 	const changes = Object.keys(newValue).filter(
 		(key) => JSON.stringify(oldValue[key]) !== JSON.stringify(newValue[key]),
@@ -189,6 +190,7 @@ export async function recordAdminChange(
 		status: "approved",
 		requestedByPlatform: true,
 		decidedAt: new Date(),
+		decidedByUserId,
 		decisionMode: "manual",
 		oldValue: Object.fromEntries(changes.map((key) => [key, oldValue[key]])),
 		newValue: Object.fromEntries(changes.map((key) => [key, newValue[key]])),
@@ -483,4 +485,29 @@ export async function syncInitialFilingMetadata(
 				eq(filing.status, "pending"),
 			),
 		);
+}
+
+/** Who of us last changed whether a carrier's fares skip review. Admins only. */
+export async function latestApprovalChange(
+	providerCompanyId: string,
+	claimId: string,
+) {
+	const t = tables.providerApprovalHistory;
+	const [row] = await db
+		.select({ email: tables.user.email, createdAt: t.createdAt })
+		.from(t)
+		.leftJoin(tables.user, eq(tables.user.id, t.decidedByUserId))
+		.where(
+			and(
+				eq(t.providerCompanyId, providerCompanyId),
+				eq(t.type, "carrier_settings"),
+				eq(t.subjectId, claimId),
+				sql`${t.newValue} ?| array['automaticFareApproval', 'automaticApiFareApproval']`,
+			),
+		)
+		.orderBy(desc(t.createdAt))
+		.limit(1);
+	return row
+		? { email: row.email, changedAt: row.createdAt.toISOString() }
+		: null;
 }

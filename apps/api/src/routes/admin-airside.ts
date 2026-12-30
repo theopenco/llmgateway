@@ -896,6 +896,8 @@ const adminClaimSchema = z.object({
 	// Price updates and fare changes skip review, and the worker applies the
 	// prices published on the carrier's /v1/models.
 	autoApproveFares: z.boolean(),
+	// Extends it to changes filed with an Airside API key.
+	autoApproveApiFares: z.boolean(),
 	// Custom carriers only: the provider key serving traffic, and a
 	// replacement awaiting approval here.
 	providerKey: carrierKeySchema.nullable(),
@@ -999,6 +1001,7 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 		pendingBranding: row.pendingBranding ?? null,
 		billingMode: row.billingMode,
 		autoApproveFares: row.autoApproveFares,
+		autoApproveApiFares: row.autoApproveApiFares,
 		providerKey: keySummary(row.providerKeyId),
 		pendingProviderKey: keySummary(row.pendingProviderKeyId),
 		auditReports: auditReports.get(row.id) ?? [],
@@ -2986,6 +2989,7 @@ const updateClaimSettings = createRoute({
 						iconUrl: imageDataUrl(ICON_MAX_BYTES).nullish(),
 						billingMode: z.enum(AIRSIDE_BILLING_MODES).optional(),
 						autoApproveFares: z.boolean().optional(),
+						autoApproveApiFares: z.boolean().optional(),
 					}),
 				},
 			},
@@ -3035,10 +3039,14 @@ adminAirside.openapi(updateClaimSettings, async (c) => {
 		...(body.autoApproveFares !== undefined
 			? { autoApproveFares: body.autoApproveFares }
 			: {}),
+		...(body.autoApproveApiFares !== undefined
+			? { autoApproveApiFares: body.autoApproveApiFares }
+			: {}),
 	};
 	if (Object.keys(changes).length === 0) {
 		return c.json({ claim: await serializeAdminClaim(claim) });
 	}
+	const decidedBy = c.get("user")?.id ?? null;
 	const updated = await cdb.transaction(async (tx) => {
 		const [before] = await tx
 			.select()
@@ -3079,11 +3087,13 @@ adminAirside.openapi(updateClaimSettings, async (c) => {
 			{ ...subject, type: "branding" },
 			branding(before),
 			branding(after),
+			decidedBy,
 		);
 		const settings = (row: typeof before) => ({
 			description: row.customDescription,
 			billingMode: row.billingMode,
 			automaticFareApproval: row.autoApproveFares,
+			automaticApiFareApproval: row.autoApproveApiFares,
 		});
 		await recordAdminChange(
 			tx,
@@ -3100,6 +3110,7 @@ adminAirside.openapi(updateClaimSettings, async (c) => {
 					? { endpoint: "Changed" }
 					: {}),
 			},
+			decidedBy,
 		);
 		return after;
 	});
@@ -3167,6 +3178,7 @@ adminAirside.openapi(updateCompanySettings, async (c) => {
 			{ providerCompanyId: id, subjectId: id, type: "company_settings" },
 			{ website: before.website },
 			{ website: after.website },
+			c.get("user")?.id,
 		);
 		return after;
 	});

@@ -150,6 +150,9 @@ function KeyRow({ apiKey, companyId }: { apiKey: ApiKey; companyId: string }) {
 					{apiKey.status === "blocked" ? (
 						<Badge variant="destructive">blocked</Badge>
 					) : null}
+					{apiKey.status === "revoked" ? (
+						<Badge variant="secondary">revoked</Badge>
+					) : null}
 				</div>
 				<div className="text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 text-xs">
 					<span className="font-mono">{apiKey.maskedToken}</span>
@@ -163,7 +166,11 @@ function KeyRow({ apiKey, companyId }: { apiKey: ApiKey; companyId: string }) {
 						)}
 					</span>
 					<span>
-						{apiKey.expiresAt ? (
+						{apiKey.revokedAt ? (
+							<>
+								Revoked <RelativeDate date={apiKey.revokedAt} />
+							</>
+						) : apiKey.expiresAt ? (
 							<>
 								{apiKey.status === "expired" ? "Expired" : "Expires"}{" "}
 								<RelativeDate date={apiKey.expiresAt} />
@@ -184,8 +191,26 @@ function KeyRow({ apiKey, companyId }: { apiKey: ApiKey; companyId: string }) {
 					</p>
 				) : null}
 			</div>
-			<RevokeButton apiKey={apiKey} companyId={companyId} />
+			{apiKey.status === "revoked" ? null : (
+				<RevokeButton apiKey={apiKey} companyId={companyId} />
+			)}
 		</li>
+	);
+}
+
+function KeyList({
+	apiKeys,
+	companyId,
+}: {
+	apiKeys: ApiKey[];
+	companyId: string;
+}) {
+	return (
+		<ul className="divide-border divide-y">
+			{apiKeys.map((apiKey) => (
+				<KeyRow key={apiKey.id} apiKey={apiKey} companyId={companyId} />
+			))}
+		</ul>
 	);
 }
 
@@ -227,7 +252,9 @@ export default function ApiKeysPage() {
 	}
 
 	const apiKeys = keysQuery.data?.apiKeys ?? [];
-	const activeCount = apiKeys.filter((key) => key.status !== "expired").length;
+	const current = apiKeys.filter((key) => key.status !== "revoked");
+	const revoked = apiKeys.filter((key) => key.status === "revoked");
+	const activeCount = current.filter((key) => key.status !== "expired").length;
 	const limit = keysQuery.data?.limit ?? 10;
 	const canCreate = isOwner && hasProvider && !keysQuery.isLoadingError;
 
@@ -252,7 +279,7 @@ export default function ApiKeysPage() {
 							<BookOpen className="size-4" /> API docs
 						</a>
 					</Button>
-					{canCreate && apiKeys.length > 0 ? (
+					{canCreate && current.length > 0 ? (
 						<Button
 							className="font-semibold"
 							disabled={activeCount >= limit}
@@ -276,7 +303,7 @@ export default function ApiKeysPage() {
 					onRetry={() => void keysQuery.refetch()}
 					retrying={keysQuery.isFetching}
 				/>
-			) : apiKeys.length === 0 ? (
+			) : current.length === 0 ? (
 				hasProvider ? (
 					<Message
 						title="Run Airside from your own systems"
@@ -291,7 +318,8 @@ export default function ApiKeysPage() {
 						}
 					>
 						A key lets your code add models, file prices, and read traffic,
-						incidents and payouts. Our review stays the same as in the console.
+						incidents and payouts. Prices and fees filed with it wait for our
+						approval unless we agreed otherwise with you.
 					</Message>
 				) : (
 					<Message title="Your provider comes first">
@@ -310,18 +338,23 @@ export default function ApiKeysPage() {
 						</CardDescription>
 					</CardHeader>
 					<CardContent>
-						<ul className="divide-border divide-y">
-							{apiKeys.map((apiKey) => (
-								<KeyRow
-									key={apiKey.id}
-									apiKey={apiKey}
-									companyId={company.id}
-								/>
-							))}
-						</ul>
+						<KeyList apiKeys={current} companyId={company.id} />
 					</CardContent>
 				</Card>
 			)}
+			{revoked.length > 0 ? (
+				<Card data-testid="api-keys-revoked">
+					<CardHeader>
+						<CardTitle className="font-display">Revoked keys</CardTitle>
+						<CardDescription>
+							They no longer work. The history keeps naming them.
+						</CardDescription>
+					</CardHeader>
+					<CardContent>
+						<KeyList apiKeys={revoked} companyId={company.id} />
+					</CardContent>
+				</Card>
+			) : null}
 			{canCreate ? (
 				<CreateApiKeyDialog
 					companyId={company.id}

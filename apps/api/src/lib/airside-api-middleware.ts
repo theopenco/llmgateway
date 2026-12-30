@@ -4,10 +4,8 @@ import { createMiddleware } from "hono/factory";
 import { HTTPException } from "hono/http-exception";
 
 import { redisClient } from "@/auth/config.js";
-import {
-	AirsideApiError,
-	authenticateAirsideKey,
-} from "@/lib/airside-api-keys.js";
+import { authenticateAirsideKey } from "@/lib/airside-api-keys.js";
+import { AirsideError, type AirsideErrorCode } from "@/lib/airside-errors.js";
 import { errorClass, loggableError } from "@/lib/log-safe.js";
 import {
 	consumeRateLimitWindow,
@@ -54,7 +52,8 @@ const IDEMPOTENCY_TTL_SECONDS = DAY_SECONDS;
 /** Longer than any write takes; frees the key if the process dies midway. */
 const IDEMPOTENCY_LOCK_SECONDS = 120;
 
-const STATUS_CODES: Partial<Record<number, string>> = {
+/** For refusals that name no reason of their own. */
+const STATUS_CODES: Partial<Record<number, AirsideErrorCode>> = {
 	400: "invalid_request",
 	401: "invalid_api_key",
 	403: "permission_denied",
@@ -66,7 +65,7 @@ const STATUS_CODES: Partial<Record<number, string>> = {
 	503: "temporarily_unavailable",
 };
 
-export function airsideErrorCode(status: number): string {
+export function airsideErrorCode(status: number): AirsideErrorCode {
 	return STATUS_CODES[status] ?? "internal_error";
 }
 
@@ -88,6 +87,7 @@ const DEFAULT_RETRY_AFTER_SECONDS = 3600;
 export function airsideApiErrorResponse(error: Error, c: Context): Response {
 	const requestId = setRequestId(c);
 	const known = error instanceof HTTPException;
+	const reason = error instanceof AirsideError ? error : undefined;
 	const status = known ? error.status : 500;
 	if (status >= 500) {
 		logger.error("Airside API request failed", loggableError(error), {
@@ -108,12 +108,9 @@ export function airsideApiErrorResponse(error: Error, c: Context): Response {
 		{
 			error: true,
 			status,
-			code:
-				error instanceof AirsideApiError
-					? error.code
-					: airsideErrorCode(status),
+			code: reason?.code ?? airsideErrorCode(status),
 			message: known
-				? error.message || "The request failed."
+				? (reason?.apiMessage ?? error.message) || "The request failed."
 				: "Internal Server Error",
 			requestId,
 		},
@@ -182,8 +179,7 @@ export const airsideKeyAuth = createMiddleware<ServerTypes>(async (c, next) => {
 	const signIn = async () => {
 		const actor = await authenticateAirsideKey(c.req.header("Authorization"));
 		if (!isRead(c) && actor.access !== "read_write") {
-			throw new AirsideApiError(
-				403,
+			throw new AirsideError(
 				"read_only_key",
 				"This key can only read. Use a key with read and write access.",
 			);
@@ -220,7 +216,7 @@ async function consume(
 	if (state === "unavailable") {
 		if (failClosed) {
 			throw new HTTPException(503, {
-				message: "This cannot be checked now. Retry shortly.",
+				message: "Your limit cannot be checked now. Retry shortly.",
 			});
 		}
 		return;
@@ -246,6 +242,7 @@ export const airsideKeyRateLimit = createMiddleware<ServerTypes>(
 				? AIRSIDE_API_LIMITS.readsPerMinute
 				: AIRSIDE_API_LIMITS.writesPerMinute,
 			MINUTE_SECONDS,
+			{ failClosed: !read },
 		);
 		await next();
 	},
@@ -278,6 +275,8 @@ export async function withPreflightLimit<T>(
 	}
 }
 
+const IDEMPOTENT_METHODS = new Set(["POST", "PATCH"]);
+
 interface StoredAnswer {
 	request: string;
 	/** Missing while the first request is still running. */
@@ -288,14 +287,14 @@ const sha256 = (value: string) =>
 	createHash("sha256").update(value).digest("hex");
 
 /**
- * Answers a repeated POST with the first answer, so a retry after a lost
+ * Answers a repeated POST or PATCH with the first answer, so a retry after a lost
  * response cannot file twice. Only successes are kept: a refused request
  * changed nothing and may be sent again.
  */
 export const airsideIdempotency = createMiddleware<ServerTypes>(
 	async (c, next) => {
 		const idempotencyKey = c.req.header("Idempotency-Key");
-		if (c.req.method !== "POST" || idempotencyKey === undefined) {
+		if (!IDEMPOTENT_METHODS.has(c.req.method) || idempotencyKey === undefined) {
 			return await next();
 		}
 		if (idempotencyKey.length === 0 || idempotencyKey.length > 255) {
@@ -304,7 +303,9 @@ export const airsideIdempotency = createMiddleware<ServerTypes>(
 			});
 		}
 		const slot = `airside_api:idempotency:${airsideActor(c).keyId}:${sha256(idempotencyKey)}`;
-		const request = sha256(`${c.req.path}\n${await c.req.text()}`);
+		const request = sha256(
+			`${c.req.method} ${c.req.path}\n${await c.req.text()}`,
+		);
 		const pending: StoredAnswer = { request };
 		let claimed: "OK" | null;
 		let stored: string | null = null;
@@ -332,15 +333,13 @@ export const airsideIdempotency = createMiddleware<ServerTypes>(
 		if (!claimed) {
 			const earlier = stored ? (JSON.parse(stored) as StoredAnswer) : pending;
 			if (earlier.request !== request) {
-				throw new AirsideApiError(
-					422,
+				throw new AirsideError(
 					"idempotency_key_reused",
 					"This Idempotency-Key was used for a different request.",
 				);
 			}
 			if (!earlier.answer) {
-				throw new AirsideApiError(
-					409,
+				throw new AirsideError(
 					"idempotency_in_progress",
 					"The first request with this Idempotency-Key is still running.",
 				);
