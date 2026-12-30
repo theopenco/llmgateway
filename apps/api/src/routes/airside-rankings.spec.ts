@@ -13,6 +13,7 @@ import {
 	MAPPING_HISTORY_CUTOVER_SETTING_ID,
 	tables,
 } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 const companyId = "rankings-spec-carrier";
 const secondCompanyId = "rankings-spec-second-carrier";
@@ -37,10 +38,10 @@ const path = `/airside/rankings?providerCompanyId=${companyId}&window=60d`;
 
 afterEach(async () => {
 	await Promise.all(
-		(["24h", "60d"] as const).map((window) =>
+		(["24h", "60d", "7d"] as const).map((window) =>
 			invalidatePublicResponse(
 				rankingCacheKey(
-					"airside-rankings:v3",
+					"airside-rankings:v4",
 					window,
 					settledRankingTime(new Date()),
 				),
@@ -301,6 +302,43 @@ test("authorizes carrier members and returns only model totals and public provid
 	expect(afterDelist.models[0].providers).toEqual([
 		{ providerId: own, name: own, sharePercent: 100, isCompanyProvider: true },
 	]);
+	vi.setSystemTime(new Date("2026-12-30T14:05:00Z"));
+	const weekly = () =>
+		app.request(path.replace("60d", "7d"), { headers: { cookie } });
+	const warm = await weekly();
+	expect(warm.status).toBe(200);
+	const cached = await warm.json();
+	expect(cached.models[0]).toMatchObject({ modelId, totalTokens: 1000 });
+	const key = rankingCacheKey(
+		"airside-rankings:v4",
+		"7d",
+		settledRankingTime(new Date()),
+	);
+	const logError = vi.spyOn(logger, "error").mockImplementation(() => {});
+	await db.execute(
+		sql`ALTER TABLE ${tables.modelProviderMappingHistoryHourly} RENAME TO rankings_outage_mapping_history`,
+	);
+	try {
+		for (const time of ["14:09:59", "14:10:01"]) {
+			vi.setSystemTime(new Date(`2026-12-30T${time}Z`));
+			const stale = await weekly();
+			expect(stale.status).toBe(200);
+			expect(await stale.json()).toEqual(cached);
+		}
+		await vi.waitFor(() =>
+			expect(logError).toHaveBeenCalledWith(
+				"Public response cache refresh failed",
+				expect.any(Error),
+				{ key },
+			),
+		);
+	} finally {
+		logError.mockRestore();
+		await db.execute(
+			sql`ALTER TABLE rankings_outage_mapping_history RENAME TO model_provider_mapping_history_hourly`,
+		);
+	}
+
 	await db
 		.update(tables.providerClaim)
 		.set({ status: "pending" })

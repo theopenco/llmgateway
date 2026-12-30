@@ -9,6 +9,7 @@ import {
 } from "@/lib/ranking-history.js";
 
 import { db, eq, sql, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import {
 	rankingCoverageNotice,
 	type RankingWindow,
@@ -49,7 +50,7 @@ async function seed(rows: Array<[string, number, string?]>, until?: string) {
 
 async function stats(window: RankingWindow) {
 	keys.add(
-		rankingCacheKey("models-stats:v4", window, settledRankingTime(new Date())),
+		rankingCacheKey("models-stats:v5", window, settledRankingTime(new Date())),
 	);
 	const response = await app.request(`/public/models/stats?window=${window}`);
 	expect(response.status).toBe(200);
@@ -155,7 +156,7 @@ test("compares UTC calendar years and moves both windows at UTC New Year", async
 	vi.setSystemTime(rollover);
 	await invalidatePublicResponse(
 		rankingCacheKey(
-			"models-stats:v4",
+			"models-stats:v5",
 			"last-year",
 			settledRankingTime(rollover),
 		),
@@ -194,19 +195,19 @@ test("compares UTC calendar years and moves both windows at UTC New Year", async
 		trendPercent: 140,
 	});
 	const beforeKey = rankingCacheKey(
-		"models-stats:v4",
+		"models-stats:v5",
 		"last-year",
 		settledRankingTime(rollover),
 	);
 	const afterKey = rankingCacheKey(
-		"models-stats:v4",
+		"models-stats:v5",
 		"last-year",
 		settledRankingTime(settled),
 	);
 	expect(beforeKey).not.toBe(afterKey);
-	expect(rankingRefreshMs("last-year", settledRankingTime(settled))).toBe(
-		300_000,
-	);
+	expect(
+		rankingRefreshMs("last-year", settledRankingTime(settled), settled),
+	).toBe(300_000);
 	vi.setSystemTime(new Date("2027-01-01T01:30:00Z"));
 	expect((await stats("this-year")).models[0]).toMatchObject({
 		totalTokens: 30,
@@ -402,12 +403,14 @@ test("keeps the seven-day trend at hh:02 and refreshes it at the next settled ho
 		.set({ finalizedAt: new Date("2026-12-30T12:05:00Z") })
 		.where(eq(tables.aggregationProgress.bucketTimestamp, pendingHour));
 	vi.setSystemTime(new Date("2026-12-30T12:11:00Z"));
-	const settled = await stats("7d");
-	expect(settled.coverage).toEqual(unsettled.coverage);
-	expect(settled.models[0]).toMatchObject({
-		totalTokens: 30,
-		trendPercent: 200,
-	});
+	expect(await stats("7d")).toEqual(unsettled);
+	await expect
+		.poll(async () => (await stats("7d")).models[0])
+		.toMatchObject({
+			totalTokens: 30,
+			trendPercent: 200,
+		});
+	expect((await stats("7d")).coverage).toEqual(unsettled.coverage);
 });
 
 test("reports an interior gap without calling it a late start", async () => {
@@ -436,4 +439,48 @@ test("reports an interior gap without calling it a late start", async () => {
 	expect(rankingCoverageNotice(coverage)).toBe(
 		"Some hours of data are missing in this period.",
 	);
+});
+
+test("serves cached seven-day rankings through an outage across the settled-hour cutoff", async () => {
+	vi.setSystemTime(new Date("2026-12-30T14:05:00Z"));
+	await seed(
+		[
+			["2026-12-16T13:00:00Z", 0],
+			["2026-12-20T00:00:00Z", 10],
+			["2026-12-24T00:00:00Z", 20],
+		],
+		"2026-12-30T12:00:00Z",
+	);
+	const cached = await stats("7d");
+	expect(cached.models[0]).toMatchObject({
+		totalTokens: 20,
+		trendPercent: 100,
+	});
+	const key = rankingCacheKey(
+		"models-stats:v5",
+		"7d",
+		settledRankingTime(new Date()),
+	);
+	const logError = vi.spyOn(logger, "error").mockImplementation(() => {});
+	await db.execute(
+		sql`ALTER TABLE ${tables.modelHistoryHourly} RENAME TO rankings_outage_model_history`,
+	);
+	try {
+		vi.setSystemTime(new Date("2026-12-30T14:09:59Z"));
+		expect(await stats("7d")).toEqual(cached);
+		vi.setSystemTime(new Date("2026-12-30T14:10:01Z"));
+		expect(await stats("7d")).toEqual(cached);
+		await vi.waitFor(() =>
+			expect(logError).toHaveBeenCalledWith(
+				"Public response cache refresh failed",
+				expect.any(Error),
+				{ key },
+			),
+		);
+	} finally {
+		logError.mockRestore();
+		await db.execute(
+			sql`ALTER TABLE rankings_outage_model_history RENAME TO model_history_hourly`,
+		);
+	}
 });

@@ -75,11 +75,12 @@ const SERIES_MODEL_LIMIT = 10;
 
 publicModelStats.openapi(listRoute, async (c) => {
 	const { window } = c.req.valid("query");
-	const settledAt = settledRankingTime(new Date());
+	const now = new Date();
+	const settledAt = settledRankingTime(now);
 	return c.json(
 		await cachedPublicResponse(
-			rankingCacheKey("models-stats:v4", window, settledAt),
-			{ refreshAfterMs: rankingRefreshMs(window, settledAt) },
+			rankingCacheKey("models-stats:v5", window, settledAt),
+			{ refreshAfterMs: rankingRefreshMs(window, settledAt, now) },
 			() => loadModelStats(window, settledAt),
 		),
 	);

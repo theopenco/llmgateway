@@ -243,8 +243,8 @@ airsideRankings.openapi(route, async (c) => {
 	const ownProviderIds = new Set(claims.map((claim) => claim.providerId));
 	const [traffic, listed] = await Promise.all([
 		cachedPublicResponse(
-			rankingCacheKey("airside-rankings:v3", window, settledAt),
-			{ refreshAfterMs: rankingRefreshMs(window, settledAt) },
+			rankingCacheKey("airside-rankings:v4", window, settledAt),
+			{ refreshAfterMs: rankingRefreshMs(window, settledAt, now) },
 			() => loadTraffic(window, settledAt),
 		),
 		// Read visibility on every request, even when the historical totals are cached.

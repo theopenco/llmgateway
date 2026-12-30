@@ -55,14 +55,19 @@ function isYearRolloverHour(settledAt: Date) {
 	);
 }
 
-export function rankingRefreshMs(window: RankingWindow, settledAt: Date) {
+export function rankingRefreshMs(
+	window: RankingWindow,
+	settledAt: Date,
+	now: Date,
+) {
+	if (window === "last-year") {
+		return (isYearRolloverHour(settledAt) ? 5 : 360) * MINUTE_MS;
+	}
 	const minutes =
-		window === "last-year" && !isYearRolloverHour(settledAt)
-			? 360
-			: window === "this-year" || window === "60d" || window === "90d"
-				? 30
-				: 5;
-	return minutes * MINUTE_MS;
+		window === "this-year" || window === "60d" || window === "90d" ? 30 : 5;
+	const settledSince = settledAt.getTime() + RANKING_SETTLE_DELAY_MS;
+	// Refresh entries computed before this cutoff, not ones computed at it.
+	return Math.min(minutes * MINUTE_MS, now.getTime() - settledSince + 1);
 }
 
 export function rankingCacheKey(
@@ -70,11 +75,9 @@ export function rankingCacheKey(
 	window: RankingWindow,
 	settledAt: Date,
 ) {
-	const snapshot =
-		window === "last-year" && !isYearRolloverHour(settledAt)
-			? String(settledAt.getUTCFullYear())
-			: settledAt.toISOString();
-	return `${prefix}:${window}:${snapshot}`;
+	return window === "this-year" || window === "last-year"
+		? `${prefix}:${window}:${settledAt.getUTCFullYear()}`
+		: `${prefix}:${window}`;
 }
 
 function sameTimeLastYear(date: Date) {

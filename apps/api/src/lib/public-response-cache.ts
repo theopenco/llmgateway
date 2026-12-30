@@ -74,7 +74,7 @@ async function readEntry<T>(key: string): Promise<Entry<T> | undefined> {
 		return local;
 	}
 	if (!local || shared.computedAt > local.computedAt) {
-		rememberLocalEntry(key, shared);
+		localEntries.set(key, shared);
 		return shared;
 	}
 	return local;
@@ -97,19 +97,6 @@ async function acquireLock(key: string): Promise<string | null> {
 		// single-flight still bounds this pod to one computation at a time.
 		logger.error("Public response cache lock failed", toError(error), { key });
 		return token;
-	}
-}
-
-function rememberLocalEntry(key: string, entry: Entry<unknown>) {
-	// Time-partitioned keys also expire in Redis; keep the outage fallback bounded.
-	localEntries.delete(key);
-	localEntries.set(key, entry);
-	const maxLocalEntries = 512;
-	if (localEntries.size > maxLocalEntries) {
-		const oldest = localEntries.keys().next().value;
-		if (oldest !== undefined) {
-			localEntries.delete(oldest);
-		}
 	}
 }
 
@@ -154,7 +141,7 @@ function refresh<T>(
 		try {
 			const entry: Entry<T> = { data: await compute(), computedAt: Date.now() };
 			succeeded = true;
-			rememberLocalEntry(key, entry);
+			localEntries.set(key, entry);
 			try {
 				await redisClient.set(
 					KEY_PREFIX + key,
