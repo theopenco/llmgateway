@@ -2504,7 +2504,7 @@ admin.openapi(getGlobalStats, async (c) => {
 		? keyStats.providerKeyId
 		: groupBy === "model"
 			? modelView === "canonical"
-				? sql<string>`split_part(substring(${modelTable.usedModel} from position('/' in ${modelTable.usedModel}) + 1), ':', 1)`
+				? modelBreakdownSql(modelTable, "canonical")
 				: modelView === "provider"
 					? sql<string>`COALESCE(NULLIF(${modelTable.usedProvider}, ''), 'unknown')`
 					: modelTable.usedModel

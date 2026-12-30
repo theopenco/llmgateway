@@ -514,6 +514,59 @@ describe("analytics endpoints", () => {
 			).toBeCloseTo(0.05, 5);
 		});
 
+		test("switches between canonical models and mappings with equal totals", async () => {
+			for (const [id, usedModel, usedProvider] of [
+				["log-azure", "azure/gpt-4", "azure"],
+				["log-azure-eu", "azure/gpt-4:eu", "azure"],
+				["log-openai", "openai/gpt-4", "openai"],
+			]) {
+				await insertLog({
+					id,
+					apiKeyId: "key-owner",
+					usedModel,
+					usedProvider,
+					cost: 0.1,
+					promptTokens: "5",
+					completionTokens: "5",
+					totalTokens: "10",
+				});
+			}
+			await aggregateLogsForTesting();
+			const load = async (modelView: string) => {
+				const res = await app.request(
+					`/analytics/activity?organizationId=${ORG_ID}${modelView}`,
+					{ headers: { Cookie: token } },
+				);
+				expect(res.status).toBe(200);
+				return activeRows((await res.json()).activity)[0];
+			};
+			const legacy = await load("");
+			const canonical = await load("&modelView=canonical");
+			const mapping = await load("&modelView=mapping");
+
+			// Callers that never send modelView keep the canonical response.
+			expect(legacy).toEqual(canonical);
+			const gpt4 = canonical.breakdown.filter((b) => b.key === "gpt-4");
+			expect(gpt4).toHaveLength(1);
+			expect(gpt4[0].cost).toBeCloseTo(0.6, 5);
+			expect(mapping.breakdown.map((b) => b.key)).toEqual(
+				expect.arrayContaining([
+					"azure/gpt-4",
+					"azure/gpt-4:eu",
+					"openai/gpt-4",
+				]),
+			);
+			expect({ ...mapping, breakdown: [] }).toEqual({
+				...canonical,
+				breakdown: [],
+			});
+			for (const metric of ["cost", "creditsCost", "apiKeysCost"] as const) {
+				const sum = (row: ActivitySeriesRow) =>
+					row.breakdown.reduce((total, b) => total + b[metric], 0);
+				expect(sum(mapping)).toBeCloseTo(sum(canonical), 6);
+			}
+		});
+
 		test("groups by project", async () => {
 			const res = await app.request(
 				`/analytics/activity?organizationId=${ORG_ID}&groupBy=project`,

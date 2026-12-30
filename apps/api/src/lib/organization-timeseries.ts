@@ -291,7 +291,7 @@ export async function getOrganizationTimeseries({
 		});
 	}
 	const filters = {
-		models: modelOptions.map(({ key }) => ({ key, label: key })),
+		models: modelOptions.map(({ key }) => ({ key, label: key || "unknown" })),
 		apiKeys: keyOptions.map(({ key, name, project }) => ({
 			key,
 			label: `${name ?? "Deleted key"} · ${project ?? "Project"} · ${key.slice(-6)}`,
@@ -303,7 +303,7 @@ export async function getOrganizationTimeseries({
 	for (const row of rows) {
 		const entry: UsageSeries = {
 			key: row.key,
-			label: row.label,
+			label: row.label || "unknown",
 			...emptyCounts(),
 		};
 		for (const key of countKeys) {

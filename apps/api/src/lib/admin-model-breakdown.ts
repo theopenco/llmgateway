@@ -1,10 +1,10 @@
 import { sql } from "@llmgateway/db";
 import {
-	canonicalUsedModelId,
 	modelFamilyLabel,
 	models,
 	resolveUsedModelFamily,
 } from "@llmgateway/models";
+import { usedModelBaseId } from "@llmgateway/shared";
 
 import type { SQLWrapper } from "@llmgateway/db";
 
@@ -23,13 +23,13 @@ export function modelBreakdownKey(
 		return usedProvider || "unknown";
 	}
 	if (view === "canonical") {
-		return canonicalUsedModelId(usedModel);
+		return usedModelBaseId(usedModel, usedProvider) || "unknown";
 	}
 	if (view === "family") {
 		const family = resolveUsedModelFamily(usedModel);
 		return family ? modelFamilyLabel(family) : "Unknown family";
 	}
-	return usedModel;
+	return usedModel || "unknown";
 }
 export function modelBreakdownSql(
 	table: { usedModel: SQLWrapper; usedProvider: SQLWrapper },
@@ -41,8 +41,11 @@ export function modelBreakdownSql(
 	if (view === "provider") {
 		return sql<string>`coalesce(nullif(${table.usedProvider}, ''), 'unknown')`;
 	}
-	const canonical = sql<string>`split_part(regexp_replace(${table.usedModel}, '^[^/]+/', ''), ':', 1)`;
-	return view === "family"
-		? sql<string>`coalesce(${familyLabels}::jsonb ->> ${canonical}, 'Unknown family')`
-		: canonical;
+	const withoutProvider = sql<string>`regexp_replace(${table.usedModel}, '^[^/]*/', '')`;
+	const withoutRegion = sql<string>`split_part(${withoutProvider}, ':', 1)`;
+	if (view === "family") {
+		return sql<string>`coalesce(${familyLabels}::jsonb ->> ${withoutRegion}, 'Unknown family')`;
+	}
+	// Mirrors usedModelBaseId: a custom provider's model id may contain a colon.
+	return sql<string>`case when ${table.usedProvider} = 'custom' then ${withoutProvider} else ${withoutRegion} end`;
 }
