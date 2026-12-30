@@ -659,7 +659,7 @@ function serializeClaim(
 		matchedDomain: row.matchedDomain,
 		customBaseUrl: row.customBaseUrl,
 		status: row.status,
-		reviewNote: row.reviewNote,
+		reviewNote: row.status === "revoked" ? null : row.reviewNote,
 		logoUrl: row.logoUrl,
 		iconUrl: row.iconUrl,
 		pendingBranding: row.pendingBranding ?? null,

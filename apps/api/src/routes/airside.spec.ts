@@ -5066,6 +5066,94 @@ describe("airside provider portal", () => {
 		await db.delete(tables.routingScoreMultiplier);
 	});
 
+	it("keeps a revocation note private when a carrier profile save races revocation", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+		const crew = await createSecondUser("claim-privacy@mistral.ai");
+		const company = await createCompany(crew);
+		const file = async () => {
+			const response = await app.request(
+				"/airside/claims",
+				json(crew, { providerCompanyId: company.id, providerId: "mistral" }),
+			);
+			expect(response.status).toBe(201);
+			return (await response.json()).claim as { id: string };
+		};
+		const rejected = await file();
+		const rejectionNote = "Please verify another domain";
+		expect(
+			(
+				await app.request(
+					`/admin/airside/claims/${rejected.id}/reject`,
+					json(cookie, { reviewNote: rejectionNote }),
+				)
+			).status,
+		).toBe(200);
+		const approved = await file();
+		expect(
+			(
+				await app.request(
+					`/admin/airside/claims/${approved.id}/approve`,
+					json(cookie),
+				)
+			).status,
+		).toBe(200);
+		const revocationNote = "Internal reason for test claim";
+		vi.mocked(discordUtils.notifyAirsideFiling).mockImplementationOnce(
+			async () => {
+				const revoked = await app.request(
+					`/admin/airside/claims/${approved.id}/revoke`,
+					json(cookie, { reviewNote: revocationNote }),
+				);
+				expect(revoked.status).toBe(200);
+			},
+		);
+		const saved = await app.request(
+			`/airside/claims/${approved.id}/profile`,
+			json(
+				crew,
+				{
+					soc2: 1,
+					auditReports: {
+						soc2_type1: {
+							fileName: "type-1.pdf",
+							contentBase64: buildPdf([["Type I"]]).toString("base64"),
+						},
+					},
+				},
+				"PATCH",
+			),
+		);
+		expect(saved.status).toBe(200);
+		expect((await saved.json()).claim).toMatchObject({
+			status: "revoked",
+			reviewNote: null,
+		});
+		const headers = { Cookie: crew };
+		const companies = await app.request("/airside/companies", { headers });
+		expect(companies.status).toBe(200);
+		const companyClaims = (await companies.json()).companies.find(
+			(row: { id: string }) => row.id === company.id,
+		).claims;
+		expect(companyClaims).toEqual([
+			expect.objectContaining({
+				id: rejected.id,
+				status: "rejected",
+				reviewNote: rejectionNote,
+			}),
+		]);
+		expect(
+			await historyItems(crew, company.id, "&type=claim&status=rejected"),
+		).toEqual([
+			expect.objectContaining({
+				id: `claim:${rejected.id}`,
+				note: rejectionNote,
+			}),
+		]);
+		expect(
+			await historyItems(crew, company.id, "&type=claim_revocation"),
+		).toEqual([expect.objectContaining({ status: "revoked", note: null })]);
+	});
+
 	it("revokes an active carrier and tears down its routing state", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
@@ -5120,7 +5208,22 @@ describe("airside provider portal", () => {
 			json(cookie, { reviewNote: "Ownership dispute" }),
 		);
 		expect(revoked.status).toBe(200);
-		expect((await revoked.json()).claim.status).toBe("revoked");
+		expect((await revoked.json()).claim).toMatchObject({
+			status: "revoked",
+			reviewNote: "Ownership dispute",
+		});
+		const adminQueue = await app.request(
+			"/admin/airside/claims?status=revoked",
+			{ headers: { Cookie: cookie } },
+		);
+		expect(adminQueue.status).toBe(200);
+		expect((await adminQueue.json()).claims).toContainEqual(
+			expect.objectContaining({
+				id: claim.id,
+				status: "revoked",
+				reviewNote: "Ownership dispute",
+			}),
+		);
 
 		expect(await historyItems(cookie, company.id, "&type=claim")).toEqual([
 			expect.objectContaining({
