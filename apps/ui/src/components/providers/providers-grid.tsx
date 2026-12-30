@@ -86,9 +86,6 @@ const getProviderLogo = (providerId: ProviderId, uploadedLogo?: string) => {
 	return <div className="size-12 shrink-0 rounded-lg bg-muted" />;
 };
 
-const PROVIDER_COUNTRIES = getProviderCountries();
-const PROVIDER_COUNTRY_CODES = new Set(PROVIDER_COUNTRIES.map((c) => c.code));
-
 const badgeClassName =
 	"inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-border/60 bg-muted/30 px-2 py-1 text-xs text-muted-foreground";
 
@@ -100,10 +97,6 @@ function CountryBadge({ code }: { code: string }) {
 			{code}
 		</>
 	);
-	// Custom carriers may declare a country with no country page yet.
-	if (!PROVIDER_COUNTRY_CODES.has(code)) {
-		return <span className={badgeClassName}>{content}</span>;
-	}
 	return (
 		<Link
 			href={`/providers/country/${code.toLowerCase()}`}
@@ -367,7 +360,7 @@ export function ProvidersGrid({
 							</SelectTrigger>
 							<SelectContent>
 								<SelectItem value="all">All countries</SelectItem>
-								{PROVIDER_COUNTRIES.map((c) => (
+								{getProviderCountries(visibleProviders).map((c) => (
 									<SelectItem key={c.code} value={c.code}>
 										{c.flag} {c.name}
 									</SelectItem>

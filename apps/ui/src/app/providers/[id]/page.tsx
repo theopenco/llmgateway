@@ -361,7 +361,7 @@ export default async function ProviderPage({ params }: ProviderPageProps) {
 						<div className="mt-12">
 							<BlogMentionsList
 								kind="provider"
-								id={provider.id}
+								ids={[provider.id]}
 								name={provider.name}
 							/>
 						</div>

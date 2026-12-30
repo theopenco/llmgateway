@@ -10,17 +10,16 @@ import {
 } from "@/lib/model-comparisons";
 import { isRedirectedModelId } from "@/lib/model-redirects";
 import {
+	indexableProviderIds,
 	listedProviders,
-	publicProviderDefinitions,
+	liveProviderCountries,
 } from "@/lib/providers-catalog";
 import { slugify } from "@/lib/slugify";
 import { STATE_OF_AI_2026_UPDATED } from "@/lib/state-of-ai-2026";
 import { USAGE_REPORT_PATH, usageReportYears } from "@/lib/usage-report";
 
 import {
-	getProviderCountries,
 	models as modelDefinitions,
-	providers as providerDefinitions,
 	type ModelDefinition,
 } from "@llmgateway/models";
 import { isMappingDeactivated } from "@llmgateway/shared/components";
@@ -549,9 +548,6 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 		// to the base model page. Google still discovers both via internal links.
 	}
 
-	const staticProviderIds = new Set(
-		providerDefinitions.map((p) => p.id as string),
-	);
 	for (const model of apiModels) {
 		if (
 			listedModelIds.has(model.id.toLowerCase()) ||
@@ -572,31 +568,14 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 	}
 
 	// Provider pages
-	const providerPages: MetadataRoute.Sitemap = publicProviderDefinitions.map(
-		(provider) => ({
-			url: `${baseUrl}/providers/${provider.id}`,
-			changeFrequency: "weekly",
-			priority: 0.8,
-		}),
-	);
-	for (const provider of apiProviders) {
-		if (
-			staticProviderIds.has(provider.id) ||
-			!apiModels.some((model) =>
-				model.mappings.some(
-					(mapping) =>
-						mapping.providerId === provider.id && mapping.status === "active",
-				),
-			)
-		) {
-			continue;
-		}
-		providerPages.push({
-			url: `${baseUrl}/providers/${provider.id}`,
-			changeFrequency: "weekly",
-			priority: 0.8,
-		});
-	}
+	const providerPages: MetadataRoute.Sitemap = indexableProviderIds(
+		apiProviders,
+		apiModels,
+	).map((id) => ({
+		url: `${baseUrl}/providers/${id}`,
+		changeFrequency: "weekly",
+		priority: 0.8,
+	}));
 
 	const modelComparisonPages: MetadataRoute.Sitemap = Array.from(
 		indexableComparisonSlugs,
@@ -617,12 +596,14 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 	];
 
 	// Per-country provider pages
-	const providerCountryPages: MetadataRoute.Sitemap =
-		getProviderCountries().map((country) => ({
-			url: `${baseUrl}/providers/country/${country.code.toLowerCase()}`,
-			changeFrequency: "weekly",
-			priority: 0.7,
-		}));
+	const providerCountryPages: MetadataRoute.Sitemap = liveProviderCountries(
+		apiProviders,
+		apiModels,
+	).map((country) => ({
+		url: `${baseUrl}/providers/country/${country.code.toLowerCase()}`,
+		changeFrequency: "weekly",
+		priority: 0.7,
+	}));
 
 	// Feature pages
 	const featurePages: MetadataRoute.Sitemap = [

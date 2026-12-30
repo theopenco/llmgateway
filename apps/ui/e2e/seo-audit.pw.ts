@@ -242,13 +242,33 @@ test.describe("Search indexing", () => {
 		).toBeTruthy();
 	});
 
-	test("the sitemap lists only providers from the public directory", async ({
+	test("the sitemap covers the provider directory and no placeholder", async ({
+		page,
 		request,
 	}) => {
 		const paths = await sitemapPaths(request, "/providers/");
-		expect(paths).toContain("/providers/anthropic");
+		const linked = await linkedPaths(page, "/providers");
+		expect(paths).toEqual(
+			expect.arrayContaining(
+				linked.filter((path) => /^\/providers\/./.test(path)),
+			),
+		);
+		// Not in the directory, but their pages stay up.
+		for (const path of ["/providers/nebius", "/providers/quartz"]) {
+			expect(paths).toContain(path);
+			expect((await request.get(path)).status(), path).toBe(200);
+		}
 		expect(paths).not.toContain("/providers/custom");
 		expect(paths).not.toContain("/providers/llmgateway");
+	});
+
+	test("the Astra price article and the spec comparison link to each other", async ({
+		page,
+	}) => {
+		const article = "/blog/gpt-6-3-astra-pricing";
+		const comparison = "/models/compare/gpt-6.3-astra-vs-gpt-6.2-sol";
+		expect(await linkedPaths(page, article)).toContain(comparison);
+		expect(await linkedPaths(page, comparison)).toContain(article);
 	});
 
 	test("every comparison in the sitemap is linked from the hub", async ({
@@ -272,7 +292,8 @@ test.describe("Search indexing", () => {
 		).toBeGreaterThanOrEqual(2);
 	});
 
-	test("retired pages redirect permanently to a live page", async ({
+	test("retired pages redirect permanently to a useful page", async ({
+		page,
 		request,
 	}) => {
 		for (const [from, to] of [
@@ -280,8 +301,8 @@ test.describe("Search indexing", () => {
 			["/providers/custom", "/features/custom-providers"],
 			["/models/claude-opus-4-1", "/models/claude-opus-4-1-20250805"],
 			["/models/seedream-4.5", "/models/seedream-4-5"],
-			["/models/glm-4.7-flash", "/models/glm-4.7-flash-free"],
-			["/models/qwen3-coder-next/uptime", "/models/qwen3-coder-plus"],
+			["/models/glm-4.7-flash", "/models/glm-4.7-flashx"],
+			["/models/qwen3-coder-next/uptime", "/models/qwen3-coder-flash"],
 			[
 				"/blog/claude-fable-5-access-suspended",
 				"/changelog/claude-fable-5-access-suspended",
@@ -294,17 +315,36 @@ test.describe("Search indexing", () => {
 			).toBe(to);
 			expect((await request.get(to)).status(), to).toBe(200);
 		}
+		for (const path of [
+			"/models/glm-4.7-flashx",
+			"/models/qwen3-coder-flash",
+		]) {
+			await page.goto(path);
+			await expect(page.getByText("Model Deactivated"), path).toHaveCount(0);
+			await expect(page.getByText("Live uptime").first(), path).toBeVisible();
+		}
 	});
 
-	test("a country without providers sends visitors to the directory", async ({
+	test("country pages, their links and the sitemap show the same live countries", async ({
+		page,
 		request,
 	}) => {
-		const known = await request.get("/providers/country/kz", {
+		const paths = await sitemapPaths(request, "/providers/country/");
+		expect(paths).toContain("/providers/country/us");
+		const linked = await linkedPaths(page, "/providers");
+		expect(
+			new Set(linked.filter((path) => path.startsWith("/providers/country/"))),
+		).toEqual(new Set(paths));
+		for (const path of paths) {
+			const response = await request.get(path, { maxRedirects: 0 });
+			expect(response.status(), path).toBe(200);
+		}
+		const empty = await request.get("/providers/country/aq", {
 			maxRedirects: 0,
 		});
-		expect(known.status()).toBe(307);
-		expect(known.headers().location).toBe("/providers");
-		for (const code of ["qq", "zz", "eu"]) {
+		expect(empty.status()).toBe(307);
+		expect(empty.headers().location).toBe("/providers");
+		for (const code of ["uk", "su", "an", "ic", "zz", "eu", "qq"]) {
 			const unknown = await request.get(`/providers/country/${code}`);
 			expect(unknown.status(), code).toBe(404);
 		}
