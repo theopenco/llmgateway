@@ -23,6 +23,12 @@ describe("virtual models", () => {
 		["jev", "jev-1.14.0"],
 		["jev-latest", "jev-1.14.0"],
 		["jev-preview", "jev-1.16.0"],
+		[
+			"deepseek-v4.1-flash-abliterated-latest",
+			"deepseek-v4.1-flash-1214-abliterated",
+		],
+		["deepseek-v4.1-flash-latest", "deepseek-v4.1-flash-1214"],
+		["deepseek-v4.1-flash-cyber-latest", "deepseek-v4.1-flash-1214-cyber"],
 	])("resolves %s to its current cut", (alias, target) => {
 		expect(getVirtualModelTarget(alias)?.id).toBe(target);
 	});
