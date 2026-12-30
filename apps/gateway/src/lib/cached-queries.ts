@@ -1141,18 +1141,15 @@ function providerKeyUsable(key: ProviderKey): boolean {
 }
 
 /**
- * The organization's own keys for a provider that can serve this request, in
- * selection order (index 0 is the primary). This is exactly the candidate set
- * findProviderKey picks from, before health failover and per-attempt
- * exclusions narrow it — the "which of my keys could have been used" answer
- * surfaced in routing metadata.
+ * Every active own key of an organization for a provider, in selection order,
+ * including those policy keeps out of use. To pick a key for a request, use
+ * {@link listEligibleProviderKeys}.
  */
-export async function listEligibleProviderKeys(
+export async function listOrganizationProviderKeys(
 	organizationId: string,
 	provider: string,
-	filter?: (key: ProviderKey) => boolean,
 ): Promise<ProviderKey[]> {
-	const results = await swrWrap(
+	return await swrWrap(
 		`providerKey:${organizationId}:${provider}`,
 		[providerKeyTableName],
 		async () =>
@@ -1176,6 +1173,21 @@ export async function listEligibleProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
+}
+
+/**
+ * The organization's own keys for a provider that can serve this request, in
+ * selection order (index 0 is the primary). This is exactly the candidate set
+ * findProviderKey picks from, before health failover and per-attempt
+ * exclusions narrow it — the "which of my keys could have been used" answer
+ * surfaced in routing metadata.
+ */
+export async function listEligibleProviderKeys(
+	organizationId: string,
+	provider: string,
+	filter?: (key: ProviderKey) => boolean,
+): Promise<ProviderKey[]> {
+	const results = await listOrganizationProviderKeys(organizationId, provider);
 	const usable = results.filter(providerKeyUsable);
 	return filter ? usable.filter(filter) : usable;
 }
@@ -1323,6 +1335,11 @@ export interface FindManagedProviderKeyOptions {
 	 * mirroring `{ENV}__{REGION}` falling back to `{ENV}`.
 	 */
 	region?: string;
+	/**
+	 * Offer unpinned credentials after those pinned to `region`, not only without
+	 * any. Round-robin credentials of both kinds share one rotation.
+	 */
+	includeUnpinned?: boolean;
 	selectionScope?: string;
 	excludedKeyIds?: ReadonlySet<string>;
 	/** A new billable task bound to an existing credential must recheck the live fleet. */
@@ -1715,6 +1732,7 @@ export async function listManagedProviderKeyCandidates(
 		| "variant"
 		| "onBehalfOf"
 		| "region"
+		| "includeUnpinned"
 		| "filter"
 		| "organizationId"
 		| "pinnedKeyId"
@@ -1745,17 +1763,20 @@ export async function listManagedProviderKeyCandidates(
 		options.variant,
 		options.onBehalfOf,
 	);
+	const narrow = (tier: ProviderKey[]) => {
+		const matches = narrowManagedKeysToRegion(tier, provider, options.region);
+		return options.includeUnpinned
+			? [
+					...new Set([
+						...matches,
+						...narrowManagedKeysToRegion(tier, provider, undefined),
+					]),
+				]
+			: matches;
+	};
 	return [
-		...narrowManagedKeysToRegion(
-			byVariant.filter(isDedicatedManagedKey),
-			provider,
-			options.region,
-		),
-		...narrowManagedKeysToRegion(
-			byVariant.filter((key) => !isDedicatedManagedKey(key)),
-			provider,
-			options.region,
-		),
+		...narrow(byVariant.filter(isDedicatedManagedKey)),
+		...narrow(byVariant.filter((key) => !isDedicatedManagedKey(key))),
 	];
 }
 

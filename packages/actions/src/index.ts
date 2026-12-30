@@ -25,6 +25,7 @@ export { dropEmptyAssistantTurns } from "./drop-empty-assistant-turns.js";
 export { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 export * from "./get-provider-endpoint.js";
 export * from "./eu-residency.js";
+export * from "./bedrock-region.js";
 export * from "./vertex-api-key-project.js";
 export * from "./compute-provider-scores.js";
 export * from "./get-cheapest-from-available-providers.js";

@@ -195,13 +195,13 @@ describe("rerank upstream request", () => {
 	});
 
 	test.each(["aws-bedrock/rerank-v1", "aws-bedrock/rerank-v1:us-west-2"])(
-		"%s goes to the model's region, whatever the key's",
+		"%s goes to the model's region for a key in another one",
 		async (model) => {
 			const { calls } = await rerank(
 				model,
 				{ results: [{ index: 0, relevance_score: 0.9 }] },
 				{},
-				{ options: { aws_bedrock_region: "eu" } },
+				{ options: { aws_bedrock_region: "us-east-1" } },
 			);
 
 			expect(calls[0][0]).toBe(
