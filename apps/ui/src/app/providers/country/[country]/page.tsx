@@ -28,6 +28,9 @@ function isCountryCode(value: string) {
 }
 
 async function loadCountry(param: string) {
+	if (!isCountryCode(param)) {
+		return undefined;
+	}
 	const [apiProviders, apiModels] = await Promise.all([
 		fetchProviders(),
 		fetchModels(),
