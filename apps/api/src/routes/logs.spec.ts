@@ -274,7 +274,6 @@ describe("logs route", () => {
 			expect(json.logs[0].apiKeyName).toBe("Test API Key");
 			expect(json.logs[0]).not.toHaveProperty("gatewayContentFilterResponse");
 			expect(json.logs[0]).not.toHaveProperty("internalContentFilter");
-			expect(json.logs[0]).not.toHaveProperty("queuedAt");
 		});
 
 		test("should not expose gateway content filter data by id", async () => {
@@ -292,7 +291,6 @@ describe("logs route", () => {
 			expect(json.log.apiKeyName).toBe("Test API Key");
 			expect(json.log).not.toHaveProperty("gatewayContentFilterResponse");
 			expect(json.log).not.toHaveProperty("internalContentFilter");
-			expect(json.log).not.toHaveProperty("queuedAt");
 		});
 
 		test("should filter logs by projectId", async () => {

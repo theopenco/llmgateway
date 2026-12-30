@@ -276,7 +276,6 @@ export {
 } from "./discord.js";
 
 export {
-	MODEL_ERROR_RATE_ALERTS_MAX_WINDOW_MINUTES,
 	DEFAULT_MODEL_ERROR_RATE_ALERT_RULES,
 	DEFAULT_MODEL_ERROR_RATE_ALERTS_SETTINGS,
 	MODEL_ERROR_RATE_ALERTS_MAX_RULES,
@@ -300,8 +299,11 @@ export {
 	FAILING_CREDENTIAL_WINDOW_HOURS,
 	failingCredentialWindowStart,
 	getFailingCredentialRate,
+	ERROR_ALERT_EXCLUSION_LEAD_MS,
+	isErrorAlertExcluded,
 	withErrorAlertExclusion,
 	type ErrorAlertExclusion,
+	type ErrorAlertExclusionState,
 } from "./failing-credentials.js";
 
 export {

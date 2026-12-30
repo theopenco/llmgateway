@@ -3164,9 +3164,9 @@ function CredentialDialog({
 							</Label>
 							<p className="text-xs text-muted-foreground">
 								Hides this credential from the failing-credential warning and
-								its Discord alert. Model error-rate alerts count neither the
-								requests nor the errors it serves from now on. Metrics, routing
-								and billing do not change.
+								its Discord alert. After a few seconds, model error-rate alerts
+								count neither its new requests nor their errors. Metrics,
+								routing and billing do not change.
 							</p>
 						</div>
 					</div>

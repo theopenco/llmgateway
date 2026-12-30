@@ -2812,9 +2812,9 @@ export const providerKey = snakeCase.table(
 		// neither the failing-credential notices nor the model error-rate alerts.
 		// Metrics, routing and billing ignore it.
 		excludeFromErrorAlerts: boolean().notNull().default(false),
-		// When the flag above was on, oldest period first. The minute rollup
-		// decides from these by when a request was logged (`log.queuedAt`), so
-		// replaying a minute after the flag changed gives the same answer. NULL = never on. Write both through
+		// When the flag above was on, oldest period first. The log consumer
+		// decides per row from these by when the gateway queued it, however late
+		// it stores the row. NULL = never on. Write both through
 		// `withErrorAlertExclusion`.
 		errorAlertExclusions: jsonb().$type<ErrorAlertExclusion[]>(),
 		// Managed only: filed by an Airside carrier itself rather than added by
@@ -3414,11 +3414,6 @@ export const log = snakeCase.table(
 			pricing?: Record<string, string>;
 			status?: string;
 		}>(),
-		// When the gateway put the row on the log queue. createdAt is when the
-		// worker stored it, which is later by however long the queue was. NULL
-		// for rows that did not come through the queue. Internal: only the alert
-		// exclusions read it.
-		queuedAt: timestamp(),
 	},
 	(table) => [
 		index("log_project_id_created_at_idx").on(table.projectId, table.createdAt),
@@ -4538,6 +4533,21 @@ export const modelProviderMapping = snakeCase.table(
 	],
 );
 
+// Logs left out of the admin model error-rate alerts: the credential that served
+// them was excluded from error alerts when the gateway queued them. Written by
+// the log consumer just before the log row and read only by those alerts, so no
+// metric or rollup depends on it. Rows go once no alert window reaches them.
+export const errorAlertExcludedLog = snakeCase.table(
+	"error_alert_excluded_log",
+	{
+		logId: text().primaryKey().notNull(),
+		createdAt: timestamp().notNull().defaultNow(),
+	},
+	(table) => [
+		index("error_alert_excluded_log_created_at_idx").on(table.createdAt),
+	],
+);
+
 export const aggregationProgress = snakeCase.table(
 	"aggregation_progress",
 	{
@@ -4599,15 +4609,6 @@ export const modelProviderMappingHistory = snakeCase.table(
 		// elsewhere, so error-rate alerts can ignore failures callers never saw.
 		retriedGatewayErrorsCount: integer().notNull().default(0),
 		retriedUpstreamErrorsCount: integer().notNull().default(0),
-		// The part of the counts above that was logged while the credential that
-		// served it was excluded from error alerts (`errorAlertExclusions`). Only
-		// the admin error-rate alerts read these, to subtract them.
-		alertExcludedLogsCount: integer().notNull().default(0),
-		alertExcludedClientErrorsCount: integer().notNull().default(0),
-		alertExcludedGatewayErrorsCount: integer().notNull().default(0),
-		alertExcludedUpstreamErrorsCount: integer().notNull().default(0),
-		alertExcludedRetriedGatewayErrorsCount: integer().notNull().default(0),
-		alertExcludedRetriedUpstreamErrorsCount: integer().notNull().default(0),
 		completedCount: integer().notNull().default(0),
 		lengthLimitCount: integer().notNull().default(0),
 		contentFilterCount: integer().notNull().default(0),

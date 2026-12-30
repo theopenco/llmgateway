@@ -24,8 +24,9 @@ import {
 } from "@llmgateway/shared";
 import { formatAlertWindow } from "@llmgateway/shared/provider-issue-alerts";
 
-import { reconcileAlertExclusions } from "./stats-calculator.js";
+import { queryAlertExcludedCounts } from "./error-alert-exclusions.js";
 
+import type { AlertExcludedCounts } from "./error-alert-exclusions.js";
 import type {
 	DiscordWebhookPayload,
 	ModelErrorRateAlertRule,
@@ -163,42 +164,27 @@ const COUNT_FIELDS: readonly CountField[] = [
 	"retriedUpstreamErrorsCount",
 ];
 
-/** Share of a count served by credentials excluded from error alerts. */
-const ALERT_EXCLUDED_FIELDS = {
-	logsCount: "alertExcludedLogsCount",
-	clientErrorsCount: "alertExcludedClientErrorsCount",
-	gatewayErrorsCount: "alertExcludedGatewayErrorsCount",
-	upstreamErrorsCount: "alertExcludedUpstreamErrorsCount",
-	retriedGatewayErrorsCount: "alertExcludedRetriedGatewayErrorsCount",
-	retriedUpstreamErrorsCount: "alertExcludedRetriedUpstreamErrorsCount",
-} as const satisfies Partial<
-	Record<CountField, keyof typeof modelProviderMappingHistory.$inferSelect>
->;
-
-function alertExcludedField(field: CountField) {
-	return field === "cachedCount" ? undefined : ALERT_EXCLUDED_FIELDS[field];
+/**
+ * On a minute boundary, so the bucket holding the window's first requests is
+ * included rather than dropped.
+ */
+function alertWindowStart(windowMinutes: number, now: Date): Date {
+	const windowMs = windowMinutes * MINUTE_MS;
+	const start = now.getTime() - windowMs;
+	return new Date(start - (start % MINUTE_MS));
 }
 
 /**
  * Credit-traffic error counts over the last `windowMinutes`, per active
  * mapping, or per provider and model when `rollUpRegions` is set. Each
  * request is counted once, in either history layout.
- *
- * `withoutExcludedCredentials` leaves requests served by credentials excluded
- * from error alerts out of every count but `cachedCount`. Only the admin
- * alerts set it: carriers and customers still hear about those failures.
  */
 export async function queryMappingErrorCounts(
 	windowMinutes: number,
 	{
 		now = new Date(),
 		rollUpRegions = true,
-		withoutExcludedCredentials = false,
-	}: {
-		now?: Date;
-		rollUpRegions?: boolean;
-		withoutExcludedCredentials?: boolean;
-	} = {},
+	}: { now?: Date; rollUpRegions?: boolean } = {},
 ): Promise<MappingErrorCounts[]> {
 	const mph = modelProviderMappingHistory;
 	const rootMapping = aliasedTable(modelProviderMapping, "root_mapping");
@@ -209,23 +195,13 @@ export async function queryMappingErrorCounts(
 			eq(mapping.status, "active"),
 			or(isNull(mapping.deactivatedAt), gt(mapping.deactivatedAt, now)),
 		);
-	// Start on a minute boundary so the bucket holding the window's first
-	// requests is included rather than dropped.
-	const windowMs = windowMinutes * MINUTE_MS;
-	const start = now.getTime() - windowMs;
-	const windowStart = new Date(start - (start % MINUTE_MS));
+	const windowStart = alertWindowStart(windowMinutes, now);
 	const countSums = (only?: SQL) => {
 		const sums = {} as Record<CountField, SQL<string>>;
 		for (const field of COUNT_FIELDS) {
-			const excluded = withoutExcludedCredentials
-				? alertExcludedField(field)
-				: undefined;
-			const counted = excluded
-				? sql`${mph[field]} - ${mph[excluded]}`
-				: sql`${mph[field]}`;
 			const value = only
-				? sql`case when ${only} then ${counted} else 0 end`
-				: counted;
+				? sql`case when ${only} then ${mph[field]} else 0 end`
+				: sql`${mph[field]}`;
 			sums[field] = sql<string>`coalesce(sum(${value}), 0)::bigint`;
 		}
 		return sums;
@@ -339,15 +315,52 @@ export function cooldownKey(ruleId: string, mappingId: string): string {
 	return `model_error_rate_alert:${ruleId}:${mappingId}`;
 }
 
+/**
+ * The admin alerts' counts: without the requests of credentials excluded from
+ * error alerts. Carriers and customers still hear about those.
+ */
+export async function queryAdminAlertCounts(
+	windowMinutes: number,
+	now = new Date(),
+): Promise<MappingErrorCounts[]> {
+	const rows = await queryMappingErrorCounts(windowMinutes, { now });
+	// Read second: a request stored in between is then left out early, not
+	// counted without being left out.
+	const excluded = await queryAlertExcludedCounts(
+		alertWindowStart(windowMinutes, now),
+		now,
+	);
+	const byMapping = new Map(
+		excluded.map((counts) => [
+			`${counts.modelId}|${counts.providerId}`,
+			counts,
+		]),
+	);
+	return rows.map((row) => {
+		const less = byMapping.get(`${row.modelId}|${row.providerId}`);
+		const left = (field: keyof typeof row & keyof AlertExcludedCounts) =>
+			Math.max(Number(row[field]) - Number(less?.[field] ?? 0), 0);
+		return less
+			? {
+					...row,
+					logsCount: left("logsCount"),
+					clientErrorsCount: left("clientErrorsCount"),
+					gatewayErrorsCount: left("gatewayErrorsCount"),
+					upstreamErrorsCount: left("upstreamErrorsCount"),
+					retriedGatewayErrorsCount: left("retriedGatewayErrorsCount"),
+					retriedUpstreamErrorsCount: left("retriedUpstreamErrorsCount"),
+				}
+			: row;
+	});
+}
+
 async function alertRule(
 	rule: ModelErrorRateAlertRule,
 	webhookUrl: string,
 ): Promise<void> {
 	const hits = findMappingsOverThreshold(
 		rule,
-		await queryMappingErrorCounts(rule.windowMinutes, {
-			withoutExcludedCredentials: true,
-		}),
+		await queryAdminAlertCounts(rule.windowMinutes),
 	);
 	if (hits.length === 0) {
 		return;
@@ -401,14 +414,6 @@ export async function checkModelErrorRateAlerts(): Promise<void> {
 	if (!webhookUrl) {
 		logger.warn(
 			"Model error-rate alerts are enabled but MODEL_ERROR_RATE_DISCORD_URL is not set",
-		);
-		return;
-	}
-
-	// Judged on incomplete counts, an excluded credential's failures would alert.
-	if (!(await reconcileAlertExclusions())) {
-		logger.info(
-			"Model error-rate alerts wait until alert exclusions are recounted",
 		);
 		return;
 	}

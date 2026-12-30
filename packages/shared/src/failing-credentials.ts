@@ -26,18 +26,33 @@ export interface ErrorAlertExclusion {
 	until: string | null;
 }
 
-interface ErrorAlertExclusionState {
+export interface ErrorAlertExclusionState {
 	excludeFromErrorAlerts: boolean;
 	errorAlertExclusions: ErrorAlertExclusion[] | null;
 }
 
-// Minute history is kept 30 days, so no older period can be asked for again.
-const ERROR_ALERT_EXCLUSION_RETENTION_MS = 30 * 24 * HOUR_MS;
-
 /**
- * Turns the exclusion on or off at `at`, keeping the earlier periods for as
- * long as a minute they cover can be replayed.
+ * How far ahead a change is dated. Log consumers may use periods read a few
+ * seconds ago; dated ahead, a change is known to all of them before the first
+ * request it applies to is queued.
  */
+export const ERROR_ALERT_EXCLUSION_LEAD_MS = 10_000;
+
+// Longer than a log row waits in the queue.
+const ERROR_ALERT_EXCLUSION_RETENTION_MS = 7 * 24 * HOUR_MS;
+
+/** Whether a request queued at `at` (epoch ms) falls in one of the periods. */
+export function isErrorAlertExcluded(
+	periods: ErrorAlertExclusion[],
+	at: number,
+): boolean {
+	return periods.some(
+		({ from, until }) =>
+			at >= Date.parse(from) && (until === null || at < Date.parse(until)),
+	);
+}
+
+/** Turns the exclusion on or off from `at` on, keeping the earlier periods. */
 export function withErrorAlertExclusion(
 	current: ErrorAlertExclusionState,
 	exclude: boolean,

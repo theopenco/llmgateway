@@ -9,6 +9,7 @@ import {
 	validateAirsideKey,
 } from "@/lib/airside-provider-key.js";
 import { getContentFilterSettings } from "@/lib/content-filter-settings.js";
+import { changeErrorAlertExclusion } from "@/lib/error-alert-exclusions.js";
 import {
 	buildIncidentErrorScopeClause,
 	type ErrorScope,
@@ -128,7 +129,6 @@ import {
 	getFailingCredentialRate,
 	getModelIdsByProvider,
 	getModelIdsByProviderAndKind,
-	withErrorAlertExclusion,
 	CLOUDFLARE_ACCOUNT_ID_MESSAGE,
 	CLOUDFLARE_ACCOUNT_ID_REGEX,
 	PROVIDER_HOSTNAME_LABEL_MESSAGE,
@@ -2814,6 +2814,10 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		if (risk && !body.allowUncheckedRequests) {
 			return { refused: risk };
 		}
+		const exclusion = await changeErrorAlertExclusion(
+			{ excludeFromErrorAlerts: false, errorAlertExclusions: null },
+			body.excludeFromErrorAlerts ?? false,
+		);
 		const [row] = await tx
 			.insert(tables.providerKey)
 			.values({
@@ -2841,11 +2845,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				allowedModels,
 				modelSyncEnabled: body.modelSyncEnabled ?? true,
 				forwardSafetyIdentifier: body.forwardSafetyIdentifier ?? true,
-				...withErrorAlertExclusion(
-					{ excludeFromErrorAlerts: false, errorAlertExclusions: null },
-					body.excludeFromErrorAlerts ?? false,
-					new Date(),
-				),
+				...exclusion.columns,
 				...providerKeyRateLimitUpdates(body),
 			})
 			.returning();
@@ -2864,6 +2864,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 			}
 		}
 		await auditAudienceChange(user, row, null, tx);
+		exclusion.assertInTime();
 		return { created: row, risk };
 	});
 	if (result.refused !== undefined) {
@@ -3211,16 +3212,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			.for("update");
 		// Kinds, dedicated organizations and internal checks only exclude each
 		// other: judge them on the locked row, another save may have changed it.
-		if (body.excludeFromErrorAlerts !== undefined) {
-			Object.assign(
-				updates,
-				withErrorAlertExclusion(
-					current,
-					body.excludeFromErrorAlerts,
-					new Date(),
-				),
-			);
-		}
 		const next = { ...current, ...updates };
 		const takesKinds = takesAudience(next);
 		refuseRetiredKinds(body, takesKinds ? current : null);
@@ -3255,6 +3246,11 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		if (risk && !body.allowUncheckedRequests) {
 			return { refused: risk };
 		}
+		const exclusion =
+			body.excludeFromErrorAlerts === undefined
+				? null
+				: await changeErrorAlertExclusion(current, body.excludeFromErrorAlerts);
+		Object.assign(updates, exclusion?.columns);
 		const [row] = await tx
 			.update(tables.providerKey)
 			.set(updates)
@@ -3275,6 +3271,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		if (row) {
 			await auditAudienceChange(user, row, current.audience, tx);
 		}
+		exclusion?.assertInTime();
 		return { updated: row, previousAudience: current.audience, risk };
 	});
 	if (result.refused !== undefined) {

@@ -4,7 +4,6 @@ import { z } from "zod";
 export const MODEL_ERROR_RATE_ALERTS_SETTING_ID = "model_error_rate_alerts";
 
 export const MODEL_ERROR_RATE_ALERTS_MAX_RULES = 10;
-export const MODEL_ERROR_RATE_ALERTS_MAX_WINDOW_MINUTES = 1440;
 
 export const modelErrorRateAlertRuleSchema = z.object({
 	// Stable key for the per-mapping cooldown; editing a rule keeps its id.
@@ -16,11 +15,7 @@ export const modelErrorRateAlertRuleSchema = z.object({
 		),
 	label: z.string().trim().min(1).max(64),
 	enabled: z.boolean(),
-	windowMinutes: z
-		.number()
-		.int()
-		.min(1)
-		.max(MODEL_ERROR_RATE_ALERTS_MAX_WINDOW_MINUTES),
+	windowMinutes: z.number().int().min(1).max(1440),
 	// Gateway + upstream errors over requests that were not client errors.
 	errorRatePercent: z.number().min(1).max(100),
 	// Non-client-error requests a mapping needs in the window to be judged.

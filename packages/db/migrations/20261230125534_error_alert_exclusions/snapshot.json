@@ -1,0 +1,199 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "857f4c86-6eac-45a0-9df1-f30423670941",
+  "prevIds": [
+    "57c7fe41-221e-4e8f-9e5c-b1e6bda133b3",
+    "088830c8-e0f3-4bfa-aaf3-ee93876df2f5"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "error_alert_excluded_log"
+      ],
+      "writes": [
+        "s|tbl|public.error_alert_excluded_log",
+        "n|tbl|public.error_alert_excluded_log",
+        "e|tbl|public.error_alert_excluded_log",
+        "n|rel|public.error_alert_excluded_log",
+        "n|type|public.error_alert_excluded_log",
+        "n|rel|public.error_alert_excluded_log_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_key",
+        "exclude_from_error_alerts"
+      ],
+      "writes": [
+        "s|col|public.provider_key.exclude_from_error_alerts",
+        "n|col|public.provider_key.exclude_from_error_alerts",
+        "e|col|public.provider_key.exclude_from_error_alerts"
+      ],
+      "reads": [
+        "n|tbl|public.provider_key",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_key",
+        "error_alert_exclusions"
+      ],
+      "writes": [
+        "s|col|public.provider_key.error_alert_exclusions",
+        "n|col|public.provider_key.error_alert_exclusions",
+        "e|col|public.provider_key.error_alert_exclusions"
+      ],
+      "reads": [
+        "n|tbl|public.provider_key",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "error_alert_excluded_log",
+        "error_alert_excluded_log_created_at_idx"
+      ],
+      "writes": [
+        "s|idx|public.error_alert_excluded_log_created_at_idx",
+        "n|idx|public.error_alert_excluded_log_created_at_idx",
+        "e|idx|public.error_alert_excluded_log_created_at_idx",
+        "n|rel|public.error_alert_excluded_log_created_at_idx"
+      ],
+      "reads": [
+        "n|tbl|public.error_alert_excluded_log",
+        "n|sch|public",
+        "n|col|public.error_alert_excluded_log.created_at"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "error_alert_excluded_log",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "error_alert_excluded_log",
+        "name": "log_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "error_alert_excluded_log",
+        "name": "created_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_key",
+        "name": "exclude_from_error_alerts",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_key",
+        "name": "error_alert_exclusions",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "error_alert_excluded_log",
+        "name": "error_alert_excluded_log_created_at_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "created_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "error_alert_excluded_log",
+        "name": "error_alert_excluded_log_pkey",
+        "columns": [
+          "log_id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    }
+  ]
+}
