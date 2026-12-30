@@ -108,43 +108,33 @@ function CreatedKey({ token, onDone }: { token: string; onDone: () => void }) {
 	);
 }
 
+interface NewKey {
+	name: string;
+	access: Access;
+	expiresAt: string | null;
+}
+
 function KeyForm({
-	companyId,
-	onCreated,
+	pending,
+	onSubmit,
 }: {
-	companyId: string;
-	onCreated: (token: string) => void;
+	pending: boolean;
+	onSubmit: (key: NewKey) => void;
 }) {
-	const api = useApi();
-	const queryClient = useQueryClient();
 	const id = useId();
 	const [name, setName] = useState("");
 	const [access, setAccess] = useState<Access>("read");
 	const [expiry, setExpiry] = useState("365");
-	const create = api.useMutation("post", "/airside/companies/{id}/api-keys", {
-		onSuccess: async (data) => {
-			onCreated(data.token);
-			await queryClient.invalidateQueries({
-				queryKey: ["get", "/airside/companies/{id}/api-keys"],
-			});
-		},
-		onError: (error) => {
-			toastApiError(error, "Failed to create the key");
-		},
-	});
 
 	return (
 		<form
 			className="space-y-5"
 			onSubmit={(event) => {
 				event.preventDefault();
-				create.mutate({
-					params: { path: { id: companyId } },
-					body: {
-						name: name.trim(),
-						access,
-						expiresAt: expiryDate(expiry),
-					},
+				onSubmit({
+					name: name.trim(),
+					access,
+					expiresAt: expiryDate(expiry),
 				});
 			}}
 		>
@@ -222,10 +212,10 @@ function KeyForm({
 				<Button
 					type="submit"
 					className="font-semibold"
-					disabled={!name.trim() || create.isPending}
+					disabled={!name.trim() || pending}
 					data-testid="api-key-submit"
 				>
-					{create.isPending ? "Creating…" : "Create key"}
+					{pending ? "Creating…" : "Create key"}
 				</Button>
 			</DialogFooter>
 		</form>
@@ -242,29 +232,46 @@ export function CreateApiKeyDialog({
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 }) {
+	const api = useApi();
+	const queryClient = useQueryClient();
 	const [token, setToken] = useState<string | null>(null);
+	const create = api.useMutation("post", "/airside/companies/{id}/api-keys", {
+		onSuccess: async (data) => {
+			setToken(data.token);
+			await queryClient.invalidateQueries({
+				queryKey: ["get", "/airside/companies/{id}/api-keys"],
+			});
+		},
+		onError: (error) => {
+			toastApiError(error, "Failed to create the key");
+		},
+	});
+	// The key is shown once, so nothing but its own button may close the dialog
+	// from the moment it is being made.
+	const locked = create.isPending || token !== null;
 
 	return (
-		<Dialog open={open} onOpenChange={onOpenChange}>
+		<Dialog
+			open={open}
+			onOpenChange={(next) => {
+				if (next || !locked) {
+					onOpenChange(next);
+				}
+			}}
+		>
 			<DialogContent
-				// The key is shown once: only the button may close this step.
-				showCloseButton={!token}
-				onInteractOutside={(event) => {
-					if (token) {
-						event.preventDefault();
-					}
-				}}
-				onEscapeKeyDown={(event) => {
-					if (token) {
-						event.preventDefault();
-					}
-				}}
+				showCloseButton={!locked}
 				onCloseAutoFocus={() => setToken(null)}
 			>
 				{token ? (
 					<CreatedKey token={token} onDone={() => onOpenChange(false)} />
 				) : (
-					<KeyForm companyId={companyId} onCreated={setToken} />
+					<KeyForm
+						pending={create.isPending}
+						onSubmit={(body) =>
+							create.mutate({ params: { path: { id: companyId } }, body })
+						}
+					/>
 				)}
 			</DialogContent>
 		</Dialog>

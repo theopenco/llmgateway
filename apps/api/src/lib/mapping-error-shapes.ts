@@ -438,6 +438,7 @@ export async function queryIncidentMappings({
 	windowHours,
 	mapping,
 	model,
+	models = model ? [model] : undefined,
 	includeByok,
 	errorScope = "non_client",
 }: {
@@ -445,6 +446,8 @@ export async function queryIncidentMappings({
 	windowHours: number;
 	mapping: string | null;
 	model?: string;
+	/** Several of `model`: `provider/model`, in every region. */
+	models?: string[];
 	includeByok: boolean;
 	errorScope?: ErrorScope;
 }): Promise<z.infer<typeof incidentsResponseSchema>["mappings"]> {
@@ -496,13 +499,13 @@ export async function queryIncidentMappings({
 				inArray(mph.usedProvider, providerIds),
 				gte(mph.hourTimestamp, since),
 				mapping !== null ? eq(mph.usedModel, mapping) : undefined,
-				model
-					? sql`split_part(${mph.usedModel}, ':', 1) = ${model}`
+				models
+					? inArray(sql`split_part(${mph.usedModel}, ':', 1)`, models)
 					: undefined,
 			),
 		)
 		.groupBy(mph.usedProvider, mph.usedModel)
-		.having(mapping !== null || model ? undefined : sql`${errorExpr} > 0`)
+		.having(mapping !== null || models ? undefined : sql`${errorExpr} > 0`)
 		.orderBy(desc(sql`COALESCE(${errorRateExpr}, 0)`), desc(sql`${errorExpr}`))
 		.limit(200);
 
@@ -525,7 +528,7 @@ export async function queryIncidentMappings({
 					errorRate: row.requestCount > 0 ? errorCount / row.requestCount : 0,
 				};
 			})
-			.filter((row) => mapping !== null || model || row.errorCount > 0)
+			.filter((row) => mapping !== null || models || row.errorCount > 0)
 			.sort((a, b) => b.errorRate - a.errorRate || b.errorCount - a.errorCount);
 	}
 	return result;
@@ -637,12 +640,15 @@ export async function queryIncidentErrorTypes({
 	extraClauses,
 	bucketSeconds,
 	groupSimilar = true,
+	withTexts = true,
 }: {
 	mappings: { providerId: string; usedModel: string }[];
 	windowInterval: SQL;
 	extraClauses: SQL[];
 	bucketSeconds?: number;
 	groupSimilar?: boolean;
+	/** False reads and groups by status and classification only. */
+	withTexts?: boolean;
 }): Promise<z.infer<typeof incidentErrorTypesSchema>> {
 	const sampleLimit = INCIDENT_ERRORS_LOG_LIMIT;
 	// Unbucketed, every row falls into one constant bucket.
@@ -678,10 +684,14 @@ export async function queryIncidentErrorTypes({
 		recent_errors AS (
 			SELECT mappings.used_provider,
 				mappings.used_model,
-				sampled.error_details->>'statusCode' AS status_code,
-				COALESCE(sampled.error_details->>'statusText', NULLIF(sampled.finish_reason, sampled.classification)) AS status_text,
+								sampled.error_details->>'statusCode' AS status_code,
+				${
+					withTexts
+						? sql`COALESCE(sampled.error_details->>'statusText', NULLIF(sampled.finish_reason, sampled.classification)) AS status_text,
 				LEFT(sampled.error_details->>'responseText', 2000) AS response_text,
-				sampled.error_details->>'cause' AS cause,
+				sampled.error_details->>'cause' AS cause`
+						: sql`NULL::text AS status_text, NULL::text AS response_text, NULL::text AS cause`
+				},
 				sampled.classification,
 				sampled.streamed,
 				sampled.bucket

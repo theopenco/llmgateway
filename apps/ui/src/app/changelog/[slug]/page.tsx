@@ -10,6 +10,7 @@ import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { JsonLd } from "@/components/seo/json-ld";
 import { changelogProducts } from "@/lib/changelog";
+import { getChangelogNeighbors } from "@/lib/changelog-server";
 import { contentSocialCard } from "@/lib/og";
 import { pageTitle } from "@/lib/page-title";
 import { getMarkdownOptions } from "@/lib/utils/markdown";
@@ -21,6 +22,27 @@ import type { Metadata } from "next";
 
 interface ChangelogEntryPageProps {
 	params: Promise<{ slug: string }>;
+}
+
+function ChangelogNeighbor({
+	label,
+	entry,
+}: {
+	label: string;
+	entry: Changelog;
+}) {
+	return (
+		<Link
+			href={`/changelog/${entry.slug}`}
+			prefetch={false}
+			className="block rounded-lg border border-border p-4 transition-colors hover:bg-muted/50"
+		>
+			<span className="text-sm text-muted-foreground">{label}</span>
+			<span className="mt-1 block font-medium text-foreground">
+				{entry.title}
+			</span>
+		</Link>
+	);
 }
 
 export default async function ChangelogEntryPage({
@@ -35,6 +57,8 @@ export default async function ChangelogEntryPage({
 	if (!entry) {
 		notFound();
 	}
+
+	const { newer, older } = getChangelogNeighbors(entry.slug);
 
 	const articleSchema = {
 		"@context": "https://schema.org",
@@ -158,6 +182,14 @@ export default async function ChangelogEntryPage({
 								</Markdown>
 							</div>
 						</article>
+
+						<nav
+							aria-label="More updates"
+							className="mt-16 grid gap-4 border-t border-border pt-8 sm:grid-cols-2"
+						>
+							{newer && <ChangelogNeighbor label="Newer" entry={newer} />}
+							{older && <ChangelogNeighbor label="Older" entry={older} />}
+						</nav>
 					</div>
 				</main>
 				<Footer />

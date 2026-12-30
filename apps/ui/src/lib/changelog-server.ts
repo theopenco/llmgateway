@@ -13,6 +13,21 @@ import type { Metadata } from "next";
 
 export type ChangelogSearchParams = Promise<{ page?: string | string[] }>;
 
+function publishedEntries(tag?: ChangelogTag) {
+	return allChangelogs
+		.filter((entry) => !entry.draft && (!tag || entry.tags.includes(tag)))
+		.sort(
+			(a, b) => b.date.localeCompare(a.date) || b.slug.localeCompare(a.slug),
+		);
+}
+
+/** The entries around one, so every update links on to the next. */
+export function getChangelogNeighbors(slug: string) {
+	const entries = publishedEntries();
+	const index = entries.findIndex((entry) => entry.slug === slug);
+	return { newer: entries[index - 1], older: entries[index + 1] };
+}
+
 export function getChangelogListing(
 	rawPage: string | string[] | undefined,
 	tag?: ChangelogTag,
@@ -25,12 +40,8 @@ export function getChangelogListing(
 	) {
 		notFound();
 	}
-	const entries = allChangelogs
-		.filter((entry) => !entry.draft && (!tag || entry.tags.includes(tag)))
-		.sort(
-			(a, b) => b.date.localeCompare(a.date) || b.slug.localeCompare(a.slug),
-		)
-		.map(({ id, slug, date, title, summary, tags, image }) => ({
+	const entries = publishedEntries(tag).map(
+		({ id, slug, date, title, summary, tags, image }) => ({
 			id,
 			slug,
 			date,
@@ -38,7 +49,8 @@ export function getChangelogListing(
 			summary,
 			tags,
 			image,
-		}));
+		}),
+	);
 	if (page > Math.max(1, Math.ceil(entries.length / changelogPageSize))) {
 		notFound();
 	}

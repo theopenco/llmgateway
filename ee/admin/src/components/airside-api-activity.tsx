@@ -1,5 +1,6 @@
 "use client";
 
+import { keepPreviousData } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -109,6 +110,7 @@ export function AirsideApiActivity({ companyId }: { companyId: string }) {
 		"get",
 		"/admin/airside/companies/{id}/api-activity",
 		{ params: { path: { id: companyId }, query: { cursor } } },
+		{ placeholderData: keepPreviousData },
 	);
 
 	return (

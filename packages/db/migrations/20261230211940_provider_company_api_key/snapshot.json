@@ -2,9 +2,9 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "cc301e3a-1315-4037-9b59-6c99bc70ef55",
+  "id": "da512848-f6a1-4cde-9a6b-27ac9305dd9e",
   "prevIds": [
-    "0fcf9faa-4d15-4939-8b08-864a7cc0d33f"
+    "b8e35645-1622-4157-8202-3c4351d8f8aa"
   ],
   "footprints": [
     {
@@ -47,6 +47,132 @@
       ]
     },
     {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_approval_history",
+        "listing_id"
+      ],
+      "writes": [
+        "s|col|public.provider_approval_history.listing_id",
+        "n|col|public.provider_approval_history.listing_id",
+        "e|col|public.provider_approval_history.listing_id"
+      ],
+      "reads": [
+        "n|tbl|public.provider_approval_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_approval_history",
+        "requested_via_api_key_id"
+      ],
+      "writes": [
+        "s|col|public.provider_approval_history.requested_via_api_key_id",
+        "n|col|public.provider_approval_history.requested_via_api_key_id",
+        "e|col|public.provider_approval_history.requested_via_api_key_id"
+      ],
+      "reads": [
+        "n|tbl|public.provider_approval_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_approval_history",
+        "withdrawn_via_api_key_id"
+      ],
+      "writes": [
+        "s|col|public.provider_approval_history.withdrawn_via_api_key_id",
+        "n|col|public.provider_approval_history.withdrawn_via_api_key_id",
+        "e|col|public.provider_approval_history.withdrawn_via_api_key_id"
+      ],
+      "reads": [
+        "n|tbl|public.provider_approval_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_approval_history",
+        "decided_by_user_id"
+      ],
+      "writes": [
+        "s|col|public.provider_approval_history.decided_by_user_id",
+        "n|col|public.provider_approval_history.decided_by_user_id",
+        "e|col|public.provider_approval_history.decided_by_user_id"
+      ],
+      "reads": [
+        "n|tbl|public.provider_approval_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_claim",
+        "auto_approve_api_fares"
+      ],
+      "writes": [
+        "s|col|public.provider_claim.auto_approve_api_fares",
+        "n|col|public.provider_claim.auto_approve_api_fares",
+        "e|col|public.provider_claim.auto_approve_api_fares"
+      ],
+      "reads": [
+        "n|tbl|public.provider_claim",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_price_filing",
+        "requested_via_api_key_id"
+      ],
+      "writes": [
+        "s|col|public.provider_price_filing.requested_via_api_key_id",
+        "n|col|public.provider_price_filing.requested_via_api_key_id",
+        "e|col|public.provider_price_filing.requested_via_api_key_id"
+      ],
+      "reads": [
+        "n|tbl|public.provider_price_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_routing_filing",
+        "requested_via_api_key_id"
+      ],
+      "writes": [
+        "s|col|public.provider_routing_filing.requested_via_api_key_id",
+        "n|col|public.provider_routing_filing.requested_via_api_key_id",
+        "e|col|public.provider_routing_filing.requested_via_api_key_id"
+      ],
+      "reads": [
+        "n|tbl|public.provider_routing_filing",
+        "n|sch|public"
+      ]
+    },
+    {
       "statementType": "create_index",
       "statementTarget": [
         "index",
@@ -85,26 +211,6 @@
         "n|sch|public",
         "n|col|public.provider_company_api_write.provider_company_id",
         "n|col|public.provider_company_api_write.created_at"
-      ]
-    },
-    {
-      "statementType": "create_index",
-      "statementTarget": [
-        "index",
-        "public",
-        "provider_company_api_write",
-        "provider_company_api_write_filing_idx"
-      ],
-      "writes": [
-        "s|idx|public.provider_company_api_write_filing_idx",
-        "n|idx|public.provider_company_api_write_filing_idx",
-        "e|idx|public.provider_company_api_write_filing_idx",
-        "n|rel|public.provider_company_api_write_filing_idx"
-      ],
-      "reads": [
-        "n|tbl|public.provider_company_api_write",
-        "n|sch|public",
-        "n|col|public.provider_company_api_write.filing_id"
       ]
     },
     {
@@ -263,6 +369,86 @@
         "name": "provider_company_api_write",
         "isRlsEnabled": false,
         "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "listing_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "requested_via_api_key_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "withdrawn_via_api_key_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "decided_by_user_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_claim",
+        "name": "auto_approve_api_fares",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
       }
     },
     {
@@ -653,6 +839,38 @@
       "op": "create",
       "row": {
         "schema": "public",
+        "table": "provider_price_filing",
+        "name": "requested_via_api_key_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_routing_filing",
+        "name": "requested_via_api_key_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
         "table": "provider_company_api_key",
         "name": "provider_company_api_key_company_idx",
         "nameExplicit": true,
@@ -690,30 +908,6 @@
           },
           {
             "value": "created_at",
-            "isExpression": false,
-            "asc": true,
-            "nullsFirst": false,
-            "opclass": null
-          }
-        ],
-        "isUnique": false,
-        "where": null,
-        "with": "",
-        "method": "btree",
-        "concurrently": false,
-        "entityType": "indexes"
-      }
-    },
-    {
-      "op": "create",
-      "row": {
-        "schema": "public",
-        "table": "provider_company_api_write",
-        "name": "provider_company_api_write_filing_idx",
-        "nameExplicit": true,
-        "columns": [
-          {
-            "value": "filing_id",
             "isExpression": false,
             "asc": true,
             "nullsFirst": false,

@@ -97,7 +97,16 @@ describe("Airside API keys in the console", () => {
 		expect((await call("DELETE", `${keysOf(own)}/${id}`)).status).toBe(200);
 		expect((await use()).status).toBe(401);
 		expect((await call("DELETE", `${keysOf(own)}/${id}`)).status).toBe(404);
-		expect((await (await call("GET", keysOf(own))).json()).apiKeys).toEqual([]);
+		const { apiKeys } = await (await call("GET", keysOf(own))).json();
+		expect(apiKeys).toEqual([
+			expect.objectContaining({
+				id,
+				name: "read_write key",
+				status: "revoked",
+				revokedAt: expect.any(String),
+			}),
+		]);
+		expect(JSON.stringify(apiKeys)).not.toContain(token);
 	});
 
 	it("is for owners only", async () => {
@@ -133,6 +142,12 @@ describe("Airside API keys in the console", () => {
 			[1, 2, 3].map(() => call("POST", keysOf(own), NEW_KEY)),
 		);
 		expect(answers.map(({ status }) => status).sort()).toEqual([201, 409, 409]);
+	});
+
+	it("creates no key for somebody who stops being an owner meanwhile", async () => {
+		await setRole("member");
+		await expect(seedAirsideKey(own)).rejects.toThrow(/owners/);
+		expect(await db.query.providerCompanyApiKey.findMany()).toEqual([]);
 	});
 
 	it("needs an approved provider and a future expiry", async () => {

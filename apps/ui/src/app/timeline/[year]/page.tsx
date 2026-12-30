@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 import Footer from "@/components/landing/footer";
 import { Navbar } from "@/components/landing/navbar";
 import { TimelineList } from "@/components/timeline/timeline-list";
+import { publicModelIds } from "@/lib/airside-model-fallback";
 import { Badge } from "@/lib/components/badge";
 import { Button } from "@/lib/components/button";
 import { fetchModels } from "@/lib/fetch-models";
@@ -71,7 +72,7 @@ export default async function TimelineYearPage({ params }: YearPageProps) {
 	}
 
 	const models = await fetchModels();
-	const timelineModels = buildTimelineModels(models);
+	const timelineModels = buildTimelineModels(models, publicModelIds(models));
 	const years = getTimelineYears(timelineModels);
 
 	if (!years.includes(year)) {
@@ -100,7 +101,9 @@ export default async function TimelineYearPage({ params }: YearPageProps) {
 			"@type": "ListItem",
 			position: index + 1,
 			name: `${model.name} (${model.providerName})`,
-			url: `${BASE_URL}/models/${encodeURIComponent(model.id)}`,
+			...(model.hasPage
+				? { url: `${BASE_URL}/models/${encodeURIComponent(model.id)}` }
+				: {}),
 		})),
 	};
 

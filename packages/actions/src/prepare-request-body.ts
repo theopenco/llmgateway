@@ -5016,16 +5016,27 @@ export async function prepareRequestBody(
 				requestBody.output_config.effort = effort;
 			}
 
-			if (response_format) {
+			if (
+				response_format?.type === "json_schema" &&
+				response_format.json_schema
+			) {
+				const { schema: requested, strict } = response_format.json_schema;
 				if (
-					response_format.type === "json_schema" &&
-					response_format.json_schema
+					awsBedrockMessages &&
+					strict === false &&
+					hasSchemaDictionary(requested)
 				) {
+					// Keep non-strict dictionaries as user-level guidance, not system instructions.
+					requestBody.messages = [
+						...anthropicMessages,
+						{
+							role: "user",
+							content: `Respond with only JSON matching this schema, without Markdown fences:\n${JSON.stringify(requested)}`,
+						},
+					];
+				} else {
 					const schema = {
-						...describeRefusedKeywords(
-							response_format.json_schema.schema,
-							anthropicRefusesKeyword,
-						),
+						...describeRefusedKeywords(requested, anthropicRefusesKeyword),
 						additionalProperties: false,
 					} as Record<string, unknown>;
 					// Keep the effort set above: output_config holds both effort and format.
@@ -5036,10 +5047,6 @@ export async function prepareRequestBody(
 							schema,
 						},
 					};
-				} else if (response_format.type === "json_object") {
-					// For json_object, we cannot use structured outputs directly
-					// as Anthropic requires a specific schema. Instead, we skip output_config
-					// and rely on system prompt instructions for JSON output.
 				}
 			}
 
@@ -6558,6 +6565,36 @@ function mapSubschemas(schema: any, map: (subschema: any) => any): any {
 		}
 	}
 	return result;
+}
+
+// Bedrock cannot constrain arbitrary dictionary keys. Closing these objects
+// would silently turn a dictionary into an empty object.
+function hasSchemaDictionary(schema: unknown): boolean {
+	if (Array.isArray(schema)) {
+		return schema.some(hasSchemaDictionary);
+	}
+	if (!schema || typeof schema !== "object") {
+		return false;
+	}
+	const node = schema as Record<string, unknown>;
+	if (
+		node.additionalProperties === true ||
+		(node.additionalProperties !== null &&
+			typeof node.additionalProperties === "object")
+	) {
+		return true;
+	}
+	return (
+		JSON_SCHEMA_SUBSCHEMA_KEYS.some((key) => hasSchemaDictionary(node[key])) ||
+		JSON_SCHEMA_SUBSCHEMA_MAP_KEYS.some((key) => {
+			const members = node[key];
+			return (
+				members &&
+				typeof members === "object" &&
+				Object.values(members).some(hasSchemaDictionary)
+			);
+		})
+	);
 }
 
 // Claude's structured outputs answer 400 to numeric constraints and to array

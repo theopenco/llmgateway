@@ -31,6 +31,7 @@ import {
 	loadRefundOriginals,
 	sumRefundsByTransaction,
 } from "@/lib/admin-refund.js";
+import { latestApprovalChange } from "@/lib/airside-approval-records.js";
 import {
 	type AdminAuditReport,
 	adminAuditReportsByClaim,
@@ -12271,6 +12272,12 @@ const providerDetailSchema = z.object({
 				listingInviteCode: z.string().nullable(),
 				billingMode: z.enum(AIRSIDE_BILLING_MODES),
 				autoApproveFares: z.boolean(),
+				// Extends it to changes filed with an Airside API key.
+				autoApproveApiFares: z.boolean(),
+				// Who of us last changed either of the two.
+				approvalChange: z
+					.object({ email: z.string().nullable(), changedAt: z.string() })
+					.nullable(),
 				domains: z.array(
 					z.object({
 						domain: z.string(),
@@ -12434,6 +12441,7 @@ admin.openapi(getProviderDetail, async (c) => {
 
 					billingMode: tables.providerClaim.billingMode,
 					autoApproveFares: tables.providerClaim.autoApproveFares,
+					autoApproveApiFares: tables.providerClaim.autoApproveApiFares,
 					createdAt: tables.providerClaim.createdAt,
 					reviewedAt: tables.providerClaim.reviewedAt,
 				},
@@ -12487,6 +12495,7 @@ admin.openapi(getProviderDetail, async (c) => {
 		carrierModels,
 		carrierMembers,
 		carrierReports,
+		approvalChange,
 	] = carrier
 		? await Promise.all([
 				db.query.providerCompanyDomain.findMany({
@@ -12518,8 +12527,9 @@ admin.openapi(getProviderDetail, async (c) => {
 					orderBy: { createdAt: "asc" },
 				}),
 				adminAuditReportsByClaim([carrier.claim.id]),
+				latestApprovalChange(carrier.companyId, carrier.claim.id),
 			])
-		: [[], [], [], [], [], new Map<string, AdminAuditReport[]>()];
+		: [[], [], [], [], [], new Map<string, AdminAuditReport[]>(), null];
 	const fareFields = (row: {
 		discountPercent: string;
 		marginPercent: string;
@@ -12689,6 +12699,8 @@ admin.openapi(getProviderDetail, async (c) => {
 						listingInviteCode: carrier.listingInviteCode,
 						billingMode: carrier.claim.billingMode,
 						autoApproveFares: carrier.claim.autoApproveFares,
+						autoApproveApiFares: carrier.claim.autoApproveApiFares,
+						approvalChange,
 						domains: carrierDomains.map((d) => ({
 							domain: d.domain,
 							verificationMethod: d.verificationMethod,

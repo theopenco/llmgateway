@@ -1,58 +1,236 @@
 import { z } from "@hono/zod-openapi";
 import { Decimal } from "decimal.js";
 
-import { payoutStatementSchema } from "@/lib/airside-payouts.js";
 import {
-	carrierProfileSchema,
 	effectiveClaimKind,
 	serializeClaimProfile,
 } from "@/lib/airside-profile.js";
 
-import { AIRSIDE_BILLING_MODES } from "@llmgateway/shared/airside-billing";
 import {
+	PROVIDER_API_FORMATS,
+	REASONING_EFFORTS,
+	TOOL_CHOICE_MODES,
+	WEB_SEARCH_FORMATS,
+} from "@llmgateway/models";
+import {
+	AIRSIDE_BILLING_MODES,
 	perMillionToPerToken,
-	perTokenToPerMillion,
 } from "@llmgateway/shared/airside-billing";
 
 import {
-	filingSchema,
 	type pricingSchema,
 	priceValue,
 	regionPriceSchema,
 	uniqueRegions,
 } from "./airside-filings.js";
-import { modelSchema } from "./airside-models.js";
-import { modelVerificationSchema } from "./model-verification.js";
 
-import type { routingFilingSchema } from "./airside-filings.js";
+import type {
+	FilingOutcome,
+	filingSchema,
+	routingFilingSchema,
+} from "./airside-filings.js";
+import type { modelSchema } from "./airside-models.js";
+import type { modelVerificationSchema } from "./model-verification.js";
+import type {
+	approvalHistoryItem,
+	approvalHistoryType,
+} from "@/lib/airside-approval-history.js";
+import type { AirsideModelMetadataInput } from "@/lib/airside-metadata.js";
 import type { PayoutStatement } from "@/lib/airside-payouts.js";
+import type { CarrierProfile } from "@/lib/airside-profile.js";
 import type { queryRoutingSettings } from "@/lib/airside-routing.js";
 import type { tables } from "@llmgateway/db";
 
 /**
- * Shapes of the public Airside API. They are kept apart from the console's, so
- * a console change cannot alter the public contract, and they name no company,
- * member, upstream credential or bank detail.
+ * Shapes of the public Airside API. None is derived from a console schema, and
+ * every answer names its fields, so a console change cannot alter the public
+ * contract. `v1-airside.contract.spec.ts` holds the result in a snapshot. They
+ * carry no member ID or address, upstream credential or bank detail.
+ *
+ * One convention: money is a decimal string in USD (`…PerMillion`,
+ * `perRequest`, `…Amount`), `modelId` is the public model ID, `window` counts
+ * back from now, and what we do is by `llm_gateway`.
  */
+
+type Side = "carrier" | "admin";
+
+const publicSide = (side: Side) =>
+	side === "admin" ? ("llm_gateway" as const) : side;
+
+function pick<T extends object, K extends keyof T>(source: T, keys: K[]) {
+	return Object.fromEntries(
+		keys.filter((key) => key in source).map((key) => [key, source[key]]),
+	) as Pick<T, K>;
+}
+
+const keysOf = <T extends object>(shape: T) =>
+	Object.keys(shape) as (keyof T)[];
+
+/** What a listing declares, and what a change to its details may hold. */
+const modelDetails = {
+	displayName: z.string().nullable(),
+	description: z.string().nullable(),
+	quantization: z
+		.enum(["int4", "int8", "fp4", "fp6", "fp8", "fp16", "bf16", "fp32"])
+		.nullable(),
+	family: z.string().nullable(),
+	contextSize: z.number().nullable(),
+	maxOutput: z.number().nullable(),
+	streaming: z.boolean(),
+	vision: z.boolean(),
+	audio: z.boolean(),
+	tools: z.boolean(),
+	supportedToolChoices: z.array(z.enum(TOOL_CHOICE_MODES)).nullable(),
+	requiresBase64Images: z.boolean(),
+	jsonOutput: z.boolean(),
+	jsonOutputSchema: z.boolean(),
+	reasoning: z.boolean(),
+	reasoningMaxTokens: z.boolean(),
+	reasoningEfforts: z.array(z.enum(REASONING_EFFORTS)).nullable(),
+	webSearch: z.boolean(),
+	webSearchFormat: z.enum(WEB_SEARCH_FORMATS).nullable(),
+	maxRpm: z.number().nullable(),
+	maxRpd: z.number().nullable(),
+	rateLimitScope: z.enum(["global", "per_org"]),
+	rateLimitMode: z.enum(["strict", "soft"]),
+};
+const MODEL_DETAILS = keysOf(modelDetails);
+const modelChangesSchema = z.object(modelDetails).partial();
+
+const publicChanges = (
+	metadata: AirsideModelMetadataInput,
+): z.infer<typeof modelChangesSchema> => pick(metadata, MODEL_DETAILS);
+
+const checkStatus = z.enum([
+	"queued",
+	"running",
+	"passed",
+	"failed",
+	"skipped",
+]);
+
+const NAMES_CREDENTIAL =
+	/api[\s_-]?key|credential|bearer|unauthori[sz]ed|authenticat|(invalid|incorrect|wrong|unknown|expired)\b.{0,20}\b(key|token)\b/i;
+const CREDENTIAL_REFUSED =
+	"Your API refused our credential. Your own logs hold its answer.";
+
+/**
+ * The outcome of one of our test requests may quote the provider's answer. The
+ * request is ours, so it holds no customer content, but an answer about a
+ * credential can quote that.
+ */
+const testOutcome = <T extends string | null | undefined>(text: T) =>
+	text && NAMES_CREDENTIAL.test(text) ? CREDENTIAL_REFUSED : text;
+
+export const publicPreflightSchema = z.object({
+	id: z.string(),
+	status: z.enum(["queued", "running", "passed", "failed"]),
+	checks: z.array(
+		z.object({
+			id: z.string(),
+			label: z.string(),
+			status: checkStatus,
+			feedback: z.string().optional(),
+			warning: z.string().optional().openapi({
+				description: "Set when it passed only after a retry.",
+			}),
+			optionalWarnings: z.array(z.string()).optional().openapi({
+				description: "Optional parts it missed. They do not fail the check.",
+			}),
+			probes: z
+				.array(
+					z.object({
+						label: z.string(),
+						status: z.enum(["passed", "failed"]),
+						feedback: z.string().optional(),
+						inconclusive: z.boolean().optional(),
+					}),
+				)
+				.optional()
+				.openapi({ description: "The single requests, if it sent several." }),
+		}),
+	),
+	summary: z.string().nullable(),
+	demotedCapabilities: z.array(z.string()).nullable().openapi({
+		description: "Capabilities we turned off on the model because they failed.",
+	}),
+	createdAt: z.string(),
+	startedAt: z.string().nullable(),
+	completedAt: z.string().nullable(),
+});
+
+export function publicPreflight(
+	run: z.infer<typeof modelVerificationSchema>,
+): z.infer<typeof publicPreflightSchema> {
+	return {
+		id: run.id,
+		status: run.status,
+		checks: run.checks.map((check) => ({
+			...pick(check, ["id", "label", "status", "optionalWarnings"]),
+			...("feedback" in check ? { feedback: testOutcome(check.feedback) } : {}),
+			...("warning" in check ? { warning: testOutcome(check.warning) } : {}),
+			...(check.probes
+				? {
+						probes: check.probes.map((probe) => ({
+							...pick(probe, ["label", "status", "inconclusive"]),
+							...("feedback" in probe
+								? { feedback: testOutcome(probe.feedback) }
+								: {}),
+						})),
+					}
+				: {}),
+		})),
+		summary: testOutcome(run.summary),
+		demotedCapabilities: run.demotedCapabilities,
+		createdAt: run.createdAt,
+		startedAt: run.startedAt,
+		completedAt: run.completedAt,
+	};
+}
+
+/** A run of a listing's history also says who started it. */
+export const publicPreflightRunSchema = publicPreflightSchema.extend({
+	startedBy: z.enum(["carrier", "llm_gateway"]),
+});
+
+export const publicPreflightRun = (
+	run: z.infer<typeof modelVerificationSchema>,
+	startedBy: Side,
+): z.infer<typeof publicPreflightRunSchema> => ({
+	...publicPreflight(run),
+	startedBy: publicSide(startedBy),
+});
 
 const PER_MILLION = "USD per 1 million tokens, as a decimal string.";
 
-const priceInput = (description: string) =>
-	priceValue.openapi({ description, example: "0.5" });
+const perRequestInput = priceValue.openapi({
+	description: "USD per request.",
+	example: "0.5",
+});
+
+/** Stored per token, so the converted price has to keep to the rule too. */
+const perMillionInput = priceValue
+	.refine(
+		(price) => priceValue.safeParse(perMillionToPerToken(price)).success,
+		{
+			message: "Price has too many digits or is too small",
+		},
+	)
+	.openapi({ description: PER_MILLION, example: "0.5" });
 
 const regionPriceInput = z.strictObject({
 	region: regionPriceSchema.shape.region.openapi({ example: "eu" }),
-	inputPerMillion: priceInput(PER_MILLION),
-	outputPerMillion: priceInput(PER_MILLION),
-	cachedInputPerMillion: priceInput(PER_MILLION).optional(),
-	perRequest: priceInput("USD per request.").optional(),
+	inputPerMillion: perMillionInput,
+	outputPerMillion: perMillionInput,
+	cachedInputPerMillion: perMillionInput.optional(),
+	perRequest: perRequestInput.optional(),
 });
 
 export const pricingInputSchema = z.strictObject({
-	inputPerMillion: priceInput(PER_MILLION),
-	outputPerMillion: priceInput(PER_MILLION),
-	cachedInputPerMillion: priceInput(PER_MILLION).optional(),
-	perRequest: priceInput("USD per request.").optional(),
+	inputPerMillion: perMillionInput,
+	outputPerMillion: perMillionInput,
+	cachedInputPerMillion: perMillionInput.optional(),
+	perRequest: perRequestInput.optional(),
 	regions: uniqueRegions(regionPriceInput).optional().openapi({
 		description:
 			"Prices per region. The list replaces the regional prices the model has now; leave it out to offer the default region only.",
@@ -108,9 +286,28 @@ const pricingOutputSchema = z.object({
 	regions: z.array(z.object({ region: z.string(), ...priceFields })),
 });
 
-function perMillion(price: string): string {
-	return new Decimal(perTokenToPerMillion(price)).toFixed();
+const TOKENS_PER_MILLION = 1_000_000;
+const PRICE_DECIMALS = 20;
+/** Longer than any price that can be filed; anything beyond loses precision. */
+const EXACT_PRICE_LENGTH = 64;
+const Price = Decimal.clone({ precision: EXACT_PRICE_LENGTH + 16 });
+
+/**
+ * Writes a stored price out in full. The column is text, and prices from before
+ * today's input limits can be any length or have any exponent, which would take
+ * megabytes to write out. A number has a limited size, so those go through one.
+ */
+function plainDecimal(price: string, scale = 1): string {
+	const approximate = Number(price);
+	const isExact =
+		price.length <= EXACT_PRICE_LENGTH && Number.isFinite(approximate);
+	return new Price(isExact ? price : Math.min(approximate, Number.MAX_VALUE))
+		.times(scale)
+		.toDecimalPlaces(PRICE_DECIMALS)
+		.toFixed();
 }
+
+const perMillion = (price: string) => plainDecimal(price, TOKENS_PER_MILLION);
 
 function publicPrices(prices: {
 	inputPrice: string;
@@ -124,9 +321,7 @@ function publicPrices(prices: {
 		cachedInputPerMillion: prices.cachedInputPrice
 			? perMillion(prices.cachedInputPrice)
 			: null,
-		perRequest: prices.requestPrice
-			? new Decimal(prices.requestPrice).toFixed()
-			: null,
+		perRequest: prices.requestPrice ? plainDecimal(prices.requestPrice) : null,
 	};
 }
 
@@ -182,20 +377,30 @@ export const publicFilingSchema = z.object({
 	type: filingTypeSchema,
 	providerId: z.string(),
 	listingId: z.string().nullable().openapi({
-		description: "The listing it changes. Null for a landing fee.",
+		description:
+			"The listing it changes. Null for a landing fee, and for some filings replaced or withdrawn before this was recorded.",
 	}),
 	modelId: z.string().nullable().openapi({
 		description:
 			"The public model ID. Null for a landing fee that covers the whole provider.",
 	}),
-	status: z.enum(["pending", "approved", "rejected"]),
-	autoApproved: z.boolean().openapi({
-		description: "Applied without review, because the provider is trusted to.",
+	status: z.enum(["pending", "approved", "rejected", "withdrawn"]).openapi({
+		description:
+			"`withdrawn`: your company took it back, replaced it or removed the model first.",
 	}),
+	filedBy: z.enum(["carrier", "llm_gateway"]).openapi({
+		description: "`llm_gateway` is a landing fee that we set for you.",
+	}),
+	statusReason: z
+		.enum(["review_required", "automatic_approval", "reviewed", "withdrawn"])
+		.openapi({
+			description:
+				"Why it has this status. `review_required`: it waits for our approval. `automatic_approval`: it applied at once, as agreed with your provider or because it needs no approval. `reviewed`: we decided it.",
+		}),
 	pricing: pricingOutputSchema.nullable().openapi({
 		description: "Set on `new_model` and `prices`.",
 	}),
-	changes: filingSchema.shape.metadata.openapi({
+	changes: modelChangesSchema.nullable().openapi({
 		description: "Set on `model_details`: the fields that change.",
 	}),
 	landingFee: z.number().nullable().openapi({
@@ -214,6 +419,23 @@ export const publicFilingSchema = z.object({
 
 export type PublicFiling = z.infer<typeof publicFilingSchema>;
 
+/** The status of a filing with its reason. */
+export function filingStatus(
+	status: FilingOutcome,
+	automatic: boolean,
+): Pick<PublicFiling, "status" | "statusReason"> {
+	if (status === "pending") {
+		return { status, statusReason: "review_required" };
+	}
+	if (status === "withdrawn") {
+		return { status, statusReason: "withdrawn" };
+	}
+	return {
+		status,
+		statusReason: automatic ? "automatic_approval" : "reviewed",
+	};
+}
+
 export function publicPriceFiling(
 	filing: z.infer<typeof filingSchema>,
 	listing: { providerId: string; modelName: string },
@@ -225,16 +447,218 @@ export function publicPriceFiling(
 		providerId: listing.providerId,
 		listingId: filing.draftModelId,
 		modelId: listing.modelName,
-		status: filing.status,
-		autoApproved: filing.autoApproved,
+		...filingStatus(filing.status, filing.autoApproved),
+		filedBy: "carrier",
 		pricing: details ? null : publicPricing(filing),
-		changes: details ? filing.metadata : null,
+		changes: details && filing.metadata ? publicChanges(filing.metadata) : null,
 		landingFee: null,
 		trafficDiscount: null,
 		note: filing.note,
 		reviewNote: filing.reviewNote,
 		createdAt: filing.createdAt,
 		reviewedAt: filing.reviewedAt,
+	};
+}
+
+/** The stored types of archived filings behind the public ones. */
+export const ARCHIVED_FILING_TYPES = {
+	new_model: "listing",
+	prices: "price",
+	model_details: "metadata",
+} as const;
+
+/** A filing that left its table: replaced, withdrawn, or of a deleted draft. */
+export function publicArchivedFiling(
+	row: typeof tables.providerApprovalHistory.$inferSelect,
+): PublicFiling {
+	const details = row.type === "metadata";
+	const values = row.newValue;
+	return {
+		id: row.subjectId,
+		type: details
+			? "model_details"
+			: row.type === "listing"
+				? "new_model"
+				: "prices",
+		providerId: row.providerId ?? "",
+		listingId: row.listingId,
+		modelId: row.modelName,
+		...filingStatus(
+			row.status as FilingOutcome,
+			row.decisionMode === "automatic",
+		),
+		filedBy: "carrier",
+		pricing: details ? null : historyPricing(values),
+		changes: details && values ? publicChanges(values) : null,
+		landingFee: null,
+		trafficDiscount: null,
+		note: row.requestNote,
+		reviewNote: row.status === "withdrawn" ? null : row.note,
+		createdAt: (row.requestedAt ?? row.createdAt).toISOString(),
+		reviewedAt: row.decidedAt?.toISOString() ?? null,
+	};
+}
+
+type HistoryValues = z.infer<typeof approvalHistoryItem>["newValue"];
+
+function historyPricing(values: HistoryValues) {
+	return typeof values?.inputPrice === "string" &&
+		typeof values.outputPrice === "string"
+		? publicPricing(values as Parameters<typeof publicPricing>[0])
+		: null;
+}
+
+/** Recorded fields beside the model's details, under their public names. */
+const RECORDED_FIELDS: Record<string, string> = {
+	status: "status",
+	registration: "registration",
+	name: "name",
+	logo: "logo",
+	icon: "icon",
+	certificate: "certificate",
+	expiresAt: "expiresAt",
+	key: "key",
+	description: "description",
+	billingMode: "billingMode",
+	automaticFareApproval: "autoApprovesPrices",
+	automaticApiFareApproval: "autoApprovesApiPrices",
+	endpoint: "baseUrl",
+	website: "website",
+	maxChatInputImages: "maxChatInputImages",
+	clearsOverride: "clearsOverride",
+};
+const NO_NAME = "Company member";
+
+/** An account may carry its e-mail address as the name. */
+const personName = (name: string) => (name.includes("@") ? NO_NAME : name);
+
+/** Recorded values, prices per million tokens and fees as numbers. */
+function publicHistoryValues(values: HistoryValues): HistoryValues {
+	if (!values) {
+		return null;
+	}
+	const pricing = historyPricing(values);
+	const { landingFee, trafficDiscount, owners } = values;
+	return {
+		...(pricing ? { pricing } : {}),
+		...(landingFee === undefined ? {} : { landingFee: Number(landingFee) }),
+		...(trafficDiscount === undefined
+			? {}
+			: { trafficDiscount: Number(trafficDiscount) }),
+		...(Array.isArray(owners)
+			? { owners: owners.map((owner) => personName(String(owner))) }
+			: {}),
+		...pick(values, MODEL_DETAILS),
+		...Object.fromEntries(
+			Object.entries(RECORDED_FIELDS)
+				.filter(([field]) => field in values)
+				.map(([field, name]) => [name, values[field]]),
+		),
+	};
+}
+
+/** The public name of every stored type; the filing types match `/filings`. */
+const APPROVAL_TYPES = {
+	claim: "claim",
+	claim_revocation: "claim_revocation",
+	listing: "new_model",
+	price: "prices",
+	metadata: "model_details",
+	landing_fee: "landing_fee",
+	branding: "branding",
+	delisting: "delisting",
+	relisting: "relisting",
+	certification: "certification",
+	provider_key: "provider_key",
+	carrier_settings: "provider_settings",
+	company_settings: "company_settings",
+	ownership: "ownership",
+} as const satisfies Record<z.infer<typeof approvalHistoryType>, string>;
+
+type StoredApprovalType = keyof typeof APPROVAL_TYPES;
+type PublicApprovalType = (typeof APPROVAL_TYPES)[StoredApprovalType];
+
+export const publicApprovalTypeSchema = z.enum(
+	Object.values(APPROVAL_TYPES) as [
+		PublicApprovalType,
+		...PublicApprovalType[],
+	],
+);
+
+export const storedApprovalType = (type: PublicApprovalType) =>
+	keysOf(APPROVAL_TYPES).find((stored) => APPROVAL_TYPES[stored] === type);
+
+const recordedValues = z.record(z.string(), z.unknown()).nullable();
+
+export const publicApprovalSchema = z.object({
+	id: z.string().openapi({ description: "ID of this record." }),
+	filingId: z.string().nullable().openapi({
+		description:
+			"The `id` of the filing in `/filings`. Null for a record that is not a model, price or landing fee filing.",
+	}),
+	type: publicApprovalTypeSchema,
+	status: z
+		.enum(["pending", "approved", "rejected", "withdrawn", "revoked", "closed"])
+		.openapi({
+			description: "`closed`: decided, but the outcome was not recorded.",
+		}),
+	providerId: z.string().nullable(),
+	modelId: z.string().nullable().openapi({
+		description: "The public model ID, if it is about one model.",
+	}),
+	requestedAt: z.string().nullable(),
+	requestedBy: z.string().nullable().openapi({
+		description:
+			"The name of the member who asked, `LLM Gateway`, or `Carrier’s model endpoint` for prices synced from your `/v1/models`. Null if it was not recorded.",
+	}),
+	requestedApiKey: z.string().nullable().openapi({
+		description:
+			"The name of the API key it was asked with. Null for the console.",
+	}),
+	decidedAt: z.string().nullable(),
+	decidedBy: z.string().nullable().openapi({
+		description: "`LLM Gateway`, or the member who withdrew it.",
+	}),
+	decidedApiKey: z.string().nullable().openapi({
+		description: "The name of the API key it was withdrawn with.",
+	}),
+	decisionMode: z.enum(["manual", "automatic", "withdrawn"]).nullable(),
+	oldValue: recordedValues.openapi({
+		description:
+			"The values before, as far as recorded. Prices are under `pricing`, in USD per 1 million tokens.",
+	}),
+	newValue: recordedValues.openapi({
+		description: "The values asked for, in the same form.",
+	}),
+	note: z.string().nullable().openapi({
+		description: "Your message to our reviewers.",
+	}),
+	reviewNote: z.string().nullable().openapi({
+		description: "Our note on the decision.",
+	}),
+});
+
+export function publicApproval(
+	item: z.infer<typeof approvalHistoryItem>,
+): z.infer<typeof publicApprovalSchema> {
+	return {
+		id: item.id,
+		filingId: /^(?:price|fare):(.+)$/.exec(item.id)?.[1] ?? null,
+		type: APPROVAL_TYPES[item.type],
+		status: item.status,
+		providerId: item.providerId,
+		modelId: item.modelName,
+		requestedAt: item.requestedAt,
+		requestedBy: item.requestedBy && personName(item.requestedBy),
+		requestedApiKey: item.requestedApiKey,
+		decidedAt: item.decidedAt,
+		decidedBy: item.decidedBy && personName(item.decidedBy),
+		decidedApiKey: item.decidedApiKey,
+		decisionMode: item.decisionMode,
+		oldValue: publicHistoryValues(item.oldValue),
+		newValue: publicHistoryValues(item.newValue),
+		note: item.requestNote,
+		reviewNote: item.note,
 	};
 }
 
@@ -247,8 +671,8 @@ export function publicRoutingFiling(
 		providerId: filing.providerId,
 		listingId: null,
 		modelId: filing.modelId,
-		status: filing.status,
-		autoApproved: filing.autoApproved,
+		...filingStatus(filing.status, filing.autoApproved),
+		filedBy: publicSide(filing.initiatedBy),
 		pricing: null,
 		changes: null,
 		landingFee: filing.marginPercent,
@@ -260,55 +684,104 @@ export function publicRoutingFiling(
 	};
 }
 
-export const publicModelSchema = modelSchema
-	.omit({
-		providerCompanyId: true,
-		modelName: true,
-		currentPricing: true,
-		pendingFiling: true,
-		latestVerification: true,
-		inferenceProof: true,
-	})
-	.extend({
-		id: z.string().openapi({ description: "ID of the listing." }),
-		modelId: z.string().openapi({
-			description: "The public model ID developers send.",
-		}),
-		externalId: z.string().openapi({
-			description: "The model ID we send to your API.",
-		}),
-		pausedAt: z.string().nullable().openapi({
-			description: "Set while an active listing is paused.",
-		}),
-		pricing: pricingOutputSchema.nullable().openapi({
-			description: "The live prices. Null until the first filing is approved.",
-		}),
-		pendingFiling: publicFilingSchema.nullable(),
-		latestPreflight: modelVerificationSchema.nullable(),
-	});
+const modelState = {
+	providerId: z.string(),
+	externalId: z.string().openapi({
+		description: "The model ID we send to your API.",
+	}),
+	apiFormat: z.enum(PROVIDER_API_FORMATS),
+	decisions: z.boolean(),
+	...modelDetails,
+	status: z.enum(["draft", "active", "rejected", "delisted"]),
+	pausedAt: z.string().nullable().openapi({
+		description: "Set while an active listing is paused.",
+	}),
+	delistedAt: z.string().nullable(),
+	relistRequestedAt: z.string().nullable(),
+	relistReviewedAt: z.string().nullable(),
+	relistReviewNote: z.string().nullable(),
+	createdAt: z.string(),
+	updatedAt: z.string(),
+};
+const MODEL_STATE = keysOf(modelState);
 
-export function publicModel({
-	providerCompanyId: _companyId,
-	modelName,
-	currentPricing,
-	pendingFiling,
-	latestVerification,
-	inferenceProof: _proof,
-	...model
-}: z.infer<typeof modelSchema>): z.infer<typeof publicModelSchema> {
+export const publicModelSchema = z.object({
+	id: z.string().openapi({ description: "ID of the listing." }),
+	modelId: z.string().openapi({
+		description: "The public model ID developers send.",
+	}),
+	...modelState,
+	delistReason: z
+		.enum(["removed", "claim_revoked", "llm_gateway"])
+		.nullable()
+		.openapi({
+			description: "`removed` is by your company, `llm_gateway` by us.",
+		}),
+	imageLimit: z.object({
+		inForce: z.number().nullable().openapi({
+			description: "Images one request may carry now.",
+		}),
+		source: z.enum(["catalogue", "llm_gateway", "carrier"]).nullable(),
+		carrier: z.number().nullable().openapi({
+			description: "Your own limit that last passed its test.",
+		}),
+		test: z
+			.object({
+				value: z.number(),
+				status: z.enum(["pending", "verified", "failed"]),
+				error: z.string().nullable(),
+				completedAt: z.string().nullable(),
+			})
+			.nullable(),
+	}),
+	pricing: pricingOutputSchema.nullable().openapi({
+		description: "The live prices. Null until the first filing is approved.",
+	}),
+	pendingFiling: publicFilingSchema.nullable(),
+	latestPreflight: publicPreflightSchema.nullable(),
+});
+
+export function publicModel(
+	model: z.infer<typeof modelSchema>,
+): z.infer<typeof publicModelSchema> {
+	const { imageLimit, delistReason, latestVerification } = model;
 	return {
-		...model,
-		modelId: modelName,
-		pricing: currentPricing ? publicPricing(currentPricing) : null,
-		pendingFiling: pendingFiling
-			? publicPriceFiling(pendingFiling, {
-					providerId: model.providerId,
-					modelName,
-				})
+		id: model.id,
+		modelId: model.modelName,
+		...pick(model, MODEL_STATE),
+		delistReason: delistReason === "admin" ? "llm_gateway" : delistReason,
+		imageLimit: {
+			inForce: imageLimit.inForce,
+			source: imageLimit.source === "admin" ? "llm_gateway" : imageLimit.source,
+			carrier: imageLimit.carrier,
+			test: imageLimit.test && {
+				...pick(imageLimit.test, ["value", "status", "completedAt"]),
+				error: testOutcome(imageLimit.test.error),
+			},
+		},
+		pricing: model.currentPricing ? publicPricing(model.currentPricing) : null,
+		pendingFiling: model.pendingFiling
+			? publicPriceFiling(model.pendingFiling, model)
 			: null,
-		latestPreflight: latestVerification,
+		latestPreflight: latestVerification && publicPreflight(latestVerification),
 	};
 }
+
+const profileFields = {
+	website: z.string().nullable(),
+	privacyPolicyUrl: z.string().nullable(),
+	termsUrl: z.string().nullable(),
+	statusPageUrl: z.string().nullable(),
+	legalEntity: z.string().nullable(),
+	headquarters: z.string().nullable(),
+	apiTraining: z.boolean().nullable(),
+	promptLogging: z.boolean().nullable(),
+	retentionPeriod: z.string().nullable(),
+	gdpr: z.boolean().nullable(),
+	soc2: z.union([z.literal(0), z.literal(1), z.literal(2)]).nullable(),
+	iso27001: z.boolean().nullable(),
+	hipaa: z.boolean().nullable(),
+} satisfies Record<keyof CarrierProfile, z.ZodType>;
 
 export const publicProviderSchema = z.object({
 	id: z.string().openapi({ description: "The provider ID, as in model IDs." }),
@@ -324,9 +797,13 @@ export const publicProviderSchema = z.object({
 	}),
 	autoApprovesPrices: z.boolean().openapi({
 		description:
-			"Whether price and landing fee changes apply without review. Set by LLM Gateway.",
+			"Whether price and landing fee changes filed in the console apply without review. Agreed with LLM Gateway.",
 	}),
-	profile: carrierProfileSchema,
+	autoApprovesApiPrices: z.boolean().openapi({
+		description:
+			"Whether they also apply without review when filed through this API. Agreed with LLM Gateway.",
+	}),
+	profile: z.object(profileFields),
 	missingProfileFields: z.array(z.string()),
 	profileUpdatedAt: z.string().nullable(),
 	createdAt: z.string(),
@@ -343,11 +820,13 @@ export function publicProvider(
 		name: claim.customName ?? names.get(claim.providerId) ?? claim.providerId,
 		kind: effectiveClaimKind(claim),
 		status: claim.status === "revoked" ? "rejected" : claim.status,
-		reviewNote: claim.reviewNote,
+		// Our note on a revocation is internal.
+		reviewNote: claim.status === "revoked" ? null : claim.reviewNote,
 		baseUrl: claim.customBaseUrl,
 		billingMode: claim.billingMode,
 		autoApprovesPrices: claim.autoApproveFares,
-		profile,
+		autoApprovesApiPrices: claim.autoApproveFares && claim.autoApproveApiFares,
+		profile: pick(profile, keysOf(profileFields)),
 		missingProfileFields: profileMissing,
 		profileUpdatedAt,
 		createdAt: claim.createdAt.toISOString(),
@@ -426,14 +905,27 @@ export function publicLandingFees({
 	};
 }
 
-/** The wire reference is free text from our admins, so it stays in the console. */
-export const publicPayoutSchema = payoutStatementSchema.omit({
-	paymentReference: true,
-});
+const payoutFields = {
+	id: z.string(),
+	providerId: z.string(),
+	providerName: z.string(),
+	periodStart: z.string(),
+	periodEnd: z.string(),
+	requestCount: z.number(),
+	grossAmount: z.string(),
+	gatewayFeeAmount: z.string(),
+	adjustmentAmount: z.string(),
+	adjustmentNote: z.string().nullable(),
+	payoutAmount: z.string(),
+	status: z.enum(["draft", "approved", "paid"]),
+	computedAt: z.string(),
+	approvedAt: z.string().nullable(),
+	paidAt: z.string().nullable(),
+};
 
-export function publicPayout({
-	paymentReference: _reference,
-	...statement
-}: PayoutStatement): z.infer<typeof publicPayoutSchema> {
-	return statement;
-}
+/** Without the wire reference: it is free text from our admins. */
+export const publicPayoutSchema = z.object(payoutFields);
+
+export const publicPayout = (
+	statement: PayoutStatement,
+): z.infer<typeof publicPayoutSchema> => pick(statement, keysOf(payoutFields));

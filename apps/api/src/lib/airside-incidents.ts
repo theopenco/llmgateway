@@ -19,6 +19,9 @@ interface IncidentQuery {
 	providerId?: string;
 	/** Exact `used_model` (`provider/model[:region]`). */
 	mapping?: string;
+	/** The public model ID, for all of the company's providers. */
+	modelId?: string;
+	region?: string;
 	window?: z.infer<typeof incidentsWindowSchema>;
 	includeByok?: "true" | "false";
 }
@@ -37,6 +40,25 @@ export async function resolveIncidentProviderIds(
 	return [providerId];
 }
 
+async function companyMappings(
+	providerIds: string[],
+	windowHours: number,
+	query: IncidentQuery & { model?: string },
+) {
+	const { modelId, region } = query;
+	const mappings = await queryIncidentMappings({
+		providerIds,
+		windowHours,
+		mapping: query.mapping ?? null,
+		model: query.model,
+		...(modelId ? { models: providerIds.map((id) => `${id}/${modelId}`) } : {}),
+		includeByok: query.includeByok === "true",
+	});
+	return region
+		? mappings.filter((mapping) => mapping.region === region)
+		: mappings;
+}
+
 /** Error counts per mapping of the company's active providers. */
 export async function queryCompanyIncidents(
 	providerCompanyId: string,
@@ -47,18 +69,11 @@ export async function queryCompanyIncidents(
 		query.providerId,
 	);
 	const { hours: windowHours } = resolveMappingErrorWindow(query.window, "24h");
-	const mapping = query.mapping ?? null;
 	return {
 		windowHours,
 		providerIds,
-		mapping,
-		mappings: await queryIncidentMappings({
-			providerIds,
-			windowHours,
-			mapping,
-			model: query.model,
-			includeByok: query.includeByok === "true",
-		}),
+		mapping: query.mapping ?? null,
+		mappings: await companyMappings(providerIds, windowHours, query),
 	};
 }
 
@@ -69,26 +84,27 @@ export async function queryCompanyIncidentErrors(
 		includeRetried?: "true" | "false";
 		groupSimilar?: "true" | "false";
 	},
+	{ withTexts = true }: { withTexts?: boolean } = {},
 ) {
 	const providerIds = await resolveIncidentProviderIds(
 		providerCompanyId,
 		query.providerId,
 	);
-	const { hours: windowHours, interval: windowInterval } =
-		resolveMappingErrorWindow(query.window, "24h");
+	const {
+		hours: windowHours,
+		interval: windowInterval,
+		bucketSeconds,
+	} = resolveMappingErrorWindow(query.window, "24h");
 	return await queryIncidentErrorTypes({
-		mappings: await queryIncidentMappings({
-			providerIds,
-			windowHours,
-			mapping: query.mapping ?? null,
-			includeByok: query.includeByok === "true",
-		}),
+		mappings: await companyMappings(providerIds, windowHours, query),
 		windowInterval,
 		extraClauses: [
 			incidentErrorsClause,
 			byokClauseFor(query.includeByok),
 			query.includeRetried === "false" ? notRetriedClause : sql``,
 		],
-		groupSimilar: query.groupSimilar !== "false",
+		groupSimilar: withTexts && query.groupSimilar !== "false",
+		// The public API tells when errors happened instead of what they said.
+		...(withTexts ? {} : { withTexts, bucketSeconds }),
 	});
 }

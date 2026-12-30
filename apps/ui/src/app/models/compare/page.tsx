@@ -5,8 +5,13 @@ import Footer from "@/components/landing/footer";
 import { Navbar } from "@/components/landing/navbar";
 import { ModelComparison } from "@/components/models/model-comparison";
 import { JsonLd } from "@/components/seo/json-ld";
-import { comparisonPath, featuredComparisons } from "@/lib/model-comparisons";
+import {
+	comparisonPath,
+	earlierComparisons,
+	featuredComparisons,
+} from "@/lib/model-comparisons";
 
+import type { FeaturedComparison } from "@/lib/model-comparisons";
 import type { Route } from "next";
 
 export const metadata = {
@@ -70,6 +75,23 @@ const breadcrumbSchema = {
 	],
 };
 
+function ComparisonList({ pairs }: { pairs: FeaturedComparison[] }) {
+	return (
+		<ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+			{pairs.map((pair) => (
+				<li key={pair.slug}>
+					<Link
+						href={comparisonPath(pair.slug) as Route}
+						className="block rounded-md border px-3 py-2 text-sm transition-colors hover:bg-muted/50"
+					>
+						{pair.left.name} vs {pair.right.name}
+					</Link>
+				</li>
+			))}
+		</ul>
+	);
+}
+
 export default function ModelsComparePage() {
 	return (
 		<>
@@ -108,19 +130,22 @@ export default function ModelsComparePage() {
 							Pricing, context window and capabilities for the flagship models
 							of each major lab, side by side.
 						</p>
-						<ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-							{featuredComparisons.map((pair) => (
-								<li key={pair.slug}>
-									<Link
-										href={comparisonPath(pair.slug) as Route}
-										className="block rounded-md border px-3 py-2 text-sm transition-colors hover:bg-muted/50"
-									>
-										{pair.left.name} vs {pair.right.name}
-									</Link>
-								</li>
-							))}
-						</ul>
+						<ComparisonList pairs={featuredComparisons} />
 					</section>
+					{earlierComparisons.length > 0 && (
+						<section
+							aria-labelledby="earlier-comparisons-heading"
+							className="mt-12"
+						>
+							<h2
+								id="earlier-comparisons-heading"
+								className="mb-4 text-xl font-semibold md:text-2xl"
+							>
+								Earlier comparisons
+							</h2>
+							<ComparisonList pairs={earlierComparisons} />
+						</section>
+					)}
 				</div>
 			</main>
 			<Footer />

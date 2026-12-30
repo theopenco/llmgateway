@@ -6,20 +6,22 @@ import type { Route } from "next";
 
 const MAX_POSTS = 5;
 
-/** Blog posts that name a model or provider, newest first. */
+/** Blog posts that name every given model or provider, newest first. */
 export async function BlogMentionsList({
 	kind,
-	id,
+	ids,
 	name,
 }: {
 	kind: "model" | "provider";
-	id: string;
+	ids: string[];
 	name: string;
 }) {
 	const { allBlogs } = await import("content-collections");
 	const matches = kind === "model" ? mentionsModel : mentionsProvider;
 	const posts = allBlogs
-		.filter((entry) => !entry.draft && matches(entry.content, id))
+		.filter(
+			(entry) => !entry.draft && ids.every((id) => matches(entry.content, id)),
+		)
 		.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
 		.slice(0, MAX_POSTS);
 	if (posts.length === 0) {

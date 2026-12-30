@@ -1,17 +1,36 @@
 import { and, eq, sql, tables } from "@llmgateway/db";
 
+import type { AirsideRequester } from "./airside-approval-records.js";
 import type { CatalogueTransaction } from "@llmgateway/actions";
 
 type RoutingFilingRow = typeof tables.providerRoutingFiling.$inferSelect;
 
-/** Whether the carrier's active claim lets its fare changes skip review. */
+/**
+ * Whether a claim lets a fare change skip review. One filed with an API key
+ * needs its own consent: a leaked key must not move live prices.
+ */
+export function claimAutoApproves(
+	claim: Pick<
+		typeof tables.providerClaim.$inferSelect,
+		"autoApproveFares" | "autoApproveApiFares"
+	>,
+	{ apiKeyId }: Pick<AirsideRequester, "apiKeyId">,
+): boolean {
+	return claim.autoApproveFares && (!apiKeyId || claim.autoApproveApiFares);
+}
+
+/** Whether the carrier's active claim lets this requester's change skip review. */
 export async function carrierAutoApprovesFares(
 	tx: CatalogueTransaction,
 	providerCompanyId: string,
 	providerId: string,
+	requester: AirsideRequester,
 ): Promise<boolean> {
 	const [claim] = await tx
-		.select({ autoApproveFares: tables.providerClaim.autoApproveFares })
+		.select({
+			autoApproveFares: tables.providerClaim.autoApproveFares,
+			autoApproveApiFares: tables.providerClaim.autoApproveApiFares,
+		})
 		.from(tables.providerClaim)
 		.where(
 			and(
@@ -22,7 +41,7 @@ export async function carrierAutoApprovesFares(
 		)
 		.limit(1)
 		.$withCache(false);
-	return claim?.autoApproveFares ?? false;
+	return Boolean(claim && claimAutoApproves(claim, requester));
 }
 
 /** Write an approved fare change into the carrier's live routing settings. */
@@ -68,4 +87,13 @@ export async function applyRoutingFiling(
 		discountPercent: filing.discountPercent,
 		marginPercent: filing.marginPercent,
 	});
+}
+
+export async function lockAirsideFares(
+	tx: CatalogueTransaction,
+	providerId: string,
+): Promise<void> {
+	await tx.execute(
+		sql`SELECT pg_advisory_xact_lock(hashtext(${`airside-fares:${providerId}`}))`,
+	);
 }

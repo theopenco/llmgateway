@@ -7,18 +7,24 @@ import { getActiveClaimedProviderIds } from "@/lib/airside-access.js";
 import { airsideKeyAccessSchema } from "@/lib/airside-api-keys.js";
 import {
 	airsideActor,
-	airsideApiErrorResponse,
 	airsideIdempotency,
+	airsideJsonBody,
 	airsideKeyAuth,
 	airsideKeyRateLimit,
 	airsideRequestId,
 	airsideWriteLog,
 	limitErrorDetails,
-	limitPreflights,
 	noteWrite,
+	withPreflightLimit,
 } from "@/lib/airside-api-middleware.js";
 import {
+	approvalHistoryQuery,
+	listAirsideApprovalHistory,
+} from "@/lib/airside-approval-history.js";
+import {
 	fileListingPrices,
+	filingOutcome,
+	hasFilingOutcome,
 	serializeFiling,
 	serializeRoutingFiling,
 } from "@/lib/airside-filings.js";
@@ -44,7 +50,6 @@ import {
 	removeListingRegion,
 	requestRelist,
 	serializeModel,
-	serializeModelById,
 	setListingPaused,
 	updateListing,
 	updateListingImageLimit,
@@ -58,21 +63,43 @@ import {
 	payoutCarrierIds,
 } from "@/lib/airside-payouts.js";
 import {
+	publicIncidentErrors,
+	publicIncidentErrorsSchema,
+	publicIncidents,
+	publicIncidentsSchema,
+	publicIncidentsWindowSchema,
+	publicStats,
+	publicStatsSchema,
+	statsWindowDays,
+	statsWindowSchema,
+} from "@/lib/airside-public-traffic.js";
+import {
+	ARCHIVED_FILING_TYPES,
 	filingKinds,
+	filingStatus,
 	filingTypeSchema,
 	landingFeesSchema,
 	pricingInputSchema,
+	publicApproval,
+	publicApprovalSchema,
+	publicApprovalTypeSchema,
+	publicArchivedFiling,
 	publicFilingSchema,
 	publicLandingFees,
 	publicModel,
 	publicModelSchema,
 	publicPayout,
 	publicPayoutSchema,
+	publicPreflight,
+	publicPreflightRun,
+	publicPreflightRunSchema,
+	publicPreflightSchema,
 	publicPriceFiling,
 	publicPricing,
 	publicProvider,
 	publicProviderSchema,
 	publicRoutingFiling,
+	storedApprovalType,
 	toFiledPrices,
 } from "@/lib/airside-public.js";
 import {
@@ -80,7 +107,7 @@ import {
 	queryRoutingSettings,
 	routingChangeSchema,
 } from "@/lib/airside-routing.js";
-import { companyStatsSchema, queryCompanyStats } from "@/lib/airside-stats.js";
+import { queryCompanyStats } from "@/lib/airside-stats.js";
 import {
 	decodeCursor,
 	inPageOrder,
@@ -88,22 +115,18 @@ import {
 	toPage,
 } from "@/lib/keyset-page.js";
 import {
-	incidentErrorTypesSchema,
-	incidentsResponseSchema,
-	incidentsWindowSchema,
-} from "@/lib/mapping-error-shapes.js";
-import {
 	declaresPromptCaching,
-	modelVerificationSchema,
 	serializeVerification,
 } from "@/lib/model-verification.js";
 import { createRoute } from "@/utils/create-route.js";
 
-import { and, db, eq, inArray, tables } from "@llmgateway/db";
+import { and, db, eq, inArray, sql, tables } from "@llmgateway/db";
 
+import type { AirsideRequester } from "@/lib/airside-approval-records.js";
 import type { PublicFiling } from "@/lib/airside-public.js";
 import type { ServerTypes } from "@/vars.js";
 import type { RouteConfig } from "@hono/zod-openapi";
+import type { AnyColumn } from "@llmgateway/db";
 import type { Context } from "hono";
 
 /**
@@ -161,18 +184,24 @@ v1Airside.openAPIRegistry.registerComponent(
 		description: "An Airside API key, created by an owner under API keys.",
 	},
 );
-v1Airside.onError(airsideApiErrorResponse);
 v1Airside.use("*", airsideRequestId);
 v1Airside.use("*", airsideKeyAuth);
 v1Airside.use("*", airsideKeyRateLimit);
+v1Airside.use("*", airsideJsonBody);
 v1Airside.use("*", airsideIdempotency);
 v1Airside.use("*", airsideWriteLog(operationOf));
 
 const errorSchema = z.object({
 	error: z.literal(true),
 	status: z.number().int(),
-	code: z.string(),
-	message: z.string(),
+	code: z.string().openapi({
+		description:
+			"The reason, stable. See [Errors](/features/airside-api#errors) for all of them.",
+		example: "filing_pending",
+	}),
+	message: z.string().openapi({
+		description: "The reason in words. The wording may change.",
+	}),
 	requestId: z.string(),
 });
 
@@ -184,6 +213,7 @@ const ERROR_RESPONSES = Object.fromEntries(
 		404: "Your company has no such resource.",
 		409: "The current state does not allow this.",
 		429: "Too many requests. Wait for `Retry-After` seconds.",
+		503: "We cannot do this now. Retry shortly.",
 	}).map(([status, description]) => [
 		status,
 		{ content: { "application/json": { schema: errorSchema } }, description },
@@ -211,7 +241,9 @@ function curl(method: string, path: string, sample: Sample): string {
 	const command = [
 		`curl ${method === "get" ? "" : `-X ${method.toUpperCase()} `}"${AIRSIDE_API_URL}${url}${sample.query ? `?${sample.query}` : ""}"`,
 		'-H "Authorization: Bearer $AIRSIDE_API_KEY"',
-		...(method === "post" ? ['-H "Idempotency-Key: $(uuidgen)"'] : []),
+		...(method === "post" || method === "patch"
+			? ['-H "Idempotency-Key: $(uuidgen)"']
+			: []),
 		...(body === undefined
 			? []
 			: [
@@ -244,7 +276,9 @@ function endpoint<
 		security: [{ airsideApiKey: [] }],
 		request: {
 			...config.request,
-			...(config.method === "post" ? { headers: idempotencyHeader } : {}),
+			...(config.method === "post" || config.method === "patch"
+				? { headers: idempotencyHeader }
+				: {}),
 		},
 		responses: { ...config.responses, ...ERROR_RESPONSES },
 		"x-access-level": access,
@@ -276,6 +310,12 @@ const pageQuery = {
 		description: "`pagination.nextCursor` of the previous page.",
 	}),
 };
+
+/** Whom the history names: the key's creator, and the key. */
+function requester(c: Context): AirsideRequester {
+	const { userId, keyId } = airsideActor(c);
+	return { userId, apiKeyId: keyId };
+}
 
 const paginationSchema = z.object({
 	nextCursor: z.string().nullable(),
@@ -414,7 +454,7 @@ v1Airside.openapi(getProvider, async (c) => {
 // Preflights
 // ---------------------------------------------------------------------------
 
-const preflightResponse = z.object({ preflight: modelVerificationSchema });
+const preflightResponse = z.object({ preflight: publicPreflightSchema });
 
 const newPreflightBody = verificationMappingSchema
 	.omit({ providerCompanyId: true, modelName: true, promptCaching: true })
@@ -456,21 +496,22 @@ const createPreflight = endpoint(
 v1Airside.openapi(createPreflight, async (c) => {
 	const { providerCompanyId, userId } = airsideActor(c);
 	const { modelId, pricing, ...body } = c.req.valid("json");
+	await requireActiveProvider(providerCompanyId, body.providerId);
 	noteWrite(c, {
 		changes: { model: { new: `${body.providerId}/${modelId}` } },
 	});
-	await requireActiveProvider(providerCompanyId, body.providerId);
-	await limitPreflights(c);
 	const filedPrices = toFiledPrices(pricing);
-	const preflight = await queueNewListingPreflight(userId, {
-		...body,
-		providerCompanyId,
-		modelName: modelId,
-		pricing: filedPrices,
-		promptCaching: declaresPromptCaching(filedPrices),
-	});
+	const preflight = await withPreflightLimit(c, () =>
+		queueNewListingPreflight(userId, {
+			...body,
+			providerCompanyId,
+			modelName: modelId,
+			pricing: filedPrices,
+			promptCaching: declaresPromptCaching(filedPrices),
+		}),
+	);
 	noteWrite(c, { resourceId: preflight.id });
-	return c.json({ preflight }, 202);
+	return c.json({ preflight: publicPreflight(preflight) }, 202);
 });
 
 const getPreflight = endpoint(
@@ -496,7 +537,7 @@ v1Airside.openapi(getPreflight, async (c) => {
 	if (!row) {
 		throw new HTTPException(404, { message: "Preflight not found" });
 	}
-	return c.json({ preflight: serializeVerification(row) });
+	return c.json({ preflight: publicPreflight(serializeVerification(row)) });
 });
 
 // ---------------------------------------------------------------------------
@@ -504,6 +545,14 @@ v1Airside.openapi(getPreflight, async (c) => {
 // ---------------------------------------------------------------------------
 
 const modelResponse = z.object({ model: publicModelSchema });
+
+async function findPricedListing(providerCompanyId: string, id: string) {
+	const [listing] = await findCompanyListings(providerCompanyId, [id]);
+	if (!listing) {
+		throw new HTTPException(404, { message: "Model not found" });
+	}
+	return listing;
+}
 
 const listModels = endpoint(
 	{
@@ -580,11 +629,11 @@ const getModel = endpoint(
 );
 
 v1Airside.openapi(getModel, async (c) => {
-	const listing = await findListing(
-		c.req.valid("param").id,
+	const listing = await findPricedListing(
 		airsideActor(c).providerCompanyId,
+		c.req.valid("param").id,
 	);
-	return c.json({ model: publicModel(await serializeModelById(listing)) });
+	return c.json({ model: publicModel(serializeModel(listing)) });
 });
 
 const newModelBody = createListingSchema
@@ -597,7 +646,7 @@ const newModelBody = createListingSchema
 	.extend({
 		preflightId: z.string().openapi({
 			description:
-				"A preflight that passed with exactly these capabilities and prices.",
+				"A preflight that passed with exactly these capabilities. If you file a cached input price, the preflight must have had one too.",
 		}),
 		modelId: createListingSchema.shape.modelName.openapi({
 			description:
@@ -631,8 +680,9 @@ const createModel = endpoint(
 );
 
 v1Airside.openapi(createModel, async (c) => {
-	const { providerCompanyId, userId } = airsideActor(c);
+	const { providerCompanyId } = airsideActor(c);
 	const { modelId, preflightId, pricing, ...body } = c.req.valid("json");
+	await requireActiveProvider(providerCompanyId, body.providerId);
 	const filedPrices = toFiledPrices(pricing);
 	noteWrite(c, {
 		changes: {
@@ -640,8 +690,7 @@ v1Airside.openapi(createModel, async (c) => {
 			prices: { new: publicPricing(filedPrices) },
 		},
 	});
-	await requireActiveProvider(providerCompanyId, body.providerId);
-	const model = await createListing(userId, {
+	const model = await createListing(requester(c), {
 		...body,
 		providerCompanyId,
 		verificationId: preflightId,
@@ -659,7 +708,7 @@ const updateModel = endpoint(
 		operationId: "airside_models_update",
 		summary: "Change a model",
 		description:
-			"Changes metadata, capabilities or request caps; send only the fields that change. A draft changes at once. On an active model the change is filed for review and shows as `pendingFiling`: a new change replaces it, and sending the live values takes it back. Claiming more than the listing does needs a passed preflight of the change first. Prices have their own endpoint.",
+			"Changes metadata, capabilities or request caps; send only the fields that change. A draft changes at once. On an active model the change is filed for review and shows as `pendingFiling`: a new change withdraws it and files another, sending the same change again does nothing, and sending the live values takes it back. Claiming more than the listing does needs a passed preflight of the change first. Prices have their own endpoint.",
 		request: {
 			params: listingParams,
 			body: jsonBody(airsideModelMetadataSchema.strict()),
@@ -670,23 +719,31 @@ const updateModel = endpoint(
 );
 
 v1Airside.openapi(updateModel, async (c) => {
-	const { providerCompanyId, userId } = airsideActor(c);
+	const { providerCompanyId } = airsideActor(c);
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 	noteWrite(c, { resourceId: id });
-	const listing = await findListing(id, providerCompanyId);
-	noteWrite(c, {
-		changes: Object.fromEntries(
-			Object.entries(
-				diffMetadataChanges(listing, pickMetadataChanges(body)),
-			).map(([field, value]) => [
-				field,
-				{ old: listing[field as keyof typeof listing], new: value },
-			]),
-		),
-	});
-	const model = await updateListing(userId, listing, body);
-	noteWrite(c, { filingId: model.pendingFiling?.id });
+	const listing = await findPricedListing(providerCompanyId, id);
+	const changes = Object.entries(
+		diffMetadataChanges(listing, pickMetadataChanges(body)),
+	).map(([field, value]) => [
+		field,
+		{ old: listing[field as keyof typeof listing], new: value },
+	]);
+	noteWrite(c, { changes: Object.fromEntries(changes) });
+	const open = serializeModel(listing).pendingFiling;
+	const model = await updateListing(requester(c), listing, body);
+	if (model.pendingFiling && model.pendingFiling.id !== open?.id) {
+		noteWrite(c, { filingId: model.pendingFiling.id });
+	} else if (open && !model.pendingFiling) {
+		noteWrite(c, {
+			filingId: open.id,
+			changes: { filing: { old: "pending", new: "withdrawn" } },
+		});
+	} else if (listing.status === "active") {
+		// The same change again: it is on file already.
+		noteWrite(c, { changes: {} });
+	}
 	return c.json({ model: publicModel(model) });
 });
 
@@ -755,7 +812,7 @@ v1Airside.openapi(removeModel, async (c) => {
 	const { id } = c.req.valid("param");
 	noteWrite(c, { resourceId: id });
 	const listing = await findListing(id, airsideActor(c).providerCompanyId);
-	const status = await removeListing(listing);
+	const status = await removeListing(requester(c), listing);
 	noteWrite(c, { changes: { status: { old: listing.status, new: status } } });
 	return c.json({ status });
 });
@@ -788,11 +845,11 @@ const resumeModel = endpoint(
 );
 
 async function pauseListing(c: Context, id: string, paused: boolean) {
+	noteWrite(c, { resourceId: id });
+	const { pausedAt } = await findListing(id, airsideActor(c).providerCompanyId);
 	noteWrite(c, {
-		resourceId: id,
-		changes: { paused: { old: !paused, new: paused } },
+		changes: { paused: { old: pausedAt !== null, new: paused } },
 	});
-	await findListing(id, airsideActor(c).providerCompanyId);
 	return publicModel(await setListingPaused(id, paused));
 }
 
@@ -819,11 +876,13 @@ const createRelist = endpoint(
 );
 
 v1Airside.openapi(createRelist, async (c) => {
-	const { providerCompanyId, userId } = airsideActor(c);
+	const { providerCompanyId } = airsideActor(c);
 	const { id } = c.req.valid("param");
 	noteWrite(c, { resourceId: id });
 	const listing = await findListing(id, providerCompanyId);
-	return c.json({ model: publicModel(await requestRelist(userId, listing)) });
+	return c.json({
+		model: publicModel(await requestRelist(requester(c), listing)),
+	});
 });
 
 const deleteRelist = endpoint(
@@ -842,7 +901,9 @@ v1Airside.openapi(deleteRelist, async (c) => {
 	const { id } = c.req.valid("param");
 	noteWrite(c, { resourceId: id });
 	await findListing(id, airsideActor(c).providerCompanyId);
-	return c.json({ model: publicModel(await withdrawRelistRequest(id)) });
+	return c.json({
+		model: publicModel(await withdrawRelistRequest(requester(c), id)),
+	});
 });
 
 const listModelPreflights = endpoint(
@@ -856,13 +917,7 @@ const listModelPreflights = endpoint(
 		responses: {
 			200: json(
 				z.object({
-					preflights: z.array(
-						modelVerificationSchema.extend({
-							initiatedBy: z.enum(["carrier", "admin"]).openapi({
-								description: "`admin` is a run by LLM Gateway.",
-							}),
-						}),
-					),
+					preflights: z.array(publicPreflightRunSchema),
 					pagination: paginationSchema,
 				}),
 				"A page of preflights.",
@@ -895,10 +950,9 @@ v1Airside.openapi(listModelPreflights, async (c) => {
 			})
 		: [];
 	return c.json({
-		preflights: inPageOrder(rows, runs).map((run) => ({
-			...serializeVerification(run),
-			initiatedBy: run.initiatedBy,
-		})),
+		preflights: inPageOrder(rows, runs).map((run) =>
+			publicPreflightRun(serializeVerification(run), run.initiatedBy),
+		),
 		pagination,
 	});
 });
@@ -933,11 +987,10 @@ v1Airside.openapi(createModelPreflight, async (c) => {
 		...(proposed ? { changes: { proposed: { new: proposed } } } : {}),
 	});
 	const listing = await findListing(id, providerCompanyId);
-	await limitPreflights(c);
-	return c.json(
-		{ preflight: await queueListingPreflight(userId, listing, proposed) },
-		202,
+	const preflight = await withPreflightLimit(c, () =>
+		queueListingPreflight(userId, listing, proposed),
 	);
+	return c.json({ preflight: publicPreflight(preflight) }, 202);
 });
 
 // ---------------------------------------------------------------------------
@@ -953,7 +1006,7 @@ const createPriceFiling = endpoint(
 		operationId: "airside_models_price_filings_create",
 		summary: "File new prices",
 		description:
-			"Prices never change silently: they apply once we approve the filing, or at once if your provider's price changes are approved automatically. One filing per model can be under review.",
+			"The new prices apply once we approve the filing. If we agreed with your provider that prices filed through the API need no review, they apply at once. The answer says which: `status` is `pending` or `approved`, with the reason in `statusReason`. One filing per model can be under review.",
 		request: {
 			params: listingParams,
 			body: jsonBody(
@@ -977,12 +1030,12 @@ const createPriceFiling = endpoint(
 );
 
 v1Airside.openapi(createPriceFiling, async (c) => {
-	const { providerCompanyId, userId } = airsideActor(c);
+	const { providerCompanyId } = airsideActor(c);
 	const { id } = c.req.valid("param");
 	const { note, ...pricing } = c.req.valid("json");
 	noteWrite(c, { resourceId: id });
-	const listing = await findListing(id, providerCompanyId);
-	const { currentPricing } = await serializeModelById(listing);
+	const listing = await findPricedListing(providerCompanyId, id);
+	const { currentPricing } = serializeModel(listing);
 	const filedPrices = toFiledPrices(pricing);
 	noteWrite(c, {
 		changes: {
@@ -992,7 +1045,7 @@ v1Airside.openapi(createPriceFiling, async (c) => {
 			},
 		},
 	});
-	const filing = await fileListingPrices(userId, listing, {
+	const filing = await fileListingPrices(requester(c), listing, {
 		...filedPrices,
 		note,
 	});
@@ -1015,11 +1068,11 @@ const deleteRegion = endpoint(
 );
 
 v1Airside.openapi(deleteRegion, async (c) => {
-	const { providerCompanyId, userId } = airsideActor(c);
+	const { providerCompanyId } = airsideActor(c);
 	const { id, region } = c.req.valid("param");
 	noteWrite(c, { resourceId: id, changes: { region: { old: region } } });
 	const listing = await findListing(id, providerCompanyId);
-	const model = await removeListingRegion(userId, listing, region);
+	const model = await removeListingRegion(requester(c), listing, region);
 	noteWrite(c, { filingId: model.currentPricing?.id });
 	return c.json({ model: publicModel(model) });
 });
@@ -1053,7 +1106,7 @@ const createLandingFeeFiling = endpoint(
 		operationId: "airside_landing_fee_filings_create",
 		summary: "File a landing fee",
 		description:
-			"Files a new landing fee and traffic discount for a provider, or for one of its models. It applies once we approve it, or at once if your provider's changes are approved automatically.",
+			"Files a new landing fee and traffic discount for a provider, or for one of its models. It applies once we approve it, or at once if we agreed that with your provider. The answer's `status` and `statusReason` say which.",
 		request: {
 			params: z.object({ providerId: z.string() }),
 			body: jsonBody(
@@ -1080,7 +1133,7 @@ const createLandingFeeFiling = endpoint(
 );
 
 v1Airside.openapi(createLandingFeeFiling, async (c) => {
-	const { providerCompanyId, userId } = airsideActor(c);
+	const { providerCompanyId } = airsideActor(c);
 	const { providerId } = c.req.valid("param");
 	const { landingFee, trafficDiscount, modelId = null } = c.req.valid("json");
 	noteWrite(c, { resourceId: providerId });
@@ -1097,7 +1150,7 @@ v1Airside.openapi(createLandingFeeFiling, async (c) => {
 			trafficDiscount: { old: live?.discountPercent, new: trafficDiscount },
 		},
 	});
-	const filing = await fileRoutingChange(userId, providerId, {
+	const filing = await fileRoutingChange(requester(c), providerId, {
 		providerCompanyId,
 		modelId,
 		marginPercent: landingFee,
@@ -1111,7 +1164,18 @@ v1Airside.openapi(createLandingFeeFiling, async (c) => {
 // Filings
 // ---------------------------------------------------------------------------
 
-/** The company's filings with these ids, from both tables, in no order. */
+const priceFiling = tables.providerPriceFiling;
+const routingFiling = tables.providerRoutingFiling;
+const history = tables.providerApprovalHistory;
+
+/** Price filings that left their table, kept under the filing's id. */
+const archivedFilings = (providerCompanyId: string) =>
+	and(
+		eq(history.providerCompanyId, providerCompanyId),
+		sql`${history.id} = 'price:' || ${history.subjectId}`,
+	);
+
+/** The company's filings with these ids. Archived ones come last. */
 async function findFilings(
 	providerCompanyId: string,
 	ids: string[],
@@ -1120,6 +1184,15 @@ async function findFilings(
 		id: { in: ids },
 		providerCompanyId: { eq: providerCompanyId },
 	};
+	const outcome = (
+		row: Parameters<typeof filingOutcome>[0] & { autoApproved: boolean },
+	) => {
+		const status = filingOutcome(row);
+		return {
+			...filingStatus(status, row.autoApproved),
+			...(status === "withdrawn" ? { reviewNote: null } : {}),
+		};
+	};
 	const [prices, landingFees] = await Promise.all([
 		db.query.providerPriceFiling.findMany({
 			where,
@@ -1127,15 +1200,29 @@ async function findFilings(
 		}),
 		db.query.providerRoutingFiling.findMany({ where }),
 	]);
+	// Second, so a filing that is archived meanwhile is not missed.
+	const archived = await db
+		.select()
+		.from(history)
+		.where(
+			and(archivedFilings(providerCompanyId), inArray(history.subjectId, ids)),
+		);
 	return [
 		...prices.flatMap((row) =>
 			row.draftModel
-				? [publicPriceFiling(serializeFiling(row), row.draftModel)]
+				? [
+						{
+							...publicPriceFiling(serializeFiling(row), row.draftModel),
+							...outcome(row),
+						},
+					]
 				: [],
 		),
-		...landingFees.map((row) =>
-			publicRoutingFiling(serializeRoutingFiling(row)),
-		),
+		...landingFees.map((row) => ({
+			...publicRoutingFiling(serializeRoutingFiling(row)),
+			...outcome(row),
+		})),
+		...archived.map(publicArchivedFiling),
 	];
 }
 
@@ -1146,10 +1233,10 @@ const listFilings = endpoint(
 		operationId: "airside_filings_list",
 		summary: "List filings",
 		description:
-			"Every change you filed, newest first, with its status and our review note.",
+			"Every filing for your models, prices and landing fees, newest first, with its status and our review note.",
 		request: {
 			query: z.object({
-				status: z.enum(["pending", "approved", "rejected"]).optional(),
+				status: publicFilingSchema.shape.status.optional(),
 				type: filingTypeSchema.optional(),
 				listingId: z.string().optional(),
 				...pageQuery,
@@ -1172,20 +1259,22 @@ v1Airside.openapi(listFilings, async (c) => {
 	const { providerCompanyId } = airsideActor(c);
 	const { status, type, listingId, limit, cursor } = c.req.valid("query");
 	const page = { cursor: readCursor(cursor), limit: limit + 1 };
-	const price = tables.providerPriceFiling;
-	const routing = tables.providerRoutingFiling;
+	// An archived filing keeps its time in milliseconds only. Sorted by more, it
+	// would move, and could come back on the next page.
+	const filedAt = (column: AnyColumn) =>
+		sql`date_trunc('milliseconds', ${column})`;
 	const [priceRows, routingRows] = await Promise.all([
 		type === "landing_fee"
 			? []
 			: keysetRows(
-					price,
-					{ id: price.id, at: price.createdAt },
+					priceFiling,
+					{ id: priceFiling.id, at: filedAt(priceFiling.createdAt) },
 					{
 						where: and(
-							eq(price.providerCompanyId, providerCompanyId),
-							status ? eq(price.status, status) : undefined,
-							type ? inArray(price.kind, filingKinds(type)) : undefined,
-							listingId ? eq(price.draftModelId, listingId) : undefined,
+							eq(priceFiling.providerCompanyId, providerCompanyId),
+							status ? hasFilingOutcome(priceFiling, status) : undefined,
+							type ? inArray(priceFiling.kind, filingKinds(type)) : undefined,
+							listingId ? eq(priceFiling.draftModelId, listingId) : undefined,
 						),
 						...page,
 					},
@@ -1193,19 +1282,40 @@ v1Airside.openapi(listFilings, async (c) => {
 		(type && type !== "landing_fee") || listingId
 			? []
 			: keysetRows(
-					routing,
-					{ id: routing.id, at: routing.createdAt },
+					routingFiling,
+					{ id: routingFiling.id, at: filedAt(routingFiling.createdAt) },
 					{
 						where: and(
-							eq(routing.providerCompanyId, providerCompanyId),
-							status ? eq(routing.status, status) : undefined,
+							eq(routingFiling.providerCompanyId, providerCompanyId),
+							status ? hasFilingOutcome(routingFiling, status) : undefined,
 						),
 						...page,
 					},
 				),
 	]);
+	// Read after the live filings, so one that is archived meanwhile is found
+	// at least once.
+	const archivedRows =
+		type === "landing_fee"
+			? []
+			: await keysetRows(
+					history,
+					{ id: history.subjectId, at: filedAt(history.requestedAt) },
+					{
+						where: and(
+							archivedFilings(providerCompanyId),
+							status ? eq(history.status, status) : undefined,
+							type ? eq(history.type, ARCHIVED_FILING_TYPES[type]) : undefined,
+							listingId ? eq(history.listingId, listingId) : undefined,
+						),
+						...page,
+					},
+				);
+	const found = new Map(
+		[...priceRows, ...archivedRows, ...routingRows].map((row) => [row.id, row]),
+	);
 	const { rows, pagination } = toPage(
-		[...priceRows, ...routingRows].sort((a, b) =>
+		[...found.values()].sort((a, b) =>
 			a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1,
 		),
 		limit,
@@ -1225,6 +1335,8 @@ const getFiling = endpoint(
 		path: "/filings/{id}",
 		operationId: "airside_filings_retrieve",
 		summary: "Get a filing",
+		description:
+			"One filing by its ID, also after it was replaced or withdrawn.",
 		request: { params: z.object({ id: z.string() }) },
 		responses: { 200: json(filingResponse, "The filing.") },
 	},
@@ -1232,13 +1344,74 @@ const getFiling = endpoint(
 );
 
 v1Airside.openapi(getFiling, async (c) => {
-	const [filing] = await findFilings(airsideActor(c).providerCompanyId, [
+	const filings = await findFilings(airsideActor(c).providerCompanyId, [
 		c.req.valid("param").id,
 	]);
+	const filing = filings.at(-1);
 	if (!filing) {
 		throw new HTTPException(404, { message: "Filing not found" });
 	}
 	return c.json({ filing });
+});
+
+// ---------------------------------------------------------------------------
+// Approval history
+// ---------------------------------------------------------------------------
+
+const listApprovalHistory = endpoint(
+	{
+		method: "get",
+		path: "/approval-history",
+		operationId: "airside_approval_history_list",
+		summary: "List the approval history",
+		description:
+			"Every request and decision on the console's Filings page, newest first: claims, new models, prices, landing fees, model details, branding, delisting, relisting, certification, your upstream credential, settings and ownership. Each names who asked, with which API key, and who decided. `filingId` leads to the filing in `/filings`. Never holds a credential.",
+		request: {
+			query: z.object({
+				type: publicApprovalTypeSchema.optional(),
+				status: publicApprovalSchema.shape.status.optional(),
+				from: approvalHistoryQuery.shape.from.openapi({
+					description: "Requests from this time on, in UTC.",
+					example: "2026-12-01T00:00:00Z",
+				}),
+				to: approvalHistoryQuery.shape.to.openapi({
+					description: "Requests before this time, in UTC.",
+				}),
+				...pageQuery,
+			}),
+		},
+		responses: {
+			200: json(
+				z.object({
+					approvals: z.array(publicApprovalSchema),
+					recordedSince: z.string().nullable().openapi({
+						description:
+							"When full recording started for your company. Older entries may miss names, dates or values.",
+					}),
+					pagination: paginationSchema,
+				}),
+				"A page of the history.",
+			),
+		},
+	},
+	{ query: "type=prices&status=approved" },
+);
+
+v1Airside.openapi(listApprovalHistory, async (c) => {
+	const { type, ...query } = c.req.valid("query");
+	const { items, nextCursor, recordedSince } = await listAirsideApprovalHistory(
+		airsideActor(c).providerCompanyId,
+		{ ...query, type: type && storedApprovalType(type) },
+	);
+	return c.json({
+		approvals: items.map(publicApproval),
+		recordedSince,
+		pagination: {
+			nextCursor,
+			hasMore: nextCursor !== null,
+			limit: query.limit,
+		},
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -1256,35 +1429,42 @@ const getStats = endpoint(
 		request: {
 			query: z.object({
 				providerId: z.string().optional(),
-				days: z.coerce.number().int().min(1).max(90).default(30).openapi({
-					description: "How many days back to count.",
+				window: statsWindowSchema.default("30d").openapi({
+					description: "How far back to count.",
 				}),
 			}),
 		},
-		responses: { 200: json(companyStatsSchema, "The traffic.") },
+		responses: { 200: json(publicStatsSchema, "The traffic.") },
 	},
-	{ query: "days=7" },
+	{ query: "window=7d" },
 );
 
 v1Airside.openapi(getStats, async (c) => {
 	const { providerCompanyId } = airsideActor(c);
-	const { providerId, days } = c.req.valid("query");
+	const { providerId, window } = c.req.valid("query");
 	if (providerId) {
 		await requireActiveProvider(providerCompanyId, providerId);
 	}
-	return c.json(
-		await queryCompanyStats(providerCompanyId, { days, providerId }),
-	);
+	const stats = await queryCompanyStats(providerCompanyId, {
+		days: statsWindowDays(window),
+		providerId,
+	});
+	return c.json(publicStats(window, stats));
 });
 
 const booleanQuery = z.enum(["true", "false"]).optional();
 
 const incidentQuery = {
 	providerId: z.string().optional(),
-	mapping: z.string().optional().openapi({
-		description: "One model as `provider/model[:region]`.",
+	modelId: z.string().optional().openapi({
+		description: "Only this model, by its public model ID.",
 	}),
-	window: incidentsWindowSchema.default("24h"),
+	region: z.string().optional().openapi({
+		description: "Only this region, for example `eu`.",
+	}),
+	window: publicIncidentsWindowSchema.default("24h").openapi({
+		description: "How far back to look.",
+	}),
 	includeByok: booleanQuery.openapi({
 		description: "Also count requests customers sent with their own keys.",
 	}),
@@ -1299,19 +1479,21 @@ const listIncidents = endpoint(
 		description:
 			"Failed requests per model in the window. Only upstream and gateway errors count.",
 		request: { query: z.object(incidentQuery) },
-		responses: { 200: json(incidentsResponseSchema, "The failing models.") },
+		responses: { 200: json(publicIncidentsSchema, "The failing models.") },
 	},
 	{ query: "window=24h" },
 );
 
-v1Airside.openapi(listIncidents, async (c) =>
-	c.json(
-		await queryCompanyIncidents(
-			airsideActor(c).providerCompanyId,
-			c.req.valid("query"),
+v1Airside.openapi(listIncidents, async (c) => {
+	const query = c.req.valid("query");
+	const { providerCompanyId } = airsideActor(c);
+	return c.json(
+		publicIncidents(
+			query.window,
+			await queryCompanyIncidents(providerCompanyId, query),
 		),
-	),
-);
+	);
+});
 
 const listIncidentErrors = endpoint(
 	{
@@ -1320,30 +1502,30 @@ const listIncidentErrors = endpoint(
 		operationId: "airside_incidents_errors_list",
 		summary: "List incident errors",
 		description:
-			"The most frequent errors behind your incidents, with an excerpt of your API's response and the models each one hit. Limited to 10 requests per minute for your company.",
+			"The errors behind your incidents, by status and classification, with their counts, their times and the models each one hit. Without your API's error texts: they can hold customer content, and you find them in your own logs. Limited to 10 requests per minute for your company.",
 		request: {
 			query: z.object({
 				...incidentQuery,
 				includeRetried: booleanQuery.openapi({
 					description: "`false` leaves out attempts we retried.",
 				}),
-				groupSimilar: booleanQuery.openapi({
-					description:
-						"`false` keeps errors apart that differ only by IDs, times or numbers.",
-				}),
 			}),
 		},
-		responses: { 200: json(incidentErrorTypesSchema, "The top errors.") },
+		responses: { 200: json(publicIncidentErrorsSchema, "The top errors.") },
 	},
 	{ query: "window=24h" },
 );
 
 v1Airside.openapi(listIncidentErrors, async (c) => {
 	await limitErrorDetails(c);
+	const query = c.req.valid("query");
+	const { providerCompanyId } = airsideActor(c);
 	return c.json(
-		await queryCompanyIncidentErrors(
-			airsideActor(c).providerCompanyId,
-			c.req.valid("query"),
+		publicIncidentErrors(
+			query.window,
+			await queryCompanyIncidentErrors(providerCompanyId, query, {
+				withTexts: false,
+			}),
 		),
 	);
 });

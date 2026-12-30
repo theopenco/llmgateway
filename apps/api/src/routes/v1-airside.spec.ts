@@ -2,19 +2,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
+import { AIRSIDE_ERRORS } from "@/lib/airside-errors.js";
+import { publicIncidents, publicStats } from "@/lib/airside-public-traffic.js";
+import { publicApproval, publicProvider } from "@/lib/airside-public.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { AIRSIDE_API_PATH, v1Airside } from "@/routes/v1-airside.js";
 import {
 	secretsOf,
 	seedAirsideCompany,
 	seedAirsideKey,
+	seedTraffic,
 	type SeededCompany,
 	setAutoApprove,
 } from "@/testing-airside.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 const OWNER_ID = "test-user-id";
@@ -70,6 +74,10 @@ afterEach(async () => {
 	vi.unstubAllEnvs();
 	await deleteAll();
 });
+
+/** The largest number, which stands for every stored price beyond it. */
+const HUGEST = `17976931348623157${"0".repeat(292)}`;
+const HUGEST_PER_MILLION = `${HUGEST}000000`;
 
 const PRICES = { inputPerMillion: "0.4", outputPerMillion: "1.2" };
 
@@ -178,6 +186,10 @@ const FOREIGN: Record<
 		path: `/filings?listingId=${listingId}`,
 		answer: "own",
 	}),
+	airside_approval_history_list: () => ({
+		path: "/approval-history",
+		answer: "own",
+	}),
 	airside_filings_retrieve: ({ liveFilingId }) => ({
 		path: `/filings/${liveFilingId}`,
 		answer: "404",
@@ -276,6 +288,7 @@ describe("every operation of the public Airside API", () => {
 			}
 			for (const trace of [
 				other.id,
+				other.providerId,
 				other.listingId,
 				other.draftId,
 				other.modelId,
@@ -531,7 +544,7 @@ describe("changes through the public Airside API", () => {
 		expect(filing).toMatchObject({
 			type: "prices",
 			status: "pending",
-			autoApproved: false,
+			statusReason: "review_required",
 			listingId: own.listingId,
 			modelId: own.modelId,
 			note: "Cheaper now",
@@ -553,8 +566,13 @@ describe("changes through the public Airside API", () => {
 			`/airside/filings?providerCompanyId=${own.id}&status=pending`,
 		);
 		expect(
-			inConsole.filings.find((row: { id: string }) => row.id === filing.id),
-		).toMatchObject({ inputPrice: "0.4e-6", outputPrice: "1.2e-6" });
+			inConsole.items.find(
+				(row: { id: string }) => row.id === `price:${filing.id}`,
+			),
+		).toMatchObject({
+			newValue: { inputPrice: "0.4e-6", outputPrice: "1.2e-6" },
+			requestedApiKey: "read_write key",
+		});
 		const inAdmin = await asStaff("/admin/airside/filings?status=pending");
 		expect(
 			inAdmin.filings.some((row: { id: string }) => row.id === filing.id),
@@ -601,8 +619,167 @@ describe("changes through the public Airside API", () => {
 		);
 		expect((await res.json()).filing).toMatchObject({
 			status: "approved",
-			autoApproved: true,
+			statusReason: "automatic_approval",
 		});
+	});
+
+	it.each([
+		{ console: true, api: false, inConsole: "approved", inApi: "pending" },
+		{ console: true, api: true, inConsole: "approved", inApi: "approved" },
+		{ console: false, api: true, inConsole: "pending", inApi: "pending" },
+		{ console: false, api: false, inConsole: "pending", inApi: "pending" },
+	])(
+		"with automatic approval $console and for the API $api: console $inConsole, API $inApi",
+		async ({ console: first, api, inConsole, inApi }) => {
+			const admin = async (method: string, path: string, body: object) => {
+				const res = await app.request(`/admin/airside${path}`, {
+					method,
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+				});
+				expect(res.status, path).toBe(200);
+				return await res.json();
+			};
+			const viaConsole = async (method: string, path: string, body: object) => {
+				const res = await app.request(`/airside${path}`, {
+					method,
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+				});
+				expect(res.status, path).toBe(201);
+				return (await res.json()).filing.status;
+			};
+			const viaApi = async (path: string, body: object) => {
+				const res = await call(token, "post", path, body);
+				expect(res.status, path).toBe(201);
+				const { filing } = await res.json();
+				expect(filing.statusReason).toBe(
+					filing.status === "pending"
+						? "review_required"
+						: "automatic_approval",
+				);
+				return filing;
+			};
+			const { claim } = await admin(
+				"PATCH",
+				`/claims/${own.claimId}/settings`,
+				{
+					...(first ? { autoApproveFares: true } : {}),
+					autoApproveApiFares: api,
+				},
+			);
+			expect(claim).toMatchObject({
+				autoApproveFares: first,
+				autoApproveApiFares: api,
+			});
+			const { provider } = await (
+				await call(token, "get", "/providers/mistral")
+			).json();
+			expect(provider).toMatchObject({
+				autoApprovesPrices: first,
+				autoApprovesApiPrices: first && api,
+			});
+
+			const price = await viaApi(
+				`/models/${own.listingId}/price-filings`,
+				PRICES,
+			);
+			expect(price.status).toBe(inApi);
+			const { model } = await (
+				await call(token, "get", `/models/${own.listingId}`)
+			).json();
+			expect(model.pricing.inputPerMillion).toBe(
+				inApi === "approved" ? "0.4" : "0.5",
+			);
+			const fee = await viaApi("/providers/mistral/landing-fee-filings", {
+				landingFee: 0.3,
+				trafficDiscount: 0,
+			});
+			expect(fee.status).toBe(inApi);
+			if (inApi === "pending") {
+				await admin("POST", `/filings/${price.id}/reject`, {});
+				await admin("POST", `/routing-filings/${fee.id}/reject`, {});
+			}
+
+			expect(
+				await viaConsole("POST", `/models/${own.listingId}/price-filings`, {
+					inputPrice: "0.3e-6",
+					outputPrice: "1e-6",
+				}),
+			).toBe(inConsole);
+			expect(
+				await viaConsole("PUT", "/routing-settings/mistral", {
+					providerCompanyId: own.id,
+					discountPercent: 0,
+					marginPercent: 0.4,
+				}),
+			).toBe(inConsole);
+		},
+	);
+
+	it("turns the API switch off together with the first one", async () => {
+		await setAutoApprove(own);
+		const save = async (body: object) => {
+			const res = await app.request(
+				`/admin/airside/claims/${own.claimId}/settings`,
+				{
+					method: "PATCH",
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+				},
+			);
+			expect(res.status).toBe(200);
+			return (await res.json()).claim;
+		};
+		expect(await save({ autoApproveFares: false })).toMatchObject({
+			autoApproveFares: false,
+			autoApproveApiFares: false,
+		});
+		expect(await save({ autoApproveFares: true })).toMatchObject({
+			autoApproveFares: true,
+			autoApproveApiFares: false,
+		});
+	});
+
+	it("records who of us changed the switches, for our admins only", async () => {
+		const res = await app.request(
+			`/admin/airside/claims/${own.claimId}/settings`,
+			{
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ autoApproveApiFares: true }),
+			},
+		);
+		expect(res.status).toBe(200);
+		const row = await db.query.providerApprovalHistory.findFirst({
+			where: { type: { eq: "carrier_settings" } },
+		});
+		expect(row).toMatchObject({
+			decidedByUserId: OWNER_ID,
+			oldValue: { automaticApiFareApproval: false },
+			newValue: { automaticApiFareApproval: true },
+		});
+		const inApi = await (
+			await call(token, "get", "/approval-history?type=provider_settings")
+		).text();
+		const inConsole = await (
+			await app.request(
+				`/airside/filings?providerCompanyId=${own.id}&type=carrier_settings`,
+				{ headers: { Cookie: cookie } },
+			)
+		).text();
+		expect(JSON.parse(inApi).approvals).toMatchObject([
+			{
+				decidedBy: "LLM Gateway",
+				oldValue: { autoApprovesApiPrices: false },
+				newValue: { autoApprovesApiPrices: true },
+			},
+		]);
+		for (const text of [inApi, inConsole]) {
+			expect(text).toContain("LLM Gateway");
+			expect(text).not.toContain(OWNER_ID);
+			expect(text).not.toContain("admin@example.com");
+		}
 	});
 
 	it("does not file twice when a request is repeated", async () => {
@@ -698,7 +875,11 @@ describe("changes through the public Airside API", () => {
 			vision: true,
 		});
 		expect(res.status).toBe(409);
-		expect((await res.json()).message).toMatch(/preflight/i);
+		expect(await res.json()).toMatchObject({
+			code: "preflight_required",
+			message:
+				"Run a preflight of the model with these capabilities and let it pass first.",
+		});
 		expect((await newestWrite()).statusCode).toBe(409);
 	});
 
@@ -781,7 +962,14 @@ describe("changes through the public Airside API", () => {
 		const path = `/models/${own.listingId}`;
 		const paused = await call(token, "post", `${path}/pause`);
 		expect((await paused.json()).model.pausedAt).not.toBeNull();
-		expect((await call(token, "post", `${path}/pause`)).status).toBe(409);
+		expect((await newestWrite()).changes).toEqual({
+			paused: { old: false, new: true },
+		});
+		const again = await call(token, "post", `${path}/pause`);
+		expect(again.status).toBe(409);
+		expect(await again.json()).toMatchObject({ code: "already_paused" });
+		// Nothing changed, and the log does not claim it did.
+		expect((await newestWrite()).changes).toEqual({});
 		const resumed = await call(token, "post", `${path}/resume`);
 		expect((await resumed.json()).model.pausedAt).toBeNull();
 		const removed = await call(token, "delete", path);
@@ -875,6 +1063,524 @@ describe("changes through the public Airside API", () => {
 		expect(broken.status).toBe(400);
 	});
 
+	it.each([
+		[
+			"a price that takes megabytes to write out",
+			{ inputPerMillion: "1e-10000000" },
+		],
+		["a price without end", { inputPerMillion: "1".repeat(41) }],
+		["an infinite price", { inputPerMillion: "1e999" }],
+		["a negative price", { inputPerMillion: "-1" }],
+		["a price too small to store", { inputPerMillion: "1e-98" }],
+		["a price too long to store", { inputPerMillion: `0.${"1".repeat(38)}` }],
+	])("refuses %s", async (_, price) => {
+		const res = await call(
+			token,
+			"post",
+			`/models/${own.listingId}/price-filings`,
+			{ ...PRICES, ...price },
+		);
+		expect(res.status).toBe(400);
+	});
+
+	it.each([
+		["a tiny exponent", "1e-100000000", "0", "0"],
+		["a huge exponent", "1e100000000", HUGEST, HUGEST_PER_MILLION],
+		["endless digits", "1".repeat(200_000), HUGEST, HUGEST_PER_MILLION],
+		["endless decimals", `0.5${"0".repeat(200_000)}1`, "0.5", "500000"],
+	])(
+		"reads a price stored with %s in normal time and memory",
+		async (_, stored, perRequest, perMillion) => {
+			const prices = {
+				inputPrice: stored,
+				outputPrice: stored,
+				cachedInputPrice: stored,
+				requestPrice: stored,
+			};
+			for (const id of [own.liveFilingId, own.draftFilingId]) {
+				await db
+					.update(tables.providerPriceFiling)
+					.set({
+						...prices,
+						regionPrices: [{ region: "eu", ...prices }],
+						historyOldValue: prices,
+					})
+					.where(eq(tables.providerPriceFiling.id, id));
+			}
+			await db
+				.update(tables.providerModelVerification)
+				.set({
+					target: sql`${tables.providerModelVerification.target} || ${JSON.stringify({ pricing: prices })}::jsonb`,
+				})
+				.where(eq(tables.providerModelVerification.id, own.preflightId));
+
+			const cpu = process.cpuUsage();
+			const peakKb = process.resourceUsage().maxRSS;
+			const read = async (path: string) => {
+				const res = await call(token, "get", path);
+				const text = await res.text();
+				expect(res.status, path).toBe(200);
+				expect(text.length, path).toBeLessThan(50_000);
+				return JSON.parse(text);
+			};
+			const shown = {
+				inputPerMillion: perMillion,
+				outputPerMillion: perMillion,
+				cachedInputPerMillion: perMillion,
+				perRequest,
+			};
+			const pricing = { ...shown, regions: [{ region: "eu", ...shown }] };
+
+			const { models } = await read("/models");
+			const byId = (id: string) =>
+				models.find((model: { id: string }) => model.id === id);
+			expect(byId(own.listingId).pricing).toEqual(pricing);
+			expect(byId(own.draftId).pendingFiling.pricing).toEqual(pricing);
+			const { model } = await read(`/models/${own.listingId}`);
+			expect(model.pricing).toEqual(pricing);
+			const draft = await read(`/models/${own.draftId}`);
+			expect(draft.model.pendingFiling.pricing).toEqual(pricing);
+			const { filings } = await read("/filings");
+			expect(filings).toHaveLength(2);
+			for (const filing of filings) {
+				expect(filing.pricing).toEqual(pricing);
+			}
+			const { filing } = await read(`/filings/${own.liveFilingId}`);
+			expect(filing.pricing).toEqual(pricing);
+			const { approvals } = await read("/approval-history?type=new_model");
+			expect(approvals).toHaveLength(2);
+			for (const approval of approvals) {
+				expect(approval.newValue).toEqual({ pricing });
+				expect(approval.oldValue).toEqual({
+					pricing: { ...shown, regions: [] },
+				});
+			}
+			await read(`/models/${own.listingId}/preflights`);
+			await read(`/preflights/${own.preflightId}`);
+
+			expect(process.cpuUsage(cpu).user).toBeLessThan(5_000_000);
+			expect(process.resourceUsage().maxRSS - peakKb).toBeLessThan(200_000);
+		},
+	);
+
+	it("shows a filed price to its last digit", async () => {
+		const price = "0.12345678901234567891";
+		const res = await call(
+			token,
+			"post",
+			`/models/${own.listingId}/price-filings`,
+			{ ...PRICES, inputPerMillion: price },
+		);
+		expect(res.status).toBe(201);
+		expect((await res.json()).filing.pricing.inputPerMillion).toBe(price);
+	});
+
+	it("refuses numbers its columns cannot hold", async () => {
+		const res = await call(token, "patch", `/models/${own.draftId}`, {
+			maxRpm: 3_000_000_000,
+		});
+		expect(res.status).toBe(400);
+	});
+
+	it.each([
+		["year zero", ["0000-01-01 00:00:00", "a"]],
+		["a day that does not exist", ["2026-02-30 00:00:00", "a"]],
+		["a NUL character", ["2026-01-01 00:00:00", "a\u0000"]],
+		["another shape", { at: 1 }],
+	])("refuses a cursor with %s", async (_, cursor) => {
+		const encoded = Buffer.from(JSON.stringify(cursor)).toString("base64url");
+		for (const path of ["/models", "/filings", "/payouts"]) {
+			const res = await call(token, "get", `${path}?cursor=${encoded}`);
+			expect(res.status).toBe(400);
+			expect(await res.json()).toMatchObject({ code: "invalid_request" });
+		}
+	});
+
+	it("keeps its error shape for bodies refused before the route", async () => {
+		const path = `/models/${own.listingId}`;
+		const headers = {
+			Authorization: `Bearer ${token}`,
+			"Content-Type": "application/json",
+		};
+		const send = (body: string, type = "application/json") =>
+			app.request(`${AIRSIDE_API_PATH}${path}`, {
+				method: "PATCH",
+				headers: { ...headers, "Content-Type": type },
+				body,
+			});
+		const cases: [Response, number, string][] = [
+			[
+				await send(JSON.stringify({ description: "x".repeat(1024 * 1024) })),
+				413,
+				"request_too_large",
+			],
+			[
+				await send(JSON.stringify({ description: "a\u0000" })),
+				400,
+				"invalid_request",
+			],
+			[await send("{"), 400, "invalid_request"],
+			[await send('{"maxRpm":60}', "text/plain"), 400, "invalid_request"],
+			[
+				await app.request(`${AIRSIDE_API_PATH}/models/%00`, { headers }),
+				400,
+				"invalid_request",
+			],
+		];
+		for (const [res, status, code] of cases) {
+			expect(res.status).toBe(status);
+			expect(await res.json()).toMatchObject({
+				error: true,
+				status,
+				code,
+				requestId: res.headers.get("x-request-id"),
+			});
+		}
+	});
+
+	it("counts only preflights that were queued against the daily limit", async () => {
+		const start = () =>
+			call(token, "post", `/models/${own.listingId}/preflights`, {});
+		expect((await start()).status).toBe(202);
+		expect((await start()).status).toBe(409);
+		expect(await redisClient.get(`airside_api:preflights:${own.id}`)).toBe("1");
+	});
+
+	it("logs the filing a change made or took back, and no other", async () => {
+		await call(token, "patch", `/models/${own.draftId}`, { maxRpm: 60 });
+		expect((await newestWrite()).filingId).toBeNull();
+
+		const path = `/models/${own.listingId}`;
+		const filed = await (
+			await call(token, "patch", path, { maxRpm: 60 })
+		).json();
+		const { id } = filed.model.pendingFiling;
+		for (const again of [{}, { maxRpm: 60 }]) {
+			await call(token, "patch", path, again);
+			expect(await newestWrite()).toMatchObject({
+				filingId: null,
+				changes: {},
+			});
+		}
+		await call(token, "patch", path, { maxRpm: null });
+		expect(await newestWrite()).toMatchObject({
+			filingId: id,
+			changes: { filing: { old: "pending", new: "withdrawn" } },
+		});
+	});
+
+	it("changes nothing when a live model gets the same change again", async () => {
+		const path = `/models/${own.listingId}`;
+		const body = {
+			description: "Fast",
+			maxRpm: 60,
+			supportedToolChoices: ["auto", "none"],
+		};
+		const patch = async (value: object, headers = {}) =>
+			(await (await call(token, "patch", path, value, headers)).json()).model;
+		const first = await patch(body);
+		const again = await patch(
+			Object.fromEntries(Object.entries(body).reverse()),
+		);
+		expect(again).toEqual(first);
+		expect(discordUtils.notifyAirsideFiling).toHaveBeenCalledTimes(1);
+		const filings = await (await call(token, "get", "/filings")).json();
+		expect(filings.filings).toHaveLength(3);
+	});
+
+	it("takes an Idempotency-Key for a change as for a POST", async () => {
+		const path = `/models/${own.listingId}`;
+		const headers = { "Idempotency-Key": "patch-1" };
+		const first = await call(token, "patch", path, { maxRpm: 60 }, headers);
+		await call(token, "patch", path, { maxRpm: null });
+		// A late repeat of the first request must not file it again.
+		const late = await call(token, "patch", path, { maxRpm: 60 }, headers);
+		expect(late.headers.get("idempotency-replayed")).toBe("true");
+		expect(await late.text()).toBe(await first.text());
+		const { model } = await (await call(token, "get", path)).json();
+		expect(model.pendingFiling).toBeNull();
+		const other = await call(token, "patch", path, { maxRpm: 70 }, headers);
+		expect(other.status).toBe(422);
+	});
+
+	it("refuses writes while it cannot count them, and still answers reads", async () => {
+		vi.spyOn(redisClient, "eval").mockRejectedValue(new Error("down"));
+		const path = `/models/${own.listingId}`;
+		const write = await call(token, "post", `${path}/pause`);
+		expect(write.status).toBe(503);
+		expect(await write.json()).toMatchObject({
+			code: "temporarily_unavailable",
+		});
+		const read = await call(token, "get", path);
+		expect(read.status).toBe(200);
+		expect((await read.json()).model.pausedAt).toBeNull();
+	});
+
+	it("names the reason of a refusal in words that need no console", async () => {
+		const live = `/models/${own.listingId}`;
+		const draft = `/models/${own.draftId}`;
+		const fees = "/providers/mistral/landing-fee-filings";
+		const code = async (method: string, path: string, body?: unknown) => {
+			const res = await call(token, method, path, body);
+			const answer = await res.json();
+			expect(AIRSIDE_ERRORS).toHaveProperty(answer.code, res.status);
+			expect(answer.message).not.toMatch(
+				/reload|fare|carrier|settings|verification|mapping|—/i,
+			);
+			return answer.code;
+		};
+		expect(await code("post", `${draft}/price-filings`, PRICES)).toBe(
+			"filing_pending",
+		);
+		expect(await code("post", `${live}/resume`)).toBe("not_paused");
+		expect(await code("post", `${draft}/pause`)).toBe("model_not_active");
+		expect(await code("post", `${live}/relist`)).toBe("model_not_delisted");
+		expect(
+			await code("put", `${draft}/image-limit`, { maxChatInputImages: 2 }),
+		).toBe("invalid_request");
+		expect(await code("delete", `${live}/regions/eu`)).toBe("not_found");
+		expect(
+			await code("post", fees, { landingFee: 0.2, trafficDiscount: 0 }),
+		).toBe("no_change");
+		const fee = { landingFee: 0.3, trafficDiscount: 0 };
+		expect((await call(token, "post", fees, fee)).status).toBe(201);
+		expect(await code("post", fees, fee)).toBe("filing_pending");
+		await call(token, "post", `${live}/preflights`, {});
+		expect(await code("post", `${live}/preflights`, {})).toBe(
+			"preflight_running",
+		);
+		expect(
+			await code("post", "/models", {
+				providerId: "mistral",
+				modelId: own.modelId,
+				preflightId: own.preflightId,
+				family: "example",
+				pricing: PRICES,
+			}),
+		).toBe("model_exists");
+		expect((await call(token, "delete", live)).status).toBe(200);
+		expect(await code("patch", live, { maxRpm: 1 })).toBe("model_delisted");
+		expect(await code("delete", `${live}/relist`)).toBe("no_relist_request");
+		expect(await code("post", `${live}/relist`)).toMatch(/^preflight_/);
+		expect(
+			await code(
+				"get",
+				"/approval-history?from=2026-02-01T00:00:00Z&to=2026-01-01T00:00:00Z",
+			),
+		).toBe("invalid_request");
+	});
+
+	it("reports traffic with one name for models, windows and money", () => {
+		const counts = { requestCount: 3, errorCount: 1, outputTokens: 5 };
+		const report = publicStats("7d", {
+			days: 7,
+			providerIds: ["mistral"],
+			totals: {
+				...counts,
+				cacheCount: 0,
+				inputTokens: 4,
+				totalTokens: 9,
+				cost: 0.1 + 0.2,
+			},
+			byModel: [
+				{
+					...counts,
+					providerId: "mistral",
+					model: "live-1:eu",
+					inputTokens: 4,
+					cost: 1e-7,
+				},
+			],
+			daily: [{ ...counts, day: "2026-12-01T00:00:00.000Z", cost: 1e21 }],
+		});
+		expect(report.window).toBe("7d");
+		expect(report.totals.billedAmount).toBe("0.3");
+		expect(report.models[0]).toMatchObject({
+			modelId: "live-1",
+			region: "eu",
+			billedAmount: "0",
+		});
+		expect(report.daily[0].billedAmount).toBe(`1${"0".repeat(21)}`);
+		const incidents = publicIncidents("3d", {
+			windowHours: 72,
+			providerIds: ["mistral"],
+			mapping: null,
+			mappings: [
+				{
+					providerId: "mistral",
+					providerName: "Mistral",
+					usedModel: "mistral/live-1:eu",
+					modelId: "live-1",
+					region: "eu",
+					requestCount: 2,
+					errorCount: 1,
+					upstreamErrorCount: 1,
+					gatewayErrorCount: 0,
+					errorRate: 0.5,
+				},
+			],
+		});
+		expect(incidents).toMatchObject({
+			window: "3d",
+			models: [{ modelId: "live-1", region: "eu", errorRate: 0.5 }],
+		});
+		expect(JSON.stringify(incidents)).not.toContain("usedModel");
+	});
+
+	it("finds incidents and traffic of one model and region", async () => {
+		const hour = new Date();
+		hour.setMinutes(0, 0, 0);
+		await seedTraffic(own.providerId, hour, [
+			`mistral/${own.modelId}`,
+			`mistral/${own.modelId}:eu`,
+			"mistral/another-1",
+		]);
+		const models = async (query: string) =>
+			(
+				await (await call(token, "get", `/incidents?${query}`)).json()
+			).models.map(
+				({ modelId, region }: { modelId: string; region: string | null }) => [
+					modelId,
+					region,
+				],
+			);
+		expect(await models("window=4h")).toHaveLength(3);
+		expect((await models(`modelId=${own.modelId}`)).sort()).toEqual([
+			[own.modelId, null],
+			[own.modelId, "eu"],
+		]);
+		expect(await models(`modelId=${own.modelId}&region=eu`)).toEqual([
+			[own.modelId, "eu"],
+		]);
+		expect((await call(token, "get", "/incidents?window=7h")).status).toBe(400);
+		const stats = await (await call(token, "get", "/stats?window=24h")).json();
+		expect(stats.window).toBe("24h");
+		expect(stats.totals).toMatchObject({
+			requestCount: 6,
+			billedAmount: "0.75",
+		});
+		expect(stats.models).toHaveLength(3);
+	});
+
+	it("never repeats a prompt or key from a provider's error answer", async () => {
+		const prompt = "My patient Jane Roe, born 1981";
+		const key = "ab12***yz89";
+		const quoted = `Incorrect API key provided: ${key}. Message: ${prompt}`;
+		const hour = new Date();
+		hour.setMinutes(0, 0, 0);
+		const usedModel = `mistral/${own.modelId}`;
+		await seedTraffic(own.providerId, hour, [usedModel]);
+		await db.insert(tables.log).values(
+			[
+				{ statusCode: 500, reason: "upstream_error" },
+				{ statusCode: 500, reason: "upstream_error" },
+				{ statusCode: 401, reason: "gateway_error" },
+				{ statusCode: 0, reason: "upstream_error" },
+			].map(({ statusCode, reason }, index) => ({
+				requestId: `failed-${index}`,
+				organizationId: "test-org-id",
+				projectId: "test-project-id",
+				apiKeyId: "test-api-key-id",
+				duration: 1,
+				requestedModel: usedModel,
+				requestedProvider: "mistral",
+				usedModel,
+				usedProvider: "mistral",
+				responseSize: 0,
+				hasError: true,
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+				finishReason: `${reason} ${quoted}`,
+				unifiedFinishReason: reason,
+				errorDetails: {
+					statusCode,
+					statusText: `${quoted} ${index}`,
+					responseText: JSON.stringify({ error: `${quoted} ${index}` }),
+					cause: `${quoted} ${index}`,
+				},
+			})),
+		);
+		await db
+			.update(tables.providerModelVerification)
+			.set({
+				status: "failed",
+				summary: quoted,
+				checks: [
+					{
+						id: "basic",
+						label: "Basic completion",
+						status: "failed",
+						feedback: quoted,
+						warning: quoted,
+						probes: [{ label: "Once", status: "failed", feedback: quoted }],
+					},
+				],
+			})
+			.where(eq(tables.providerModelVerification.id, own.preflightId));
+		await call(token, "patch", `/models/${own.listingId}`, { maxRpm: 60 });
+
+		const res = await call(token, "get", "/incidents/errors?window=24h");
+		expect(res.status).toBe(200);
+		const { errors } = await res.json();
+		expect(errors).toHaveLength(3);
+		expect(errors[0]).toMatchObject({
+			statusCode: 500,
+			statusPhrase: "Internal Server Error",
+			classification: "upstream_error",
+			count: 2,
+			timeline: [{ startedAt: expect.any(String), count: 2 }],
+			models: [{ modelId: own.modelId, count: 2 }],
+		});
+		expect(errors.slice(1)).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					statusCode: 401,
+					statusPhrase: "Unauthorized",
+				}),
+				expect.objectContaining({ statusCode: null, statusPhrase: null }),
+			]),
+		);
+
+		const idOf = (operation: string) => {
+			if (operation.includes("payouts")) {
+				return own.payoutId;
+			}
+			if (operation.includes("filings")) {
+				return own.liveFilingId;
+			}
+			return operation === "airside_preflights_retrieve"
+				? own.preflightId
+				: own.listingId;
+		};
+		const answers = [
+			JSON.stringify(await db.query.providerCompanyApiWrite.findMany()),
+		];
+		for (const { id, method, path } of operations) {
+			if (method !== "get") {
+				continue;
+			}
+			const answer = await call(
+				token,
+				"get",
+				path.replace("{providerId}", own.providerId).replace("{id}", idOf(id)),
+			);
+			expect(answer.status, path).toBe(200);
+			answers.push(await answer.text());
+		}
+		for (const answer of answers) {
+			expect(answer).not.toContain(prompt);
+			expect(answer).not.toContain(key);
+		}
+		const { preflight } = await (
+			await call(token, "get", `/preflights/${own.preflightId}`)
+		).json();
+		expect(preflight.checks[0]).toMatchObject({
+			status: "failed",
+			feedback:
+				"Your API refused our credential. Your own logs hold its answer.",
+		});
+	});
+
 	it("keeps keys, bank details and upstream credentials out of answers and logs", async () => {
 		const logged: unknown[] = [];
 		for (const level of ["debug", "info", "warn", "error"] as const) {
@@ -912,6 +1618,344 @@ describe("changes through the public Airside API", () => {
 			...secretsOf(own),
 		]) {
 			expect(everything.includes(secret)).toBe(false);
+		}
+	});
+});
+
+describe("the approval history of the public Airside API", () => {
+	const MEMBER = "Other Owner";
+	const KEY = "read_write key";
+	let key: string;
+
+	beforeEach(async () => {
+		key = (await seedAirsideKey(other)).token;
+	});
+
+	async function read(path: string) {
+		const res = await call(key, "get", path);
+		expect(res.status, path).toBe(200);
+		return await res.json();
+	}
+
+	async function change(method: string, path: string, body?: unknown) {
+		const res = await call(key, method, path, body);
+		expect(res.status, path).toBeLessThan(300);
+		return await res.json();
+	}
+
+	async function admin(path: string, body: unknown = {}) {
+		const res = await app.request(`/admin/airside${path}`, {
+			method: "POST",
+			headers: { Cookie: cookie, "Content-Type": "application/json" },
+			body: JSON.stringify(body),
+		});
+		expect(res.status, path).toBe(200);
+	}
+
+	const listing = () => `/models/${other.listingId}`;
+
+	it("names who asked, with which key, and our decision", async () => {
+		const { filing } = await change("post", `${listing()}/price-filings`, {
+			...PRICES,
+			note: "Lower serving cost",
+		});
+		const [asked] = (await read("/approval-history")).approvals;
+		expect(asked).toMatchObject({
+			type: "prices",
+			filingId: filing.id,
+			status: "pending",
+			providerId: other.providerId,
+			modelId: other.modelId,
+			requestedBy: MEMBER,
+			requestedApiKey: KEY,
+			note: "Lower serving cost",
+			reviewNote: null,
+			decidedAt: null,
+			decidedBy: null,
+			decidedApiKey: null,
+			oldValue: {
+				pricing: { inputPerMillion: "0.5", outputPerMillion: "1.5" },
+			},
+			newValue: {
+				pricing: { inputPerMillion: "0.4", outputPerMillion: "1.2" },
+			},
+		});
+
+		await admin(`/filings/${filing.id}/reject`, { reviewNote: "Too low" });
+		const history = await read("/approval-history?type=prices&status=rejected");
+		expect(history.approvals).toEqual([
+			expect.objectContaining({
+				id: asked.id,
+				decidedBy: "LLM Gateway",
+				decidedApiKey: null,
+				decisionMode: "manual",
+				note: "Lower serving cost",
+				reviewNote: "Too low",
+			}),
+		]);
+		for (const hidden of [OWNER_ID, OTHER_OWNER_ID, "@example.com"]) {
+			expect(JSON.stringify(history)).not.toContain(hidden);
+		}
+	});
+
+	it("keeps replaced and withdrawn filings under their id", async () => {
+		const file = async (maxRpm: number | null) =>
+			(await change("patch", listing(), { maxRpm })).model.pendingFiling;
+		const first = await file(60);
+		expect((await file(60)).id).toBe(first.id);
+		expect(discordUtils.notifyAirsideFiling).toHaveBeenCalledTimes(1);
+		const second = await file(70);
+		expect(second.id).not.toBe(first.id);
+		expect(await file(null)).toBeNull();
+
+		const { filing } = await read(`/filings/${first.id}`);
+		expect(filing).toMatchObject({
+			type: "model_details",
+			status: "withdrawn",
+			listingId: other.listingId,
+			modelId: other.modelId,
+			changes: { maxRpm: 60 },
+			pricing: null,
+			reviewNote: null,
+			createdAt: first.createdAt,
+		});
+		const ids = async (query: string) =>
+			(await read(`/filings?${query}`)).filings.map(
+				(entry: { id: string }) => entry.id,
+			);
+		expect(await ids("status=withdrawn")).toEqual([second.id, first.id]);
+		const recorded = await read("/approval-history?type=model_details");
+		expect(
+			recorded.approvals.map(({ filingId }: { filingId: string }) => filingId),
+		).toEqual([second.id, first.id]);
+		expect(await ids("status=rejected")).toEqual([]);
+		expect(await ids("type=model_details")).toEqual([second.id, first.id]);
+		const all = await ids(`listingId=${other.listingId}`);
+		expect(all).toEqual([second.id, first.id, other.liveFilingId]);
+		const paged: string[] = [];
+		let cursor: string | null = null;
+		do {
+			const page = await read(
+				`/filings?listingId=${other.listingId}&limit=1${cursor ? `&cursor=${cursor}` : ""}`,
+			);
+			paged.push(...page.filings.map((entry: { id: string }) => entry.id));
+			cursor = page.pagination.nextCursor;
+		} while (cursor);
+		expect(paged).toEqual(all);
+
+		const { approvals } = await read("/approval-history?type=model_details");
+		expect(approvals).toHaveLength(2);
+		for (const approval of approvals) {
+			expect(approval).toMatchObject({
+				status: "withdrawn",
+				requestedBy: MEMBER,
+				requestedApiKey: KEY,
+				decidedBy: MEMBER,
+				decidedApiKey: KEY,
+				oldValue: { maxRpm: null },
+			});
+		}
+
+		const stranger = await seedAirsideKey(own);
+		const foreign = await call(stranger.token, "get", `/filings/${first.id}`);
+		expect(foreign.status).toBe(404);
+	});
+
+	it("does not repeat a filing that is replaced between two pages", async () => {
+		const query = `/filings?listingId=${other.listingId}&limit=1`;
+		const { model } = await change("patch", listing(), { maxRpm: 60 });
+		const first = await read(query);
+		expect(first.filings[0].id).toBe(model.pendingFiling.id);
+		await change("patch", listing(), { maxRpm: 70 });
+		const second = await read(`${query}&cursor=${first.pagination.nextCursor}`);
+		expect(second.filings.map(({ id }: { id: string }) => id)).toEqual([
+			other.liveFilingId,
+		]);
+		expect(second.pagination.hasMore).toBe(false);
+	});
+
+	it("shows a company its owners by name, never by address", () => {
+		const { oldValue, newValue, requestedBy } = publicApproval({
+			id: "history:1",
+			type: "ownership",
+			status: "approved",
+			providerId: null,
+			modelName: null,
+			requestedAt: null,
+			requestedBy: "someone@example.com",
+			requestedApiKey: null,
+			decidedAt: null,
+			decidedBy: "LLM Gateway",
+			decidedApiKey: null,
+			decisionMode: "manual",
+			oldValue: { owners: ["Ada", "ada@example.com"], internal: "x" },
+			newValue: { owners: ["Bo"] },
+			note: null,
+			requestNote: null,
+		});
+		expect(oldValue).toEqual({ owners: ["Ada", "Company member"] });
+		expect(newValue).toEqual({ owners: ["Bo"] });
+		expect(requestedBy).toBe("Company member");
+	});
+
+	it("shows a filing of a deleted draft as withdrawn", async () => {
+		await change("delete", `/models/${other.draftId}`);
+		const { filing } = await read(`/filings/${other.draftFilingId}`);
+		expect(filing).toMatchObject({
+			type: "new_model",
+			status: "withdrawn",
+			listingId: other.draftId,
+			pricing: { inputPerMillion: "0.5" },
+			changes: null,
+		});
+	});
+
+	it("tells a delisting by the carrier from a rejection by us", async () => {
+		const { filing } = await change(
+			"post",
+			`${listing()}/price-filings`,
+			PRICES,
+		);
+		await change("delete", listing());
+		expect(await change("delete", listing())).toEqual({ status: "delisted" });
+
+		const shown = async () => {
+			const { status, reviewNote } = (await read(`/filings/${filing.id}`))
+				.filing;
+			const { approvals } = await read("/approval-history?type=prices");
+			const listed = await read(`/filings?status=${status}`);
+			expect(listed.filings.map(({ id }: { id: string }) => id)).toContain(
+				filing.id,
+			);
+			return { status, reviewNote, history: approvals[0].status };
+		};
+		const withdrawn = {
+			status: "withdrawn",
+			reviewNote: null,
+			history: "withdrawn",
+		};
+		expect(await shown()).toEqual(withdrawn);
+		const { approvals } = await read("/approval-history");
+		expect(approvals.slice(0, 2)).toEqual([
+			expect.objectContaining({
+				type: "delisting",
+				filingId: null,
+				status: "approved",
+				requestedBy: MEMBER,
+				requestedApiKey: KEY,
+			}),
+			expect.objectContaining({
+				type: "prices",
+				filingId: filing.id,
+				decidedBy: MEMBER,
+				decidedApiKey: KEY,
+			}),
+		]);
+
+		const older = (reviewedBy: string | null) =>
+			db
+				.update(tables.providerPriceFiling)
+				.set({ carrierWithdrawal: null, reviewedBy })
+				.where(eq(tables.providerPriceFiling.id, filing.id));
+		await older(null);
+		expect(await shown()).toEqual(withdrawn);
+		await older(OWNER_ID);
+		expect(await shown()).toEqual({
+			status: "rejected",
+			reviewNote: "Model delisted",
+			history: "rejected",
+		});
+	});
+
+	it("keeps the previous fee and discount as numbers", async () => {
+		await setAutoApprove(other);
+		await change("post", `/providers/${other.providerId}/landing-fee-filings`, {
+			landingFee: 0.3,
+			trafficDiscount: 0.05,
+		});
+		await change("post", `/providers/${other.providerId}/landing-fee-filings`, {
+			landingFee: 0.25,
+			trafficDiscount: 0,
+		});
+		const { approvals } = await read("/approval-history?type=landing_fee");
+		expect(approvals).toHaveLength(2);
+		const { filing } = await read(`/filings/${approvals[0].filingId}`);
+		expect(filing).toMatchObject({ type: "landing_fee", landingFee: 0.25 });
+		expect(approvals[0]).toMatchObject({
+			status: "approved",
+			decisionMode: "automatic",
+			requestedBy: MEMBER,
+			requestedApiKey: KEY,
+			oldValue: { landingFee: 0.3, trafficDiscount: 0.05 },
+			newValue: { landingFee: 0.25, trafficDiscount: 0 },
+		});
+	});
+
+	it("hides our note on a revocation and shows it on a rejection", async () => {
+		const [claim] = await db
+			.insert(tables.providerClaim)
+			.values({
+				providerCompanyId: other.id,
+				providerId: "cerebras",
+				matchedDomain: "example.com",
+				status: "active",
+			})
+			.returning();
+		await admin(`/claims/${claim.id}/revoke`, {
+			reviewNote: "Internal reason",
+		});
+		const text = JSON.stringify([
+			await read("/approval-history"),
+			await read("/providers"),
+		]);
+		expect(text).toContain("claim_revocation");
+		expect(text).not.toContain("Internal reason");
+		const shown = (status: "rejected" | "revoked") =>
+			publicProvider({ ...claim, status, reviewNote: "Reason" }, new Map())
+				.reviewNote;
+		expect(shown("revoked")).toBeNull();
+		expect(shown("rejected")).toBe("Reason");
+	});
+
+	it("pages without gaps or repeats and refuses crafted values", async () => {
+		await change("patch", listing(), { maxRpm: 60 });
+		await change("patch", listing(), { maxRpm: 70 });
+		await change("delete", listing());
+		const all = await read("/approval-history");
+		expect(all.recordedSince).toEqual(expect.any(String));
+		const paged: string[] = [];
+		let cursor: string | null = null;
+		do {
+			const page = await read(
+				`/approval-history?limit=1${cursor ? `&cursor=${cursor}` : ""}`,
+			);
+			expect(page.pagination.limit).toBe(1);
+			expect(page.pagination.hasMore).toBe(page.pagination.nextCursor !== null);
+			paged.push(...page.approvals.map(({ id }: { id: string }) => id));
+			cursor = page.pagination.nextCursor;
+		} while (cursor);
+		expect(paged).toEqual(all.approvals.map(({ id }: { id: string }) => id));
+		expect(new Set(paged).size).toBe(paged.length);
+		expect(paged.length).toBeGreaterThan(4);
+
+		const crafted = [
+			["0000-01-01T00:00:00Z", "a"],
+			["2026-01-01T00:00:00Z", "a\u0000"],
+			{ at: 1 },
+		].map(
+			(value) =>
+				`cursor=${Buffer.from(JSON.stringify(value)).toString("base64url")}`,
+		);
+		for (const query of [
+			...crafted,
+			"from=0000-01-01T00:00:00Z",
+			`to=2026-01-01T00:00:00.${"1".repeat(200)}Z`,
+			"from=2026-02-01T00:00:00Z&to=2026-01-01T00:00:00Z",
+			"type=nope",
+		]) {
+			const res = await call(key, "get", `/approval-history?${query}`);
+			expect(res.status, query).toBe(400);
+			expect(await res.json()).toMatchObject({ code: "invalid_request" });
 		}
 	});
 });

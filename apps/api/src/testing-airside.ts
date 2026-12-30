@@ -196,9 +196,29 @@ export async function seedAirsideKey(
 	return { id: row.id, token };
 }
 
+/** Lets the company's fares skip review, in the console and through the API. */
 export async function setAutoApprove(company: SeededCompany): Promise<void> {
 	await db
 		.update(tables.providerClaim)
-		.set({ autoApproveFares: true })
+		.set({ autoApproveFares: true, autoApproveApiFares: true })
 		.where(eq(tables.providerClaim.id, company.claimId));
+}
+
+/** Two requests, one failed, for each `provider/model[:region]` in one hour. */
+export async function seedTraffic(
+	providerId: string,
+	hourTimestamp: Date,
+	models: string[],
+): Promise<void> {
+	await db.insert(tables.projectHourlyModelStats).values(
+		models.map((usedModel) => ({
+			projectId: "test-project-id",
+			hourTimestamp,
+			usedModel,
+			usedProvider: providerId,
+			requestCount: 2,
+			upstreamErrorCount: 1,
+			cost: 0.25,
+		})),
+	);
 }

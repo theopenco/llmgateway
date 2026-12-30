@@ -1,6 +1,10 @@
 import { describe, expect, test } from "vitest";
 
-import { buildProviderDirectory } from "./providers-catalog";
+import {
+	buildProviderDirectory,
+	indexableProviderIds,
+	liveProviderCountries,
+} from "./providers-catalog";
 
 import type { ApiProvider } from "@llmgateway/shared/components";
 
@@ -90,5 +94,39 @@ describe("provider directory", () => {
 		);
 		expect(directory.providers).toEqual([]);
 		expect(directory.modelCount).toBe(0);
+	});
+});
+
+describe("live provider countries", () => {
+	const codes = (list: ApiProvider[]) =>
+		liveProviderCountries(list, models).map((country) => country.code);
+
+	test("follow the live directory, not every headquarters in the catalogue", () => {
+		expect(codes(providers)).toEqual(["CA", "US"]);
+	});
+
+	test("ignore a declared code that is not a country", () => {
+		expect(codes([providers[0], provider("demo-west", "UK")])).toEqual(["US"]);
+	});
+});
+
+describe("provider pages in the sitemap", () => {
+	const ids = indexableProviderIds(providers, models);
+
+	test("keep catalogue providers that the directory leaves out", () => {
+		expect(ids).toEqual(expect.arrayContaining(["nebius", "atria", "quartz"]));
+	});
+
+	test("add Airside carriers only while they have an active model", () => {
+		expect(ids).toContain("demo-west");
+		expect(
+			indexableProviderIds([...providers, provider("demo-idle", "US")], models),
+		).not.toContain("demo-idle");
+	});
+
+	test("leave out the placeholders and repeat nothing", () => {
+		expect(ids).not.toContain("custom");
+		expect(ids).not.toContain("llmgateway");
+		expect(new Set(ids).size).toBe(ids.length);
 	});
 });

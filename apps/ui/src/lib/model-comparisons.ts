@@ -202,10 +202,21 @@ export const featuredComparisons: FeaturedComparison[] = (() => {
 	return pairs;
 })();
 
-export const indexableComparisonSlugs: ReadonlySet<string> = new Set([
-	...publishedSlugs.filter((slug) => parseComparisonSlug(slug)),
-	...featuredComparisons.map((pair) => pair.slug),
-]);
+/** Pairs that were featured once. Their URLs stay in the sitemap, so they
+ * keep an internal link too. */
+export const earlierComparisons: FeaturedComparison[] = (() => {
+	const featuredSlugs = new Set(featuredComparisons.map((pair) => pair.slug));
+	return publishedSlugs.flatMap((slug) => {
+		const pair = featuredSlugs.has(slug) ? null : parseComparisonSlug(slug);
+		return pair ? [{ slug, ...pair }] : [];
+	});
+})();
+
+const linkedComparisons = [...featuredComparisons, ...earlierComparisons];
+
+export const indexableComparisonSlugs: ReadonlySet<string> = new Set(
+	linkedComparisons.map((pair) => pair.slug),
+);
 
 export function canonicalComparisonSlug(idA: string, idB: string): string {
 	const forward = comparisonSlug(idA, idB);
@@ -238,10 +249,10 @@ export function comparisonPath(slug: string): string {
 	return `/models/compare/${slug.split(SEPARATOR).map(encodeURIComponent).join(SEPARATOR)}`;
 }
 
-export function featuredComparisonsForModel(
+export function comparisonsForModel(
 	modelId: string,
 ): Array<{ slug: string; other: ComparisonModel }> {
-	return featuredComparisons
+	return linkedComparisons
 		.filter((pair) => pair.left.id === modelId || pair.right.id === modelId)
 		.map((pair) => ({
 			slug: pair.slug,

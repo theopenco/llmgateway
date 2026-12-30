@@ -20,12 +20,14 @@ import {
 	hashApiKeyForStorage,
 } from "@llmgateway/shared/api-key-hash";
 
+import { AirsideError } from "./airside-errors.js";
 import { errorClass } from "./log-safe.js";
-
-import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 /** Usable keys a company may hold; revoked and expired ones do not count. */
 export const MAX_AIRSIDE_API_KEYS = 10;
+
+export const AIRSIDE_KEYS_OWNERS_ONLY =
+	"Only company owners can manage API keys.";
 
 const LAST_USED_RESOLUTION_MS = 60_000;
 
@@ -41,20 +43,6 @@ export interface AirsideActor {
 	companyName: string;
 	/** The key's creator, recorded as whoever filed or changed something. */
 	userId: string;
-}
-
-/** An answer of the public Airside API with its own stable `code`. */
-export class AirsideApiError extends HTTPException {
-	public readonly code: string;
-
-	public constructor(
-		status: ContentfulStatusCode,
-		code: string,
-		message: string,
-	) {
-		super(status, { message });
-		this.code = code;
-	}
 }
 
 type KeyRow = typeof tables.providerCompanyApiKey.$inferSelect;
@@ -73,8 +61,7 @@ export async function authenticateAirsideKey(
 ): Promise<AirsideActor> {
 	const token = /^Bearer\s+(\S+)$/i.exec(authorization ?? "")?.[1];
 	if (!token) {
-		throw new AirsideApiError(
-			401,
+		throw new AirsideError(
 			"invalid_api_key",
 			"Send your Airside API key as `Authorization: Bearer <key>`.",
 		);
@@ -100,15 +87,13 @@ export async function authenticateAirsideKey(
 		},
 	});
 	if (!row?.providerCompany || row.revokedAt) {
-		throw new AirsideApiError(
-			401,
+		throw new AirsideError(
 			"invalid_api_key",
 			"This Airside API key is not valid.",
 		);
 	}
 	if (!isLive(row)) {
-		throw new AirsideApiError(
-			401,
+		throw new AirsideError(
 			"api_key_expired",
 			"This Airside API key has expired.",
 		);
@@ -120,15 +105,13 @@ export async function authenticateAirsideKey(
 		!creator.emailVerified ||
 		!providerCompany.members.some((member) => member.userId === creator.id)
 	) {
-		throw new AirsideApiError(
-			403,
+		throw new AirsideError(
 			"key_creator_not_owner",
 			"The person who created this key no longer owns the company. Ask an owner for a new key.",
 		);
 	}
 	if (providerCompany.claims.length === 0) {
-		throw new AirsideApiError(
-			403,
+		throw new AirsideError(
 			"no_active_provider",
 			"The company has no approved provider.",
 		);
@@ -168,6 +151,14 @@ async function touchLastUsed({ id }: Pick<KeyRow, "id">): Promise<void> {
 	}
 }
 
+async function lockCompany(tx: Pick<typeof db, "select">, id: string) {
+	await tx
+		.select({ id: tables.providerCompany.id })
+		.from(tables.providerCompany)
+		.where(eq(tables.providerCompany.id, id))
+		.for("update");
+}
+
 /** Creates a key. `token` is returned here once and never stored. */
 export async function createAirsideKey(input: {
 	providerCompanyId: string;
@@ -180,11 +171,21 @@ export async function createAirsideKey(input: {
 	const token = getAirsideApiKeyPrefix() + shortid(40);
 	const row = await db.transaction(async (tx) => {
 		// Creations take turns, so two at once cannot pass the limit together.
-		await tx
-			.select({ id: tables.providerCompany.id })
-			.from(tables.providerCompany)
-			.where(eq(tables.providerCompany.id, providerCompanyId))
-			.for("update");
+		await lockCompany(tx, providerCompanyId);
+		// Ownership may have moved since the caller was checked.
+		const [owner] = await tx
+			.select({ id: tables.providerCompanyMember.id })
+			.from(tables.providerCompanyMember)
+			.where(
+				and(
+					eq(tables.providerCompanyMember.providerCompanyId, providerCompanyId),
+					eq(tables.providerCompanyMember.userId, userId),
+					eq(tables.providerCompanyMember.role, "owner"),
+				),
+			);
+		if (!owner) {
+			throw new HTTPException(403, { message: AIRSIDE_KEYS_OWNERS_ONLY });
+		}
 		const usable = await tx.$count(
 			tables.providerCompanyApiKey,
 			and(
@@ -239,7 +240,8 @@ export async function revokeAirsideKey(
 
 /**
  * Revokes the keys of everyone but `ownerId` as ownership moves, so a former
- * owner's key does not work again if they ever own the company again.
+ * owner's key does not work again if they ever own the company again. Call it
+ * under the company's row lock, which holds back keys being created meanwhile.
  */
 export async function revokeFormerOwnersKeys(
 	tx: Pick<typeof db, "update">,
@@ -278,17 +280,16 @@ export const airsideKeySchema = z.object({
 	createdByEmail: z.string().nullable(),
 });
 
-/** The company's keys, newest first, never with a token or its hash. */
+/**
+ * The company's keys, newest first and revoked ones included, never with a
+ * token or its hash.
+ */
 export async function listAirsideKeys(
 	providerCompanyId: string,
-	{ includeRevoked = false }: { includeRevoked?: boolean } = {},
 ): Promise<z.infer<typeof airsideKeySchema>[]> {
 	const [rows, owners] = await Promise.all([
 		db.query.providerCompanyApiKey.findMany({
-			where: {
-				providerCompanyId: { eq: providerCompanyId },
-				...(includeRevoked ? {} : { revokedAt: { isNull: true } }),
-			},
+			where: { providerCompanyId: { eq: providerCompanyId } },
 			columns: { tokenHash: false },
 			with: { creator: { columns: { email: true } } },
 			orderBy: { createdAt: "desc", id: "desc" },

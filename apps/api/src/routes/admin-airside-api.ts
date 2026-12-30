@@ -98,7 +98,7 @@ adminAirsideApi.openapi(listApiActivity, async (c) => {
 		limit,
 	);
 	const [apiKeys, writes] = await Promise.all([
-		listAirsideKeys(id, { includeRevoked: true }),
+		listAirsideKeys(id),
 		rows.length
 			? db.query.providerCompanyApiWrite.findMany({
 					where: { id: { in: rows.map((row) => row.id) } },

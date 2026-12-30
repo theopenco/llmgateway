@@ -3,7 +3,12 @@ import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import {} from "@/lib/airside-carrier-keys.js";
+import {
+	recordApproval,
+	recordAdminChange,
+	settleLinkedKeyHistory,
+} from "@/lib/airside-approval-records.js";
+import { finishProviderKeyApproval } from "@/lib/airside-carrier-keys.js";
 import {
 	listAirsideModelIds,
 	validateAirsideKey,
@@ -109,6 +114,7 @@ import {
 	shortid,
 	sql,
 	tables,
+	or,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -2789,10 +2795,20 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		await lockCheckCoverage(tx, body.provider);
 		// Read under the lock, and the kinds again: another save may have linked
 		// or changed a credential since.
-		const carrier =
+		const [carrier] =
 			body.provider === "custom"
-				? undefined
-				: await findActiveCustomCarrier(body.provider, tx);
+				? []
+				: await tx
+						.select()
+						.from(tables.providerClaim)
+						.where(
+							and(
+								eq(tables.providerClaim.providerId, body.provider),
+								eq(tables.providerClaim.status, "active"),
+							),
+						)
+						.limit(1)
+						.for("update");
 		const replacedId = body.carrierKey ? carrier?.providerKeyId : null;
 		const next = await credentialToAdd(tx, ...(replacedId ? [replacedId] : []));
 		const risk = await findRiskBeforeWrite(
@@ -2838,10 +2854,25 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		// A custom carrier is served by the key its claim points at: an admin
 		// can set that key here, or override the one the carrier filed.
 		if (carrier && (body.carrierKey || !carrier.providerKeyId)) {
+			await settleLinkedKeyHistory(tx, carrier);
 			await tx
 				.update(tables.providerClaim)
 				.set({ providerKeyId: id })
 				.where(eq(tables.providerClaim.id, carrier.id));
+			await recordApproval(tx, {
+				providerCompanyId: carrier.providerCompanyId,
+				providerId: carrier.providerId,
+				type: "provider_key",
+				subjectId: carrier.id,
+				status: "approved",
+				requestedByPlatform: true,
+				decidedAt: new Date(),
+				decisionMode: "manual",
+				oldValue: {
+					key: carrier.providerKeyId ? "Configured" : "Not configured",
+				},
+				newValue: { key: "New credential" },
+			});
 			if (carrier.providerKeyId) {
 				await tx
 					.update(tables.providerKey)
@@ -3185,6 +3216,19 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	// of) a row soft-deleted between the read above and this statement.
 	const result = await writeCredential(async (tx) => {
 		await lockCheckCoverage(tx, existing.provider);
+		const linkedClaims =
+			body.token !== undefined || body.status !== undefined
+				? await tx
+						.select()
+						.from(tables.providerClaim)
+						.where(
+							or(
+								eq(tables.providerClaim.providerKeyId, id),
+								eq(tables.providerClaim.pendingProviderKeyId, id),
+							),
+						)
+						.for("update")
+				: [];
 		const [current = existing] = await tx
 			.select()
 			.from(tables.providerKey)
@@ -3245,6 +3289,32 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			.returning();
 		if (row) {
 			await auditAudienceChange(user, row, current.audience, tx);
+			const rotated =
+				body.token !== undefined && current.tokenHash !== row.tokenHash;
+			const statusChanged = current.status !== row.status;
+			for (const claim of linkedClaims) {
+				await recordAdminChange(
+					tx,
+					{
+						providerCompanyId: claim.providerCompanyId,
+						providerId: claim.providerId,
+						type: "provider_key",
+						subjectId: claim.id,
+					},
+					{
+						...(rotated ? { key: "Configured" } : {}),
+						...(statusChanged
+							? { status: current.status === "active" ? "Active" : "Inactive" }
+							: {}),
+					},
+					{
+						...(rotated ? { key: "New credential" } : {}),
+						...(statusChanged
+							? { status: row.status === "active" ? "Active" : "Inactive" }
+							: {}),
+					},
+				);
+			}
 		}
 		return { updated: row, previousAudience: current.audience, risk };
 	});
@@ -3798,9 +3868,26 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 	const confirmed = c.req.valid("query").allowUncheckedRequests === "true";
 	const status = deletedProviderKeyStatus(existing);
 	const result = await writeCredential(async (tx) => {
+		await lockCheckCoverage(tx, existing.provider);
+		const linkedClaims = await tx
+			.select({
+				providerCompanyId: tables.providerClaim.providerCompanyId,
+				providerKeyId: tables.providerClaim.providerKeyId,
+			})
+			.from(tables.providerClaim)
+			.where(
+				or(
+					eq(tables.providerClaim.providerKeyId, id),
+					eq(tables.providerClaim.pendingProviderKeyId, id),
+				),
+			)
+			.for("update");
 		const risk = await findRiskBeforeWrite(tx, existing.provider, id, null);
 		if (risk && !confirmed) {
 			return { refused: risk };
+		}
+		for (const claim of linkedClaims) {
+			await settleLinkedKeyHistory(tx, claim);
 		}
 		const [row] = await tx
 			.update(tables.providerKey)
@@ -3818,6 +3905,35 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 				),
 			)
 			.returning({ id: tables.providerKey.id });
+		if (row) {
+			const cleared = await tx
+				.update(tables.providerClaim)
+				.set({ providerKeyId: null })
+				.where(eq(tables.providerClaim.providerKeyId, id))
+				.returning();
+			for (const claim of cleared) {
+				await recordApproval(tx, {
+					providerCompanyId: claim.providerCompanyId,
+					providerId: claim.providerId,
+					type: "provider_key",
+					subjectId: claim.id,
+					status: "approved",
+					requestedByPlatform: true,
+					decidedAt: new Date(),
+					decisionMode: "manual",
+					oldValue: { key: "Configured" },
+					newValue: { key: "Not configured" },
+				});
+			}
+			const discarded = await tx
+				.update(tables.providerClaim)
+				.set({ pendingProviderKeyId: null })
+				.where(eq(tables.providerClaim.pendingProviderKeyId, id))
+				.returning();
+			for (const claim of discarded) {
+				await finishProviderKeyApproval(tx, claim, id, "rejected");
+			}
+		}
 		return { deleted: row, risk };
 	});
 	if (result.refused !== undefined) {
@@ -3831,16 +3947,6 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 	if (!deleted) {
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
-	// A carrier left without a linked key files a new one with its next
-	// model (or an admin sets one here).
-	await cdb
-		.update(tables.providerClaim)
-		.set({ providerKeyId: null })
-		.where(eq(tables.providerClaim.providerKeyId, id));
-	await cdb
-		.update(tables.providerClaim)
-		.set({ pendingProviderKeyId: null })
-		.where(eq(tables.providerClaim.pendingProviderKeyId, id));
 
 	logger.info("Managed provider credential deleted", {
 		credentialId: deleted.id,

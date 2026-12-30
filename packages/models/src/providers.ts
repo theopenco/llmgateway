@@ -2787,7 +2787,7 @@ export function countryName(code: string): string {
 
 /** Distinct provider-headquarters countries, sorted by name. */
 export function getProviderCountries(
-	definitions: readonly ProviderDefinition[] = providers,
+	definitions: readonly { headquarters?: string | null }[] = providers,
 ): ProviderCountry[] {
 	const codes = new Set<string>();
 	for (const provider of definitions) {

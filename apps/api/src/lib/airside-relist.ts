@@ -1,13 +1,18 @@
-import { HTTPException } from "hono/http-exception";
-
 import { materializeAirsideModel } from "@llmgateway/actions";
 import { and, desc, eq, ne, tables } from "@llmgateway/db";
 import { getVirtualModelTarget } from "@llmgateway/models";
 
 import {
+	finishApproval,
+	relistHistory,
+	preserveListingHistory,
+	settleApprovalHistory,
+} from "./airside-approval-records.js";
+import {
 	assertActivationKind,
 	assertListingKind,
 } from "./airside-decisions.js";
+import { AirsideError } from "./airside-errors.js";
 
 import type { CatalogueTransaction } from "@llmgateway/actions";
 
@@ -46,10 +51,11 @@ export async function lockRelistableListing(
 		.for("update")
 		.$withCache(false);
 	if (!claim) {
-		throw new HTTPException(403, {
-			message:
-				"The company no longer holds an active claim on this provider, so its models cannot be relisted.",
-		});
+		throw new AirsideError(
+			"provider_not_active",
+			"Your company does not run this provider at the moment.",
+			"The company no longer holds an active claim on this provider, so its models cannot be relisted.",
+		);
 	}
 	// Only an activation locks the other carriers' rows under the name; a
 	// relist request activates nothing and is checked again on approval.
@@ -63,14 +69,18 @@ export async function lockRelistableListing(
 		.for("update")
 		.$withCache(false);
 	if (!locked || locked.status !== "delisted") {
-		throw new HTTPException(409, {
-			message: "Only delisted models can be relisted.",
-		});
+		throw new AirsideError(
+			"model_not_delisted",
+			"Only a delisted model can be relisted.",
+			"Only delisted models can be relisted.",
+		);
 	}
 	if (getVirtualModelTarget(locked.modelName)) {
-		throw new HTTPException(409, {
-			message: "Virtual model aliases cannot be listed.",
-		});
+		throw new AirsideError(
+			"model_not_allowed",
+			"This model ID is an alias and cannot be listed.",
+			"Virtual model aliases cannot be listed.",
+		);
 	}
 	await verify?.(locked);
 	if (!activate) {
@@ -89,9 +99,11 @@ export async function lockRelistableListing(
 		.limit(1)
 		.$withCache(false);
 	if (!fare) {
-		throw new HTTPException(409, {
-			message: "This model has no approved fares to relist at.",
-		});
+		throw new AirsideError(
+			"no_approved_prices",
+			"This model has no approved prices to return with.",
+			"This model has no approved fares to relist at.",
+		);
 	}
 	const [live] = await tx
 		.select({ id: tables.providerDraftModel.id })
@@ -106,10 +118,11 @@ export async function lockRelistableListing(
 		.limit(1)
 		.$withCache(false);
 	if (live) {
-		throw new HTTPException(409, {
-			message:
-				"Another model with this name is already listed for the provider.",
-		});
+		throw new AirsideError(
+			"model_exists",
+			"A model with this ID is already listed for the provider.",
+			"Another model with this name is already listed for the provider.",
+		);
 	}
 	return { locked, fare };
 }
@@ -124,18 +137,22 @@ export async function relistAirsideListing(
 ): Promise<DraftModelRow> {
 	// Re-checked under the row lock: the carrier may have withdrawn the
 	// request since the caller read it.
-	const { fare } = await lockRelistableListing(
+	const { locked, fare } = await lockRelistableListing(
 		tx,
 		model,
 		async (locked) => {
 			if (!locked.relistRequestedAt) {
-				throw new HTTPException(409, {
-					message: "This listing has no relist request under review.",
-				});
+				throw new AirsideError(
+					"no_relist_request",
+					"This model has no relist request under review.",
+					"This listing has no relist request under review.",
+				);
 			}
 		},
 		{ activate: true },
 	);
+	const { subject, prior } = relistHistory(locked);
+	await settleApprovalHistory(tx, subject);
 	try {
 		const [relisted] = await tx
 			.update(tables.providerDraftModel)
@@ -151,16 +168,24 @@ export async function relistAirsideListing(
 			})
 			.where(eq(tables.providerDraftModel.id, model.id))
 			.returning();
+		await preserveListingHistory(tx, locked, "delisting");
+		await finishApproval(
+			tx,
+			subject,
+			{ status: "approved", decidedAt: new Date(), decisionMode: "manual" },
+			prior,
+		);
 		await materializeAirsideModel(relisted, fare, tx);
 		return relisted;
 	} catch (err) {
 		// The partial unique index on live (provider, model) rows rejects a
 		// relist while another listing holds the name.
 		if (isUniqueViolation(err)) {
-			throw new HTTPException(409, {
-				message:
-					"Another model with this name is already listed for the provider.",
-			});
+			throw new AirsideError(
+				"model_exists",
+				"A model with this ID is already listed for the provider.",
+				"Another model with this name is already listed for the provider.",
+			);
 		}
 		throw err;
 	}

@@ -1,7 +1,22 @@
+import { isDeepStrictEqual } from "node:util";
+
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { isUniqueViolation } from "@/lib/airside-access.js";
+import {
+	type AirsideRequester,
+	archiveListingFilings,
+	archivePriceFiling,
+	finishApproval,
+	preserveListingHistory,
+	priceSnapshot,
+	recordRelistRequest,
+	relistHistory,
+	requesterFields,
+	settleApprovalHistory,
+	syncInitialFilingMetadata,
+} from "@/lib/airside-approval-records.js";
 import { fileProviderKey } from "@/lib/airside-carrier-keys.js";
 import {
 	assertListingContextSize,
@@ -15,6 +30,7 @@ import {
 	DECISION_LISTING_CHAT_FIELDS,
 } from "@/lib/airside-decisions.js";
 import { delistAirsideListing } from "@/lib/airside-delist.js";
+import { AirsideError } from "@/lib/airside-errors.js";
 import {
 	filingSchema,
 	type PriceFilingRow,
@@ -29,8 +45,11 @@ import {
 } from "@/lib/airside-image-limit.js";
 import {
 	type AirsideModelMetadataInput,
+	currentMetadataFor,
 	diffMetadataChanges,
+	listingMetadataSnapshot,
 	pickMetadataChanges,
+	positiveInteger,
 	quantizationValue,
 	REASONING_EFFORT_VALUES,
 	supportedToolChoicesValue,
@@ -67,7 +86,7 @@ import {
 	syncAirsideModelMetadata,
 	updateAirsideMappingPrices,
 } from "@llmgateway/actions";
-import { and, cdb, db, desc, eq, isNotNull, sql, tables } from "@llmgateway/db";
+import { and, cdb, db, desc, eq, sql, tables } from "@llmgateway/db";
 import {
 	listingModelIdProblem,
 	PROVIDER_API_FORMATS,
@@ -103,8 +122,8 @@ export const verificationMappingSchema = z.object({
 	reasoningEfforts: reasoningEffortsValue.nullish(),
 	webSearch: z.boolean().optional(),
 	webSearchFormat: webSearchFormatValue.nullish(),
-	contextSize: z.number().int().positive().nullish(),
-	maxOutput: z.number().int().positive().nullish(),
+	contextSize: positiveInteger.nullish(),
+	maxOutput: positiveInteger.nullish(),
 	// Set when the listing declares a cached input price.
 	promptCaching: z.boolean().optional(),
 });
@@ -124,8 +143,8 @@ export const proposedCapabilitiesSchema = z.object({
 	reasoningEfforts: reasoningEffortsValue.nullish(),
 	webSearch: z.boolean().optional(),
 	webSearchFormat: webSearchFormatValue.nullish(),
-	contextSize: z.number().int().positive().nullish(),
-	maxOutput: z.number().int().positive().nullish(),
+	contextSize: positiveInteger.nullish(),
+	maxOutput: positiveInteger.nullish(),
 });
 
 /** A new listing, submitted with the preflight it passed. */
@@ -145,8 +164,8 @@ export const createListingSchema = z
 		description: z.string().max(2000).optional(),
 		quantization: quantizationValue.nullish(),
 		family: z.string().min(1).max(100),
-		contextSize: z.number().int().positive().optional(),
-		maxOutput: z.number().int().positive().optional(),
+		contextSize: positiveInteger.optional(),
+		maxOutput: positiveInteger.optional(),
 		streaming: z.boolean().optional(),
 		vision: z.boolean().optional(),
 		audio: z.boolean().optional(),
@@ -160,8 +179,8 @@ export const createListingSchema = z
 		reasoningEfforts: reasoningEffortsValue.nullish(),
 		webSearch: z.boolean().optional(),
 		webSearchFormat: webSearchFormatValue.nullish(),
-		maxRpm: z.number().int().positive().optional(),
-		maxRpd: z.number().int().positive().optional(),
+		maxRpm: positiveInteger.optional(),
+		maxRpd: positiveInteger.optional(),
 		rateLimitScope: z.enum(["global", "per_org"]).optional(),
 		rateLimitMode: z.enum(["strict", "soft"]).optional(),
 		pricing: pricingSchema,
@@ -524,9 +543,11 @@ async function requirePassingPreflight(
 			})
 		: carrierRun;
 	if (latest?.status === "queued" || latest?.status === "running") {
-		throw new HTTPException(409, {
-			message: `Preflight is still running — ${action} once it passes.`,
-		});
+		throw new AirsideError(
+			"preflight_running",
+			"A preflight of this model is still running. Wait until it has finished.",
+			`Preflight is still running — ${action} once it passes.`,
+		);
 	}
 	if (
 		latest?.status !== "passed" ||
@@ -534,9 +555,11 @@ async function requirePassingPreflight(
 		!hasMessageContentVerification(required, latest.checks) ||
 		!hasPostQuantumTlsVerification(latest.checks)
 	) {
-		throw new HTTPException(409, {
-			message: `Run preflight on this model as you are submitting it, and let it pass, before you ${action}.`,
-		});
+		throw new AirsideError(
+			"preflight_required",
+			"Run a preflight of the model with these capabilities and let it pass first.",
+			`Run preflight on this model as you are submitting it, and let it pass, before you ${action}.`,
+		);
 	}
 	await assertVerificationCredentialCurrent(latest.target);
 }
@@ -558,14 +581,18 @@ export async function queueNewListingPreflight(
 		},
 	});
 	if (!claim) {
-		throw new HTTPException(403, {
-			message: "The provider must have an active claim before verification.",
-		});
+		throw new AirsideError(
+			"provider_not_active",
+			"Your company does not run this provider at the moment.",
+			"The provider must have an active claim before verification.",
+		);
 	}
 	if (staticCatalogueHasActiveMapping(body.providerId, body.modelName)) {
-		throw new HTTPException(409, {
-			message: "This provider mapping is already in the catalogue.",
-		});
+		throw new AirsideError(
+			"model_in_catalogue",
+			"Our catalogue already has this model for the provider. Import it in the console.",
+			"This provider mapping is already in the catalogue.",
+		);
 	}
 	const duplicate = await db.query.providerDraftModel.findFirst({
 		where: {
@@ -576,9 +603,11 @@ export async function queueNewListingPreflight(
 		columns: { id: true },
 	});
 	if (duplicate) {
-		throw new HTTPException(409, {
-			message: "A model with this name is already listed for the provider.",
-		});
+		throw new AirsideError(
+			"model_exists",
+			"A model with this ID is already listed for the provider.",
+			"A model with this name is already listed for the provider.",
+		);
 	}
 	assertDecisionProvider(body.providerId, body.decisions ?? false);
 	await assertListingKind(body.modelName, body.decisions ?? false);
@@ -591,7 +620,7 @@ export async function queueNewListingPreflight(
 			});
 		}
 		await cdb.transaction(async (tx) => {
-			await fileProviderKey(tx, claim, body.providerApiKey!);
+			await fileProviderKey(tx, claim, body.providerApiKey!, userId);
 		});
 		const refreshed = await db.query.providerClaim.findFirst({
 			where: { id: { eq: claim.id } },
@@ -622,9 +651,11 @@ export async function queueNewListingPreflight(
 					verificationTargetsMatch(active.target, target),
 				)
 			) {
-				throw new HTTPException(409, {
-					message: "This model verification is already in progress.",
-				});
+				throw new AirsideError(
+					"preflight_running",
+					"A preflight of this model is still running. Wait until it has finished.",
+					"This model verification is already in progress.",
+				);
 			}
 			return await enqueueModelVerification(
 				{
@@ -638,9 +669,11 @@ export async function queueNewListingPreflight(
 		});
 	} catch (error) {
 		if (isUniqueViolation(error)) {
-			throw new HTTPException(409, {
-				message: "This model verification is already in progress.",
-			});
+			throw new AirsideError(
+				"preflight_running",
+				"A preflight of this model is still running. Wait until it has finished.",
+				"This model verification is already in progress.",
+			);
 		}
 		throw error;
 	}
@@ -655,9 +688,11 @@ export async function queueListingPreflight(
 ) {
 	// Delisted models verify too: a passing run is what relisting requires.
 	if (model.status === "delisted" && proposed) {
-		throw new HTTPException(409, {
-			message: "A delisted model is verified as it was listed.",
-		});
+		throw new AirsideError(
+			"model_delisted",
+			"A delisted model is tested as it was listed. Leave out `proposed`.",
+			"A delisted model is verified as it was listed.",
+		);
 	}
 	const claim = await db.query.providerClaim.findFirst({
 		where: {
@@ -667,9 +702,11 @@ export async function queueListingPreflight(
 		},
 	});
 	if (!claim) {
-		throw new HTTPException(403, {
-			message: "The provider must have an active claim before verification.",
-		});
+		throw new AirsideError(
+			"provider_not_active",
+			"Your company does not run this provider at the moment.",
+			"The provider must have an active claim before verification.",
+		);
 	}
 	// Without an explicit proposal, verify what the listing currently claims —
 	// including a capability edit still awaiting review.
@@ -693,9 +730,11 @@ export async function queueListingPreflight(
 		});
 	} catch (error) {
 		if (isUniqueViolation(error)) {
-			throw new HTTPException(409, {
-				message: "A verification for this mapping is already in progress.",
-			});
+			throw new AirsideError(
+				"preflight_running",
+				"A preflight of this model is still running. Wait until it has finished.",
+				"A verification for this mapping is already in progress.",
+			);
 		}
 		throw error;
 	}
@@ -704,7 +743,7 @@ export async function queueListingPreflight(
 
 /** Drafts a listing and files its launch prices for approval. */
 export async function createListing(
-	userId: string,
+	requester: AirsideRequester,
 	body: z.infer<typeof createListingSchema>,
 ) {
 	assertModelId(body.modelName);
@@ -716,22 +755,26 @@ export async function createListing(
 		},
 	});
 	if (!claim) {
-		throw new HTTPException(403, {
-			message: "This provider is not claimed by the company.",
-		});
+		throw new AirsideError(
+			"provider_not_active",
+			"Your company does not run this provider at the moment.",
+			"This provider is not claimed by the company.",
+		);
 	}
 	if (claim.status !== "active") {
-		throw new HTTPException(403, {
-			message:
-				"This carrier claim is still under review — models can be listed once it is approved.",
-		});
+		throw new AirsideError(
+			"provider_not_active",
+			"Your company does not run this provider at the moment.",
+			"This carrier claim is still under review — models can be listed once it is approved.",
+		);
 	}
 
 	if (staticCatalogueHasActiveMapping(body.providerId, body.modelName)) {
-		throw new HTTPException(409, {
-			message:
-				"This model is already in the LLM Gateway catalogue for the provider — import your catalogue models instead of re-listing them.",
-		});
+		throw new AirsideError(
+			"model_in_catalogue",
+			"Our catalogue already has this model for the provider. Import it in the console.",
+			"This model is already in the LLM Gateway catalogue for the provider — import your catalogue models instead of re-listing them.",
+		);
 	}
 
 	const duplicate = await db.query.providerDraftModel.findFirst({
@@ -742,9 +785,11 @@ export async function createListing(
 		},
 	});
 	if (duplicate) {
-		throw new HTTPException(409, {
-			message: "A model with this name is already listed for the provider.",
-		});
+		throw new AirsideError(
+			"model_exists",
+			"A model with this ID is already listed for the provider.",
+			"A model with this name is already listed for the provider.",
+		);
 	}
 	assertDecisionProvider(body.providerId, body.decisions ?? false);
 	await assertListingKind(body.modelName, body.decisions ?? false);
@@ -763,19 +808,25 @@ export async function createListing(
 		verification.providerCompanyId !== body.providerCompanyId ||
 		verification.draftModelId !== null
 	) {
-		throw new HTTPException(404, {
-			message: "Verification not found for this new mapping.",
-		});
+		throw new AirsideError(
+			"not_found",
+			"Preflight not found",
+			"Verification not found for this new mapping.",
+		);
 	}
 	if (verification.status !== "passed") {
-		throw new HTTPException(409, {
-			message: "The mapping must pass verification before it can be submitted.",
-		});
+		throw new AirsideError(
+			"preflight_required",
+			"The preflight has not passed. Submit the model once its `status` is `passed`.",
+			"The mapping must pass verification before it can be submitted.",
+		);
 	}
 	if (verification.submittedAt) {
-		throw new HTTPException(409, {
-			message: "This verification has already been used.",
-		});
+		throw new AirsideError(
+			"preflight_used",
+			"This preflight was already used to submit a model. Run a new one.",
+			"This verification has already been used.",
+		);
 	}
 	// A cached input price is a claim the preflight has to prove.
 	const target = verificationTarget({
@@ -787,10 +838,11 @@ export async function createListing(
 		!hasMessageContentVerification(target, verification.checks) ||
 		!hasPostQuantumTlsVerification(verification.checks)
 	) {
-		throw new HTTPException(409, {
-			message:
-				"The mapping changed after verification. Run verification again.",
-		});
+		throw new AirsideError(
+			"preflight_mismatch",
+			"The preflight tested other capabilities or caching. Run one with the values you submit.",
+			"The mapping changed after verification. Run verification again.",
+		);
 	}
 	await assertVerificationCredentialCurrent(verification.target);
 
@@ -834,7 +886,7 @@ export async function createListing(
 					maxRpd: body.maxRpd ?? null,
 					rateLimitScope: body.rateLimitScope ?? "global",
 					rateLimitMode: body.rateLimitMode ?? "strict",
-					createdBy: userId,
+					createdBy: requester.userId,
 					...(body.decisions
 						? {
 								decisions: true,
@@ -850,6 +902,7 @@ export async function createListing(
 					draftModelId: model.id,
 					providerCompanyId: body.providerCompanyId,
 					kind: "initial",
+					metadata: listingMetadataSnapshot(model),
 					inputPrice: body.pricing.inputPrice,
 					outputPrice: body.pricing.outputPrice,
 					cachedInputPrice: body.pricing.cachedInputPrice ?? null,
@@ -857,7 +910,7 @@ export async function createListing(
 					regionPrices: body.pricing.regionPrices?.length
 						? body.pricing.regionPrices
 						: null,
-					requestedBy: userId,
+					...(await requesterFields(tx, requester)),
 					note: body.note ?? null,
 				})
 				.returning();
@@ -874,9 +927,11 @@ export async function createListing(
 				)
 				.returning({ id: tables.providerModelVerification.id });
 			if (consumed.length === 0) {
-				throw new HTTPException(409, {
-					message: "This verification has already been used.",
-				});
+				throw new AirsideError(
+					"preflight_used",
+					"This preflight was already used to submit a model. Run a new one.",
+					"This verification has already been used.",
+				);
 			}
 			return {
 				...model,
@@ -890,9 +945,11 @@ export async function createListing(
 			// The partial unique index on live (provider, model) rows backstops
 			// the pre-check against a concurrent create.
 			if (isUniqueViolation(err)) {
-				throw new HTTPException(409, {
-					message: "A model with this name is already listed for the provider.",
-				});
+				throw new AirsideError(
+					"model_exists",
+					"A model with this ID is already listed for the provider.",
+					"A model with this name is already listed for the provider.",
+				);
 			}
 			throw err;
 		});
@@ -913,15 +970,17 @@ export async function createListing(
  * filing that an admin approves.
  */
 export async function updateListing(
-	userId: string,
+	requester: AirsideRequester,
 	model: Listing,
 	body: AirsideModelMetadataInput,
 ) {
 	const { id } = model;
 	if (model.status === "delisted") {
-		throw new HTTPException(409, {
-			message: "Delisted models cannot be edited.",
-		});
+		throw new AirsideError(
+			"model_delisted",
+			"A delisted model cannot be changed. Request a relist first.",
+			"Delisted models cannot be edited.",
+		);
 	}
 	const changes = pickMetadataChanges(body);
 	const updates = diffMetadataChanges(model, changes);
@@ -958,28 +1017,37 @@ export async function updateListing(
 		});
 		const pending = filings.find((f) => f.status === "pending");
 		if (pending && pending.kind !== "metadata") {
-			throw new HTTPException(409, {
-				message: "A fare filing for this model is already pending review.",
-			});
+			throw new AirsideError(
+				"filing_pending",
+				"A filing for this model is already under review. Wait for our decision.",
+				"A fare filing for this model is already pending review.",
+			);
 		}
 		// A new save replaces the pending change rather than queueing behind
 		// it; saving the live values back withdraws it.
 		if (Object.keys(updates).length === 0) {
 			if (pending && Object.keys(changes).length > 0) {
-				const withdrawn = await db
-					.delete(tables.providerPriceFiling)
-					.where(
-						and(
-							eq(tables.providerPriceFiling.id, pending.id),
-							eq(tables.providerPriceFiling.status, "pending"),
-						),
-					)
-					.returning({ id: tables.providerPriceFiling.id });
-				if (withdrawn.length === 0) {
-					throw new HTTPException(409, {
-						message:
-							"The pending change was reviewed in the meantime — reload and edit again.",
-					});
+				const withdrawn = await cdb.transaction(async (tx) => {
+					const [deleted] = await tx
+						.delete(tables.providerPriceFiling)
+						.where(
+							and(
+								eq(tables.providerPriceFiling.id, pending.id),
+								eq(tables.providerPriceFiling.status, "pending"),
+							),
+						)
+						.returning();
+					if (deleted) {
+						await archivePriceFiling(tx, model, deleted, requester);
+					}
+					return deleted;
+				});
+				if (!withdrawn) {
+					throw new AirsideError(
+						"conflict",
+						"We decided on the open filing while your request ran. Read the model again and retry.",
+						"The pending change was reviewed in the meantime — reload and edit again.",
+					);
 				}
 				return serializeModel({
 					...model,
@@ -990,36 +1058,66 @@ export async function updateListing(
 		}
 		const current = filings.find((f) => f.status === "approved");
 		if (!current) {
-			throw new HTTPException(409, {
-				message: "This listing has no approved pricing to file against.",
-			});
+			throw new AirsideError(
+				"no_approved_prices",
+				"This model has no approved prices yet.",
+				"This listing has no approved pricing to file against.",
+			);
 		}
 		if (pending) {
-			const [replaced] = await db
-				.update(tables.providerPriceFiling)
-				.set({ metadata: updates, requestedBy: userId })
-				.where(
-					and(
-						eq(tables.providerPriceFiling.id, pending.id),
-						eq(tables.providerPriceFiling.status, "pending"),
-					),
-				)
-				.returning();
+			const [replaced] = await cdb.transaction(async (tx) => {
+				const [prior] = await tx
+					.select()
+					.from(tables.providerPriceFiling)
+					.where(
+						and(
+							eq(tables.providerPriceFiling.id, pending.id),
+							eq(tables.providerPriceFiling.status, "pending"),
+						),
+					)
+					.for("update")
+					.$withCache(false);
+				if (!prior) {
+					return [];
+				}
+				if (isDeepStrictEqual(prior.metadata, updates)) {
+					return [prior];
+				}
+				await tx
+					.delete(tables.providerPriceFiling)
+					.where(eq(tables.providerPriceFiling.id, prior.id));
+				await archivePriceFiling(tx, model, prior, requester);
+				return await tx
+					.insert(tables.providerPriceFiling)
+					.values({
+						...priceSnapshot(prior),
+						draftModelId: id,
+						providerCompanyId: model.providerCompanyId,
+						kind: "metadata",
+						metadata: updates,
+						historyOldValue: { ...currentMetadataFor(model, updates) },
+						...(await requesterFields(tx, requester)),
+					})
+					.returning();
+			});
 			if (!replaced) {
-				throw new HTTPException(409, {
-					message:
-						"The pending change was reviewed in the meantime — reload and edit again.",
+				throw new AirsideError(
+					"conflict",
+					"We decided on the open filing while your request ran. Read the model again and retry.",
+					"The pending change was reviewed in the meantime — reload and edit again.",
+				);
+			}
+			if (replaced.id !== pending.id) {
+				await notifyAirsideFiling({
+					kind: "metadata",
+					id: replaced.id,
+					providerId: model.providerId,
+					modelName: model.modelName,
 				});
 			}
-			await notifyAirsideFiling({
-				kind: "metadata",
-				id: replaced.id,
-				providerId: model.providerId,
-				modelName: model.modelName,
-			});
 			return serializeModel({
 				...model,
-				priceFilings: filings.map((f) => (f.id === replaced.id ? replaced : f)),
+				priceFilings: filings.map((f) => (f.id === pending.id ? replaced : f)),
 			});
 		}
 		const filing = await db
@@ -1034,14 +1132,17 @@ export async function updateListing(
 				requestPrice: current.requestPrice,
 				regionPrices: current.regionPrices,
 				metadata: updates,
-				requestedBy: userId,
+				historyOldValue: { ...currentMetadataFor(model, updates) },
+				...(await requesterFields(cdb, requester)),
 			})
 			.returning()
 			.catch((err: unknown) => {
 				if (isUniqueViolation(err)) {
-					throw new HTTPException(409, {
-						message: "A filing for this model is already pending review.",
-					});
+					throw new AirsideError(
+						"filing_pending",
+						"A filing for this model is already under review. Wait for our decision.",
+						"A filing for this model is already pending review.",
+					);
 				}
 				throw err;
 			});
@@ -1072,6 +1173,7 @@ export async function updateListing(
 		if (!row) {
 			throw new HTTPException(404, { message: "Model not found" });
 		}
+		await syncInitialFilingMetadata(tx, row);
 		// Active listings mirror non-pricing edits straight into the catalogue.
 		await syncAirsideModelMetadata(row, tx);
 		return row;
@@ -1096,9 +1198,11 @@ export async function updateListingImageLimit(
 	const target = draftVerificationTarget(model);
 	if (maxChatInputImages !== null) {
 		if (!model.vision || model.decisions) {
-			throw new HTTPException(400, {
-				message: "Only chat listings with vision take an image limit.",
-			});
+			throw new AirsideError(
+				"invalid_request",
+				"Only chat models with `vision` take an image limit.",
+				"Only chat listings with vision take an image limit.",
+			);
 		}
 		const claim = await db.query.providerClaim.findFirst({
 			where: {
@@ -1108,9 +1212,11 @@ export async function updateListingImageLimit(
 			},
 		});
 		if (!claim) {
-			throw new HTTPException(403, {
-				message: "The provider must have an active claim before verification.",
-			});
+			throw new AirsideError(
+				"provider_not_active",
+				"Your company does not run this provider at the moment.",
+				"The provider must have an active claim before verification.",
+			);
 		}
 		await resolveVerificationCredential(target, claim);
 	}
@@ -1124,10 +1230,11 @@ export async function updateListingImageLimit(
 		);
 	} catch (error) {
 		if (isUniqueViolation(error)) {
-			throw new HTTPException(409, {
-				message:
-					"A verification for this mapping is already in progress. Set the limit once it finishes.",
-			});
+			throw new AirsideError(
+				"preflight_running",
+				"A preflight of this model is still running. Wait until it has finished.",
+				"A verification for this mapping is already in progress. Set the limit once it finishes.",
+			);
 		}
 		throw error;
 	}
@@ -1135,48 +1242,90 @@ export async function updateListingImageLimit(
 }
 
 /** Removes a draft; takes a live listing out of service. */
-export async function removeListing(model: DraftModelRow) {
+export async function removeListing(
+	requester: AirsideRequester,
+	model: DraftModelRow,
+) {
 	const { id } = model;
 	if (model.status === "draft" || model.status === "rejected") {
-		await cdb
-			.delete(tables.providerDraftModel)
-			.where(eq(tables.providerDraftModel.id, id));
+		await cdb.transaction(async (tx) => {
+			const [locked] = await tx
+				.select()
+				.from(tables.providerDraftModel)
+				.where(eq(tables.providerDraftModel.id, id))
+				.for("update")
+				.$withCache(false);
+			if (
+				!locked ||
+				(locked.status !== "draft" && locked.status !== "rejected")
+			) {
+				throw new AirsideError(
+					"conflict",
+					"The model changed while your request ran. Read it again and retry.",
+					"The listing changed in the meantime — reload.",
+				);
+			}
+			await archiveListingFilings(tx, locked, requester);
+			await tx
+				.delete(tables.providerDraftModel)
+				.where(eq(tables.providerDraftModel.id, id));
+		});
 		return "deleted" as const;
 	}
-	await cdb.transaction(
-		async (tx) => await delistAirsideListing(tx, model, "removed"),
-	);
+	if (model.status !== "delisted") {
+		await cdb.transaction(
+			async (tx) =>
+				await delistAirsideListing(
+					tx,
+					model,
+					"removed",
+					requester.userId,
+					requester.apiKeyId,
+				),
+		);
+	}
 	return "delisted" as const;
 }
 
 /** Files a request to return a delisted model to service. */
-export async function requestRelist(userId: string, model: DraftModelRow) {
+export async function requestRelist(
+	requester: AirsideRequester,
+	model: DraftModelRow,
+) {
 	const { id } = model;
 	const row = await cdb.transaction(async (tx) => {
-		await lockRelistableListing(tx, model, async (locked) => {
-			if (locked.relistRequestedAt) {
-				throw new HTTPException(409, {
-					message: "A relist request for this model is already under review.",
-				});
-			}
-			// The endpoint may have changed while the model was off the board.
-			await requirePassingPreflight(
-				locked,
-				draftVerificationTarget(locked),
-				locked.delistedAt,
-				"request a relist",
-			);
-		});
+		const { locked } = await lockRelistableListing(
+			tx,
+			model,
+			async (locked) => {
+				if (locked.relistRequestedAt) {
+					throw new AirsideError(
+						"relist_pending",
+						"A relist request for this model is already under review.",
+					);
+				}
+				// The endpoint may have changed while the model was off the board.
+				await requirePassingPreflight(
+					locked,
+					draftVerificationTarget(locked),
+					locked.delistedAt,
+					"request a relist",
+				);
+			},
+		);
+		await settleApprovalHistory(tx, relistHistory(locked).subject);
+		await preserveListingHistory(tx, locked, "relisting");
 		const [requested] = await tx
 			.update(tables.providerDraftModel)
 			.set({
 				relistRequestedAt: new Date(),
-				relistRequestedBy: userId,
+				relistRequestedBy: requester.userId,
 				relistReviewedAt: null,
 				relistReviewNote: null,
 			})
 			.where(eq(tables.providerDraftModel.id, id))
 			.returning();
+		await recordRelistRequest(tx, requested, requester);
 		return requested;
 	});
 	await notifyAirsideFiling({
@@ -1188,23 +1337,44 @@ export async function requestRelist(userId: string, model: DraftModelRow) {
 	return await serializeModelById(row);
 }
 
-export async function withdrawRelistRequest(id: string) {
-	const [row] = await cdb
-		.update(tables.providerDraftModel)
-		.set({ relistRequestedAt: null, relistRequestedBy: null })
-		.where(
-			and(
-				eq(tables.providerDraftModel.id, id),
-				eq(tables.providerDraftModel.status, "delisted"),
-				isNotNull(tables.providerDraftModel.relistRequestedAt),
-			),
-		)
-		.returning();
-	if (!row) {
-		throw new HTTPException(409, {
-			message: "This model has no relist request under review.",
-		});
-	}
+export async function withdrawRelistRequest(
+	requester: AirsideRequester,
+	id: string,
+) {
+	const row = await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerDraftModel)
+			.where(eq(tables.providerDraftModel.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!locked?.relistRequestedAt || locked.status !== "delisted") {
+			throw new AirsideError(
+				"no_relist_request",
+				"This model has no relist request under review.",
+			);
+		}
+		const { subject, prior } = relistHistory(locked);
+		await settleApprovalHistory(tx, subject);
+		const [updated] = await tx
+			.update(tables.providerDraftModel)
+			.set({ relistRequestedAt: null, relistRequestedBy: null })
+			.where(eq(tables.providerDraftModel.id, id))
+			.returning();
+		await finishApproval(
+			tx,
+			subject,
+			{
+				status: "withdrawn",
+				decidedAt: new Date(),
+				decisionMode: "withdrawn",
+				withdrawnBy: requester.userId,
+				withdrawnViaApiKeyId: requester.apiKeyId,
+			},
+			prior,
+		);
+		return updated;
+	});
 	return await serializeModelById(row);
 }
 
@@ -1220,16 +1390,16 @@ export async function setListingPaused(id: string, paused: boolean) {
 			.for("update")
 			.$withCache(false);
 		if (!locked || locked.status !== "active") {
-			throw new HTTPException(409, {
-				message: "Only models in service can be paused or resumed.",
-			});
+			throw new AirsideError(
+				"model_not_active",
+				"Only an active model can be paused or resumed.",
+				"Only models in service can be paused or resumed.",
+			);
 		}
 		if (!!locked.pausedAt === paused) {
-			throw new HTTPException(409, {
-				message: paused
-					? "This model is already paused."
-					: "This model is not paused.",
-			});
+			throw paused
+				? new AirsideError("already_paused", "This model is already paused.")
+				: new AirsideError("not_paused", "This model is not paused.");
 		}
 		const [row] = await tx
 			.update(tables.providerDraftModel)
@@ -1244,7 +1414,7 @@ export async function setListingPaused(id: string, paused: boolean) {
 
 /** Drops an offered region at once, through a filing that is born approved. */
 export async function removeListingRegion(
-	userId: string,
+	requester: AirsideRequester,
 	model: DraftModelRow,
 	region: string,
 ) {
@@ -1262,10 +1432,11 @@ export async function removeListingRegion(
 			// A cached read would skip the row lock entirely.
 			.$withCache(false);
 		if (!locked || locked.status !== "active") {
-			throw new HTTPException(409, {
-				message:
-					"Only active listings can drop a region — edit the pending filing instead.",
-			});
+			throw new AirsideError(
+				"model_not_active",
+				"Only an active model can drop a region.",
+				"Only active listings can drop a region — edit the pending filing instead.",
+			);
 		}
 		const filings = await tx
 			.select()
@@ -1274,18 +1445,22 @@ export async function removeListingRegion(
 			.orderBy(desc(tables.providerPriceFiling.createdAt))
 			.$withCache(false);
 		if (filings.some((filing) => filing.status === "pending")) {
-			throw new HTTPException(409, {
-				message: "A filing for this model is already pending review.",
-			});
+			throw new AirsideError(
+				"filing_pending",
+				"A filing for this model is already under review. Wait for our decision.",
+				"A filing for this model is already pending review.",
+			);
 		}
 		const current = filings.find((filing) => filing.status === "approved");
 		const remaining = (current?.regionPrices ?? []).filter(
 			(entry) => entry.region !== region,
 		);
 		if (!current || remaining.length === (current.regionPrices ?? []).length) {
-			throw new HTTPException(404, {
-				message: "This region is not part of the listing's pricing.",
-			});
+			throw new AirsideError(
+				"not_found",
+				"The model has no prices for this region.",
+				"This region is not part of the listing's pricing.",
+			);
 		}
 		const [filing] = await tx
 			.insert(tables.providerPriceFiling)
@@ -1298,7 +1473,9 @@ export async function removeListingRegion(
 				cachedInputPrice: current.cachedInputPrice,
 				requestPrice: current.requestPrice,
 				regionPrices: remaining.length > 0 ? remaining : null,
-				requestedBy: userId,
+				historyOldValue: priceSnapshot(current),
+				autoApproved: true,
+				...(await requesterFields(tx, requester)),
 				status: "approved",
 				reviewNote: `Auto-approved: region '${region}' removed by the carrier`,
 				reviewedAt: new Date(),

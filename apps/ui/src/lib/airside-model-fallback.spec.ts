@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
 	mergeApiModelDefinition,
 	publicModelDefinition,
+	publicModelIds,
 	resolvePublicModelDefinition,
 } from "./airside-model-fallback";
 
@@ -261,6 +262,14 @@ describe("mergeApiModelDefinition", () => {
 		).toHaveLength(1);
 	});
 });
+describe("publicModelIds", () => {
+	it("leaves out a listed model whose page is a 404", () => {
+		const live = { ...apiModel([mapping()]), id: "live-model" };
+		const retired = { ...apiModel([]), id: "retired-model" };
+		expect(Array.from(publicModelIds([live, retired]))).toEqual(["live-model"]);
+	});
+});
+
 describe("virtual public model pages", () => {
 	it.each([
 		["jev", "jev-1.14.0"],
