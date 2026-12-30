@@ -381,6 +381,8 @@ describe("healJsonResponse", () => {
 			'{"user":{"name":"a"},"items":',
 			'{"user":{"name":"a"},"items":[1,2],"n',
 			'{"user":{"name":"a"},"ok":tru',
+			'[{"id":1},tru ',
+			'{"child":{"id":1},"count":1e+\n',
 			'{"user":{"name":"a"},"ok":}',
 			'[{"id":1},{"id":',
 		])("should leave an unrecoverable root intact: %s", (input) => {

@@ -283,7 +283,7 @@ function leadingJsonEnd(content: string): number {
 			) {
 				// At EOF a literal or number may end midway through a token.
 				const partial =
-					i === content.length &&
+					i === trimmedEnd &&
 					(["true", "false", "null"].some((word) => word.startsWith(token)) ||
 						isValidJson(token + "0"));
 				return partial ? content.length : 0;
