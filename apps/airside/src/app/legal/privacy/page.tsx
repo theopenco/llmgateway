@@ -220,14 +220,16 @@ export default function PrivacyPage() {
 
 			<h2>5. Sharing and Sub-processors</h2>
 			<p>
-				We share Airside data only with the sub-processors listed in the main{" "}
+				With one exception for your billing details, we share Airside data only
+				with the sub-processors listed in the main{" "}
 				<a href="https://llmgateway.io/legal/sub-processors">
 					sub-processor list
 				</a>
 				, which for Airside principally means our hosting and database
 				providers, <strong>Stripe</strong> for the listing fee, and our
-				transactional email provider. We also share where required by law or to
-				enforce our terms, as described in the main policy.
+				transactional email provider. To pay you, we share these details with
+				the bank that sends the payment. We also share where required by law or
+				to enforce our terms, as described in the main policy.
 			</p>
 			<hr />
 

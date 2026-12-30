@@ -195,6 +195,8 @@ describe("airsideBillingDetailsInputSchema", () => {
 		"DE89 **** **** **** 0130 00",
 		"DE•• •••• •••• •••• •••• 00",
 		"MT84XXXX011000012345MTLCAST001S",
+		// Valid length and check digits: only the mask check refuses it.
+		"MT57XXXX011000012345MTLCAST001S",
 	])("refuses the masked IBAN %s", (iban) => {
 		expect(failures({ ...internationalWire, iban })).toContain("iban");
 	});
