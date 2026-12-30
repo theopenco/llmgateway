@@ -122,28 +122,30 @@ pnpm install
 cp -n .env.example .env
 ```
 
-In your local `.env`, replace the database URL and clear both Redis passwords to match [Compose](docker-compose.yml). Comment out the multiplier so tests use the code default of 2. Leave the [self-hosting template](.env.example) unchanged.
+In your local `.env`, replace the database URL and clear both Redis passwords to match [Compose](docker-compose.yml). Comment out the two settings shown below so the seed script and gateway use the same development key configuration and tests use the default multiplier of 2. Leave the [self-hosting template](.env.example) unchanged.
 
 ```dotenv
 DATABASE_URL=postgres://postgres:pw@localhost:5432/db
 REDIS_PASSWORD=
 STORAGE_REDIS_PASSWORD=
+# GATEWAY_API_KEY_HASH_SECRET=...
 # DEV_PLAN_CREDITS_MULTIPLIER=3
 ```
 
-The gateway loads `.env`, but the seed script does not. Pass it the same local key setting without exporting the database URL, so setup keeps the test and development databases separate.
+Use these defaults only for local development. Self-hosted deployments must set their own secret.
 
 ```bash
-export GATEWAY_API_KEY_HASH_SECRET="$(node --env-file=.env -p 'process.env.GATEWAY_API_KEY_HASH_SECRET')"
+unset GATEWAY_API_KEY_HASH_SECRET DEV_PLAN_CREDITS_MULTIPLIER
 pnpm run setup  # first run only: build, reset services, apply schemas and seed the dev database
 pnpm dev
 ```
 
-Once the gateway is ready, check it from another terminal. Both requests should return HTTP 200 without calling a model.
+Once the gateway is ready, check it from another terminal. All three requests should return HTTP 200. The last checks the disposable seed key without calling a model.
 
 ```bash
 curl -fsS http://localhost:4001/
 curl -fsS -o /dev/null -w '%{http_code}\n' http://localhost:4001/v1/models
+curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}\n' -H 'Authorization: Bearer test-token' http://127.0.0.1:4001/v1/key
 ```
 
 For later sessions, run `docker compose up -d`, `pnpm wait-for-services` and `pnpm dev` instead of resetting the data.

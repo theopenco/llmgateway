@@ -82,7 +82,9 @@ with `set -a && source .envrc && set +a`.
 
 In a fresh worktree, use the [pinned tools](../../../.tool-versions) and run
 `pnpm install`. Create the local `.env` as in [Develop locally](../../../README.md#develop-locally),
-using this stack’s ports and URLs. Keep the `.envrc` exports above active.
+using this stack’s ports and URLs. In this disposable local stack only, comment out
+`GATEWAY_API_KEY_HASH_SECRET` and `DEV_PLAN_CREDITS_MULTIPLIER` in `.env`.
+Keep the `.envrc` exports above active.
 Build the core packages before seeding: `pnpm seed` runs `packages/db/dist/seed.js`.
 
 ```bash
@@ -92,8 +94,7 @@ pnpm wait-for-services
 pnpm build:core
 pnpm push-test     # test database, for pnpm test:unit
 pnpm push-dev      # dev database, for dev servers
-# Match the gateway's local key setting without overwriting the stack URLs.
-export GATEWAY_API_KEY_HASH_SECRET="$(node --env-file=.env -p 'process.env.GATEWAY_API_KEY_HASH_SECRET')"
+unset GATEWAY_API_KEY_HASH_SECRET DEV_PLAN_CREDITS_MULTIPLIER
 pnpm seed          # dev database
 ```
 
@@ -124,7 +125,14 @@ compose command for the worktree, including `down`.
 
 Turbo's strict env mode drops the undeclared port and `DATABASE_URL` vars, so
 start dev servers with `pnpm exec turbo run dev --env-mode=loose` and confirm
-the startup logs show your ports. To relocate one service, run it directly:
+the startup logs show your ports. In another shell with the same stack exports,
+check the disposable seed key locally. Expect HTTP 200 without a model call:
+
+```bash
+curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}\n' -H 'Authorization: Bearer test-token' "http://127.0.0.1:${GATEWAY_PORT}/v1/key"
+```
+
+To relocate one service, run it directly:
 
 ```bash
 ( cd apps/api && API_PORT=4102 API_URL=http://localhost:4102 UI_URL=http://localhost:3102 \
