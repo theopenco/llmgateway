@@ -11,13 +11,13 @@ import { z } from "zod";
 import {
 	AdminOnlyHTTPException,
 	errorClass,
-	queryErrorForLog,
+	loggableError,
 	withoutAddresses,
 } from "@/lib/log-safe.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import { withRefusedUrlContext } from "@llmgateway/actions";
-import { db, DrizzleQueryError } from "@llmgateway/db";
+import { db } from "@llmgateway/db";
 import {
 	createHonoRequestLogger,
 	createRequestLifecycleMiddleware,
@@ -74,6 +74,7 @@ import { publicUnsubscribe } from "./routes/public-unsubscribe.js";
 import { publicUsageReport } from "./routes/public-usage-report.js";
 import { referral } from "./routes/referral.js";
 import { scim } from "./routes/scim.js";
+import { v1Airside } from "./routes/v1-airside.js";
 import { v1Master } from "./routes/v1-master.js";
 import { stripeRoutes } from "./stripe.js";
 
@@ -281,14 +282,7 @@ app.onError((error, c) => {
 	}
 
 	// For any other errors (non-HTTPException), return 500 Internal Server Error
-	logger.error(
-		"Unhandled error",
-		error instanceof DrizzleQueryError
-			? queryErrorForLog(error)
-			: error instanceof Error
-				? error
-				: new Error(String(error)),
-	);
+	logger.error("Unhandled error", loggableError(error));
 	return c.json(
 		{
 			error: true,
@@ -412,6 +406,7 @@ app.route("/", authHandler);
 app.route("/", emailChange);
 
 app.route("/v1/master", v1Master);
+app.route("/v1/airside", v1Airside);
 app.route("/mcp", mcp);
 
 app.route("/v1", platformSessions);

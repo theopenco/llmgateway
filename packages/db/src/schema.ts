@@ -7003,6 +7003,78 @@ export const providerCompanyBillingDetails = snakeCase.table(
 	],
 );
 
+// Keys of the public Airside API (/v1/airside). A key acts for its creator and
+// only while they own the company; revoking is permanent and keeps the row, so
+// `providerCompanyApiWrite` keeps pointing at it.
+export const providerCompanyApiKey = snakeCase.table(
+	"provider_company_api_key",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerCompanyId: text()
+			.notNull()
+			.references(() => providerCompany.id, { onDelete: "cascade" }),
+		name: text().notNull(),
+		tokenHash: text().notNull().unique(),
+		tokenMasked: text().notNull(),
+		access: text({ enum: ["read", "read_write"] })
+			.notNull()
+			.default("read"),
+		expiresAt: timestamp(),
+		lastUsedAt: timestamp(),
+		createdBy: text().references(() => user.id, { onDelete: "set null" }),
+		revokedAt: timestamp(),
+		revokedBy: text().references(() => user.id, { onDelete: "set null" }),
+	},
+	(table) => [
+		index("provider_company_api_key_company_idx").on(table.providerCompanyId),
+	],
+);
+
+export type AirsideApiWriteChanges = Record<
+	string,
+	{ old?: unknown; new?: unknown }
+>;
+
+// One row per write through the public Airside API, refused ones included. It
+// is inserted before the write runs and settled after it, so an interrupted
+// write stays visible with a null `statusCode`. Never holds a key or a body.
+export const providerCompanyApiWrite = snakeCase.table(
+	"provider_company_api_write",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		providerCompanyId: text()
+			.notNull()
+			.references(() => providerCompany.id, { onDelete: "cascade" }),
+		apiKeyId: text().references(() => providerCompanyApiKey.id, {
+			onDelete: "set null",
+		}),
+		// Whom the key acted for: its creator.
+		userId: text().references(() => user.id, { onDelete: "set null" }),
+		requestId: text().notNull(),
+		// The operation, e.g. "models.price_filings.create".
+		action: text().notNull(),
+		// The listing, provider or preflight the write was about.
+		resourceId: text(),
+		// The `providerPriceFiling` or `providerRoutingFiling` it filed, if any.
+		filingId: text(),
+		changes: jsonb().$type<AirsideApiWriteChanges>(),
+		statusCode: integer(),
+	},
+	(table) => [
+		index("provider_company_api_write_company_created_idx").on(
+			table.providerCompanyId,
+			table.createdAt,
+		),
+		index("provider_company_api_write_filing_idx").on(table.filingId),
+	],
+);
+
 // Listing invite codes waive the Airside listing fee for providers we already
 // work with. Admins generate them in the admin dashboard; a company redeems
 // one instead of paying through Stripe.

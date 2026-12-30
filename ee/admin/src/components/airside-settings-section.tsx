@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import { AirsideApiActivity } from "@/components/airside-api-activity";
 import { AuditReports } from "@/components/airside-audit-reports";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,7 +26,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { canWrite } from "@/lib/admin-role";
+import { canReadFinancials, canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
@@ -881,7 +882,8 @@ export function AirsideSettingsSection({
 	providerId: string;
 	carrier: AirsideCarrier;
 }) {
-	const editable = canWrite(useAdminRole());
+	const role = useAdminRole();
+	const editable = canWrite(role);
 	const [editOpen, setEditOpen] = useState(false);
 	const { settings } = carrier;
 	const overridden = new Set(settings.modelOverrides.map((o) => o.modelId));
@@ -1077,6 +1079,9 @@ export function AirsideSettingsSection({
 						</ul>
 					)}
 				</div>
+				{canReadFinancials(role) ? (
+					<AirsideApiActivity companyId={carrier.company.id} />
+				) : null}
 			</div>
 		</section>
 	);

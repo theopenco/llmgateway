@@ -4,6 +4,7 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { revokeFormerOwnersKeys } from "@/lib/airside-api-keys.js";
 import {
 	adminAuditReportsByClaim,
 	adminAuditReportSchema,
@@ -2943,6 +2944,11 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 		});
 	}
 	await db.transaction(async (tx) => {
+		await revokeFormerOwnersKeys(tx, {
+			providerCompanyId: id,
+			ownerId: nextOwner.id,
+			revokedBy: c.get("user")?.id ?? null,
+		});
 		await tx
 			.update(tables.providerCompanyMember)
 			.set({ role: "member" })

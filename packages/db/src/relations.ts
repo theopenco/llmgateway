@@ -779,6 +779,30 @@ export const relations = defineRelations(schema, (r) => ({
 			from: r.providerCompany.id,
 			to: r.providerRoutingFiling.providerCompanyId,
 		}),
+		apiKeys: r.many.providerCompanyApiKey({
+			from: r.providerCompany.id,
+			to: r.providerCompanyApiKey.providerCompanyId,
+		}),
+	},
+	providerCompanyApiKey: {
+		providerCompany: r.one.providerCompany({
+			from: r.providerCompanyApiKey.providerCompanyId,
+			to: r.providerCompany.id,
+		}),
+		creator: r.one.user({
+			from: r.providerCompanyApiKey.createdBy,
+			to: r.user.id,
+		}),
+	},
+	providerCompanyApiWrite: {
+		apiKey: r.one.providerCompanyApiKey({
+			from: r.providerCompanyApiWrite.apiKeyId,
+			to: r.providerCompanyApiKey.id,
+		}),
+		user: r.one.user({
+			from: r.providerCompanyApiWrite.userId,
+			to: r.user.id,
+		}),
 	},
 	providerModelVerification: {
 		providerCompany: r.one.providerCompany({
