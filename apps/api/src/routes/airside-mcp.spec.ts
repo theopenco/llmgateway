@@ -15,6 +15,7 @@ import {
 	secretsOf,
 	seedAirsideCompany,
 	seedAirsideKey,
+	setAutoApprove,
 	type SeededCompany,
 } from "@/testing-airside.js";
 import { createTestUser, deleteAll } from "@/testing.js";
@@ -138,7 +139,7 @@ it("advertises only allowed tools and marks writes and destructive actions", asy
 	const write = await connect((await seedAirsideKey(own, "read_write")).token);
 	expect(read.getServerVersion()?.name).toBe("airside");
 	const readTools = (await read.listTools()).tools;
-	expect(readTools).toHaveLength(9);
+	expect(readTools).toHaveLength(10);
 	const writeTools = (await write.listTools()).tools;
 	expect(readTools.map(({ name }) => name).sort()).toEqual(
 		writeTools
@@ -207,11 +208,13 @@ it("keeps every tool scoped to the key's company", async () => {
 		airside_get_model: [
 			{ args: { listingId }, missing: true },
 			{ args: { preflightId: other.preflightId }, missing: true },
+			{ args: { listingId, preflights: true }, missing: true },
 		],
 		airside_filings: [
 			{ args: { listingId } },
 			{ args: { filingId: other.liveFilingId }, missing: true },
 		],
+		airside_approval_history: [{ args: { type: "prices", limit: 1 } }],
 		airside_landing_fees: [{}],
 		airside_stats: [{ args: { providerId }, missing: true }],
 		airside_incidents: [
@@ -221,6 +224,7 @@ it("keeps every tool scoped to the key's company", async () => {
 		airside_payouts: [
 			{},
 			{ args: { statementId: other.payoutId }, missing: true },
+			{ args: { statementId: other.payoutId, report: true }, missing: true },
 		],
 		airside_preflight: [
 			{ args: { listingId, idempotencyKey }, missing: true },
@@ -249,13 +253,41 @@ it("keeps every tool scoped to the key's company", async () => {
 		],
 		airside_change_metadata: [
 			{
-				args: { listingId, changes: { description: "Not permitted" } },
+				args: {
+					listingId,
+					maxChatInputImages: null,
+					confirmListingId: listingId,
+				},
+				missing: true,
+			},
+			{
+				args: {
+					listingId,
+					changes: { description: "Not permitted" },
+					idempotencyKey,
+				},
 				missing: true,
 			},
 		],
 		airside_set_paused: [
-			{ args: { listingId, paused: true, idempotencyKey }, missing: true },
-			{ args: { listingId, paused: false, idempotencyKey }, missing: true },
+			{
+				args: {
+					listingId,
+					paused: true,
+					confirmListingId: listingId,
+					idempotencyKey,
+				},
+				missing: true,
+			},
+			{
+				args: {
+					listingId,
+					paused: false,
+					confirmListingId: listingId,
+					idempotencyKey,
+				},
+				missing: true,
+			},
 		],
 		airside_file_prices: [
 			{ args: { listingId, pricing: prices, idempotencyKey }, missing: true },
@@ -272,9 +304,22 @@ it("keeps every tool scoped to the key's company", async () => {
 			},
 		],
 		airside_delist: [
+			{
+				args: {
+					listingId,
+					confirmListingId: listingId,
+					region: "eu",
+					confirmRegion: "eu",
+				},
+				missing: true,
+			},
 			{ args: { listingId, confirmListingId: listingId }, missing: true },
 		],
 		airside_request_relist: [
+			{
+				args: { listingId, withdraw: true, confirmListingId: listingId },
+				missing: true,
+			},
 			{ args: { listingId, idempotencyKey }, missing: true },
 		],
 	};
@@ -350,7 +395,11 @@ it("limits listing pages and treats descriptions as data", async () => {
 		listingId: own.listingId,
 	});
 	expect(model.structuredContent).toMatchObject({
-		untrustedData: { model: { description: marker } },
+		untrustedData: {
+			model: {
+				description: { untrusted: true, source: "carrier", value: marker },
+			},
+		},
 	});
 });
 
@@ -408,8 +457,10 @@ it("warns before filing a millionfold change; confirmed retries reuse the logged
 	});
 	expect(filed.structuredContent).toMatchObject({
 		filingStatus: "pending",
+		statusReason: "review_required",
 		untrustedData: { filing: { pricing: args.pricing } },
 	});
+	expect(filed.structuredContent).not.toHaveProperty("livePricing");
 	expect(await db.query.providerCompanyApiWrite.findFirst()).toMatchObject({
 		apiKeyId: key.id,
 		resourceId: own.listingId,
@@ -422,5 +473,127 @@ it("warns before filing a millionfold change; confirmed retries reuse the logged
 	expect(retried.structuredContent).toMatchObject({
 		idempotencyReplayed: true,
 	});
+	expect(await db.query.providerCompanyApiWrite.findMany()).toHaveLength(1);
+});
+
+it("confirms automatic API approval and reports a price as live only after approval", async () => {
+	await setAutoApprove(own);
+	const write = await connect((await seedAirsideKey(own, "read_write")).token);
+	const read = await connect((await seedAirsideKey(own, "read")).token);
+	const args = {
+		listingId: own.listingId,
+		pricing: prices,
+		idempotencyKey: randomUUID(),
+	};
+	const preview = await call(write, "airside_file_prices", args);
+	expect(preview.structuredContent).toMatchObject({
+		autoApprovesApiPrices: true,
+		code: "confirmation_required",
+	});
+	const { confirmation } = z
+		.object({ confirmation: z.string() })
+		.parse(preview.structuredContent);
+	expect(
+		await call(read, "airside_file_prices", { ...args, confirmation }),
+	).toMatchObject({
+		isError: true,
+		structuredContent: { code: "tool_not_available" },
+	});
+	expect(await db.query.providerCompanyApiWrite.findFirst()).toBeUndefined();
+	const filed = await call(write, "airside_file_prices", {
+		...args,
+		confirmation,
+	});
+	expect(filed.structuredContent).toMatchObject({
+		filingStatus: "approved",
+		statusReason: "automatic_approval",
+		livePricing: prices,
+	});
+	const repeat = await call(write, "airside_file_prices", {
+		...args,
+		confirmation,
+	});
+	expect(repeat.structuredContent).toMatchObject({
+		idempotencyReplayed: true,
+		filingStatus: "approved",
+		livePricing: prices,
+	});
+	expect(await db.query.providerCompanyApiWrite.findMany()).toHaveLength(1);
+});
+
+it("uses OpenAPI bounds and does not echo invalid arguments or provider feedback", async () => {
+	const { token } = await seedAirsideKey(own, "read_write");
+	const client = await connect(token);
+	const tools = (await client.listTools()).tools;
+	expect(
+		tools.find(({ name }) => name === "airside_list_models")?.inputSchema
+			.properties?.limit,
+	).toMatchObject({ maximum: 100, default: 50 });
+	expect(
+		tools.find(({ name }) => name === "airside_stats")?.inputSchema.properties
+			?.window,
+	).toMatchObject({ default: "30d" });
+	const invalid = await call(client, "airside_file_prices", {
+		listingId: own.listingId,
+		pricing: { inputPerMillion: "1".repeat(41), outputPerMillion: "1" },
+		idempotencyKey: token,
+	});
+	expect(invalid).toMatchObject({ isError: true });
+	expect(JSON.stringify(invalid).includes(token)).toBe(false);
+	await db
+		.update(tables.providerModelVerification)
+		.set({
+			summary: own.upstreamKey,
+			checks: [
+				{
+					id: "basic",
+					label: "Basic completion",
+					status: "failed",
+					feedback: own.upstreamKey,
+				},
+			],
+		})
+		.where(eq(tables.providerModelVerification.id, own.preflightId));
+	const preflight = await call(client, "airside_get_model", {
+		preflightId: own.preflightId,
+	});
+	expect(preflight.isError).not.toBe(true);
+	expect(JSON.stringify(preflight).includes(own.upstreamKey)).toBe(false);
+});
+
+it("validates and replays PATCH without a second write", async () => {
+	const client = await connect((await seedAirsideKey(own, "read_write")).token);
+	const args = {
+		listingId: own.draftId,
+		changes: { description: "Updated draft" },
+		idempotencyKey: randomUUID(),
+	};
+	expect(
+		await call(client, "airside_change_metadata", {
+			...args,
+			changes: { pricing: prices },
+		}),
+	).toMatchObject({
+		isError: true,
+		structuredContent: { code: "invalid_request" },
+	});
+	expect(await call(client, "airside_change_metadata", args)).toMatchObject({
+		isError: true,
+		structuredContent: { code: "confirmation_required" },
+	});
+	expect(await db.query.providerCompanyApiWrite.findMany()).toHaveLength(0);
+	const confirmed = { ...args, confirmListingId: own.draftId };
+	expect(
+		await call(client, "airside_change_metadata", confirmed),
+	).toMatchObject({
+		structuredContent: {
+			untrustedData: {
+				model: { description: { value: "Updated draft", untrusted: true } },
+			},
+		},
+	});
+	expect(
+		await call(client, "airside_change_metadata", confirmed),
+	).toMatchObject({ structuredContent: { idempotencyReplayed: true } });
 	expect(await db.query.providerCompanyApiWrite.findMany()).toHaveLength(1);
 });

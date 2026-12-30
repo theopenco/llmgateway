@@ -12,6 +12,7 @@ export interface AppConfig {
 	googleAuth: boolean;
 	posthogKey?: string;
 	posthogHost?: string;
+	airsideApiBaseUrl: string;
 }
 
 export function getConfig(): AppConfig {
@@ -34,6 +35,9 @@ export function getConfig(): AppConfig {
 	return {
 		hosted: process.env.HOSTED === "true",
 		apiUrl,
+		airsideApiBaseUrl:
+			process.env.AIRSIDE_API_BASE_URL ??
+			"https://internal.llmgateway.io/v1/airside",
 		playgroundUrl:
 			process.env.PLAYGROUND_URL ??
 			(process.env.NODE_ENV === "development"

@@ -14,36 +14,39 @@ import {
 } from "@/components/ui/card";
 import { useAppConfig } from "@/lib/config";
 
-const endpoint = "https://internal.llmgateway.io/v1/airside/mcp";
-const setups = [
-	{
-		name: "Claude Code",
-		code: `claude mcp add --transport http --scope user airside ${endpoint} --header "Authorization: Bearer $AIRSIDE_API_KEY"`,
-	},
-	{
-		name: "Codex",
-		code: `codex mcp add airside --url ${endpoint} --bearer-token-env-var AIRSIDE_API_KEY`,
-	},
-	{
-		name: "Cursor",
-		code: JSON.stringify(
-			{
-				mcpServers: {
-					airside: {
-						url: endpoint,
-						headers: { Authorization: "Bearer ${env:AIRSIDE_API_KEY}" },
+function clientSetups(baseUrl: string) {
+	const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp`;
+	return [
+		{
+			name: "Claude Code",
+			code: `claude mcp add --transport http --scope user airside ${endpoint} --header "Authorization: Bearer $AIRSIDE_API_KEY"`,
+		},
+		{
+			name: "Codex",
+			code: `codex mcp add airside --url ${endpoint} --bearer-token-env-var AIRSIDE_API_KEY`,
+		},
+		{
+			name: "Cursor",
+			code: JSON.stringify(
+				{
+					mcpServers: {
+						airside: {
+							url: endpoint,
+							headers: { Authorization: "Bearer ${env:AIRSIDE_API_KEY}" },
+						},
 					},
 				},
-			},
-			null,
-			2,
-		),
-	},
-];
+				null,
+				2,
+			),
+		},
+	];
+}
 
 export function AirsideMcpConnect() {
-	const { docsUrl } = useAppConfig();
+	const { airsideApiBaseUrl, docsUrl } = useAppConfig();
 	const [selected, setSelected] = useState(0);
+	const setups = clientSetups(airsideApiBaseUrl);
 	const setup = setups[selected];
 
 	async function copy() {
