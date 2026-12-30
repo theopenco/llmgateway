@@ -65,6 +65,11 @@ const costs = new Intl.NumberFormat("en-US", {
 	currency: "USD",
 	maximumFractionDigits: 6,
 });
+function shortTitle(text: string) {
+	return text.length > 100
+		? text.slice(0, 100).replace(/\s+\S*$/, "") + "…"
+		: text;
+}
 function countRequests(count: number) {
 	return (
 		count.toLocaleString("en-US") + (count === 1 ? " request" : " requests")
@@ -474,7 +479,7 @@ async function runBotCommand(
 	if (!prompt) {
 		return "Add a prompt after the command.";
 	}
-	const title = prompt.replace(/\s+/g, " ").slice(0, 100);
+	const title = shortTitle(prompt.replace(/\s+/g, " "));
 	if (mode === "video") {
 		const { text } = await call("generate-video", {
 			prompt,

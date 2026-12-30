@@ -460,6 +460,23 @@ test("keeps an external image link when an earlier text block describes it", asy
 		await answerBotCommand("image A harbor", "test-token", userId, "slack"),
 	).toEqual({ result: "Image URL: " + url, file: { title: "A harbor", url } });
 });
+
+test("cuts a long media title at a word", async () => {
+	const url = "https://example.com/image.png";
+	vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+		Response.json({
+			result: { content: [{ type: "text", text: "Image URL: " + url }] },
+		}),
+	);
+	const { file } = await answerBotCommand(
+		"image " + "lighthouse ".repeat(20),
+		"test-token",
+		userId,
+		"slack",
+	);
+	expect(file?.title).toBe("lighthouse ".repeat(9).trim() + "…");
+});
+
 async function queueSavedReply(platform: "slack" | "discord" = "slack") {
 	const id = crypto.randomUUID();
 	const linkId = crypto.randomUUID();
