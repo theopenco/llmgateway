@@ -1,7 +1,9 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -10,9 +12,11 @@ import {
 	DialogDescription,
 	DialogHeader,
 	DialogTitle,
+	DialogTrigger,
 } from "@/components/ui/dialog";
 import { canReadFinancials, canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
+import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 
 import {
@@ -24,8 +28,10 @@ import {
 import type { paths } from "@/lib/api/v1";
 import type { ReactNode } from "react";
 
+const BILLING_DETAILS_PATH = "/admin/airside/billing-details";
+
 type BillingDetails =
-	paths["/admin/airside/billing-details"]["get"]["responses"]["200"]["content"]["application/json"]["billingDetails"][number];
+	paths[typeof BILLING_DETAILS_PATH]["get"]["responses"]["200"]["content"]["application/json"]["billingDetails"][number];
 
 function Detail({ label, children }: { label: string; children: ReactNode }) {
 	return (
@@ -45,6 +51,7 @@ function changedAt(value: string): string {
 
 function AccountNumber({ details }: { details: BillingDetails }) {
 	const $api = useApi();
+	const queryClient = useQueryClient();
 	const isAdmin = canWrite(useAdminRole());
 	const reveal = $api.useMutation(
 		"post",
@@ -52,7 +59,15 @@ function AccountNumber({ details }: { details: BillingDetails }) {
 		{
 			// Keep the full number no longer than it is on screen.
 			gcTime: 0,
-			meta: { errorMessage: "Could not reveal the account number" },
+			onError: async (error: unknown) => {
+				toast.error(
+					apiErrorMessage(error, "Could not reveal the account number"),
+				);
+				// The carrier may have saved new details since this list loaded.
+				await queryClient.invalidateQueries({
+					queryKey: $api.queryOptions("get", BILLING_DETAILS_PATH, {}).queryKey,
+				});
+			},
 		},
 	);
 	return (
@@ -71,6 +86,7 @@ function AccountNumber({ details }: { details: BillingDetails }) {
 							? reveal.reset()
 							: reveal.mutate({
 									params: { path: { companyId: details.company.id } },
+									body: { updatedAt: details.updatedAt },
 								})
 					}
 				>
@@ -134,7 +150,7 @@ function BillingDetailsList({ details }: { details: BillingDetails }) {
 			<Detail
 				label={AIRSIDE_ACCOUNT_NUMBER_KIND_LABELS[details.accountNumberKind]}
 			>
-				<AccountNumber details={details} />
+				<AccountNumber key={details.updatedAt} details={details} />
 			</Detail>
 			{details.intermediaryBankName ? (
 				<Detail label="Intermediary bank">
@@ -154,7 +170,7 @@ export function useAirsideBillingDetails() {
 	const $api = useApi();
 	const { data, isError } = $api.useQuery(
 		"get",
-		"/admin/airside/billing-details",
+		BILLING_DETAILS_PATH,
 		{},
 		{ enabled: canReadFinancials(useAdminRole()) },
 	);
@@ -175,7 +191,6 @@ export function AirsideBillingDetailsCell({
 	companyId: string;
 	billing: ReturnType<typeof useAirsideBillingDetails>;
 }) {
-	const [open, setOpen] = useState(false);
 	const details = byCompany?.get(companyId);
 	if (!details) {
 		return (
@@ -190,33 +205,32 @@ export function AirsideBillingDetailsCell({
 	}
 	const changedBy = details.updatedByEmail ?? "a deleted account";
 	return (
-		<>
-			<button
-				type="button"
-				onClick={() => setOpen(true)}
-				className="group block cursor-pointer whitespace-nowrap text-left text-sm"
-				data-testid={`billing-details-${companyId}`}
-			>
-				<span className="underline decoration-dotted underline-offset-4 group-hover:decoration-solid">
-					{AIRSIDE_PAYMENT_METHOD_LABELS[details.paymentMethod]}{" "}
-					<span className="font-mono">•••• {details.accountNumberLast4}</span>
-				</span>
-				<span className="text-muted-foreground block text-xs">
-					changed {new Date(details.updatedAt).toLocaleDateString()}
-				</span>
-			</button>
-			<Dialog open={open} onOpenChange={setOpen}>
-				<DialogContent className="max-h-[90dvh] overflow-y-auto">
-					<DialogHeader>
-						<DialogTitle>Billing details · {details.company.name}</DialogTitle>
-						<DialogDescription>
-							Last changed {changedAt(details.updatedAt)} by {changedBy}.
-							Confirm a recent change with the carrier before you pay.
-						</DialogDescription>
-					</DialogHeader>
-					<BillingDetailsList details={details} />
-				</DialogContent>
-			</Dialog>
-		</>
+		<Dialog>
+			<DialogTrigger asChild>
+				<button
+					type="button"
+					className="group block cursor-pointer whitespace-nowrap text-left text-sm"
+					data-testid={`billing-details-${companyId}`}
+				>
+					<span className="underline decoration-dotted underline-offset-4 group-hover:decoration-solid">
+						{AIRSIDE_PAYMENT_METHOD_LABELS[details.paymentMethod]}{" "}
+						<span className="font-mono">•••• {details.accountNumberLast4}</span>
+					</span>
+					<span className="text-muted-foreground block text-xs">
+						changed {new Date(details.updatedAt).toLocaleDateString()}
+					</span>
+				</button>
+			</DialogTrigger>
+			<DialogContent className="max-h-[90dvh] overflow-y-auto">
+				<DialogHeader>
+					<DialogTitle>Billing details · {details.company.name}</DialogTitle>
+					<DialogDescription>
+						Last changed {changedAt(details.updatedAt)} by {changedBy}. Confirm
+						a recent change with the carrier before you pay.
+					</DialogDescription>
+				</DialogHeader>
+				<BillingDetailsList details={details} />
+			</DialogContent>
+		</Dialog>
 	);
 }

@@ -9,7 +9,6 @@ import { logger } from "@llmgateway/logger";
 const COMPANY_ID = "billing-spec-company";
 const OTHER_COMPANY_ID = "billing-spec-other-company";
 const BILLING_PATH = `/airside/companies/${COMPANY_ID}/billing-details`;
-const REVEAL_PATH = `/admin/airside/billing-details/${COMPANY_ID}/reveal`;
 const ACCOUNT_NUMBER = "000123456789";
 const IBAN = "DE89370400440532013000";
 
@@ -90,12 +89,24 @@ describe("Airside billing details", () => {
 			},
 			...(body === undefined ? {} : { body: JSON.stringify(body) }),
 		});
-	const save = (cookie: string, body: unknown, path = BILLING_PATH) =>
-		call(cookie, path, "PUT", body);
-	const storedRow = () =>
+	const storedRow = (companyId = COMPANY_ID) =>
 		db.query.providerCompanyBillingDetails.findFirst({
-			where: { providerCompanyId: { eq: COMPANY_ID } },
+			where: { providerCompanyId: { eq: companyId } },
 		});
+	const storedVersion = async (companyId = COMPANY_ID) =>
+		(await storedRow(companyId))?.updatedAt.toISOString() ?? null;
+	const save = async (cookie: string, body: object) =>
+		await call(cookie, BILLING_PATH, "PUT", {
+			expectedUpdatedAt: await storedVersion(),
+			...body,
+		});
+	const reveal = async (cookie: string, companyId = COMPANY_ID) =>
+		await call(
+			cookie,
+			`/admin/airside/billing-details/${companyId}/reveal`,
+			"POST",
+			{ updatedAt: (await storedVersion(companyId)) ?? "" },
+		);
 
 	beforeEach(async () => {
 		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "admin@example.com");
@@ -184,8 +195,50 @@ describe("Airside billing details", () => {
 			before!.updatedAt.getTime(),
 		);
 
-		const revealed = await call(adminCookie, REVEAL_PATH, "POST");
+		const revealed = await reveal(adminCookie);
 		expect((await revealed.json()).accountNumber).toBe(ACCOUNT_NUMBER);
+	});
+
+	test("an edit that started from an older record is refused", async () => {
+		await save(owner.cookie, { ...ach, accountNumber: ACCOUNT_NUMBER });
+		const opened = await storedVersion();
+		await save(owner.cookie, {
+			...ach,
+			bankName: "Second Example Bank",
+			accountNumber: "000987654321",
+		});
+
+		const stale = await save(owner.cookie, {
+			...ach,
+			expectedUpdatedAt: opened,
+			legalName: "Renamed Carrier Inc.",
+		});
+		expect(stale.status).toBe(409);
+		const firstTime = await save(owner.cookie, {
+			...ach,
+			expectedUpdatedAt: null,
+			accountNumber: ACCOUNT_NUMBER,
+		});
+		expect(firstTime.status).toBe(409);
+		expect(await storedRow()).toMatchObject({
+			bankName: "Second Example Bank",
+			accountNumberLast4: "4321",
+		});
+	});
+
+	test("a reveal is refused when the details changed since they were loaded", async () => {
+		await save(owner.cookie, { ...ach, accountNumber: ACCOUNT_NUMBER });
+		const loaded = await storedVersion();
+		await save(owner.cookie, { ...usWire, accountNumber: "000987654321" });
+		const response = await call(
+			adminCookie,
+			`/admin/airside/billing-details/${COMPANY_ID}/reveal`,
+			"POST",
+			{ updatedAt: loaded },
+		);
+		expect(response.status).toBe(409);
+		expect(await response.text()).not.toContain("000987654321");
+		expect(await db.select().from(tables.platformAuditLog)).toEqual([]);
 	});
 
 	test("a masked value is never stored as the number", async () => {
@@ -195,7 +248,7 @@ describe("Airside billing details", () => {
 			accountNumber: "•••• 6789",
 		});
 		expect(masked.status).toBe(400);
-		const revealed = await call(adminCookie, REVEAL_PATH, "POST");
+		const revealed = await reveal(adminCookie);
 		expect((await revealed.json()).accountNumber).toBe(ACCOUNT_NUMBER);
 	});
 
@@ -284,11 +337,7 @@ describe("Airside billing details", () => {
 			.insert(tables.providerCompanyBillingDetails)
 			.values({ ...row, providerCompanyId: OTHER_COMPANY_ID });
 		vi.spyOn(logger, "error").mockImplementation(() => {});
-		const response = await call(
-			adminCookie,
-			`/admin/airside/billing-details/${OTHER_COMPANY_ID}/reveal`,
-			"POST",
-		);
+		const response = await reveal(adminCookie, OTHER_COMPANY_ID);
 		expect(response.status).toBe(500);
 		expect(await response.text()).not.toContain(ACCOUNT_NUMBER);
 	});
@@ -326,7 +375,7 @@ describe("Airside billing details", () => {
 			}),
 		]);
 
-		const revealed = await call(adminCookie, REVEAL_PATH, "POST");
+		const revealed = await reveal(adminCookie);
 		expect(revealed.headers.get("cache-control")).toBe("private, no-store");
 		expect(await revealed.json()).toEqual({
 			accountNumber: ACCOUNT_NUMBER,
@@ -344,11 +393,7 @@ describe("Airside billing details", () => {
 			}),
 		]);
 
-		const missing = await call(
-			adminCookie,
-			`/admin/airside/billing-details/${OTHER_COMPANY_ID}/reveal`,
-			"POST",
-		);
+		const missing = await reveal(adminCookie, OTHER_COMPANY_ID);
 		expect(missing.status).toBe(404);
 	});
 
@@ -356,7 +401,7 @@ describe("Airside billing details", () => {
 		await save(owner.cookie, { ...ach, accountNumber: ACCOUNT_NUMBER });
 		const statuses = async () => [
 			(await call(outsider.cookie, "/admin/airside/billing-details")).status,
-			(await call(outsider.cookie, REVEAL_PATH, "POST")).status,
+			(await reveal(outsider.cookie)).status,
 		];
 		expect(await statuses()).toEqual([403, 403]);
 		vi.stubEnv("ADMIN_SUPPORT_EMAILS", outsider.email);

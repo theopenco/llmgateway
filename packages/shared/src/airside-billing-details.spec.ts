@@ -8,6 +8,7 @@ import {
 } from "./airside-billing-details.js";
 
 const base = {
+	expectedUpdatedAt: null,
 	legalName: "Example Carrier Inc.",
 	addressLine1: "1 Example Street",
 	city: "Springfield",
@@ -60,6 +61,8 @@ describe("bank code checks", () => {
 		expect(isValidIban("DE89370400440532013000")).toBe(true);
 		expect(isValidIban("GB82WEST12345698765432")).toBe(true);
 		expect(isValidIban("DE88370400440532013000")).toBe(false);
+		expect(isValidIban("DE890370400440532013000")).toBe(false);
+		expect(isValidIban("US89370400440532013000")).toBe(false);
 	});
 });
 

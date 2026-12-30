@@ -35,7 +35,7 @@ export const AIRSIDE_ACCOUNT_NUMBER_KIND_LABELS: Record<
 	iban: "IBAN",
 };
 
-/** ISO 3166-1 alpha-2 codes. */
+/** ISO 3166-1 alpha-2 codes, plus XK, which Kosovo's banks use. */
 export const COUNTRY_CODES: ReadonlySet<string> = new Set(
 	(
 		"AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ " +
@@ -44,7 +44,7 @@ export const COUNTRY_CODES: ReadonlySet<string> = new Set(
 		"KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ " +
 		"NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW " +
 		"SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ " +
-		"UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW"
+		"UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW"
 	).split(" "),
 );
 
@@ -80,9 +80,25 @@ export function isValidSwiftBic(value: string): boolean {
 
 const IBAN_SHAPE = /^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/;
 
-/** IBAN with its ISO 7064 mod-97 check digits. */
+// Total length per country, from the SWIFT IBAN registry. The check digits alone
+// miss an inserted or dropped zero.
+const IBAN_LENGTHS = new Map(
+	(
+		"AD24 AE23 AL28 AT20 AZ28 BA20 BE16 BG22 BH22 BI27 BR29 BY28 CH21 CR22 CY28 CZ24 DE22 DJ27 DK18 DO28 EE20 EG29 ES24 " +
+		"FI18 FK18 FO18 FR27 GB22 GE22 GI23 GL18 GR27 GT28 HN28 HR21 HU28 IE22 IL23 IQ23 IS26 IT27 JO30 KW30 KZ20 LB28 LC32 " +
+		"LI21 LT20 LU20 LV21 LY25 MC27 MD24 ME22 MK19 MN20 MR27 MT31 MU30 NI28 NL18 NO15 OM23 PK24 PL28 PS29 PT25 QA29 RO24 " +
+		"RS22 RU33 SA24 SC31 SD18 SE24 SI19 SK24 SM27 SO23 ST25 SV28 TL23 TN24 TR26 UA29 VA22 VG24 XK20 YE30"
+	)
+		.split(" ")
+		.map((entry) => [entry.slice(0, 2), Number(entry.slice(2))]),
+);
+
+/** IBAN of its country's length with ISO 7064 mod-97 check digits. */
 export function isValidIban(value: string): boolean {
-	if (!IBAN_SHAPE.test(value)) {
+	if (
+		!IBAN_SHAPE.test(value) ||
+		value.length !== IBAN_LENGTHS.get(value.slice(0, 2))
+	) {
 		return false;
 	}
 	let remainder = 0;
@@ -108,11 +124,14 @@ const bankCode = () =>
 
 /**
  * Billing details as an owner submits them. `accountNumber` and `iban` are
- * write-only: leaving both out keeps the number already on file. Messages
- * never quote a value, since they reach API errors.
+ * write-only: leaving both out keeps the number already on file.
+ * `expectedUpdatedAt` is the `updatedAt` of the record the edit started from,
+ * null when there was none. Messages never quote a value, since they reach API
+ * errors.
  */
 export const airsideBillingDetailsInputSchema = z
 	.object({
+		expectedUpdatedAt: z.string().max(40).nullable(),
 		legalName: requiredText(200),
 		addressLine1: requiredText(200),
 		addressLine2: optionalText(200),

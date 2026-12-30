@@ -195,7 +195,18 @@ adminAirsidePayouts.openapi(listBillingDetails, async (c) => {
 const revealBillingAccountNumber = createRoute({
 	method: "post",
 	path: "/airside/billing-details/{companyId}/reveal",
-	request: { params: z.object({ companyId: z.string() }) },
+	request: {
+		params: z.object({ companyId: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					// The `updatedAt` of the details on screen, so the number never
+					// shows next to another version's bank.
+					schema: z.object({ updatedAt: z.string() }),
+				},
+			},
+		},
+	},
 	responses: {
 		200: {
 			content: {
@@ -223,6 +234,12 @@ adminAirsidePayouts.openapi(revealBillingAccountNumber, async (c) => {
 	});
 	if (!row) {
 		throw new HTTPException(404, { message: "Billing details not submitted" });
+	}
+	if (row.updatedAt.toISOString() !== c.req.valid("json").updatedAt) {
+		throw new HTTPException(409, {
+			message:
+				"The carrier changed its billing details since you loaded them. Check the current ones, then reveal again.",
+		});
 	}
 	await logPlatformAuditEvent({
 		userId: user.id,

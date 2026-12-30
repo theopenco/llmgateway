@@ -191,19 +191,32 @@ function initialText(saved: BillingDetails | null): Record<TextField, string> {
 	};
 }
 
+/** Someone saved other details while the form was open. */
+function isConflict(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		"status" in error &&
+		error.status === 409
+	);
+}
+
 function BillingDetailsForm({
 	companyId,
-	saved,
-	onSaved,
+	current,
+	onSettled,
 	onCancel,
 }: {
 	companyId: string;
-	saved: BillingDetails | null;
-	onSaved: () => Promise<void>;
+	current: BillingDetails | null;
+	/** Loads the record on file and closes the form. */
+	onSettled: () => Promise<void>;
 	onCancel: () => void;
 }) {
 	const api = useApi();
 	const countryId = useId();
+	// The record this edit starts from, whatever a refetch brings meanwhile.
+	const [saved] = useState(current);
 	const [text, setText] = useState(() => initialText(saved));
 	const [country, setCountry] = useState(saved?.country ?? "");
 	const [paymentMethod, setPaymentMethod] = useState<AirsidePaymentMethod>(
@@ -232,6 +245,7 @@ function BillingDetailsForm({
 
 	const parsed = airsideBillingDetailsInputSchema.safeParse({
 		...text,
+		expectedUpdatedAt: saved?.updatedAt ?? null,
 		country,
 		paymentMethod,
 		bankLocation,
@@ -254,11 +268,15 @@ function BillingDetailsForm({
 		{
 			gcTime: 0,
 			onSuccess: async () => {
-				await onSaved();
+				await onSettled();
 				toast.success("Billing details saved.");
 			},
-			onError: (error: unknown) =>
-				toastApiError(error, "Could not save the billing details."),
+			onError: async (error: unknown) => {
+				toastApiError(error, "Could not save the billing details.");
+				if (isConflict(error)) {
+					await onSettled();
+				}
+			},
 		},
 	);
 
@@ -596,9 +614,9 @@ function OwnerBillingDetails({ company }: { company: AirsideCompany }) {
 				) : editing ? (
 					<BillingDetailsForm
 						companyId={company.id}
-						saved={details}
+						current={details}
 						onCancel={() => setEditing(false)}
-						onSaved={async () => {
+						onSettled={async () => {
 							await Promise.all([
 								queryClient.invalidateQueries({
 									queryKey: api.queryOptions(

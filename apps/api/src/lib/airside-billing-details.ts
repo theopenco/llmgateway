@@ -131,9 +131,10 @@ function accountNumberColumns(
 }
 
 /**
- * Saves a company's billing details. Without a new account number the one on
- * file stays, unless the bank moved between US and non-US: a US account number
- * cannot belong to a SWIFT bank.
+ * Saves a company's billing details. Refuses an edit that started from an older
+ * record: it could pair one bank's fields with another bank's account number.
+ * Without a new account number the one on file stays, unless the bank moved
+ * between US and non-US: a US account number cannot belong to a SWIFT bank.
  */
 export async function saveBillingDetails(
 	providerCompanyId: string,
@@ -146,36 +147,39 @@ export async function saveBillingDetails(
 		await tx.execute(
 			sql`SELECT pg_advisory_xact_lock(hashtext(${`airside-billing-details:${providerCompanyId}`}))`,
 		);
-		if (accountNumber) {
-			const [saved] = await tx
-				.insert(tables.providerCompanyBillingDetails)
-				.values({ providerCompanyId, ...details, ...accountNumber })
-				.onConflictDoUpdate({
-					target: tables.providerCompanyBillingDetails.providerCompanyId,
-					set: { ...details, ...accountNumber, updatedAt: new Date() },
-				})
-				.returning();
-			return saved;
-		}
 		const existing = await tx.query.providerCompanyBillingDetails.findFirst({
 			where: { providerCompanyId: { eq: providerCompanyId } },
-			columns: { bankLocation: true },
+			columns: { bankLocation: true, updatedAt: true },
 		});
-		if (existing?.bankLocation !== input.bankLocation) {
+		if (
+			(existing?.updatedAt.toISOString() ?? null) !== input.expectedUpdatedAt
+		) {
+			throw new HTTPException(409, {
+				message:
+					"The billing details changed since you opened them. Check the current ones, then edit again.",
+			});
+		}
+		if (!accountNumber && existing?.bankLocation !== input.bankLocation) {
 			throw new HTTPException(400, {
 				message: "Enter the account number or IBAN of this bank account.",
 			});
 		}
-		const [saved] = await tx
-			.update(tables.providerCompanyBillingDetails)
-			.set(details)
-			.where(
-				eq(
-					tables.providerCompanyBillingDetails.providerCompanyId,
-					providerCompanyId,
-				),
-			)
-			.returning();
+		const [saved] =
+			accountNumber && !existing
+				? await tx
+						.insert(tables.providerCompanyBillingDetails)
+						.values({ providerCompanyId, ...details, ...accountNumber })
+						.returning()
+				: await tx
+						.update(tables.providerCompanyBillingDetails)
+						.set({ ...details, ...accountNumber })
+						.where(
+							eq(
+								tables.providerCompanyBillingDetails.providerCompanyId,
+								providerCompanyId,
+							),
+						)
+						.returning();
 		return saved;
 	});
 }
