@@ -1294,6 +1294,19 @@ describe("the approval history of the public Airside API", () => {
 		expect(foreign.status).toBe(404);
 	});
 
+	it("does not repeat a filing that is replaced between two pages", async () => {
+		const query = `/filings?listingId=${other.listingId}&limit=1`;
+		const { model } = await change("patch", listing(), { maxRpm: 60 });
+		const first = await read(query);
+		expect(first.filings[0].id).toBe(model.pendingFiling.id);
+		await change("patch", listing(), { maxRpm: 70 });
+		const second = await read(`${query}&cursor=${first.pagination.nextCursor}`);
+		expect(second.filings.map(({ id }: { id: string }) => id)).toEqual([
+			other.liveFilingId,
+		]);
+		expect(second.pagination.hasMore).toBe(false);
+	});
+
 	it("shows a filing of a deleted draft as withdrawn", async () => {
 		await change("delete", `/models/${other.draftId}`);
 		const { filing } = await read(`/filings/${other.draftFilingId}`);

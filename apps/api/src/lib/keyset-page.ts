@@ -51,7 +51,7 @@ type Table = Parameters<
 /** Ids after `cursor`, newest first, at most `limit`. */
 export async function keysetRows(
 	table: Table,
-	{ id, at }: { id: AnyColumn; at: AnyColumn },
+	{ id, at }: { id: AnyColumn; at: AnyColumn | SQL },
 	{
 		where,
 		cursor,

@@ -102,7 +102,7 @@ A model or price change under review shows as `pendingFiling` on the model. A la
 
 ### Filings and approval history
 
-- [`/filings`](/airside_filings_list) lists what was filed for your models, prices and landing fees. A new change to a filing under review withdraws it and files another with a new `id`. The old `id` still works and shows `withdrawn`.
+- [`/filings`](/airside_filings_list) lists what was filed for your models, prices and landing fees. A new change to model details under review withdraws that filing and files another with a new `id`. The old `id` still works and shows `withdrawn`. A price or landing fee under review must be decided first; filing another returns `409`.
 - [`/approval-history`](/airside_approval_history_list) is the record on the console's **Filings** page: every request and decision, also on branding, relisting, certification and your provider itself. It names who asked, the API key they used, who decided, the old and new values, and both notes.
 - `closed` in the history means a request was decided, but the outcome was not recorded. `recordedSince` says when full recording started for your company.
 

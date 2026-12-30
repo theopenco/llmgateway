@@ -115,6 +115,7 @@ import type { AirsideRequester } from "@/lib/airside-approval-records.js";
 import type { PublicFiling } from "@/lib/airside-public.js";
 import type { ServerTypes } from "@/vars.js";
 import type { RouteConfig } from "@hono/zod-openapi";
+import type { AnyColumn } from "@llmgateway/db";
 import type { Context } from "hono";
 
 /**
@@ -1156,7 +1157,7 @@ const archivedFilings = (providerCompanyId: string) =>
 		sql`${history.id} = 'price:' || ${history.subjectId}`,
 	);
 
-/** The company's filings with these ids, archived ones too, in no order. */
+/** The company's filings with these ids. Archived ones come last. */
 async function findFilings(
 	providerCompanyId: string,
 	ids: string[],
@@ -1169,22 +1170,20 @@ async function findFilings(
 		const status = filingOutcome(row);
 		return status === "withdrawn" ? { status, reviewNote: null } : { status };
 	};
-	const [prices, landingFees, archived] = await Promise.all([
+	const [prices, landingFees] = await Promise.all([
 		db.query.providerPriceFiling.findMany({
 			where,
 			with: { draftModel: { columns: { modelName: true, providerId: true } } },
 		}),
 		db.query.providerRoutingFiling.findMany({ where }),
-		db
-			.select()
-			.from(history)
-			.where(
-				and(
-					archivedFilings(providerCompanyId),
-					inArray(history.subjectId, ids),
-				),
-			),
 	]);
+	// Second, so a filing that is archived meanwhile is not missed.
+	const archived = await db
+		.select()
+		.from(history)
+		.where(
+			and(archivedFilings(providerCompanyId), inArray(history.subjectId, ids)),
+		);
 	return [
 		...prices.flatMap((row) =>
 			row.draftModel
@@ -1237,12 +1236,16 @@ v1Airside.openapi(listFilings, async (c) => {
 	const { providerCompanyId } = airsideActor(c);
 	const { status, type, listingId, limit, cursor } = c.req.valid("query");
 	const page = { cursor: readCursor(cursor), limit: limit + 1 };
-	const [priceRows, archivedRows, routingRows] = await Promise.all([
+	// An archived filing keeps its time in milliseconds only. Sorted by more, it
+	// would move, and could come back on the next page.
+	const filedAt = (column: AnyColumn) =>
+		sql`date_trunc('milliseconds', ${column})`;
+	const [priceRows, routingRows] = await Promise.all([
 		type === "landing_fee"
 			? []
 			: keysetRows(
 					priceFiling,
-					{ id: priceFiling.id, at: priceFiling.createdAt },
+					{ id: priceFiling.id, at: filedAt(priceFiling.createdAt) },
 					{
 						where: and(
 							eq(priceFiling.providerCompanyId, providerCompanyId),
@@ -1253,26 +1256,11 @@ v1Airside.openapi(listFilings, async (c) => {
 						...page,
 					},
 				),
-		type === "landing_fee"
-			? []
-			: keysetRows(
-					history,
-					{ id: history.subjectId, at: history.requestedAt },
-					{
-						where: and(
-							archivedFilings(providerCompanyId),
-							status ? eq(history.status, status) : undefined,
-							type ? eq(history.type, ARCHIVED_FILING_TYPES[type]) : undefined,
-							listingId ? eq(history.listingId, listingId) : undefined,
-						),
-						...page,
-					},
-				),
 		(type && type !== "landing_fee") || listingId
 			? []
 			: keysetRows(
 					routingFiling,
-					{ id: routingFiling.id, at: routingFiling.createdAt },
+					{ id: routingFiling.id, at: filedAt(routingFiling.createdAt) },
 					{
 						where: and(
 							eq(routingFiling.providerCompanyId, providerCompanyId),
@@ -1282,8 +1270,29 @@ v1Airside.openapi(listFilings, async (c) => {
 					},
 				),
 	]);
+	// Read after the live filings, so one that is archived meanwhile is found
+	// at least once.
+	const archivedRows =
+		type === "landing_fee"
+			? []
+			: await keysetRows(
+					history,
+					{ id: history.subjectId, at: filedAt(history.requestedAt) },
+					{
+						where: and(
+							archivedFilings(providerCompanyId),
+							status ? eq(history.status, status) : undefined,
+							type ? eq(history.type, ARCHIVED_FILING_TYPES[type]) : undefined,
+							listingId ? eq(history.listingId, listingId) : undefined,
+						),
+						...page,
+					},
+				);
+	const found = new Map(
+		[...priceRows, ...archivedRows, ...routingRows].map((row) => [row.id, row]),
+	);
 	const { rows, pagination } = toPage(
-		[...priceRows, ...archivedRows, ...routingRows].sort((a, b) =>
+		[...found.values()].sort((a, b) =>
 			a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1,
 		),
 		limit,
@@ -1312,9 +1321,10 @@ const getFiling = endpoint(
 );
 
 v1Airside.openapi(getFiling, async (c) => {
-	const [filing] = await findFilings(airsideActor(c).providerCompanyId, [
+	const filings = await findFilings(airsideActor(c).providerCompanyId, [
 		c.req.valid("param").id,
 	]);
+	const filing = filings.at(-1);
 	if (!filing) {
 		throw new HTTPException(404, { message: "Filing not found" });
 	}

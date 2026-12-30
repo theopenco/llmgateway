@@ -212,7 +212,8 @@ export const publicFilingSchema = z.object({
 	type: filingTypeSchema,
 	providerId: z.string(),
 	listingId: z.string().nullable().openapi({
-		description: "The listing it changes. Null for a landing fee.",
+		description:
+			"The listing it changes. Null for a landing fee, and for some filings replaced or withdrawn before this was recorded.",
 	}),
 	modelId: z.string().nullable().openapi({
 		description:
@@ -365,7 +366,7 @@ export const publicApprovalSchema = approvalHistoryItem
 		}),
 		requestedBy: z.string().nullable().openapi({
 			description:
-				"The name of the member who asked, or `LLM Gateway`. Null if it was not recorded.",
+				"The name of the member who asked, `LLM Gateway`, or `Carrier’s model endpoint` for prices synced from your `/v1/models`. Null if it was not recorded.",
 		}),
 		requestedApiKey: z.string().nullable().openapi({
 			description:
