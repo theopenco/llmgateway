@@ -13,6 +13,7 @@ import {
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { getImageConstraintError } from "@/images/image-constraints.js";
 import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
@@ -112,6 +113,13 @@ const listModelsInputSchema = z.object({
 		.describe("Filter by model family (e.g., 'openai', 'anthropic', 'google')"),
 });
 
+// What one request takes at most differs by model, see `getImageConstraintError`.
+const maxImagesPerRequest = Math.max(
+	...(modelsList as readonly ModelDefinition[]).flatMap((model) =>
+		model.providers.map((provider) => provider.maxImagesPerRequest ?? 1),
+	),
+);
+
 const generateImageInputSchema = z.object({
 	prompt: z
 		.string()
@@ -135,10 +143,12 @@ const generateImageInputSchema = z.object({
 	n: z
 		.number()
 		.min(1)
-		.max(4)
+		.max(maxImagesPerRequest)
 		.optional()
 		.default(1)
-		.describe("Number of images to generate (1-4)"),
+		.describe(
+			`Number of images to generate (1-${maxImagesPerRequest}, fewer on some models)`,
+		),
 });
 
 const listImageModelsInputSchema = z.object({});
@@ -484,6 +494,13 @@ function createMcpServer(
 		async (input: GenerateImageInput) => {
 			try {
 				await assertGenerationAllowed();
+				const countError = getImageConstraintError(input.model, {
+					n: input.n,
+					inputImageCount: 0,
+				});
+				if (countError) {
+					throw new Error(countError);
+				}
 				const result = await callChatCompletions({
 					model: input.model,
 					messages: [

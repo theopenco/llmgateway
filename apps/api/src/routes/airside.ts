@@ -21,6 +21,12 @@ import {
 	syncAuditReports,
 } from "@/lib/airside-audit-reports.js";
 import {
+	airsideBillingDetailsSchema,
+	BILLING_DETAILS_OWNERS_ONLY,
+	saveBillingDetails,
+	serializeBillingDetails,
+} from "@/lib/airside-billing-details.js";
+import {
 	ICON_MAX_BYTES,
 	imageDataUrl,
 	LOGO_MAX_BYTES,
@@ -191,6 +197,7 @@ import {
 	providerBaseUrlHasEndpointPath,
 } from "@llmgateway/shared";
 import { AIRSIDE_BILLING_MODES } from "@llmgateway/shared/airside-billing";
+import { airsideBillingDetailsInputSchema } from "@llmgateway/shared/airside-billing-details";
 
 import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 import { getStripe } from "./payments.js";
@@ -416,6 +423,9 @@ const companySchema = z.object({
 	listingInviteCodeUsed: z.boolean(),
 	// When the Airside Terms of Use and Privacy Notice were accepted.
 	termsAcceptedAt: z.string().nullable(),
+	// All a member learns about the billing details; owners read them on their
+	// own endpoint.
+	billingDetailsOnFile: z.boolean(),
 	createdAt: z.string(),
 	claims: z.array(claimSchema),
 });
@@ -1129,6 +1139,7 @@ airside.openapi(listCompanies, async (c) => {
 				with: {
 					claims: { with: { auditReports: AUDIT_REPORT_METADATA } },
 					domains: true,
+					billingDetails: { columns: { id: true } },
 				},
 			},
 		},
@@ -1168,6 +1179,7 @@ airside.openapi(listCompanies, async (c) => {
 						company.paymentStatus === "unpaid" ? feeAmount : null,
 					listingInviteCodeUsed: Boolean(company.listingInviteCode),
 					termsAcceptedAt: company.termsAcceptedAt?.toISOString() ?? null,
+					billingDetailsOnFile: Boolean(company.billingDetails),
 					createdAt: company.createdAt.toISOString(),
 					claims: company.claims
 						// Rejected claims stay visible so the carrier sees the
@@ -1257,6 +1269,7 @@ airside.openapi(createCompany, async (c) => {
 					: null,
 				listingInviteCodeUsed: false,
 				termsAcceptedAt: company.termsAcceptedAt?.toISOString() ?? null,
+				billingDetailsOnFile: false,
 				createdAt: company.createdAt.toISOString(),
 				claims: [],
 			},
@@ -1856,12 +1869,14 @@ airside.openapi(redeemInviteCode, async (c) => {
 // Crew (company members)
 // ---------------------------------------------------------------------------
 
-async function requireCompanyOwnership(userId: string, companyId: string) {
+async function requireCompanyOwnership(
+	userId: string,
+	companyId: string,
+	message = "Only company owners can manage the crew.",
+) {
 	const membership = await requireCompanyMembership(userId, companyId);
 	if (membership.role !== "owner") {
-		throw new HTTPException(403, {
-			message: "Only company owners can manage the crew.",
-		});
+		throw new HTTPException(403, { message });
 	}
 	return membership;
 }
@@ -4847,6 +4862,73 @@ airside.openapi(statsRoute, async (c) => {
 			day: new Date(row.day).toISOString(),
 		})),
 	});
+});
+
+// ---------------------------------------------------------------------------
+// Billing details (where we pay the company)
+// ---------------------------------------------------------------------------
+
+const getBillingDetails = createRoute({
+	method: "get",
+	path: "/companies/{id}/billing-details",
+	request: { params: z.object({ id: z.string() }) },
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						billingDetails: airsideBillingDetailsSchema.nullable(),
+					}),
+				},
+			},
+			description:
+				"The company's billing details, null until submitted. Owners only; the account number is reduced to its last 4 characters.",
+		},
+	},
+});
+
+airside.openapi(getBillingDetails, async (c) => {
+	const user = requireVerifiedUser(c.get("user"));
+	const { id } = c.req.valid("param");
+	await requireCompanyOwnership(user.id, id, BILLING_DETAILS_OWNERS_ONLY);
+	const row = await db.query.providerCompanyBillingDetails.findFirst({
+		where: { providerCompanyId: { eq: id } },
+	});
+	c.header("Cache-Control", "private, no-store");
+	return c.json({ billingDetails: row ? serializeBillingDetails(row) : null });
+});
+
+const putBillingDetails = createRoute({
+	method: "put",
+	path: "/companies/{id}/billing-details",
+	request: {
+		params: z.object({ id: z.string() }),
+		body: {
+			content: {
+				"application/json": { schema: airsideBillingDetailsInputSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({ billingDetails: airsideBillingDetailsSchema }),
+				},
+			},
+			description:
+				"The saved billing details. Omitting accountNumber and iban keeps the number on file.",
+		},
+	},
+});
+
+airside.openapi(putBillingDetails, async (c) => {
+	const user = requireVerifiedUser(c.get("user"));
+	const { id } = c.req.valid("param");
+	await requireCompanyOwnership(user.id, id, BILLING_DETAILS_OWNERS_ONLY);
+	const row = await saveBillingDetails(id, user.id, c.req.valid("json"));
+	c.header("Cache-Control", "private, no-store");
+	return c.json({ billingDetails: serializeBillingDetails(row) });
 });
 
 // ---------------------------------------------------------------------------

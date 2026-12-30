@@ -669,6 +669,13 @@ pub fn chat_body(book: Book, ask: Ask) -> std.bytes.Bytes {
     out
 }
 
+/// More pictures than the model draws at once.
+pub fn too_many(ask: Ask, images: gateway.images_catalogue.Images, now_ms: i64) -> Option<str> {
+    if !(ask.tool is .Image) { return .None }
+    let .Some(.Number(count)) = gateway.value.get(ask.input, "n") else { return .None }
+    gateway.images_request.too_many(images, gateway.value.text_at(ask.input, "model") ?? "", count, now_ms)
+}
+
 /// What a tool says when its chat is refused.
 pub fn chat_refused(status: u16, body: str) -> gateway.value.Value {
     let said = body.clone()

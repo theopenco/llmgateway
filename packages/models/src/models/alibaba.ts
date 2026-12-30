@@ -3460,6 +3460,11 @@ export const alibabaModels = [
 					"1536x2688",
 				],
 				supportsCustomImageSize: true,
+				imagePixelLimits: {
+					minPixels: 262144,
+					maxPixels: 6553600,
+					maxAspectRatio: 8,
+				},
 				maxInputImages: 10,
 				maxImagesPerRequest: 6,
 				supportsImageEdit: true,

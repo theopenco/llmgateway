@@ -317,21 +317,29 @@ priv fn alibaba(root: std.json.DocNode, choices: std.json.DocNode, label: str) -
         served_size: if root.get("usage") is .Some(usage) && text(usage, "output_image_type") is .Some(kind) { size_in(kind) } else { .None }
         id: if gateway.completion.present(root, "request_id") is .Some(id) { .Some(gateway.completion.printed(id)) } else { .None }
     }
-    let .Some(first) = choices.at(0) else { return answer }
-    let .Some(message) = first.get("message") else { return answer }
-    let .Some(parts) = list_of(message, "content") else { return answer }
-    let said: str = ""
+    // Asked for several, the Qwen models put every picture into one choice, Wan answers with one choice for each.
     let has_picture = false
-    let items = parts.elems()
-    while items.next(parts) is .Some(item) {
-        if is_set(item, "image") {
+    let every = choices.elems()
+    while every.next(choices) is .Some(choice) {
+        let .Some(message) = choice.get("message") else { continue }
+        let .Some(parts) = list_of(message, "content") else { continue }
+        let had_one = has_picture
+        let items = parts.elems()
+        while items.next(parts) is .Some(item) {
+            if !is_set(item, "image") { continue }
             push_url(mut answer.pictures, item, "image")?
             has_picture = true
         }
-        if text(item, "text") is .Some(line) { said.push(line) }
+        if has_picture && !had_one && choice.get("finish_reason") is .Some(reason) { answer.finish_reason = reason.as_str() }
     }
-    if first.get("finish_reason") is .Some(reason) { answer.finish_reason = reason.as_str() }
     if !has_picture {
+        let .Some(first) = choices.at(0) else { return answer }
+        let .Some(message) = first.get("message") else { return answer }
+        let .Some(parts) = list_of(message, "content") else { return answer }
+        let said: str = ""
+        let items = parts.elems()
+        while items.next(parts) is .Some(item) { if text(item, "text") is .Some(line) { said.push(line) } }
+        if first.get("finish_reason") is .Some(reason) { answer.finish_reason = reason.as_str() }
         if said.len() > 0 { answer.content = .Some(said) }
         return answer
     }

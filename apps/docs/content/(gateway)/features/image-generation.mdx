@@ -955,7 +955,7 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 | `seed`       | integer | Random seed for reproducible generation                                                          |
 | `background` | string  | Qwen Image 3.5 only: `"transparent"` returns an RGBA PNG. Name the parts to keep in the prompt   |
 
-Qwen Image 3.5 takes any `WIDTHxHEIGHT` size from 512x512 to 2048x2048 total pixels with an aspect ratio between 1:8 and 8:1. An output of up to 2.25 megapixels bills at the 1K price, a larger one at the 2K price. Each reference image bills separately. Without a size the model picks one and can serve 2K. It has no `mask`, region or negative prompt parameter through LLM Gateway: describe the area to change in the prompt.
+Qwen Image 3.5 takes any `WIDTHxHEIGHT` size with an aspect ratio between 1:8 and 8:1. Alibaba documents 512x512 to 2048x2048 total pixels and currently accepts up to 2560x2560. LLM Gateway answers a size outside those limits, more than 6 images, more than 10 reference images, or `background: "transparent"` with a format other than `png` with a `400`, before the paid call. An output of up to 2.25 megapixels bills at the 1K price, a larger one at the 2K price. Each reference image bills separately. Without a size the model picks one and can serve 2K. It has no `mask`, region or negative prompt parameter through LLM Gateway: describe the area to change in the prompt.
 
 Available Alibaba models (see the [models page](https://llmgateway.io/models?filters=1&imageGeneration=true) for current pricing):
 

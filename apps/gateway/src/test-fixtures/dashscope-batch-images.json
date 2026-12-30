@@ -1,0 +1,182 @@
+{
+	"qwen-image-3.5-n2": {
+		"request_id": "request-qwen-image-3.5-n2",
+		"output": {
+			"choices": [
+				{
+					"message": {
+						"content": [
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.5-n2-1.png"
+							},
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.5-n2-2.png"
+							}
+						],
+						"role": "assistant"
+					},
+					"finish_reason": "stop"
+				}
+			],
+			"rewrite_status": "not_use"
+		},
+		"usage": {
+			"output_height": 1024,
+			"output_width": 1024,
+			"input_image_count": 0,
+			"input_image_type": "qima_input_1k",
+			"output_image_count": 2,
+			"output_image_type": "qima_output_1k"
+		}
+	},
+	"qwen-image-3.5-n6": {
+		"request_id": "request-qwen-image-3.5-n6",
+		"output": {
+			"choices": [
+				{
+					"message": {
+						"content": [
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.5-n6-1.png"
+							},
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.5-n6-2.png"
+							},
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.5-n6-3.png"
+							},
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.5-n6-4.png"
+							},
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.5-n6-5.png"
+							},
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.5-n6-6.png"
+							}
+						],
+						"role": "assistant"
+					},
+					"finish_reason": "stop"
+				}
+			],
+			"rewrite_status": "success"
+		},
+		"usage": {
+			"output_height": 1024,
+			"output_width": 1024,
+			"input_image_count": 0,
+			"input_image_type": "qima_input_1k",
+			"output_image_count": 6,
+			"output_image_type": "qima_output_1k"
+		}
+	},
+	"qwen-image-3.0-n2": {
+		"request_id": "request-qwen-image-3.0-n2",
+		"output": {
+			"choices": [
+				{
+					"message": {
+						"content": [
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.0-n2-1.png"
+							},
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-3.0-n2-2.png"
+							}
+						],
+						"role": "assistant"
+					},
+					"finish_reason": "stop"
+				}
+			],
+			"rewrite_status": "success"
+		},
+		"usage": {
+			"output_height": 512,
+			"output_width": 512,
+			"input_image_count": 0,
+			"input_image_type": "qima_input_1k",
+			"output_image_count": 2,
+			"output_image_type": "qima_output_1k"
+		}
+	},
+	"qwen-image-2.1-turbo-n2": {
+		"request_id": "request-qwen-image-2.1-turbo-n2",
+		"output": {
+			"choices": [
+				{
+					"message": {
+						"content": [
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-2.1-turbo-n2-1.png"
+							},
+							{
+								"type": "image",
+								"image": "https://dashscope.example/qwen-image-2.1-turbo-n2-2.png"
+							}
+						],
+						"role": "assistant"
+					},
+					"finish_reason": "stop"
+				}
+			],
+			"rewrite_status": "success"
+		},
+		"usage": {
+			"width": 512,
+			"height": 512,
+			"image_count": 2
+		}
+	},
+	"wan2.7-image-n2": {
+		"request_id": "request-wan2.7-image-n2",
+		"output": {
+			"choices": [
+				{
+					"message": {
+						"role": "assistant",
+						"content": [
+							{
+								"type": "image",
+								"image": "https://dashscope.example/wan2.7-image-n2-1.png"
+							}
+						]
+					},
+					"finish_reason": "stop"
+				},
+				{
+					"message": {
+						"role": "assistant",
+						"content": [
+							{
+								"type": "image",
+								"image": "https://dashscope.example/wan2.7-image-n2-2.png"
+							}
+						]
+					},
+					"finish_reason": "stop"
+				}
+			],
+			"finished": true
+		},
+		"usage": {
+			"image_count": 2,
+			"input_tokens": 56,
+			"output_tokens": 4,
+			"total_tokens": 60,
+			"size": "1024*1024"
+		}
+	}
+}

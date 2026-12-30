@@ -975,6 +975,16 @@ export interface ProviderModelMapping {
 	 */
 	maxImagesPerRequest?: number;
 	/**
+	 * Bounds of a `WIDTHxHEIGHT` size. The gateway refuses anything outside
+	 * before calling the provider, and takes no other kind of size.
+	 */
+	imagePixelLimits?: {
+		minPixels: number;
+		maxPixels: number;
+		/** Longer side divided by the shorter one. */
+		maxAspectRatio: number;
+	};
+	/**
 	 * Whether `background: "transparent"` returns an image with transparency.
 	 */
 	supportsTransparentBackground?: boolean;

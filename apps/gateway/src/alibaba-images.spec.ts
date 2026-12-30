@@ -1,0 +1,133 @@
+import { beforeEach, describe, expect, test } from "vitest";
+
+import { app } from "@/app.js";
+import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
+import { readFixtureImageDataUrl } from "@/test-utils/image-fixture.js";
+import { takeDashScopeImageRequests } from "@/test-utils/mock-openai-server.js";
+import { waitForLogs } from "@/test-utils/test-helpers.js";
+
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { db, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+
+describe("alibaba images", () => {
+	const harness = createGatewayApiTestHarness();
+
+	beforeEach(async () => {
+		takeDashScopeImageRequests();
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-id",
+			...encryptProviderKeyForStorage(
+				"provider-token",
+				"provider-key-id",
+				"org-id",
+			),
+			provider: "alibaba",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+	});
+
+	async function post(path: string, body: unknown) {
+		const res = await app.request(path, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify(body),
+		});
+		return { status: res.status, json: (await res.json()) as any };
+	}
+
+	test.each([
+		["qwen-image-3.5", "qwen-image-3.5-n2", 2, 0.024],
+		["qwen-image-3.5", "qwen-image-3.5-n6", 6, 0.072],
+		["qwen-image-3.5", "qwen-image-3.5-n6:fail", 5, 0.06],
+		["qwen-image-3.0", "qwen-image-3.0-n2", 2, 0.06],
+		["qwen-image-2.1-turbo", "qwen-image-2.1-turbo-n2", 2, 0.032],
+		["wan-2-7-image", "wan2.7-image-n2", 2, 0.06],
+		["wan-2-7-image", "wan2.7-image-n2:fail", 1, 0.03],
+	])("%s returns and bills %s", async (model, batch, images, cost) => {
+		const { status, json } = await post("/v1/images/generations", {
+			model: `alibaba/${model}`,
+			prompt: `MOCK_IMAGE_BATCH:${batch}`,
+			size: "1024x1024",
+			n: images,
+		});
+		expect(status).toBe(200);
+		expect(json.data).toHaveLength(images);
+		expect(json.usage.cost).toBeCloseTo(cost, 10);
+		const [log] = await waitForLogs(1);
+		expect(Number(log.cost)).toBeCloseTo(cost, 10);
+		// Asked for variations in the prompt too, each image becomes a collage.
+		const [sent] = takeDashScopeImageRequests();
+		expect(sent.parameters.n).toBe(images);
+		expect(JSON.stringify(sent.input)).not.toContain("variations");
+	});
+
+	test.each([
+		["size", { size: "4096x4096" }, "262144 to 6553600 pixels"],
+		["aspect ratio", { size: "5400x600" }, "aspect ratios from 1:8 to 8:1"],
+		[
+			"format",
+			{ background: "transparent", output_format: "jpeg" },
+			"returns transparent images as PNG",
+		],
+	])(
+		"refuses a wrong %s on both image endpoints",
+		async (_, fields, reason) => {
+			const request = {
+				model: "alibaba/qwen-image-3.5",
+				prompt: "MOCK_IMAGE_BATCH:qwen-image-3.5-n2",
+				...fields,
+			};
+			for (const [path, body] of [
+				["/v1/images/generations", request],
+				[
+					"/v1/images/edits",
+					{ ...request, images: [{ image_url: readFixtureImageDataUrl() }] },
+				],
+			] as const) {
+				const { status, json } = await post(path, body);
+				expect(status).toBe(400);
+				expect(JSON.stringify(json)).toContain(reason);
+			}
+			expect(takeDashScopeImageRequests()).toEqual([]);
+		},
+	);
+
+	test.each([
+		["images", { n: 7 }, 1, "at most 6 images per request"],
+		["references", {}, 11, "accepts at most 10 input images"],
+		["pixels", { image_size: "4096x4096" }, 1, "262144 to 6553600 pixels"],
+	])("refuses too many %s in chat", async (_, image_config, count, reason) => {
+		const { status, json } = await post("/v1/chat/completions", {
+			model: "alibaba/qwen-image-3.5",
+			messages: [
+				{
+					role: "user",
+					content: [
+						...Array.from({ length: count }, () => ({
+							type: "image_url",
+							image_url: { url: readFixtureImageDataUrl() },
+						})),
+						{ type: "text", text: "MOCK_IMAGE_BATCH:qwen-image-3.5-n2" },
+					],
+				},
+			],
+			image_config,
+		});
+		expect(status).toBe(400);
+		expect(JSON.stringify(json)).toContain(reason);
+		expect(takeDashScopeImageRequests()).toEqual([]);
+	});
+});

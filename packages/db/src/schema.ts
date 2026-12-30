@@ -6142,6 +6142,8 @@ export const platformAuditLogActions = [
 	"organization.block_reason.update",
 	// Master switch for forwarding organizations to the Blood gateway.
 	"blood_gateway_settings.update",
+	// Full bank account number of an Airside carrier shown to a platform admin.
+	"airside_billing_details.reveal",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -6244,6 +6246,12 @@ export interface BloodGatewaySettingsAuditMetadata {
 	enabled: boolean;
 }
 
+/** Metadata of an `airside_billing_details.reveal` entry. Never bank data. */
+export interface AirsideBillingDetailsAuditMetadata {
+	actorEmail: string;
+	providerCompanyId: string;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -6268,6 +6276,7 @@ export const platformAuditLog = snakeCase.table(
 			| AbuseReportAuditMetadata
 			| ContentFilterSettingsAuditMetadata
 			| BloodGatewaySettingsAuditMetadata
+			| AirsideBillingDetailsAuditMetadata
 		>(),
 	},
 	(table) => [
@@ -6969,6 +6978,54 @@ export const providerCompanyMember = snakeCase.table(
 			table.userId,
 		),
 		index("provider_company_member_user_idx").on(table.userId),
+	],
+);
+
+// Where we pay an Airside carrier (USD). Owned by the company, so it survives an
+// ownership transfer. `accountNumberCiphertext` holds the account number or
+// IBAN, encrypted in apps/api/src/lib/airside-billing-details.ts.
+export const providerCompanyBillingDetails = snakeCase.table(
+	"provider_company_billing_details",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerCompanyId: text()
+			.notNull()
+			.references(() => providerCompany.id, { onDelete: "cascade" }),
+		updatedBy: text().references(() => user.id, { onDelete: "set null" }),
+		legalName: text().notNull(),
+		addressLine1: text().notNull(),
+		addressLine2: text(),
+		city: text().notNull(),
+		state: text(),
+		postalCode: text(),
+		// ISO 3166-1 alpha-2.
+		country: text().notNull(),
+		paymentMethod: text({ enum: ["ach", "wire"] }).notNull(),
+		bankLocation: text({ enum: ["us", "international"] }).notNull(),
+		accountHolderName: text().notNull(),
+		bankName: text().notNull(),
+		// ACH only.
+		accountType: text({ enum: ["checking", "savings"] }),
+		// US banks.
+		routingNumber: text(),
+		// Non-US banks.
+		swiftBic: text(),
+		bankAddress: text(),
+		intermediaryBankName: text(),
+		intermediarySwiftBic: text(),
+		accountNumberKind: text({ enum: ["account_number", "iban"] }).notNull(),
+		accountNumberCiphertext: text().notNull(),
+		accountNumberLast4: text().notNull(),
+	},
+	(table) => [
+		uniqueIndex("provider_company_billing_details_company_uidx").on(
+			table.providerCompanyId,
+		),
 	],
 );
 

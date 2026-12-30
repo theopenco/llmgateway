@@ -281,7 +281,9 @@ them. Authentication checks every retained entry, while new hashes use the
 first entry. Removing an old entry makes its provider credentials undecryptable
 and its remaining hashes unusable. Preserved [flagged content](/features/data-retention#flagged-content)
 is encrypted with the same keyring and is not re-encrypted, so keep an old
-entry until those copies expire (up to a year after a report).
+entry until those copies expire (up to a year after a report). Bank account
+numbers in Airside billing details are not re-encrypted either: removing the
+entry that encrypted one loses it until the carrier's owner enters it again.
 
 ## Multiple API keys and load balancing
 
