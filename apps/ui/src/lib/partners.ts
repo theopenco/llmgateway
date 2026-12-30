@@ -166,8 +166,10 @@ export function getPartnerSchemas({
 }
 
 export function hasZeroRetention(provider: ApiProvider | undefined): boolean {
-	return /^(0 days|zero data retention)$/i.test(
-		provider?.airsideProfile?.dataPolicy?.retentionPeriod ?? "",
+	const policy = provider?.airsideProfile?.dataPolicy;
+	return (
+		policy?.promptLogging === false &&
+		/^(0 days|zero data retention)$/i.test(policy.retentionPeriod ?? "")
 	);
 }
 
