@@ -2,12 +2,14 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { recordAuditUpload } from "@/lib/airside-approval-records.js";
 import {
 	type AdminAuditReport,
 	adminAuditReportsByClaim,
 	adminAuditReportSchema,
 	auditReportKindSchema,
 	auditReportResponse,
+	auditUploadColumns,
 	missingAuditReports,
 } from "@/lib/airside-audit-reports.js";
 import {
@@ -29,7 +31,7 @@ import {
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
-import { and, db, eq, tables } from "@llmgateway/db";
+import { and, db, eq, inArray, sql, tables } from "@llmgateway/db";
 import { providers as catalogueProviders } from "@llmgateway/models";
 
 import type { ServerTypes } from "@/vars.js";
@@ -317,8 +319,6 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 		attested: reviewed,
 		auditReportIds,
 	} = c.req.valid("json");
-	const issuedAt = new Date();
-	const certificateNumber = newCertificateNumber(issuedAt);
 	await db.transaction(async (tx) => {
 		// Lock the claim so a concurrent carrier profile edit either lands
 		// before this check (and is rejected as unreviewed) or waits for it.
@@ -349,7 +349,7 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 			});
 		}
 		const reports = await tx
-			.select({ id: tables.providerAuditReport.id })
+			.select(auditUploadColumns)
 			.from(tables.providerAuditReport)
 			.where(eq(tables.providerAuditReport.providerClaimId, claim.id));
 		if (
@@ -361,6 +361,8 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 					"The carrier changed its audit reports since you opened the review. Reload and review them again.",
 			});
 		}
+		const issuedAt = new Date();
+		const certificateNumber = newCertificateNumber(issuedAt);
 		await tx
 			.update(tables.providerCertification)
 			.set({
@@ -375,6 +377,29 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 					eq(tables.providerCertification.status, "active"),
 				),
 			);
+		// Link each upload to its first certificate only, even if a renewal reuses the report.
+		if (reports.length) {
+			for (const report of reports) {
+				await recordAuditUpload(tx, claim, report);
+			}
+			const history = tables.providerApprovalHistory;
+			await tx
+				.update(history)
+				.set({
+					newValue: sql`${history.newValue} || jsonb_build_object('certificate', ${certificateNumber}::text)`,
+				})
+				.where(
+					and(
+						eq(history.providerCompanyId, claim.providerCompanyId),
+						eq(history.providerId, claim.providerId),
+						eq(history.type, "audit_report"),
+						inArray(history.subjectId, auditReportIds),
+						sql`${history.newValue}->>'certificate' IS NULL`,
+						sql`NOT EXISTS (SELECT 1 FROM provider_certification prior
+							WHERE prior.provider_claim_id = ${claim.id} AND prior.issued_at >= ${history.requestedAt})`,
+					),
+				);
+		}
 		await tx.insert(tables.providerCertification).values({
 			providerClaimId: claim.id,
 			providerId: claim.providerId,

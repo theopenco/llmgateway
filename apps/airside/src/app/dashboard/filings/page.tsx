@@ -12,6 +12,11 @@ import { APPROVAL_TYPES } from "@/lib/approval-history-labels";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
 import { formatPerMillion, formatRegionalPrices } from "@/lib/format";
 
+import {
+	AUDIT_REPORT_LABELS,
+	type AuditReportKind,
+} from "@llmgateway/shared/airside-audit-reports";
+
 import type { paths } from "@/lib/api/v1";
 
 type Filings = paths["/airside/filings"]["get"];
@@ -28,6 +33,8 @@ const STATUSES = {
 	rejected: { label: "Rejected", variant: "destructive" },
 	withdrawn: { label: "Withdrawn", variant: "outline" },
 	revoked: { label: "Revoked", variant: "destructive" },
+	superseded: { label: "Superseded", variant: "outline" },
+	uploaded: { label: "Uploaded", variant: "secondary" },
 	closed: { label: "Closed · outcome unavailable", variant: "outline" },
 } as const;
 
@@ -68,6 +75,9 @@ function formatValue(key: string, value: unknown): string {
 		return value ? "Yes" : "No";
 	}
 	if (typeof value === "string") {
+		if (key === "reportType" && Object.hasOwn(AUDIT_REPORT_LABELS, value)) {
+			return AUDIT_REPORT_LABELS[value as AuditReportKind];
+		}
 		if (key === "landingFee" || key === "trafficDiscount") {
 			return new Intl.NumberFormat("en", {
 				style: "percent",
@@ -135,6 +145,7 @@ function ApiKeyName({ name }: { name: string | null }) {
 
 function HistoryEntry({ filing }: { filing: Filing }) {
 	const { label, variant } = STATUSES[filing.status];
+	const upload = filing.type === "audit_report";
 	return (
 		<li className="border-border bg-card grid min-w-0 gap-4 rounded-xl border p-4 sm:p-5">
 			<div className="flex flex-wrap items-start justify-between gap-2">
@@ -159,7 +170,7 @@ function HistoryEntry({ filing }: { filing: Filing }) {
 			<dl className="grid gap-3 text-sm sm:grid-cols-2">
 				<div>
 					<dt className="text-muted-foreground text-xs font-semibold">
-						Requested
+						{upload ? "Uploaded" : "Requested"}
 					</dt>
 					<dd>
 						<DateTime value={filing.requestedAt} />
@@ -171,27 +182,38 @@ function HistoryEntry({ filing }: { filing: Filing }) {
 						<ApiKeyName name={filing.requestedApiKey} />
 					</dd>
 				</div>
-				<div>
-					<dt className="text-muted-foreground text-xs font-semibold">
-						Decided
-					</dt>
-					<dd>
-						{filing.status === "pending" ? (
-							"Awaiting a decision"
-						) : (
-							<DateTime value={filing.decidedAt} />
-						)}
-						{filing.decidedBy && (
-							<span className="block">{filing.decidedBy}</span>
-						)}
-						<ApiKeyName name={filing.decidedApiKey} />
-					</dd>
-				</div>
+				{upload ? (
+					<div>
+						<dt className="text-muted-foreground text-xs font-semibold">
+							Report type
+						</dt>
+						<dd>{formatValue("reportType", filing.newValue?.reportType)}</dd>
+					</div>
+				) : (
+					<div>
+						<dt className="text-muted-foreground text-xs font-semibold">
+							Decided
+						</dt>
+						<dd>
+							{filing.status === "pending" ? (
+								"Awaiting a decision"
+							) : (
+								<DateTime value={filing.decidedAt} />
+							)}
+							{filing.decidedBy && (
+								<span className="block">{filing.decidedBy}</span>
+							)}
+							<ApiKeyName name={filing.decidedApiKey} />
+						</dd>
+					</div>
+				)}
 			</dl>
-			<div className="border-border grid gap-4 border-t pt-3 sm:grid-cols-2">
-				<Values label="Previous value" value={filing.oldValue} />
-				<Values label="Requested or applied value" value={filing.newValue} />
-			</div>
+			{!upload && (
+				<div className="border-border grid gap-4 border-t pt-3 sm:grid-cols-2">
+					<Values label="Previous value" value={filing.oldValue} />
+					<Values label="Requested or applied value" value={filing.newValue} />
+				</div>
+			)}
 			{filing.requestNote && (
 				<p className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
 					<span className="text-muted-foreground font-semibold">

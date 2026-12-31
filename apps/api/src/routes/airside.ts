@@ -18,7 +18,10 @@ import {
 	approvalHistoryQuery,
 	listAirsideApprovalHistory,
 } from "@/lib/airside-approval-history.js";
-import { recordBrandingRequest } from "@/lib/airside-approval-records.js";
+import {
+	recordAuditUpload,
+	recordBrandingRequest,
+} from "@/lib/airside-approval-records.js";
 import {
 	assertNoAuditedCertifications,
 	AUDIT_REPORT_METADATA,
@@ -2219,13 +2222,16 @@ airside.openapi(updateClaimProfile, async (c) => {
 					profileUpdatedAt: new Date(),
 				}
 			: {};
-		await syncAuditReports(tx, {
+		const changedReports = await syncAuditReports(tx, {
 			claimId: id,
 			profile: effectiveCarrierProfile({ ...claim, ...changes }),
 			stated: body,
 			attached,
 			uploadedBy: user.id,
 		});
+		for (const report of changedReports) {
+			await recordAuditUpload(tx, claim, report);
+		}
 		if (edited) {
 			await tx
 				.update(tables.providerClaim)

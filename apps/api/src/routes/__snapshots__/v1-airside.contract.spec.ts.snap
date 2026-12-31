@@ -300,8 +300,8 @@ path id: string
 
 exports[`the contract of the public Airside API > 'GET /approval-history' 1`] = `
 "airside_approval_history_list (read)
-query type?: string {"enum":["claim","claim_revocation","new_model","prices","model_details","landing_fee","branding","delisting","relisting","certification","provider_key","provider_settings","company_settings","ownership"]}
-query status?: string {"enum":["pending","approved","rejected","withdrawn","revoked","closed"]}
+query type?: string {"enum":["claim","claim_revocation","new_model","prices","model_details","landing_fee","branding","delisting","relisting","certification","provider_key","provider_settings","company_settings","ownership","audit_report"]}
+query status?: string {"enum":["pending","approved","rejected","withdrawn","revoked","closed","uploaded","superseded"]}
 query from?: string {"maxLength":40,"format":"date-time"}
 query to?: string {"maxLength":40,"format":"date-time"}
 query limit?: integer {"minimum":1,"maximum":100,"default":50}
@@ -311,8 +311,8 @@ query cursor?: string {"maxLength":500}
 200 application/json.approvals[]: object
 200 application/json.approvals[].id: string
 200 application/json.approvals[].filingId: string | null
-200 application/json.approvals[].type: string {"enum":["claim","claim_revocation","new_model","prices","model_details","landing_fee","branding","delisting","relisting","certification","provider_key","provider_settings","company_settings","ownership"]}
-200 application/json.approvals[].status: string {"enum":["pending","approved","rejected","withdrawn","revoked","closed"]}
+200 application/json.approvals[].type: string {"enum":["claim","claim_revocation","new_model","prices","model_details","landing_fee","branding","delisting","relisting","certification","provider_key","provider_settings","company_settings","ownership","audit_report"]}
+200 application/json.approvals[].status: string {"enum":["pending","approved","rejected","withdrawn","revoked","closed","uploaded","superseded"]}
 200 application/json.approvals[].providerId: string | null
 200 application/json.approvals[].modelId: string | null
 200 application/json.approvals[].requestedAt: string | null

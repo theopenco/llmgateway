@@ -26,6 +26,16 @@ export type AuditReportMetadata = Omit<AuditReportRow, "content">;
 
 export const AUDIT_REPORT_METADATA = { columns: { content: false } } as const;
 
+export const auditUploadColumns: Pick<
+	typeof tables.providerAuditReport,
+	"id" | "kind" | "createdAt" | "uploadedBy"
+> = {
+	id: tables.providerAuditReport.id,
+	kind: tables.providerAuditReport.kind,
+	createdAt: tables.providerAuditReport.createdAt,
+	uploadedBy: tables.providerAuditReport.uploadedBy,
+};
+
 const BASE64_BYTES_PER_GROUP = 3;
 const BASE64_CHARS_PER_GROUP = 4;
 const MAX_AUDIT_REPORT_BASE64_CHARS =
@@ -218,7 +228,7 @@ export async function syncAuditReports(
 		attached: AttachedReport[];
 		uploadedBy: string;
 	},
-): Promise<void> {
+) {
 	const report = tables.providerAuditReport;
 	const required = requiredReports(save.profile);
 	for (const { kind } of save.attached) {
@@ -229,31 +239,34 @@ export async function syncAuditReports(
 		}
 	}
 	const onFile = await tx
-		.select({ kind: report.kind })
+		.select(auditUploadColumns)
 		.from(report)
 		.where(eq(report.providerClaimId, save.claimId));
 	assertNothingMissing(
 		missingAuditReports(save.stated, [...onFile, ...save.attached]),
 	);
-	const outdated = onFile
-		.map(({ kind }) => kind)
-		.filter(
-			(kind) =>
-				!required.includes(kind) ||
-				save.attached.some((attached) => attached.kind === kind),
-		);
-	if (outdated.length > 0) {
-		await tx
-			.delete(report)
-			.where(
-				and(
-					eq(report.providerClaimId, save.claimId),
-					inArray(report.kind, outdated),
+	const removed = onFile.filter(
+		({ kind }) =>
+			!required.includes(kind) ||
+			save.attached.some((attached) => attached.kind === kind),
+	);
+	if (removed.length > 0) {
+		await tx.delete(report).where(
+			and(
+				eq(report.providerClaimId, save.claimId),
+				inArray(
+					report.id,
+					removed.map(({ id }) => id),
 				),
-			);
+			),
+		);
 	}
-	if (save.attached.length > 0) {
-		await tx.insert(report).values(
+	if (!save.attached.length) {
+		return removed;
+	}
+	const uploaded = await tx
+		.insert(report)
+		.values(
 			save.attached.map(({ kind, fileName, content }) => ({
 				providerClaimId: save.claimId,
 				kind,
@@ -262,8 +275,9 @@ export async function syncAuditReports(
 				content,
 				uploadedBy: save.uploadedBy,
 			})),
-		);
-	}
+		)
+		.returning(auditUploadColumns);
+	return [...removed, ...uploaded];
 }
 
 const HEADER_UNSAFE_CHARS = /['()*]/g;

@@ -7892,6 +7892,7 @@ export const providerApprovalHistory = snakeCase.table(
 			enum: [
 				"claim",
 				"claim_revocation",
+				"audit_report",
 				"listing",
 				"price",
 				"metadata",
@@ -7912,6 +7913,7 @@ export const providerApprovalHistory = snakeCase.table(
 				"withdrawn",
 				"revoked",
 				"closed",
+				"uploaded",
 			],
 		}).notNull(),
 		requestedAt: timestamp(),

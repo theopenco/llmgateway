@@ -191,6 +191,48 @@ describe("audit reports behind carrier certifications", () => {
 		});
 	});
 
+	it("records only the type, time and sender of each upload, even after replacement or removal", async () => {
+		const reports = {
+			soc2_type2: attach(pdf("Private audit"), "confidential.pdf"),
+			iso27001: attach(pdf("Private certificate")),
+		};
+		const first = await saved({
+			soc2: 2,
+			iso27001: true,
+			auditReports: reports,
+		});
+		await saved({ gdpr: true });
+		const next = await saved({ auditReports: { iso27001: reports.iso27001 } });
+		await saved({ soc2: 0, iso27001: false });
+		const response = await get(
+			`/airside/filings?providerCompanyId=${COMPANY_ID}&type=audit_report`,
+		);
+		expect(response.status).toBe(200);
+		const { items } = await response.json();
+		expect(items).toHaveLength(3);
+		for (const report of [
+			...first.auditReports,
+			...next.auditReports.filter((item) => item.kind === "iso27001"),
+		]) {
+			expect(items).toContainEqual(
+				expect.objectContaining({
+					status: "uploaded",
+					requestedBy: "Test User",
+					requestedAt: report.uploadedAt.replace("Z", "000Z"),
+					newValue: { reportType: report.kind },
+					decidedAt: null,
+					decidedBy: null,
+				}),
+			);
+			expect(JSON.stringify(items)).not.toContain(report.id);
+		}
+		const stored = await db.query.providerApprovalHistory.findMany();
+		expect(stored).toHaveLength(3);
+		expect(JSON.stringify([stored, items])).not.toMatch(
+			/\.pdf|Private|fileName|content|JVBER/,
+		);
+	});
+
 	it("needs the report of the type that is stated", async () => {
 		await saved({
 			soc2: 1,
@@ -211,6 +253,7 @@ describe("audit reports behind carrier certifications", () => {
 		expect((await listed()).auditReports).toMatchObject([
 			{ kind: "soc2_type1" },
 		]);
+		expect(await db.$count(tables.providerApprovalHistory)).toBe(1);
 
 		const upgraded = await saved({
 			soc2: 2,
@@ -461,6 +504,13 @@ describe("audit reports behind carrier certifications", () => {
 			.delete(tables.providerCompanyMember)
 			.where(eq(tables.providerCompanyMember.userId, "test-user-id"));
 		expect((await get(crewPath)).status).toBe(404);
+		expect(
+			(
+				await get(
+					`/airside/filings?providerCompanyId=${COMPANY_ID}&type=audit_report`,
+				)
+			).status,
+		).toBe(404);
 
 		for (const role of ["SUPPORT", "VIEWER"]) {
 			vi.stubEnv(`ADMIN_${role}_EMAILS`, "admin@example.com");

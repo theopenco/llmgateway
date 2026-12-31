@@ -14,6 +14,7 @@ export const APPROVAL_TYPES = {
 	delisting: "Delisting",
 	relisting: "Relisting",
 	certification: "Certification",
+	audit_report: "Audit report",
 	provider_key: "Provider credential",
 	carrier_settings: "Carrier settings",
 	company_settings: "Company settings",

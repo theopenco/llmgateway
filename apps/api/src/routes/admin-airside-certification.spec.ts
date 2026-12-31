@@ -70,8 +70,9 @@ describe("Airworthy certification", () => {
 	const certify = (
 		attested: Record<string, unknown> = REVIEWED,
 		auditReportIds?: string[],
+		claimId = CLAIM_ID,
 	) =>
-		app.request(`/admin/airside/claims/${CLAIM_ID}/certification`, {
+		app.request(`/admin/airside/claims/${claimId}/certification`, {
 			method: "POST",
 			headers: { Cookie: cookie, "Content-Type": "application/json" },
 			body: JSON.stringify({
@@ -208,6 +209,7 @@ describe("Airworthy certification", () => {
 						status,
 						decidedAt: expect.any(String),
 						decidedBy: "LLM Gateway",
+						requestedAt: null,
 						requestedBy: "LLM Gateway",
 						note: null,
 					}),
@@ -248,6 +250,50 @@ describe("Airworthy certification", () => {
 		}
 		expect((await adminCarrier())?.certification).toBeNull();
 		expect((await certify(REVIEWED, ["report-2026"])).status).toBe(200);
+	});
+
+	test("keeps a legacy upload's identity and date on first issue, not on renewal", async () => {
+		await fileReport("legacy");
+		const uploads = () =>
+			listAirsideApprovalHistory(COMPANY_ID, { type: "audit_report" });
+		const [before] = (await uploads()).items;
+		expect(before).toMatchObject({
+			requestedBy: null,
+			requestedAt: expect.any(String),
+			newValue: { reportType: "soc2_type2" },
+		});
+		const issue = () => certify(REVIEWED, ["legacy"]);
+		expect((await issue()).status).toBe(200);
+		expect((await issue()).status).toBe(200);
+		expect((await uploads()).items).toMatchObject([
+			{ id: before.id, requestedAt: before.requestedAt },
+		]);
+		const { items } = await listAirsideApprovalHistory(COMPANY_ID, {
+			type: "certification",
+			status: "approved",
+		});
+		expect(items).toMatchObject([
+			{ requestedAt: null },
+			{ requestedAt: before.requestedAt, requestedBy: null },
+		]);
+	});
+
+	test("recognizes a replacement after the same company reclaims its provider", async () => {
+		expect((await certify()).status).toBe(200);
+		const [previous] = await db
+			.update(tables.providerClaim)
+			.set({ status: "revoked" })
+			.where(eq(tables.providerClaim.id, CLAIM_ID))
+			.returning();
+		const [current] = await db
+			.insert(tables.providerClaim)
+			.values({ ...previous, id: undefined, status: "active" })
+			.returning();
+		expect((await certify(REVIEWED, [], current.id)).status).toBe(200);
+		expect(
+			(await listAirsideApprovalHistory(COMPANY_ID, { status: "superseded" }))
+				.items,
+		).toHaveLength(1);
 	});
 
 	test("hides the stamp once the carrier changes an attested claim", async () => {
@@ -334,6 +380,24 @@ describe("Airworthy certification", () => {
 			where: { providerId: { eq: CARRIER_ID }, status: { eq: "active" } },
 		});
 		expect(active).toHaveLength(1);
+		const history = (status: "superseded" | "revoked") =>
+			listAirsideApprovalHistory(COMPANY_ID, { type: "certification", status });
+		expect((await history("revoked")).items).toEqual([]);
+		expect((await history("superseded")).items).toMatchObject([
+			{
+				id: `certificate-revoked:${first!.id}`,
+				oldValue: { certificate: first!.certificateNumber },
+				newValue: { status: "superseded" },
+				note: null,
+			},
+		]);
+		expect((await revoke(second.certification!.id)).status).toBe(200);
+		expect((await history("revoked")).items).toMatchObject([
+			{
+				oldValue: { certificate: second.certification!.certificateNumber },
+				newValue: { status: "revoked" },
+			},
+		]);
 	});
 
 	test("revoking removes the stamp, and a second revoke conflicts", async () => {

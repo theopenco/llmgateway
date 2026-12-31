@@ -26,14 +26,17 @@ export const approvalHistoryType = z.enum([
 	"carrier_settings",
 	"company_settings",
 	"ownership",
+	"audit_report",
 ]);
-const status = z.enum([
+export const approvalHistoryStatus = z.enum([
 	"pending",
 	"approved",
 	"rejected",
 	"withdrawn",
 	"revoked",
 	"closed",
+	"uploaded",
+	"superseded",
 ]);
 const dateTime = z.iso.datetime();
 /** Postgres has no year zero and takes no endless fractions. */
@@ -45,7 +48,7 @@ const values = z.record(z.string(), z.unknown()).nullable();
 
 export const approvalHistoryQuery = z.object({
 	type: approvalHistoryType.optional(),
-	status: status.optional(),
+	status: approvalHistoryStatus.optional(),
 	from: queryTime.optional(),
 	to: queryTime.optional(),
 	limit: z.coerce.number().int().min(1).max(100).optional(),
@@ -55,7 +58,7 @@ export const approvalHistoryQuery = z.object({
 export const approvalHistoryItem = z.object({
 	id: z.string(),
 	type: approvalHistoryType,
-	status,
+	status: approvalHistoryStatus,
 	providerId: z.string().nullable(),
 	modelName: z.string().nullable(),
 	requestedAt: dateTime.nullable(),
@@ -199,16 +202,40 @@ export async function listAirsideApprovalHistory(
 				FROM provider_claim c WHERE c.provider_company_id = ${providerCompanyId} AND c.revoked_at IS NOT NULL
 					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'claim_revocation' AND a.subject_id = c.id)
 				UNION ALL
-				SELECT 'certificate:' || cert.id, 'certification', 'approved', cert.provider_id, NULL, NULL, NULL, true,
+				SELECT 'history:audit:' || encode(sha256(convert_to(r.id, 'UTF8')), 'hex'), 'audit_report', 'uploaded',
+					c.provider_id, NULL, date_trunc('milliseconds', r.created_at), r.uploaded_by, false, NULL, NULL, NULL,
+					jsonb_build_object('reportType', r.kind), NULL, r.created_at, NULL, false, NULL, false, NULL, NULL
+				FROM provider_audit_report r JOIN provider_claim c ON c.id = r.provider_claim_id
+				WHERE c.provider_company_id = ${providerCompanyId}
+					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'audit_report' AND a.subject_id = r.id)
+				UNION ALL
+				SELECT 'certificate:' || cert.id, 'certification', 'approved', cert.provider_id, NULL,
+					upload.requested_at, upload.requested_by, coalesce(upload.requested_by_platform, true),
 					cert.issued_at, 'manual', NULL, jsonb_build_object('certificate', cert.certificate_number,
-						'expiresAt', to_char(cert.expires_at, ${utc})), NULL, cert.issued_at, NULL, false, NULL, false, NULL, NULL
+						'expiresAt', to_char(cert.expires_at, ${utc})), NULL, coalesce(upload.requested_at, cert.issued_at), NULL, false, NULL, false, NULL, NULL
 				FROM provider_certification cert JOIN provider_claim c ON c.id = cert.provider_claim_id
+				LEFT JOIN LATERAL (
+					SELECT requested_at, requested_by, requested_by_platform FROM added
+					WHERE type = 'audit_report' AND provider_id = cert.provider_id
+						AND new_value->>'certificate' = cert.certificate_number
+					ORDER BY requested_at DESC, id DESC LIMIT 1
+				) upload ON true
 				WHERE c.provider_company_id = ${providerCompanyId}
 				UNION ALL
-				SELECT 'certificate-revoked:' || cert.id, 'certification', 'revoked', cert.provider_id, NULL, NULL, NULL, true,
+				SELECT 'certificate-revoked:' || cert.id, 'certification', ending.status, cert.provider_id, NULL, NULL, NULL, true,
 					cert.revoked_at, 'manual', jsonb_build_object('certificate', cert.certificate_number),
-					jsonb_build_object('status', 'revoked'), NULL, cert.revoked_at, NULL, false, NULL, false, NULL, NULL
+					jsonb_build_object('status', ending.status), NULL, cert.revoked_at, NULL, false, NULL, false, NULL, NULL
 				FROM provider_certification cert JOIN provider_claim c ON c.id = cert.provider_claim_id
+				CROSS JOIN LATERAL (
+					SELECT CASE WHEN EXISTS (
+						SELECT 1 FROM provider_certification replacement
+						JOIN provider_claim next_claim ON next_claim.id = replacement.provider_claim_id
+						WHERE next_claim.provider_company_id = c.provider_company_id
+							AND replacement.provider_id = cert.provider_id AND replacement.id <> cert.id
+							AND replacement.issued_at = cert.revoked_at
+							AND cert.revoke_reason = 'Superseded by ' || replacement.certificate_number
+					) THEN 'superseded' ELSE 'revoked' END AS status
+				) ending
 				WHERE c.provider_company_id = ${providerCompanyId} AND cert.revoked_at IS NOT NULL
 				UNION ALL
 				SELECT 'delist:' || m.id || ':' || floor(extract(epoch FROM m.delisted_at) * 1000)::bigint, 'delisting', 'approved', m.provider_id, m.model_name,

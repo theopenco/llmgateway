@@ -19,6 +19,7 @@ import {
 	type SeededCompany,
 	setAutoApprove,
 } from "@/testing-airside.js";
+import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 
@@ -1849,6 +1850,96 @@ describe("the approval history of the public Airside API", () => {
 	}
 
 	const listing = () => `/models/${other.listingId}`;
+
+	it("attributes a certificate only to the reviewed upload, within its company", async () => {
+		const profile = {
+			legalEntity: "Example",
+			headquarters: "NL",
+			apiTraining: false,
+			promptLogging: false,
+			retentionPeriod: "None",
+			gdpr: null,
+			soc2: null,
+			iso27001: true,
+			hipaa: null,
+		};
+		await db
+			.update(tables.providerClaim)
+			.set({ kind: "custom", ...profile })
+			.where(eq(tables.providerClaim.id, own.claimId));
+		const headers = { Cookie: cookie, "Content-Type": "application/json" };
+		const upload = async () => {
+			vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "");
+			const response = await app.request(
+				`/airside/claims/${own.claimId}/profile`,
+				{
+					method: "PATCH",
+					headers,
+					body: JSON.stringify({
+						auditReports: {
+							iso27001: {
+								fileName: "private.pdf",
+								contentBase64: buildPdf([["Private audit"]]).toString("base64"),
+							},
+						},
+					}),
+				},
+			);
+			expect(response.status).toBe(200);
+			return (await response.json()).claim.auditReports[0];
+		};
+		const replaced = await upload();
+		const reviewed = await upload();
+		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "admin@example.com");
+		const issue = () =>
+			admin(`/claims/${own.claimId}/certification`, {
+				attested: profile,
+				reviewNote: "Internal evidence",
+				auditReportIds: [reviewed.id],
+			});
+		await issue();
+		await issue();
+		await upload();
+		const reader = (await seedAirsideKey(own, "read")).token;
+		const history = async (filter: string) => {
+			const path = `/approval-history?${filter}`;
+			expect((await read(path)).approvals).toEqual([]);
+			const response = await call(reader, "get", path);
+			expect(response.status).toBe(200);
+			return (await response.json()).approvals;
+		};
+		const uploads = await history("type=audit_report&status=uploaded");
+		expect(uploads).toHaveLength(3);
+		const certs = await history("type=certification&status=approved");
+		expect(certs).toHaveLength(2);
+		expect(certs[0]).toMatchObject({
+			requestedAt: null,
+			requestedBy: "LLM Gateway",
+		});
+		expect(certs[1]).toMatchObject({
+			requestedAt: uploads[1].requestedAt,
+			requestedBy: "Test User",
+			decidedBy: "LLM Gateway",
+			filingId: null,
+		});
+		expect(new Date(certs[1].requestedAt).toISOString()).toBe(
+			reviewed.uploadedAt,
+		);
+		expect(uploads[1].newValue).toEqual({
+			reportType: "iso27001",
+			certificate: certs[1].newValue.certificate,
+		});
+		expect(uploads[2].newValue).toEqual({ reportType: "iso27001" });
+		expect(await history("status=superseded")).toMatchObject([
+			{ oldValue: { certificate: certs[1].newValue.certificate } },
+		]);
+		const text = JSON.stringify([uploads, certs]);
+		expect(text).not.toMatch(
+			/private.pdf|Private audit|Internal evidence|JVBER|admin@example.com/,
+		);
+		expect(text).not.toContain(replaced.id);
+		expect(text).not.toContain(reviewed.id);
+	});
 
 	it("names who asked, with which key, and our decision", async () => {
 		const { filing } = await change("post", `${listing()}/price-filings`, {
