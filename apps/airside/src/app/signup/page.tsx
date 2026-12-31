@@ -28,6 +28,8 @@ import { useUser } from "@/hooks/useUser";
 import { useAuth } from "@/lib/auth-client";
 import { useAppConfig } from "@/lib/config";
 
+import { RESERVED_EMAIL_ERROR } from "@llmgateway/shared/unverified-accounts";
+
 const formSchema = z.object({
 	name: z.string().min(2, { message: "Please enter your name" }),
 	email: z.string().email({ message: "Please enter a valid email address" }),
@@ -66,6 +68,14 @@ function SignupForm() {
 				email: values.email,
 				password: values.password,
 			});
+			if (res.error?.code === RESERVED_EMAIL_ERROR.code) {
+				form.setError(
+					"email",
+					{ message: RESERVED_EMAIL_ERROR.message },
+					{ shouldFocus: true },
+				);
+				return;
+			}
 			if (res.error) {
 				toast.error(res.error.message ?? "Failed to create your account");
 				return;
@@ -136,7 +146,7 @@ function SignupForm() {
 											Use an address on your provider&apos;s domain — it&apos;s
 											what unlocks your carrier claim.
 										</FormDescription>
-										<FormMessage />
+										<FormMessage role="alert" />
 									</FormItem>
 								)}
 							/>

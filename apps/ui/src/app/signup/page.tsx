@@ -33,6 +33,8 @@ import { toast } from "@/lib/components/use-toast";
 import { useAppConfig } from "@/lib/config";
 import { usePostHog } from "@/lib/posthog";
 
+import { RESERVED_EMAIL_ERROR } from "@llmgateway/shared/unverified-accounts";
+
 import type { Route } from "next";
 
 const createFormSchema = (isHosted: boolean) =>
@@ -129,15 +131,15 @@ export default function Signup() {
 				});
 				router.push(signupTarget as Route);
 			},
-			onError: (ctx) => {
-				toast({
-					title: ctx?.error?.message ?? "Failed to sign up",
-					variant: "destructive",
-				});
-			},
 		});
 
-		if (error) {
+		if (error?.code === RESERVED_EMAIL_ERROR.code) {
+			form.setError(
+				"email",
+				{ message: RESERVED_EMAIL_ERROR.message },
+				{ shouldFocus: true },
+			);
+		} else if (error) {
 			toast({
 				title: error.message ?? "Failed to sign up",
 				variant: "destructive",
@@ -202,7 +204,7 @@ export default function Signup() {
 							control={form.control}
 							name="email"
 							render={({ field }) => (
-								<FormItem>
+								<FormItem className="dark:[--destructive:var(--color-red-400)]">
 									<FormLabel>Email</FormLabel>
 									<FormControl>
 										<Input
@@ -212,7 +214,7 @@ export default function Signup() {
 											{...field}
 										/>
 									</FormControl>
-									<FormMessage />
+									<FormMessage role="alert" />
 								</FormItem>
 							)}
 						/>

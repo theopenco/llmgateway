@@ -448,8 +448,14 @@ address is.
 A new address counts only once the link sent to it is opened, which signs the
 account out everywhere. The change needs the current password; an unverified
 account without one signs in again with its provider within the last 15 minutes
-instead. A verification link the mail provider refused is logged as
-`Verification email not sent`.
+instead.
+
+With `HOSTED=true` in production, new email and social sign-ups cannot use
+reserved test domains that never receive mail. Email sign-up returns `400`
+with code `reserved_email`. This does not change sign-in for existing accounts,
+SSO or SCIM provisioning. A deliberate skip is not a delivery error. Missing
+mail credentials, provider refusals, exceptions and timeouts are logged as
+`Verification email not sent` without the address.
 
 ### Reserved sign-up domains
 

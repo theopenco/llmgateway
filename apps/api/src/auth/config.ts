@@ -69,7 +69,11 @@ import { getOrCreateDefaultOrganization } from "@/utils/default-org.js";
 import { notifyUserSignup } from "@/utils/discord.js";
 import { getBlockedSignupEmailDomains } from "@/utils/email-domain-blocking.js";
 import { validateEmail } from "@/utils/email-validation.js";
-import { EmailTimeoutError, sendTransactionalEmail } from "@/utils/email.js";
+import {
+	EmailTimeoutError,
+	sendTransactionalEmail,
+	isReservedEmailAddress,
+} from "@/utils/email.js";
 import { resolveSignupName } from "@/utils/infer-name.js";
 import { getOrCreatePersonalOrg } from "@/utils/personal-org.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
@@ -88,6 +92,7 @@ import {
 	getIpRateLimitBucket,
 } from "@llmgateway/shared/client-ip";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
+import { RESERVED_EMAIL_ERROR } from "@llmgateway/shared/unverified-accounts";
 
 // True when the request body carries one of `fields` with a value that is
 // present but not a string (absent and null are fine).
@@ -378,26 +383,19 @@ const BACKGROUND_MAIL_TIMEOUT_MS = 10_000;
 async function deliverVerificationEmail(
 	flow: "sign-up" | "sign-in" | "resend",
 	message: { to: string; subject: string; text: string },
-): Promise<"sent" | "failed" | "timed-out"> {
-	let result: "failed" | "timed-out" = "failed";
+): Promise<"sent" | "skipped" | "failed" | "timed-out"> {
 	try {
 		const sent = await sendTransactionalEmail({
 			...message,
+			logAs: { kind: "verification", flow },
 			timeoutMs: BACKGROUND_MAIL_TIMEOUT_MS,
 			strict: true,
 		});
-		// Other environments only log mail and always report it as not sent.
-		if (sent || process.env.NODE_ENV !== "production") {
-			return "sent";
-		}
+		return sent || process.env.NODE_ENV !== "production" ? "sent" : "skipped";
 	} catch (error) {
-		// `sendTransactionalEmail` logged the reason.
-		if (error instanceof EmailTimeoutError) {
-			result = "timed-out";
-		}
+		logger.error("Verification email not sent", { flow });
+		return error instanceof EmailTimeoutError ? "timed-out" : "failed";
 	}
-	logger.error("Verification email not sent", { flow });
-	return result;
 }
 const DAY_SECONDS = 24 * 60 * 60;
 
@@ -512,6 +510,16 @@ function readEnvNumber(name: string): number | undefined {
 
 /** `?error=` code and JSON `code` of a sign-up rejected by the per-IP cap. */
 export const SIGNUP_IP_LIMIT_ERROR_CODE = "signup_ip_limit";
+
+function assertSignupEmail(email: string): void {
+	if (
+		isHosted &&
+		process.env.NODE_ENV === "production" &&
+		isReservedEmailAddress(email)
+	) {
+		throw new APIError("BAD_REQUEST", RESERVED_EMAIL_ERROR);
+	}
+}
 
 // The OAuth callback is a browser navigation: Better Auth redirects to the page
 // that started the flow with `?error=<code>` only when the error carries a
@@ -960,6 +968,7 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 							) {
 								return accepted;
 							}
+							assertSignupEmail(user.email);
 							const ipAddress = getClientIpFromHeaders(
 								ctx?.headers ?? ctx?.request?.headers,
 							);
@@ -1307,11 +1316,13 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							const url = `${apiUrl}/auth/verify-email?token=${token}&callbackURL=${encodeURIComponent(callback)}`;
 
 							const path = request ? new URL(request.url).pathname : "";
-							const failed = () =>
-								new APIError("SERVICE_UNAVAILABLE", {
-									message:
-										"We could not send the verification email. Please try again in a few minutes.",
-								});
+							const failed = (result: "failed" | "timed-out" | "skipped") =>
+								result === "skipped"
+									? new APIError("BAD_REQUEST", RESERVED_EMAIL_ERROR)
+									: new APIError("SERVICE_UNAVAILABLE", {
+											message:
+												"We could not send the verification email. Please try again in a few minutes.",
+										});
 
 							// Sign-in protection asks existing accounts to verify before
 							// a session; they get a sign-in mail, not the welcome.
@@ -1334,8 +1345,8 @@ If this wasn't you, someone else knows your password. Reset it now at ${uiUrl}/f
 								if (result === "timed-out") {
 									throw new EmailTimeoutError("Sign-in mail timed out");
 								}
-								if (result === "failed") {
-									throw failed();
+								if (result !== "sent") {
+									throw failed(result);
 								}
 								return;
 							}
@@ -1390,8 +1401,9 @@ The LLM Gateway Team`.trim();
 								runInBackground("verification email", send);
 								return;
 							}
-							if ((await send()) !== "sent") {
-								throw failed();
+							const result = await send();
+							if (result !== "sent") {
+								throw failed(result);
 							}
 						},
 					}
@@ -1536,6 +1548,10 @@ The LLM Gateway Team`.trim();
 						const body = ctx.body as { email?: string } | undefined;
 						if (await isSSOEnforcedForEmail(body?.email)) {
 							return ssoRequiredResponse();
+						}
+						if (ctx.path === "/sign-up/email" && body?.email) {
+							// Give a taken address the same answer as a new one, before the lookup or backoff.
+							assertSignupEmail(body.email);
 						}
 					}
 

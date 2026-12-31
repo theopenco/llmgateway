@@ -33,6 +33,7 @@ import { useAuthErrorToast } from "@/lib/auth-errors";
 
 import { getSafeAuthRedirect } from "@llmgateway/shared/auth-redirect";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { RESERVED_EMAIL_ERROR } from "@llmgateway/shared/unverified-accounts";
 
 const formSchema = z.object({
 	name: z.string().optional(),
@@ -106,18 +107,16 @@ function Signup() {
 					});
 					router.push(returnUrl);
 				},
-				onError: (ctx) => {
-					toast.error(ctx.error.message ?? "Failed to sign up", {
-						style: {
-							backgroundColor: "var(--destructive)",
-							color: "var(--destructive-foreground)",
-						},
-					});
-				},
 			},
 		);
 
-		if (error) {
+		if (error?.code === RESERVED_EMAIL_ERROR.code) {
+			form.setError(
+				"email",
+				{ message: RESERVED_EMAIL_ERROR.message },
+				{ shouldFocus: true },
+			);
+		} else if (error) {
 			toast.error(error.message ?? "Failed to sign up", {
 				style: {
 					backgroundColor: "var(--destructive)",
@@ -208,7 +207,7 @@ function Signup() {
 													{...field}
 												/>
 											</FormControl>
-											<FormMessage />
+											<FormMessage role="alert" />
 										</FormItem>
 									)}
 								/>

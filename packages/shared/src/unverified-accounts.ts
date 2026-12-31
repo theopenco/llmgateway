@@ -11,6 +11,12 @@ export const EMAIL_NOT_VERIFIED_CODE = "email_not_verified";
 export const EMAIL_NOT_VERIFIED_MESSAGE =
 	"Please verify your email address to continue. Open the link we sent you, or request a new one from your dashboard.";
 
+export const RESERVED_EMAIL_ERROR = {
+	code: "reserved_email",
+	message:
+		"This domain can’t receive verification emails. Please use a different email address.",
+};
+
 export const KEY_EMAIL_NOT_VERIFIED_MESSAGE =
 	"The email address of the account behind this API key is not verified yet. Sign in to your dashboard, verify the email address, then try again.";
 

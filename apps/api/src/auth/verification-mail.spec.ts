@@ -1,14 +1,18 @@
+import { inspect } from "node:util";
+
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { redisClient } from "@/auth/config.js";
 import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
 import { drainBackgroundTasks } from "@/lib/background-tasks.js";
+import { signUp } from "@/testing-signup-newsletter.js";
 import {
 	codeOf,
 	createUnverifiedUser,
 	openSession,
 	send,
 	TEST_PASSWORD,
+	signInWithGoogle,
 } from "@/testing-unverified.js";
 import { deleteAll } from "@/testing.js";
 import { EmailTimeoutError } from "@/utils/email.js";
@@ -18,6 +22,8 @@ import { logger } from "@llmgateway/logger";
 
 vi.hoisted(() => {
 	process.env.HOSTED = "true";
+	process.env.GOOGLE_CLIENT_ID = "test-google-client";
+	process.env.GOOGLE_CLIENT_SECRET = "test-google-secret";
 });
 
 const provider = vi.hoisted(() => ({ send: vi.fn() }));
@@ -25,7 +31,8 @@ const provider = vi.hoisted(() => ({ send: vi.fn() }));
 // Fails at the provider's client, below everything that could hide it.
 vi.mock("@llmgateway/shared/email", async (importOriginal) => ({
 	...(await importOriginal<object>()),
-	getResendClient: () => ({ emails: provider }),
+	getResendClient: () =>
+		process.env.RESEND_API_KEY ? { emails: provider } : null,
 }));
 
 // Not a reserved domain, which production mail skips.
@@ -35,7 +42,7 @@ const NOT_SENT = "Verification email not sent";
 const refuseMail = () =>
 	provider.send.mockResolvedValue({
 		data: null,
-		error: { name: "daily_quota_exceeded", message: "quota" },
+		error: { name: "daily_quota_exceeded", message: `quota for ${email}` },
 	});
 
 const resend = async (address: string, headers?: Record<string, string>) =>
@@ -49,6 +56,7 @@ const resend = async (address: string, headers?: Record<string, string>) =>
 describe("verification mail", () => {
 	let session: Awaited<ReturnType<typeof openSession>>;
 	let error: ReturnType<typeof vi.spyOn>;
+	let info: ReturnType<typeof vi.spyOn>;
 
 	const notSent = () =>
 		error.mock.calls.filter(([message]: unknown[]) => message === NOT_SENT);
@@ -61,6 +69,7 @@ describe("verification mail", () => {
 		session = await openSession(email);
 		provider.send.mockReset().mockResolvedValue({ data: { id: "mail" } });
 		error = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+		info = vi.spyOn(logger, "info").mockImplementation(() => undefined);
 		vi.stubEnv("NODE_ENV", "production");
 		vi.stubEnv("RESEND_API_KEY", "test");
 		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "test-hash-value");
@@ -69,8 +78,81 @@ describe("verification mail", () => {
 	afterEach(async () => {
 		await drainBackgroundTasks(3000);
 		error.mockRestore();
+		info.mockRestore();
 		vi.unstubAllEnvs();
 		await deleteAll();
+	});
+
+	test("refuses reserved domains before looking up or creating an account", async () => {
+		await setSignInProtection({ verification: "all" });
+		const taken = email.replace("mail-test.dev", "example.com");
+		await createUnverifiedUser("existing", taken);
+		for (const domain of ["example.com", "sub.Example.ORG", "domain.test"]) {
+			const address = email.replace("mail-test.dev", domain);
+			const response = await signUp(address);
+			expect(response.status).toBe(400);
+			expect(await response.json()).toMatchObject({
+				code: "reserved_email",
+				message: expect.stringContaining("different email address"),
+			});
+		}
+		await drainBackgroundTasks(3000);
+		expect(
+			await db.query.user.findMany({ columns: { id: true } }),
+		).toHaveLength(2);
+		expect(provider.send).not.toHaveBeenCalled();
+		expect(error).not.toHaveBeenCalled();
+	});
+
+	test("refuses a reserved address supplied by a social provider", async () => {
+		const address = email.replace("mail-test.dev", "example.net");
+		const response = await signInWithGoogle(address, { emailVerified: true });
+		expect(response.status).toBe(400);
+		expect(await codeOf(response)).toBe("reserved_email");
+		expect(
+			await db.query.user.findFirst({ where: { email: { eq: address } } }),
+		).toBeUndefined();
+		expect(provider.send).not.toHaveBeenCalled();
+	});
+
+	test("sends the link for a deliverable address without logging the recipient", async () => {
+		const address = `signup-${email}`;
+		expect((await signUp(address)).status).toBe(200);
+		await drainBackgroundTasks(3000);
+		expect(
+			await db.query.user.findFirst({ where: { email: { eq: address } } }),
+		).toBeDefined();
+		expect(provider.send).toHaveBeenCalledWith(
+			expect.objectContaining({ to: [address] }),
+		);
+		expect(inspect(info.mock.calls)).not.toContain(address);
+		expect(notSent()).toEqual([]);
+	});
+
+	test("keeps existing sign-ins and never reports a skipped verification as a delivery failure", async () => {
+		const address = email.replace("mail-test.dev", "example.com");
+		await createUnverifiedUser("existing", address);
+		const owner = await openSession(address);
+		expect((await resend(address, owner.cookie)).status).toBe(400);
+		expect((await resend(address)).status).toBe(200);
+		await drainBackgroundTasks(3000);
+		await setSignInProtection({ verification: "all" });
+		const response = await send("POST", "/auth/sign-in/email", {
+			email: address,
+			password: TEST_PASSWORD,
+		});
+		expect(response.status).toBe(403);
+		expect(await codeOf(response)).toBe("EMAIL_NOT_VERIFIED");
+		expect(provider.send).not.toHaveBeenCalled();
+		expect(inspect(info.mock.calls)).not.toContain(address);
+		expect(error).not.toHaveBeenCalled();
+	});
+
+	test("a missing mail key is a failure, not a skip", async () => {
+		vi.stubEnv("RESEND_API_KEY", "");
+		expect((await resend(email, session.cookie)).status).toBe(503);
+		expect(notSent()).toEqual([[NOT_SENT, { flow: "resend" }]]);
+		expect(inspect(error.mock.calls)).not.toContain(email);
 	});
 
 	test.each(["cookie", "bearer"] as const)(
@@ -86,12 +168,15 @@ describe("verification mail", () => {
 				message: expect.stringContaining("could not send"),
 			});
 			expect(notSent()).toEqual([[NOT_SENT, { flow: "resend" }]]);
+			expect(inspect(error.mock.calls)).not.toContain(email);
 		},
 	);
 
 	test("counts a provider that does not answer as not sent", async () => {
-		provider.send.mockRejectedValue(new Error("connection reset"));
+		provider.send.mockRejectedValue(new Error(`connection reset for ${email}`));
 		expect((await resend(email, session.cookie)).status).toBe(503);
+		expect(notSent()).toEqual([[NOT_SENT, { flow: "resend" }]]);
+		expect(inspect(error.mock.calls)).not.toContain(email);
 	});
 
 	test("answers a visitor the same for every address, and only logs", async () => {
@@ -211,6 +296,7 @@ describe("verification mail", () => {
 			expect((await response.json()).message).not.toContain("We sent");
 		}
 		expect(provider.send).toHaveBeenCalledTimes(3);
+		expect(notSent()).toHaveLength(3);
 		// The signed-in owner asking for a link still gets a clean answer.
 		expect((await resend(email, session.cookie)).status).toBe(503);
 	});

@@ -25,6 +25,7 @@ import {
 	isReservedSignupEmail,
 } from "@/auth/signup-domain-guard.js";
 import { EmailTimeoutError, sendTransactionalEmail } from "@/utils/email.js";
+import { errorForLog } from "@/utils/error-for-log.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
 
 import {
@@ -52,7 +53,10 @@ import {
 	SIGN_IN_CHALLENGE_HEADER,
 	SIGN_IN_CHALLENGE_REQUIRED_CODE,
 } from "@llmgateway/shared/sign-in-challenge";
-import { coversUnverifiedAccount } from "@llmgateway/shared/unverified-accounts";
+import {
+	coversUnverifiedAccount,
+	RESERVED_EMAIL_ERROR,
+} from "@llmgateway/shared/unverified-accounts";
 
 import type { BetterAuthPlugin } from "better-auth";
 import type { Redis } from "ioredis";
@@ -1174,10 +1178,17 @@ export function signInProtection(
 									if (!(error instanceof EmailTimeoutError)) {
 										await refundQuota(redis, quotaKey, windowLeftMs);
 									}
-									logger.error(
-										"Failed to send sign-in verification email",
-										error instanceof Error ? error : new Error(String(error)),
-									);
+									if (
+										isAPIError(error) &&
+										error.body?.code === RESERVED_EMAIL_ERROR.code
+									) {
+										link = RESERVED_EMAIL_ERROR.message;
+									} else {
+										logger.error(
+											"Failed to send sign-in verification email",
+											errorForLog(error),
+										);
+									}
 								}
 							}
 							throw APIError.from("FORBIDDEN", {
