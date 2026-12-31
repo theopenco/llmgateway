@@ -1,0 +1,155 @@
+---
+id: "blog-airside-api"
+slug: "airside-api"
+date: "2026-12-31"
+title: "Manage Your LLM API Listing From Your Own Code"
+summary: "Providers can now manage their LLM API listing on LLM Gateway without opening the console. File a price from your own system or check incidents on a schedule. Here is a first request, a price change and what still waits for our approval."
+categories: ["Guides", "Engineering"]
+faqs:
+  - question: "Can I change my LLM API prices on LLM Gateway from my own system?"
+    answer: "Yes. Send the full price schedule to the Airside API with a read and write key. The new price waits for approval by LLM Gateway, unless we agreed with you that API prices apply at once. Your current price stays live until then."
+  - question: "Which Airside API key should I use?"
+    answer: "Use a read key for reports and monitoring. It can call every GET endpoint and change nothing. Use a read and write key only for a system that files prices or changes models."
+image:
+  src: "/blog/airside-api.png"
+  alt: "LLM Gateway card with the headline Manage Your LLM API Listing From Your Own Code"
+  width: 1200
+  height: 630
+---
+
+You lower a price on your own platform. Then someone has to remember that the same model is listed elsewhere, sign in there and type the number again. If they forget, developers keep seeing the old price.
+
+**LLM Gateway** lists models from many providers, and [Airside](https://airside.llmgateway.io) is the console where those providers run their listing. The Airside API lets you manage your LLM API listing from your own code.
+
+## Two jobs you can take out of the console
+
+- **Price changes.** The system that holds your prices can file the new one itself, in the same job that updates your own price page.
+- **Watching incidents.** A scheduled job can read failed requests per model and post to the channel your team already watches.
+
+You can also run preflight tests, submit new models, pause or delist a model, and read traffic and payout statements.
+
+## Make your first request
+
+An owner of your company opens **API keys** in Airside, picks **Read** and copies the key. We show it once. Then ask the API who you are:
+
+```bash
+export AIRSIDE_API_KEY="llmgair_..."
+
+curl "https://internal.llmgateway.io/v1/airside/key" \
+  -H "Authorization: Bearer $AIRSIDE_API_KEY"
+```
+
+The answer names the key, its access and your company. All names and IDs in this post are samples.
+
+```json
+{
+  "key": {
+    "name": "Price sync",
+    "access": "read",
+    "expiresAt": "2027-12-31T09:00:00.000Z"
+  },
+  "company": { "name": "Acme" }
+}
+```
+
+A key belongs to one company, so no request takes a company ID.
+
+## File a price from your own system
+
+List your models first with `GET /models?status=active`. Each one has an `id`, which is the listing, and a `modelId`, which is what developers send. The price goes to the listing's `id` and needs a read and write key:
+
+```bash
+curl -X POST "https://internal.llmgateway.io/v1/airside/models/$LISTING_ID/price-filings" \
+  -H "Authorization: Bearer $AIRSIDE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "inputPerMillion": "0.4",
+    "outputPerMillion": "1.2",
+    "note": "Lower serving cost"
+  }'
+```
+
+Prices are strings in USD per 1 million tokens. The answer is the filing:
+
+```json
+{
+  "filing": {
+    "id": "Vb3kQ9xT2mLr7cHs5dWe",
+    "type": "prices",
+    "providerId": "acme",
+    "listingId": "p8RnZ4yKq1TfW6uJc3Xs",
+    "modelId": "example-chat",
+    "status": "pending",
+    "statusReason": "review_required",
+    "filedBy": "carrier",
+    "pricing": {
+      "inputPerMillion": "0.4",
+      "outputPerMillion": "1.2",
+      "cachedInputPerMillion": null,
+      "perRequest": null,
+      "regions": []
+    },
+    "changes": null,
+    "landingFee": null,
+    "trafficDiscount": null,
+    "note": "Lower serving cost",
+    "reviewNote": null,
+    "createdAt": "2026-12-31T09:15:00.000Z",
+    "reviewedAt": null
+  }
+}
+```
+
+Three details matter when you automate this:
+
+- **Send the whole schedule.** A filing replaces all prices of the model. If you leave out the cached input price or the regions, the new schedule does not have them.
+- **Reuse the `Idempotency-Key` when you retry.** The same request with the same key returns the first answer and files nothing twice. The key counts for 24 hours, so make a new one for each new change.
+- **Expect one open filing per model.** A second one gets `409` with the code `filing_pending`. Sending the prices that are live already gets `400` with `no_change`.
+
+## Check incidents on a schedule
+
+A read key is enough for monitoring:
+
+```bash
+curl "https://internal.llmgateway.io/v1/airside/incidents?window=1h" \
+  -H "Authorization: Bearer $AIRSIDE_API_KEY"
+```
+
+You get the failing models with `requestCount`, `errorCount` and `errorRate`, which is a fraction: `0.05` is 5%. Failures of your API and of our gateway are counted apart. Pick the threshold that makes sense for you and send the alert from your side.
+
+`GET /incidents/errors` adds the status codes and when they happened. It does not repeat the error text your API sent, because that can hold customer content. You find it in your own logs.
+
+## How approval works
+
+The API follows the same rules as the console:
+
+| Change                                  | Takes effect            |
+| --------------------------------------- | ----------------------- |
+| New model                               | When we approve it      |
+| Prices, landing fee, traffic discount   | When we approve them \* |
+| Details of an active model              | When we approve them    |
+| Pause, resume, delist, or drop a region | At once                 |
+
+\* We can agree with you that prices and fees filed through the API apply at once. This is separate from automatic approval in the console, because a key can leak.
+
+Read `status` and `statusReason` in every answer. `pending` means that your old price is still live. To follow up, read `GET /filings/{id}`. When we decide, `status` changes to `approved` or `rejected`, and `reviewNote` may say why. The approval history also records which key asked for a change.
+
+## Limits
+
+| What       | Limit          | Counted per |
+| ---------- | -------------- | ----------- |
+| Reads      | 120 per minute | Key         |
+| Writes     | 30 per minute  | Key         |
+| Preflights | 100 per day    | Company     |
+| Keys       | 10 active      | Company     |
+
+After a `429`, wait for the number of seconds in `Retry-After`.
+
+Some things stay in the console on purpose: bank details, crew, your upstream provider key and the API keys themselves. A key works only while its creator is an owner of the company, so plan for that when someone leaves.
+
+## Start with a read key
+
+- **[Create a key in Airside](https://airside.llmgateway.io/dashboard/api-keys)** if your provider is approved
+- **[Read the Airside API docs](https://docs.llmgateway.io/features/airside-api)** for every endpoint and error code
+- **[Get your LLM API listed](/blog/get-listed-on-ai-gateway)** if you are not on LLM Gateway yet
