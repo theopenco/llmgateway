@@ -26,6 +26,24 @@ describe("normalizeLiveUsage", () => {
 		});
 	});
 
+	it("reads fractional seconds only where the provider reports them", () => {
+		const raw = { seconds: 45.8, active_seconds: 41.8, paused_seconds: 4 };
+		expect(normalizeLiveUsage(raw)).toEqual({
+			ok: false,
+			reason: "malformed seconds",
+		});
+		expect(normalizeLiveUsage(raw, true)).toEqual({
+			ok: true,
+			usage: { seconds: 45.8, activeSeconds: 41.8, pausedSeconds: 4 },
+		});
+		expect(
+			normalizeLiveUsage(
+				{ seconds: 10, active_seconds: 8.5, paused_seconds: 1 },
+				true,
+			),
+		).toEqual({ ok: false, reason: "usage breakdown does not match seconds" });
+	});
+
 	it.each([
 		[undefined, "missing usage object"],
 		[{}, "missing seconds"],
@@ -53,6 +71,15 @@ describe("liveUsageIncrement", () => {
 				{ seconds: 30, activeSeconds: 26, pausedSeconds: 4 },
 			),
 		).toEqual({ activeSeconds: 9, pausedSeconds: 6 });
+	});
+
+	it("keeps fractional increases free of floating point noise", () => {
+		expect(
+			liveUsageIncrement(
+				{ seconds: 12.11, activeSeconds: 12.11, pausedSeconds: 0 },
+				{ seconds: 10.001, activeSeconds: 10.001, pausedSeconds: 0 },
+			),
+		).toEqual({ activeSeconds: 2.109, pausedSeconds: 0 });
 	});
 
 	it("never bills a snapshot at or below the billed total", () => {

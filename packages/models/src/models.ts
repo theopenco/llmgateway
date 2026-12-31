@@ -1022,8 +1022,9 @@ export interface ProviderModelMapping {
 	 */
 	realtime?: boolean;
 	/**
-	 * Wire protocol of a realtime mapping. "live" is OpenAI's Live API, served
-	 * by the gateway's /v1/live/sessions WebSocket instead of /v1/realtime and
+	 * Wire protocol of a realtime mapping. "live" is OpenAI's Live API, or
+	 * Alibaba's variant of it (Qwen-Audio-Live), served by the gateway's
+	 * /v1/live/sessions WebSocket instead of /v1/realtime and
 	 * billed on session duration (inputAudioHourPrice active,
 	 * standbyAudioHourPrice paused). Unset means the /v1/realtime protocol.
 	 */
@@ -1116,6 +1117,11 @@ export interface ProviderModelMapping {
 	 * the voice description; `voice` is rejected.
 	 */
 	speechTextPrompt?: boolean;
+	/**
+	 * DashScope TTS models that take a separate style `instruction`: speech
+	 * `instructions` are sent there. Models without it ignore them.
+	 */
+	speechInstruction?: boolean;
 	/**
 	 * Geographic region for this provider mapping.
 	 * Set automatically when a mapping with `regions` is expanded into flat entries.
