@@ -1,6 +1,6 @@
 # Airside by LLM Gateway
 
-Last updated: 2026-12-30
+Last updated: 2026-12-31
 
 > Airside is the self-service provider portal for LLM Gateway. LLM API providers can verify their domain, submit models and pricing for approval, and track routed traffic. Providers control their routing discount and the gateway margin they accept.
 
@@ -13,6 +13,7 @@ Last updated: 2026-12-30
 - File your fares: pricing never changes silently — every price change is a tariff filing that takes effect only after approval. Input, output, cached-input and per-request prices are all supported. One filing can be pending per model at a time.
 - Win traffic: routing scores carriers on price (after your discount and the gateway margin you accept), availability, throughput and latency. Lower scores win the request.
 - Watch your traffic: requests, errors, tokens and billed traffic, aggregated per model and per day across every gateway tenant. Aggregates never expose tenant identities, and prompts and responses are never shown to carriers.
+- Run it from your own systems: the Airside API (https://internal.llmgateway.io/v1/airside) lists and changes models, files prices and landing fees, runs preflight tests, pauses and delists models, and reads traffic, incidents, payouts and the approval history. Company owners create keys with read, or read and write access. Prices and fees filed through the API wait for approval unless LLM Gateway agreed otherwise with the provider.
 
 ## Economics
 
@@ -42,6 +43,8 @@ Last updated: 2026-12-30
 - Provider legal & data-handling information: https://llmgateway.io/legal/providers
 - Docs: https://docs.llmgateway.io
 - Airside feature docs: https://docs.llmgateway.io/features/airside
+- Airside API docs: https://docs.llmgateway.io/features/airside-api
+- API keys guide: https://docs.llmgateway.io/learn/airside-api-keys
 - Brand & profile guide: https://docs.llmgateway.io/learn/airside-brand-profile
 - Fares guide: https://docs.llmgateway.io/learn/airside-fares
 

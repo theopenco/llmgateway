@@ -6,7 +6,7 @@ export const RESOURCE_PAGES = [
 		title: "How to list your LLM API",
 		description:
 			"Prepare your provider domain, model IDs, capabilities and prices for an Airside listing on LLM Gateway.",
-		modified: "2026-12-29",
+		modified: "2026-12-31",
 	},
 	{
 		href: "/guides/llm-inference-pricing",

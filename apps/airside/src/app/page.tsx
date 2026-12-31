@@ -1,7 +1,9 @@
 import {
 	BadgeCheck,
+	Code,
 	FileCheck2,
 	Gauge,
+	KeyRound,
 	PlaneTakeoff,
 	Radar,
 	ShieldCheck,
@@ -87,6 +89,29 @@ const DISPATCH_WEIGHTS = [
 
 const MAX_DISPATCH_WEIGHT = Math.max(...DISPATCH_WEIGHTS.map((w) => w.weight));
 
+const OWN_SYSTEMS = [
+	{
+		icon: Code,
+		title: "Airside API",
+		body: "Change models, file prices and landing fees, run preflight, and read traffic, incidents and payouts.",
+	},
+	{
+		icon: KeyRound,
+		title: "Keys you control",
+		body: "Give each system its own key: read, or read and write. Revoke one and only that system stops.",
+	},
+];
+
+const PRICE_REQUEST = `AIRSIDE="https://internal.llmgateway.io/v1/airside"
+
+curl -X POST "$AIRSIDE/models/$LISTING_ID/price-filings" \\
+  -H "Authorization: Bearer $AIRSIDE_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{ "inputPerMillion": "0.4", "outputPerMillion": "1.2" }'`;
+
+const PRICE_ANSWER = `"status": "pending",
+"statusReason": "review_required"`;
+
 const FAQ: {
 	id: string;
 	q: string;
@@ -137,6 +162,11 @@ const FAQ: {
 		id: "editing-prices",
 		q: "Why can't we edit prices directly?",
 		a: "Because your listed price is what developers are billed. Prices enter service only through an approved tariff filing, so nobody's bill jumps because of a typo at 2am. Changes to active model metadata also go through review.",
+	},
+	{
+		id: "own-systems",
+		q: "Can we manage prices from our own systems?",
+		a: "Yes. An owner creates an API key in the console, and your code files the price through the Airside API. It waits for our approval, unless we agreed with you that API filings apply at once. Your current price stays live until then.",
 	},
 	{
 		id: "more-traffic",
@@ -403,6 +433,58 @@ export default function LandingPage() {
 									</p>
 								</div>
 							))}
+						</div>
+					</div>
+				</section>
+
+				{/* API */}
+				<section id="api" className="mx-auto max-w-6xl px-4 py-16 sm:px-6">
+					<div className="grid gap-10 lg:grid-cols-2 lg:items-center">
+						<div className="min-w-0">
+							<p className="text-primary mb-3 font-mono text-xs tracking-[0.3em] uppercase">
+								Airside API
+							</p>
+							<h2 className="font-display text-3xl font-black tracking-tight">
+								File from your own systems.
+							</h2>
+							<p className="text-muted-foreground mt-4">
+								Your prices already live somewhere. Let that system file them
+								here, and let your monitoring read your traffic and incidents.
+							</p>
+							<dl className="mt-6 space-y-5">
+								{OWN_SYSTEMS.map((item) => (
+									<div key={item.title} className="flex gap-3">
+										<item.icon className="text-primary mt-0.5 size-5 shrink-0" />
+										<div>
+											<dt className="font-display font-bold">{item.title}</dt>
+											<dd className="text-muted-foreground mt-1 text-sm">
+												{item.body}
+											</dd>
+										</div>
+									</div>
+								))}
+							</dl>
+							<div className="mt-7 flex flex-wrap gap-3">
+								<Button asChild variant="outline">
+									<a href="https://docs.llmgateway.io/features/airside-api">
+										Read the API docs
+									</a>
+								</Button>
+							</div>
+						</div>
+						<div className="border-border bg-card min-w-0 rounded-xl border p-6">
+							<div className="text-muted-foreground mb-4 font-mono text-[0.65rem] tracking-[0.25em] uppercase">
+								File a price
+							</div>
+							<pre className="font-mono text-xs leading-relaxed [overflow-wrap:anywhere] whitespace-pre-wrap">
+								<code>{PRICE_REQUEST}</code>
+							</pre>
+							<div className="text-muted-foreground border-border mt-5 mb-4 border-t pt-5 font-mono text-[0.65rem] tracking-[0.25em] uppercase">
+								From the answer
+							</div>
+							<pre className="text-primary font-mono text-xs leading-relaxed [overflow-wrap:anywhere] whitespace-pre-wrap">
+								<code>{PRICE_ANSWER}</code>
+							</pre>
 						</div>
 					</div>
 				</section>

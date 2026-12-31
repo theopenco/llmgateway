@@ -27,6 +27,12 @@ export function Footer() {
 					<a href={config.docsUrl} className="hover:text-foreground">
 						Docs
 					</a>
+					<a
+						href={`${config.docsUrl}/features/airside-api`}
+						className="hover:text-foreground"
+					>
+						Airside API
+					</a>
 					<a href={config.githubUrl} className="hover:text-foreground">
 						GitHub
 					</a>

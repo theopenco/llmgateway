@@ -132,6 +132,18 @@ export default function ListingGuide() {
 				</p>
 			</section>
 			<section>
+				<h2>7. Keep the listing current</h2>
+				<p>
+					Once your provider is approved, you can run the listing from your own
+					systems. The&nbsp;
+					<a href="https://docs.llmgateway.io/features/airside-api">
+						Airside API
+					</a>{" "}
+					files prices, changes models and reads traffic, incidents and payouts.
+					New prices still wait for our approval by default.
+				</p>
+			</section>
+			<section>
 				<h2>Can a provider see prompts or customer identities?</h2>
 				<p>
 					Airside’s traffic reports contain aggregate activity for the
