@@ -107,7 +107,7 @@ Prices are strings in USD per 1 million tokens. The answer is the filing:
 Three details matter when you automate this:
 
 - **Send the whole schedule.** A filing replaces all prices of the model. If you leave out the cached input price or the regions, the new schedule does not have them.
-- **Reuse the `Idempotency-Key` when you retry.** The same request with the same key returns the first answer and files nothing twice. The key counts for 24 hours, so make a new one for each new change.
+- **Reuse the `Idempotency-Key` when you retry.** The same request with the same key returns the first answer and files nothing twice. The key counts for 24 hours, so make a new one for each new change. If you get `idempotency_in_progress` for more than two minutes, we lost the first answer. Check whether the change was made, and only if it was not, send it with a new key.
 - **Expect one open filing per model.** A second one gets `409` with the code `filing_pending`. Sending the prices that are live already gets `400` with `no_change`.
 
 ## Check incidents on a schedule
@@ -175,7 +175,7 @@ The server cannot see who agreed. It asks the agent to check with you, so keep y
 
 ## How approval works
 
-The API follows the same rules as the console:
+New models and changes to an active model are reviewed, as in the console. Prices filed through the API wait for us by default:
 
 | Change                                  | Takes effect            |
 | --------------------------------------- | ----------------------- |
@@ -184,7 +184,7 @@ The API follows the same rules as the console:
 | Details of an active model              | When we approve them    |
 | Pause, resume, delist, or drop a region | At once                 |
 
-\* We can agree with you that prices and fees filed through the API apply at once. This is separate from automatic approval in the console, because a key can leak.
+\* We can agree with you that prices and fees filed through the API apply at once. This is a second setting on top of automatic approval in the console, because a key can leak.
 
 Read `status` and `statusReason` in every answer. `pending` means that your old price is still live. To follow up, read `GET /filings/{id}`. When we decide, `status` changes to `approved` or `rejected`, and `reviewNote` may say why. The approval history also records which key asked for a change.
 
@@ -197,8 +197,9 @@ Read `status` and `statusReason` in every answer. `pending` means that your old 
 | `GET /incidents/errors` | 10 per minute  | Company     |
 | Preflights              | 100 per day    | Company     |
 | Keys                    | 10 active      | Company     |
+| Wrong keys              | 60 per minute  | IP address  |
 
-After a `429`, wait for the number of seconds in `Retry-After`. Requests from an agent count toward the same limits.
+After a `429`, wait for the number of seconds in `Retry-After`. Wrong keys are unknown, revoked or expired ones; a valid key keeps working from the same address. Requests from an agent count toward the same limits.
 
 Some things stay in the console on purpose: bank details, crew, your upstream provider key and the API keys themselves. A key works only while its creator is an owner of the company, so plan for that when someone leaves.
 

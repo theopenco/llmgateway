@@ -71,11 +71,11 @@ Move to a read and write key only when the agent should prepare changes. Before 
 
 ## When a key stops working
 
-| Badge       | Why                                              | What to do                             |
-| ----------- | ------------------------------------------------ | -------------------------------------- |
-| **expired** | It reached its expiry date                       | Create a new key                       |
-| **blocked** | Its creator is no longer an owner of the company | Create a new key and revoke this one   |
-| **revoked** | An owner revoked it                              | Create a new key if you still need one |
+| Badge       | Why                                                                        | What to do                             |
+| ----------- | -------------------------------------------------------------------------- | -------------------------------------- |
+| **expired** | It reached its expiry date                                                 | Create a new key                       |
+| **blocked** | Its creator is no longer an owner of the company, or can no longer sign in | Create a new key and revoke this one   |
+| **revoked** | An owner revoked it                                                        | Create a new key if you still need one |
 
 A company can have 10 active keys. All [error codes and request limits](/features/airside-api#errors) are in the API docs.
 
