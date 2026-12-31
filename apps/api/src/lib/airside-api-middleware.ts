@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { createMiddleware } from "hono/factory";
 import { HTTPException } from "hono/http-exception";
@@ -21,7 +22,13 @@ import {
 import { getRateLimitHeaders } from "@llmgateway/shared/rate-limit-headers";
 
 import type { AirsideActor } from "@/lib/airside-api-keys.js";
-import type { ServerTypes } from "@/vars.js";
+import type {
+	ServerTypes,
+	AirsideFilingPreview,
+	AirsidePreviewCheck,
+	AirsidePreviewStates,
+} from "@/vars.js";
+import type { CatalogueTransaction } from "@llmgateway/actions";
 import type { AirsideApiWriteChanges } from "@llmgateway/db";
 import type { Context } from "hono";
 
@@ -36,6 +43,7 @@ declare module "hono" {
 		airsideActor?: AirsideActor;
 		airsideRequestId?: string;
 		airsideWrite?: AirsideWriteNote;
+		startAirsideWrite?: (tx: CatalogueTransaction) => Promise<void>;
 	}
 }
 
@@ -435,17 +443,28 @@ export function airsideWriteLog(actionOf: (c: Context) => string | undefined) {
 		}
 		const actor = airsideActor(c);
 		const requestId = c.get("airsideRequestId") ?? "";
-		const [entry] = await db
-			.insert(tables.providerCompanyApiWrite)
-			.values({
-				providerCompanyId: actor.providerCompanyId,
-				apiKeyId: actor.keyId,
-				userId: actor.userId,
-				requestId,
-				action,
-			})
-			.returning({ id: tables.providerCompanyApiWrite.id });
+		let entry: { id: string } | undefined;
+		const start = async (target: Pick<CatalogueTransaction, "insert">) => {
+			[entry] = await target
+				.insert(tables.providerCompanyApiWrite)
+				.values({
+					providerCompanyId: actor.providerCompanyId,
+					apiKeyId: actor.keyId,
+					userId: actor.userId,
+					requestId,
+					action,
+				})
+				.returning({ id: tables.providerCompanyApiWrite.id });
+		};
+		if (c.env?.airsideFilingPreview) {
+			c.set("startAirsideWrite", start);
+		} else {
+			await start(db);
+		}
 		await next();
+		if (!entry) {
+			return;
+		}
 		const { changes, ...note } = c.get("airsideWrite") ?? {};
 		try {
 			await db
@@ -463,4 +482,31 @@ export function airsideWriteLog(actionOf: (c: Context) => string | undefined) {
 			});
 		}
 	});
+}
+export async function checkFilingPreview(
+	c: Context<ServerTypes>,
+	tx: CatalogueTransaction,
+	current: AirsideFilingPreview,
+) {
+	if (!isDeepStrictEqual(c.env?.airsideFilingPreview, current)) {
+		throw new AirsideError(
+			"conflict",
+			"The filing state changed. Preview again before filing.",
+		);
+	}
+	const start = c.get("startAirsideWrite");
+	if (!start) {
+		throw new Error("Missing Airside filing audit.");
+	}
+	await start(tx);
+}
+export function filingPreviewCheck<K extends keyof AirsidePreviewStates>(
+	c: Context<ServerTypes>,
+	type: K,
+): AirsidePreviewCheck<K> | undefined {
+	if (c.env?.airsideFilingPreview?.type === type) {
+		return (tx, current) =>
+			checkFilingPreview(c, tx, { type, ...current } as AirsideFilingPreview);
+	}
+	return undefined;
 }

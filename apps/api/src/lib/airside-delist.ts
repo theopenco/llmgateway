@@ -26,6 +26,10 @@ export async function delistAirsideListing(
 	reason: "removed" | "admin",
 	reviewedBy: string | null = null,
 	apiKeyId: string | null = null,
+	beforeRemove?: (
+		tx: CatalogueTransaction,
+		status: string | null,
+	) => Promise<void>,
 ): Promise<void> {
 	const reviewNote =
 		reason === "admin" ? "Model delisted by LLM Gateway" : "Model delisted";
@@ -36,6 +40,7 @@ export async function delistAirsideListing(
 		.where(eq(listing.id, model.id))
 		.for("update")
 		.$withCache(false);
+	await beforeRemove?.(tx, current?.status ?? null);
 	if (reason === "removed" && current?.status === "delisted") {
 		return;
 	}
