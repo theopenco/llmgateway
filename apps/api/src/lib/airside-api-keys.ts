@@ -23,6 +23,8 @@ import {
 import { AirsideError } from "./airside-errors.js";
 import { errorClass } from "./log-safe.js";
 
+import type { InferSelectModel } from "@llmgateway/db";
+
 /** Usable keys a company may hold; revoked and expired ones do not count. */
 export const MAX_AIRSIDE_API_KEYS = 10;
 
@@ -49,6 +51,21 @@ type KeyRow = typeof tables.providerCompanyApiKey.$inferSelect;
 
 function isLive(row: Pick<KeyRow, "revokedAt" | "expiresAt">): boolean {
 	return !row.revokedAt && (!row.expiresAt || row.expiresAt > new Date());
+}
+
+/** The key acts for its creator, who has to be able to sign in as an owner. */
+function actsForOwner<
+	T extends Pick<
+		InferSelectModel<typeof tables.user>,
+		"id" | "status" | "emailVerified"
+	>,
+>(creator: T | null, owners: { userId: string }[]): creator is T {
+	return (
+		!!creator &&
+		creator.status !== "deactivated" &&
+		creator.emailVerified &&
+		owners.some((owner) => owner.userId === creator.id)
+	);
 }
 
 /**
@@ -99,12 +116,7 @@ export async function authenticateAirsideKey(
 		);
 	}
 	const { creator, providerCompany } = row;
-	if (
-		!creator ||
-		creator.status === "deactivated" ||
-		!creator.emailVerified ||
-		!providerCompany.members.some((member) => member.userId === creator.id)
-	) {
+	if (!actsForOwner(creator, providerCompany.members)) {
 		throw new AirsideError(
 			"key_creator_not_owner",
 			"The person who created this key no longer owns the company. Ask an owner for a new key.",
@@ -271,7 +283,7 @@ export const airsideKeySchema = z.object({
 	name: z.string(),
 	maskedToken: z.string(),
 	access: airsideKeyAccessSchema,
-	// "blocked": its creator is no longer an owner, so the API refuses it.
+	// "blocked": its creator cannot sign in as an owner now, so the API refuses it.
 	status: z.enum(["active", "expired", "blocked", "revoked"]),
 	createdAt: z.string(),
 	expiresAt: z.string().nullable(),
@@ -291,7 +303,11 @@ export async function listAirsideKeys(
 		db.query.providerCompanyApiKey.findMany({
 			where: { providerCompanyId: { eq: providerCompanyId } },
 			columns: { tokenHash: false },
-			with: { creator: { columns: { email: true } } },
+			with: {
+				creator: {
+					columns: { id: true, email: true, status: true, emailVerified: true },
+				},
+			},
 			orderBy: { createdAt: "desc", id: "desc" },
 		}),
 		db.query.providerCompanyMember.findMany({
@@ -302,7 +318,6 @@ export async function listAirsideKeys(
 			columns: { userId: true },
 		}),
 	]);
-	const ownerIds = new Set(owners.map((owner) => owner.userId));
 	return rows.map((row) => ({
 		id: row.id,
 		name: row.name,
@@ -312,7 +327,7 @@ export async function listAirsideKeys(
 			? "revoked"
 			: !isLive(row)
 				? "expired"
-				: row.createdBy && ownerIds.has(row.createdBy)
+				: actsForOwner(row.creator, owners)
 					? "active"
 					: "blocked",
 		createdAt: row.createdAt.toISOString(),

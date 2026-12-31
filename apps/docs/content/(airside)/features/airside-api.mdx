@@ -153,6 +153,8 @@ A model or price change under review shows as `pendingFiling` on the model. A la
 
 Send an `Idempotency-Key` header with a `POST` or `PATCH`, for example a UUID. If you repeat the same request with the same value within 24 hours, you get the first answer with `Idempotency-Replayed: true`, and nothing is filed twice. The same value with a different request returns `422`. Only successful answers are kept, so you can retry a failed request with the same value.
 
+This works per API key: finish open retries before you switch to a new key. If the answer stays `idempotency_in_progress` for more than two minutes, we lost the first answer. Check whether the change was made, and if not, send it with a new value.
+
 The same `PATCH` on a live model does nothing while the first one is under review.
 
 ## Errors
@@ -203,7 +205,7 @@ Branch on `code`: it is stable. `message` says the same in words, and its wordin
 | 409    | `no_relist_request`           | There is no relist request to withdraw                                       |
 | 409    | `no_approved_prices`          | The model has no approved prices yet                                         |
 | 409    | `limit_set_by_catalogue`      | Our catalogue sets this limit                                                |
-| 409    | `idempotency_in_progress`     | The first request with this `Idempotency-Key` is still running               |
+| 409    | `idempotency_in_progress`     | The first request with this value still runs, or its answer was lost         |
 | 413    | `request_too_large`           | The body is larger than 1 MiB                                                |
 | 422    | `idempotency_key_reused`      | The `Idempotency-Key` belongs to a different request                         |
 | 429    | `rate_limit_exceeded`         | Too many requests; wait for `Retry-After` seconds                            |
@@ -223,8 +225,11 @@ Branch on `code`: it is stable. `message` says the same in words, and its wordin
 | [Incident errors](/airside_incidents_errors_list) | 10 per minute                      | Company     |
 | Preflights                                        | 100 per day                        | Company     |
 | Image limit tests                                 | 5 per day for a model, 20 in total | Company     |
+| Unknown, revoked or expired keys                  | 60 per minute                      | IP address  |
 
-Answers carry `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` (seconds). After a `429`, wait for `Retry-After` seconds. If we cannot count requests for a moment, reads go on and writes return `503`.
+Answers carry `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` (seconds). After a `429`, wait for `Retry-After` seconds. If we cannot count requests for a moment, writes and incident errors return `503` and other reads go on.
+
+An IP address that sends too many wrong keys gets `429` instead of `401` for them until the minute is over. Valid keys from the same address keep working.
 
 ## Not in the API
 

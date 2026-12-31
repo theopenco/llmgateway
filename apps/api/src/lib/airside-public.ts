@@ -109,18 +109,52 @@ const checkStatus = z.enum([
 	"skipped",
 ]);
 
-const NAMES_CREDENTIAL =
-	/api[\s_-]?key|credential|bearer|unauthori[sz]ed|authenticat|(invalid|incorrect|wrong|unknown|expired)\b.{0,20}\b(key|token)\b/i;
+const NAMES_CREDENTIAL = new RegExp(
+	[
+		"api[\\s_-]?key|credential|bearer|unauthori[sz]ed|authenticat",
+		"\\b(?:access|auth|secret|security|private)[\\s_-](?:key|token)\\b(?!\\s+exchange)",
+		// Alone or "provided", so an unknown JSON key is not taken for ours.
+		"\\b(?:invalid|incorrect|wrong|unknown|expired)\\s+(?:key|token)(?=\\s*(?:[.,;!)]|$)|\\s+(?:provided|supplied|given)\\b)",
+		"\\b(?:invalid|incorrect|wrong|expired)\\s+(?:(?!json|object|schema)[\\w-]+\\s+)?(?:key|token)\\s*:",
+	].join("|"),
+	"i",
+);
+/**
+ * Common key prefixes, JWTs, keys masked with stars, and long random text. Some
+ * prefixes also start model names, so those need a random part behind them.
+ */
+const KEY_SHAPED = new RegExp(
+	[
+		"\\b(?:sk|pk|rk|gsk|nvapi)[-_](?=[\\w.…*-]*\\d)[\\w.…*-]{6,}",
+		"\\b(?:key|xai|hf)[-_](?=[a-z]*[A-Z\\d])[A-Za-z0-9]{24,}",
+		"\\bAIza[\\w-]{8,}",
+		"\\beyJ[\\w-]{4,}(?:\\.[\\w-]+){1,2}",
+		"[\\w-]{2,}\\*{3,}[\\w-]*|\\*{3,}[\\w-]{2,}",
+		"\\b(?=[a-z\\d]*[A-Z])(?=[A-Z\\d]*[a-z])(?=[A-Za-z]*\\d)[A-Za-z0-9]{24,}\\b",
+		"\\b[0-9a-f]{32,}\\b",
+	].join("|"),
+	"g",
+);
 const CREDENTIAL_REFUSED =
 	"Your API refused our credential. Your own logs hold its answer.";
+
+/** Outcomes are shorter; the patterns are slow on very long text. */
+const MAX_OUTCOME_LENGTH = 1000;
 
 /**
  * The outcome of one of our test requests may quote the provider's answer. The
  * request is ours, so it holds no customer content, but an answer about a
  * credential can quote that.
  */
-const testOutcome = <T extends string | null | undefined>(text: T) =>
-	text && NAMES_CREDENTIAL.test(text) ? CREDENTIAL_REFUSED : text;
+function testOutcome<T extends string | null | undefined>(text: T): T | string {
+	if (!text) {
+		return text;
+	}
+	const outcome = text.slice(0, MAX_OUTCOME_LENGTH);
+	return NAMES_CREDENTIAL.test(outcome)
+		? CREDENTIAL_REFUSED
+		: outcome.replace(KEY_SHAPED, "[hidden]");
+}
 
 export const publicPreflightSchema = z.object({
 	id: z.string(),
@@ -166,7 +200,10 @@ export function publicPreflight(
 		id: run.id,
 		status: run.status,
 		checks: run.checks.map((check) => ({
-			...pick(check, ["id", "label", "status", "optionalWarnings"]),
+			...pick(check, ["id", "label", "status"]),
+			...(check.optionalWarnings
+				? { optionalWarnings: check.optionalWarnings.map(testOutcome) }
+				: {}),
 			...("feedback" in check ? { feedback: testOutcome(check.feedback) } : {}),
 			...("warning" in check ? { warning: testOutcome(check.warning) } : {}),
 			...(check.probes
@@ -287,9 +324,10 @@ const pricingOutputSchema = z.object({
 });
 
 const TOKENS_PER_MILLION = 1_000_000;
-const PRICE_DECIMALS = 20;
 /** Longer than any price that can be filed; anything beyond loses precision. */
 const EXACT_PRICE_LENGTH = 64;
+/** As many as a filed price can have: its own digits and a two digit exponent. */
+const PRICE_DECIMALS = EXACT_PRICE_LENGTH + 99;
 const Price = Decimal.clone({ precision: EXACT_PRICE_LENGTH + 16 });
 
 /**

@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
-import { MAX_AIRSIDE_API_KEYS } from "@/lib/airside-api-keys.js";
+import {
+	listAirsideKeys,
+	MAX_AIRSIDE_API_KEYS,
+} from "@/lib/airside-api-keys.js";
 import {
 	seedAirsideCompany,
 	seedAirsideKey,
@@ -180,6 +183,19 @@ describe("Airside API keys in the console", () => {
 });
 
 describe("Airside API activity for our admins", () => {
+	it.each([{ status: "deactivated" as const }, { emailVerified: false }])(
+		"shows a key as blocked while its creator has %j",
+		async (change) => {
+			await seedAirsideKey(own);
+			expect((await listAirsideKeys(own.id))[0].status).toBe("active");
+			await db
+				.update(tables.user)
+				.set(change)
+				.where(eq(tables.user.id, USER_ID));
+			expect((await listAirsideKeys(own.id))[0].status).toBe("blocked");
+		},
+	);
+
 	const activity = async () =>
 		await app.request(`/admin/airside/companies/${own.id}/api-activity`, {
 			headers: { Cookie: cookie },

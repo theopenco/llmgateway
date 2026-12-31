@@ -46,17 +46,15 @@ async function companyMappings(
 	query: IncidentQuery & { model?: string },
 ) {
 	const { modelId, region } = query;
-	const mappings = await queryIncidentMappings({
+	return await queryIncidentMappings({
 		providerIds,
 		windowHours,
 		mapping: query.mapping ?? null,
 		model: query.model,
 		...(modelId ? { models: providerIds.map((id) => `${id}/${modelId}`) } : {}),
+		region,
 		includeByok: query.includeByok === "true",
 	});
-	return region
-		? mappings.filter((mapping) => mapping.region === region)
-		: mappings;
 }
 
 /** Error counts per mapping of the company's active providers. */
