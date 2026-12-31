@@ -294,6 +294,8 @@ const certifyClaim = createRoute({
 						// others are on file, so a page that shows none sends none.
 						auditReportIds: z.array(z.string()).default([]),
 						previousCertificateId: z.string().nullable().default(null),
+						previousCertificateStatus:
+							adminCertificationSchema.shape.status.default("active"),
 					}),
 				},
 			},
@@ -320,6 +322,7 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 		attested: reviewed,
 		auditReportIds,
 		previousCertificateId,
+		previousCertificateStatus,
 	} = c.req.valid("json");
 	await db.transaction(async (tx) => {
 		// Lock the claim so a concurrent carrier profile edit either lands
@@ -354,7 +357,7 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 		// sending the same review again cannot replace the certificate it issued.
 		const cert = tables.providerCertification;
 		const [previous] = await tx
-			.select({ id: cert.id })
+			.select({ id: cert.id, status: cert.status })
 			.from(cert)
 			.where(eq(cert.providerClaimId, claim.id))
 			.orderBy(
@@ -364,7 +367,10 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 			)
 			.limit(1)
 			.for("update");
-		if ((previous?.id ?? null) !== previousCertificateId) {
+		if (
+			(previous?.id ?? null) !== previousCertificateId ||
+			(previous && previous.status !== previousCertificateStatus)
+		) {
 			throw new HTTPException(409, {
 				message:
 					"The certificate changed. Reload and check the latest certificate before issuing another.",

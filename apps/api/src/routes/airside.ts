@@ -2214,16 +2214,12 @@ airside.openapi(updateClaimProfile, async (c) => {
 			});
 		}
 		assertEditableProfile(effectiveClaimKind(claim), body);
-		const changes = edited
-			? {
-					...(effectiveClaimKind(claim) === "catalogue"
-						? catalogueProfileColumns(effectiveCarrierProfile(claim), body)
-						: profileColumns(body)),
-					profileUpdatedAt: new Date(),
-				}
-			: {};
+		const changes =
+			effectiveClaimKind(claim) === "catalogue"
+				? catalogueProfileColumns(effectiveCarrierProfile(claim), body)
+				: profileColumns(body);
 		const { removed, uploaded } = await syncAuditReports(tx, {
-			claimId: id,
+			claim,
 			profile: effectiveCarrierProfile({ ...claim, ...changes }),
 			stated: body,
 			attached,
@@ -2235,7 +2231,10 @@ airside.openapi(updateClaimProfile, async (c) => {
 		if (edited) {
 			await tx
 				.update(tables.providerClaim)
-				.set(changes)
+				.set({
+					...changes,
+					profileUpdatedAt: sql`greatest(statement_timestamp() AT TIME ZONE 'UTC', ${tables.providerClaim.profileUpdatedAt} + interval '1 millisecond')`,
+				})
 				.where(eq(tables.providerClaim.id, id));
 		}
 		return uploaded.length;

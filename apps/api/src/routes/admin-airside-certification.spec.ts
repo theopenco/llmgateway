@@ -74,6 +74,7 @@ describe("Airworthy certification", () => {
 		auditReportIds?: string[],
 		previousCertificateId?: string,
 		claimId = CLAIM_ID,
+		previousCertificateStatus?: "active" | "revoked",
 	) =>
 		app.request(`/admin/airside/claims/${claimId}/certification`, {
 			method: "POST",
@@ -83,6 +84,7 @@ describe("Airworthy certification", () => {
 				attested,
 				auditReportIds,
 				previousCertificateId,
+				previousCertificateStatus,
 			}),
 		});
 
@@ -491,6 +493,27 @@ describe("Airworthy certification", () => {
 				newValue: { status: "revoked" },
 			},
 		]);
+	});
+
+	test("a renewal opened before revocation cannot put the stamp back", async () => {
+		await fileReport("unchanged");
+		const issued = await certify(REVIEWED, ["unchanged"]);
+		const { carrier } = (await issued.json()) as { carrier: Carrier };
+		const previous = carrier.certification!.id;
+		const renew = () => certify(REVIEWED, ["unchanged"], previous);
+		expect((await revoke(previous)).status).toBe(200);
+		expect((await renew()).status).toBe(409);
+		expect((await adminCarrier())?.certification).toBeNull();
+		expect(await publicCertificate()).toBeNull();
+		const fresh = await certify(
+			REVIEWED,
+			["unchanged"],
+			previous,
+			CLAIM_ID,
+			"revoked",
+		);
+		expect(fresh.status).toBe(200);
+		expect((await adminCarrier())?.certification?.id).not.toBe(previous);
 	});
 
 	test("revoking removes the stamp, and a second revoke conflicts", async () => {

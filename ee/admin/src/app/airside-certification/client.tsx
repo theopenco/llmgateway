@@ -682,14 +682,14 @@ export function AirsideCertificationClient() {
 								if (!certifying) {
 									return;
 								}
+								const previous =
+									certifying.certification ?? certifying.history[0];
 								certifyMutation.mutate({
 									params: { path: { id: certifying.claimId } },
 									body: {
 										reviewNote: reviewNote.trim(),
-										previousCertificateId:
-											certifying.certification?.id ??
-											certifying.history[0]?.id ??
-											null,
+										previousCertificateId: previous?.id ?? null,
+										previousCertificateStatus: previous?.status,
 										attested: reviewedClaims(certifying.profile),
 										auditReportIds: certifying.auditReports.map(
 											(report) => report.id,

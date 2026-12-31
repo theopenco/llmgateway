@@ -26,6 +26,7 @@ interface Report {
 }
 
 interface Claim {
+	profileUpdatedAt: string | null;
 	profile: Record<string, unknown>;
 	auditReports: Report[];
 	auditReportsMissing: string[];
@@ -203,7 +204,14 @@ describe("audit reports behind carrier certifications", () => {
 		});
 		await saved({ gdpr: true });
 		const next = await saved({
-			auditReports: { iso27001: attach(pdf("New audit")) },
+			auditReports: {
+				iso27001: {
+					...attach(pdf("New audit")),
+					previousReportId: first.auditReports.find(
+						(report) => report.kind === "iso27001",
+					)!.id,
+				},
+			},
 		});
 		await saved({ soc2: 0, iso27001: false });
 		const response = await get(
@@ -259,7 +267,12 @@ describe("audit reports behind carrier certifications", () => {
 
 		const upgraded = await saved({
 			soc2: 2,
-			auditReports: { soc2_type2: attach(pdf("Type II")) },
+			auditReports: {
+				soc2_type2: {
+					...attach(pdf("Type II")),
+					previousReportId: (await listed()).auditReports[0].id,
+				},
+			},
 		});
 		expect(upgraded.auditReports).toMatchObject([{ kind: "soc2_type2" }]);
 	});
@@ -305,6 +318,54 @@ describe("audit reports behind carrier certifications", () => {
 		expect(discordUtils.notifyAirsideFiling).toHaveBeenCalledTimes(2);
 	});
 
+	it("does not let a delayed legacy upload overwrite its replacement", async () => {
+		const original = {
+			iso27001: true,
+			auditReports: { iso27001: attach(pdf("A")) },
+		};
+		const first = await saved(original);
+		const replacement = await saved({
+			auditReports: {
+				iso27001: {
+					...attach(pdf("B")),
+					previousReportId: first.auditReports[0].id,
+				},
+			},
+		});
+		expect((await save(original)).status).toBe(409);
+		expect((await listed()).auditReports).toEqual(replacement.auditReports);
+		expect(await db.$count(tables.providerApprovalHistory)).toBe(2);
+	});
+
+	it("refuses a first upload replayed after withdrawal, but accepts a fresh submission", async () => {
+		const original = {
+			iso27001: true,
+			auditReports: {
+				iso27001: { ...attach(pdf("A")), previousReportId: null },
+			},
+		};
+		await saved(original);
+		const withdrawn = await saved({ iso27001: false });
+		expect((await save(original)).status).toBe(409);
+		expect(await listed()).toMatchObject({
+			profile: { iso27001: false },
+			auditReports: [],
+		});
+		expect(await db.$count(tables.providerApprovalHistory)).toBe(1);
+		const refreshed = {
+			iso27001: true,
+			auditReports: {
+				iso27001: {
+					...original.auditReports.iso27001,
+					previousProfileUpdatedAt: withdrawn.profileUpdatedAt,
+				},
+			},
+		};
+		expect((await saved(refreshed)).auditReports).toHaveLength(1);
+		await saved({ iso27001: false });
+		expect((await save(refreshed)).status).toBe(409);
+	});
+
 	it("replaces a report without touching the profile", async () => {
 		const first = await saved({
 			iso27001: true,
@@ -314,7 +375,12 @@ describe("audit reports behind carrier certifications", () => {
 			where: { id: { eq: CLAIM_ID } },
 		}))!;
 		const renewed = await saved({
-			auditReports: { iso27001: attach(pdf("2026"), "2026.pdf") },
+			auditReports: {
+				iso27001: {
+					...attach(pdf("2026"), "2026.pdf"),
+					previousReportId: first.auditReports[0].id,
+				},
+			},
 		});
 		expect(renewed.auditReports).toMatchObject([
 			{ kind: "iso27001", fileName: "2026.pdf" },
@@ -353,7 +419,12 @@ describe("audit reports behind carrier certifications", () => {
 		for (let round = 0; round < 5; round++) {
 			await saved({
 				soc2: 2,
-				auditReports: { soc2_type2: attach(pdf("Type II")) },
+				auditReports: {
+					soc2_type2: {
+						...attach(pdf("Type II")),
+						previousProfileUpdatedAt: (await listed()).profileUpdatedAt,
+					},
+				},
 			});
 			const [withdrawn] = await Promise.all([
 				save({ soc2: 0 }),
