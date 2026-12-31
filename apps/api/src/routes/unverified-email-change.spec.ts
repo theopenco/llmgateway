@@ -200,17 +200,12 @@ describe("an unverified account without a password", () => {
 		await createUnverifiedUser("other", right);
 		stubProduction();
 		const answers = [];
-		for (const address of [
-			right,
-			free,
-			"someone@mail.invalid",
-			free.replace(".", "。"),
-		]) {
+		for (const address of [right, free, "someone@mail.invalid"]) {
 			const response = await correct(address);
 			answers.push([response.status, (await response.json()).message]);
 		}
 		expect(answers).toEqual(
-			Array(4).fill([400, expect.stringContaining("cannot receive mail")]),
+			Array(3).fill([400, expect.stringContaining("cannot receive mail")]),
 		);
 		expect(mails()).toEqual([]);
 		expect(await db.query.verification.findMany()).toEqual([]);

@@ -455,8 +455,8 @@ reserved test domains that never receive mail. Email sign-up returns `400`
 with code `reserved_email`. This does not change sign-in for existing accounts,
 SSO or SCIM provisioning. A deliberate skip is not a delivery error. Missing
 mail credentials, provider refusals, exceptions and timeouts are logged as
-`Verification email not sent` without the address. The same domain check uses
-the ASCII spelling of internationalized domains for sign-up, email changes and delivery.
+`Verification email not sent` without the address. The reserved-domain check compares a
+temporary ASCII spelling. It never rewrites an address or changes account matching.
 
 With `HOSTED=true` in development, no verification mail is sent. Open the private
 file named by `previewPath` in the API log to get the verification link.

@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { redisClient, apiAuth } from "@/auth/config.js";
 import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
 import { drainBackgroundTasks } from "@/lib/background-tasks.js";
-import { signInWithSocial } from "@/testing-sign-in-methods.js";
 import { signUp } from "@/testing-signup-newsletter.js";
 import {
 	codeOf,
@@ -24,8 +23,6 @@ import { logger } from "@llmgateway/logger";
 
 vi.hoisted(() => {
 	process.env.HOSTED = "true";
-	process.env.GITHUB_CLIENT_ID = "test-github-client";
-	process.env.GITHUB_CLIENT_SECRET = "test-github-secret";
 	process.env.GOOGLE_CLIENT_ID = "test-google-client";
 	process.env.GOOGLE_CLIENT_SECRET = "test-google-secret";
 });
@@ -97,6 +94,7 @@ describe("verification mail", () => {
 			"domain.test",
 			"example。com",
 			"ｅxample.net",
+			"Sub.Example。ORG.",
 		]) {
 			const address = email.replace("mail-test.dev", domain);
 			const response = await signUp(address);
@@ -125,88 +123,6 @@ describe("verification mail", () => {
 		expect(inspect(info.mock.calls)).not.toContain(email);
 	});
 
-	test.each(["google", "github"] as const)(
-		"links the same verified internationalized address after %s signup",
-		async (first) => {
-			const address = email.replace("mail-test.dev", "bücher.de");
-			const ascii = email.replace("mail-test.dev", "xn--bcher-kva.de");
-			const second = first === "google" ? "github" : "google";
-			for (const method of [first, second, first] as const) {
-				if (method === "google") {
-					const response = await signInWithGoogle(address, {
-						emailVerified: true,
-					});
-					expect(response.status).toBe(200);
-				} else {
-					const response = await signInWithSocial(method, {
-						email: address,
-						signUp: true,
-					});
-					expect(response.headers.get("location")).toBe(
-						"http://localhost:3002/dashboard",
-					);
-				}
-			}
-			const user = await db.query.user.findFirst({
-				where: { email: { eq: ascii } },
-			});
-			expect(user).toBeDefined();
-			const accounts = await db.query.account.findMany({
-				where: { userId: { eq: user!.id } },
-				columns: { providerId: true },
-			});
-			expect(accounts.map(({ providerId }) => providerId).sort()).toEqual([
-				"github",
-				"google",
-			]);
-		},
-	);
-
-	test.each(["NFC", "NFD"] as const)(
-		"a second provider links to a legacy %s address without rewriting it",
-		async (form) => {
-			const address = email.replace(
-				"mail-test.dev",
-				"bücher.de".normalize(form),
-			);
-			await createUnverifiedUser("legacy", address, { verified: true });
-			const response = await signInWithGoogle(address, { emailVerified: true });
-			expect(response.status).toBe(200);
-			expect(
-				await db.query.account.findFirst({
-					where: { providerId: { eq: "google" } },
-					columns: { userId: true },
-				}),
-			).toEqual({ userId: "legacy" });
-			expect(
-				await db.query.user.findFirst({ where: { email: { eq: address } } }),
-			).toBeDefined();
-		},
-	);
-
-	test.each(["NFC", "NFD"] as const)(
-		"a new provider cannot choose between ASCII and %s accounts",
-		async (form) => {
-			const address = email.replace(
-				"mail-test.dev",
-				"bücher.de".normalize(form),
-			);
-			await createUnverifiedUser("legacy", address, { verified: true });
-			await createUnverifiedUser(
-				"ascii",
-				email.replace("mail-test.dev", "xn--bcher-kva.de"),
-				{ verified: true },
-			);
-			const response = await signInWithGoogle(address, { emailVerified: true });
-			expect(response.status).toBe(409);
-			expect(
-				await db.query.account.findFirst({
-					where: { providerId: { eq: "google" } },
-				}),
-			).toBeUndefined();
-		},
-	);
-
 	test("refuses a reserved address supplied by a social provider", async () => {
 		const address = email.replace("mail-test.dev", "example。net");
 		const response = await signInWithGoogle(address, { emailVerified: true });
@@ -216,32 +132,6 @@ describe("verification mail", () => {
 			{ email },
 		]);
 		expect(provider.send).not.toHaveBeenCalled();
-	});
-
-	test("rejects an invalid internationalized domain without creating or mailing a user", async () => {
-		const invalid = email.replace("mail-test.dev", "bad\u200d.de");
-		const response = await signUp(invalid);
-		expect(response.status).toBe(400);
-		expect(await codeOf(response)).toBe("INVALID_EMAIL");
-		expect(
-			await db.query.user.findFirst({ where: { email: { eq: invalid } } }),
-		).toBeUndefined();
-		expect(provider.send).not.toHaveBeenCalled();
-		expect(error).not.toHaveBeenCalled();
-	});
-
-	test("stores and delivers a real internationalized domain in its ASCII spelling", async () => {
-		const address = email.replace("mail-test.dev", "bücher.de");
-		const ascii = email.replace("mail-test.dev", "xn--bcher-kva.de");
-		expect((await signUp(address)).status).toBe(200);
-		await drainBackgroundTasks(3000);
-		expect(
-			await db.query.user.findFirst({ where: { email: { eq: ascii } } }),
-		).toBeDefined();
-		expect(provider.send).toHaveBeenCalledWith(
-			expect.objectContaining({ to: [ascii] }),
-		);
-		await openSession(address);
 	});
 
 	test("sends the link for a deliverable address without logging the recipient", async () => {
@@ -260,7 +150,7 @@ describe("verification mail", () => {
 	});
 
 	test("keeps existing sign-ins and never reports a skipped verification as a delivery failure", async () => {
-		const address = email.replace("mail-test.dev", "example.com");
+		const address = `existing.${email.replace("mail-test.dev", "example.com")}`;
 		await createUnverifiedUser("existing", address);
 		const owner = await openSession(address);
 		expect((await resend(address, owner.cookie)).status).toBe(400);

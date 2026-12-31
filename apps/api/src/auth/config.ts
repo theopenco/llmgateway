@@ -75,7 +75,7 @@ import { validateEmail } from "@/utils/email-validation.js";
 import {
 	EmailTimeoutError,
 	sendTransactionalEmail,
-	parseEmailAddress,
+	isReservedEmailAddress,
 } from "@/utils/email.js";
 import { resolveSignupName } from "@/utils/infer-name.js";
 import { getOrCreatePersonalOrg } from "@/utils/personal-org.js";
@@ -124,6 +124,16 @@ const originUrls =
 	process.env.ORIGIN_URLS ??
 	"http://localhost:3002,http://localhost:3003,http://localhost:3004,http://localhost:4002,http://localhost:3006,http://localhost:3007";
 const isHosted = process.env.HOSTED === "true";
+
+function assertSignupEmail(email: string): void {
+	if (
+		isHosted &&
+		process.env.NODE_ENV === "production" &&
+		isReservedEmailAddress(email)
+	) {
+		throw new APIError("BAD_REQUEST", RESERVED_EMAIL_ERROR);
+	}
+}
 
 // SSO-only enforcement: returns true when the email's domain has an SSO
 // connection marked `enforced`, meaning non-SSO sign-in must be rejected.
@@ -513,30 +523,6 @@ function readEnvNumber(name: string): number | undefined {
 
 /** `?error=` code and JSON `code` of a sign-up rejected by the per-IP cap. */
 export const SIGNUP_IP_LIMIT_ERROR_CODE = "signup_ip_limit";
-
-function authEmail(email: string, signup: boolean): string {
-	const parsed = parseEmailAddress(email);
-	if (!parsed) {
-		throw new APIError("BAD_REQUEST", {
-			code: "INVALID_EMAIL",
-			message: "Invalid email address",
-		});
-	}
-	if (
-		signup &&
-		isHosted &&
-		process.env.NODE_ENV === "production" &&
-		parsed.reserved
-	) {
-		throw new APIError("BAD_REQUEST", RESERVED_EMAIL_ERROR);
-	}
-	return parsed.address;
-}
-
-// Better Auth looks up a provider's email before it runs the user creation hook.
-function mapSocialEmail({ email }: { email: string | null }) {
-	return email ? { email: authEmail(email, false) } : {};
-}
 
 // The OAuth callback is a browser navigation: Better Auth redirects to the page
 // that started the flow with `?error=<code>` only when the error carries a
@@ -978,16 +964,18 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 								request?: Request;
 							} | null,
 						) => {
-							if (!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))) {
-								return;
-							}
-							const email = authEmail(user.email, true);
+							// Stored with the new account itself, so a taken email costs
+							// and changes nothing.
 							const accepted = asksForNewsletter(ctx?.path, ctx?.body)
-								? { data: { email, newsletterRequestedFor: email } }
-								: { data: { email } };
-							if (process.env.NODE_ENV === "development") {
+								? { data: { newsletterRequestedFor: user.email } }
+								: undefined;
+							if (
+								process.env.NODE_ENV === "development" ||
+								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))
+							) {
 								return accepted;
 							}
+							assertSignupEmail(user.email);
 							const ipAddress = getClientIpFromHeaders(
 								ctx?.headers ?? ctx?.request?.headers,
 							);
@@ -1258,7 +1246,6 @@ If you didn't request this, you can safely ignore this email. Your password won'
 					github: {
 						clientId: process.env.GITHUB_CLIENT_ID,
 						clientSecret: process.env.GITHUB_CLIENT_SECRET!,
-						mapProfileToUser: mapSocialEmail,
 						disableImplicitSignUp: true,
 					},
 				}),
@@ -1266,7 +1253,6 @@ If you didn't request this, you can safely ignore this email. Your password won'
 					google: {
 						clientId: process.env.GOOGLE_CLIENT_ID,
 						clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
-						mapProfileToUser: mapSocialEmail,
 						disableImplicitSignUp: true,
 					},
 				}),
@@ -1347,24 +1333,11 @@ If you didn't request this, you can safely ignore this email. Your password won'
 								});
 							}
 							const path = request ? new URL(request.url).pathname : "";
-							const failed = (result: "failed" | "timed-out" | "skipped") => {
-								if (
-									result === "skipped" &&
-									process.env.NODE_ENV === "development"
-								) {
-									return new APIError("BAD_REQUEST", {
-										code: "verification_preview",
-										message:
-											"No email was sent. See the API log for the local verification preview.",
-									});
-								}
-								return result === "skipped"
-									? new APIError("BAD_REQUEST", RESERVED_EMAIL_ERROR)
-									: new APIError("SERVICE_UNAVAILABLE", {
-											message:
-												"We could not send the verification email. Please try again in a few minutes.",
-										});
-							};
+							const failed = () =>
+								new APIError("SERVICE_UNAVAILABLE", {
+									message:
+										"We could not send the verification email. Please try again in a few minutes.",
+								});
 
 							// Sign-in protection asks existing accounts to verify before
 							// a session; they get a sign-in mail, not the welcome.
@@ -1387,8 +1360,8 @@ If this wasn't you, someone else knows your password. Reset it now at ${uiUrl}/f
 								if (result === "timed-out") {
 									throw new EmailTimeoutError("Sign-in mail timed out");
 								}
-								if (result !== "sent") {
-									throw failed(result);
+								if (result === "failed") {
+									throw failed();
 								}
 								return;
 							}
@@ -1444,8 +1417,20 @@ The LLM Gateway Team`.trim();
 								return;
 							}
 							const result = await send();
+							if (result === "skipped") {
+								throw new APIError(
+									"BAD_REQUEST",
+									process.env.NODE_ENV === "development"
+										? {
+												code: "verification_preview",
+												message:
+													"No email was sent. See the API log for the local verification preview.",
+											}
+										: RESERVED_EMAIL_ERROR,
+								);
+							}
 							if (result !== "sent") {
-								throw failed(result);
+								throw failed();
 							}
 						},
 					}
@@ -1583,21 +1568,6 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
-					// Normalize before Better Auth validates or looks up the address.
-					if (
-						[
-							"/sign-up/email",
-							"/sign-in/email",
-							"/send-verification-email",
-							"/request-password-reset",
-						].includes(ctx.path)
-					) {
-						const body = ctx.body as { email?: string } | undefined;
-						if (body?.email) {
-							body.email = authEmail(body.email, ctx.path === "/sign-up/email");
-						}
-					}
-
 					// SSO-only enforcement for password sign-in/sign-up. Social and
 					// passkey flows don't expose the email here; they are caught in the
 					// `after` hook once the session (and user email) exist.
@@ -1658,6 +1628,7 @@ The LLM Gateway Team`.trim();
 						const body = ctx.body as
 							{ email?: string; name?: string | null } | undefined;
 						if (body?.email) {
+							assertSignupEmail(body.email);
 							body.name = resolveSignupName(body.name, body.email);
 						}
 					}

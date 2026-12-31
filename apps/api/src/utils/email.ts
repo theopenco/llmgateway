@@ -1,7 +1,5 @@
 import { domainToASCII } from "node:url";
 
-import { z } from "zod";
-
 import { isEmailSuppressed, isOrgOwnerEmailVerified } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -108,41 +106,28 @@ export class EmailRejectedError extends Error {
 	}
 }
 
-const reservedDomains = [
-	"example",
-	"invalid",
-	"localhost",
-	"test",
-	"example.com",
-	"example.net",
-	"example.org",
-];
-
-export function parseEmailAddress(email: string) {
-	const at = email.lastIndexOf("@");
-	if (at <= 0 || email.indexOf("@") !== at) {
-		return null;
-	}
-	const raw = email.slice(at + 1).trim();
-	// The URL parser otherwise accepts escapes or stops at a URL delimiter.
-	if (/[\s%#/?\\]/u.test(raw)) {
-		return null;
-	}
-	const ascii = domainToASCII(raw);
-	if (!z.regexes.hostname.test(ascii)) {
-		return null;
-	}
-	const domain = ascii.replace(/\.$/, "");
-	return {
-		address: email.slice(0, at + 1) + domain,
-		reserved: reservedDomains.some(
-			(reserved) => domain === reserved || domain.endsWith(`.${reserved}`),
-		),
-	};
-}
-
 export function isReservedEmailAddress(email: string): boolean {
-	return parseEmailAddress(email)?.reserved ?? false;
+	const separatorIndex = email.lastIndexOf("@");
+	if (separatorIndex === -1) {
+		return false;
+	}
+
+	const domain = domainToASCII(email.slice(separatorIndex + 1).trim())
+		.toLowerCase()
+		.replace(/\.$/, "");
+	const reservedDomains = [
+		"example",
+		"invalid",
+		"localhost",
+		"test",
+		"example.com",
+		"example.net",
+		"example.org",
+	];
+
+	return reservedDomains.some(
+		(reserved) => domain === reserved || domain.endsWith(`.${reserved}`),
+	);
 }
 
 /**
@@ -163,20 +148,11 @@ export async function sendTransactionalEmail({
 	category = "transactional",
 }: TransactionalEmailOptions): Promise<boolean> {
 	const subject = sanitizeEmailSubject(rawSubject);
-	if (process.env.NODE_ENV === "production") {
-		const recipient = parseEmailAddress(to);
-		if (!recipient || recipient.reserved) {
-			logger.info(
-				recipient
-					? "Skipping transactional email to reserved domain"
-					: "Skipping transactional email to invalid domain",
-				logAs,
-			);
-			return false;
-		}
-		to = recipient.address;
-	}
 	const logFields = logAs ?? { to, subject };
+	if (process.env.NODE_ENV === "production" && isReservedEmailAddress(to)) {
+		logger.info("Skipping transactional email to reserved domain", logAs);
+		return false;
+	}
 
 	// Policy gate: never send org-scoped transactional emails to an
 	// organization whose owner has not verified their email.
