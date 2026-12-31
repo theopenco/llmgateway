@@ -253,21 +253,24 @@ export async function fileListingPrices(
 		"id" | "providerCompanyId" | "providerId" | "modelName"
 	>,
 	body: z.infer<typeof pricingSchema> & { note?: string },
-	beforeFile?: (
-		tx: CatalogueTransaction,
-		state: {
-			status: string;
-			current: PriceFilingRow | undefined;
-			autoApprovesApiPrices: boolean;
-		},
-	) => Promise<void>,
+	preview?: {
+		status: string;
+		beforeFile: (
+			tx: CatalogueTransaction,
+			state: {
+				status: string;
+				current: PriceFilingRow | undefined;
+				autoApprovesApiPrices: boolean;
+			},
+		) => Promise<void>;
+	},
 ) {
 	const { id } = model;
 	// The model row lock serializes filing creation against a concurrent
 	// region removal, whose auto-approved write must not interleave with a
 	// new filing's pending check.
 	const filing = await cdb.transaction(async (tx) => {
-		const approval = beforeFile
+		const approval = preview
 			? await carrierAutoApprovesFares(
 					tx,
 					model.providerCompanyId,
@@ -283,7 +286,7 @@ export async function fileListingPrices(
 			.for("update")
 			// A cached read would skip the row lock entirely.
 			.$withCache(false);
-		if ((!locked || locked.status === "delisted") && beforeFile) {
+		if (preview && locked?.status !== preview.status) {
 			throw new AirsideError(
 				"conflict",
 				"The listing changed. Preview again before filing.",
@@ -317,7 +320,7 @@ export async function fileListingPrices(
 		}
 		const kind = locked.status === "active" ? "update" : "initial";
 		const [current] =
-			kind === "update" || beforeFile
+			kind === "update" || preview
 				? await tx
 						.select()
 						.from(tables.providerPriceFiling)
@@ -345,7 +348,7 @@ export async function fileListingPrices(
 					locked.providerId,
 					requester,
 				)));
-		await beforeFile?.(tx, {
+		await preview?.beforeFile(tx, {
 			status: locked.status,
 			current,
 			autoApprovesApiPrices: approval ?? false,

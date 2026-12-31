@@ -92,6 +92,7 @@ import {
 	PROVIDER_API_FORMATS,
 } from "@llmgateway/models";
 
+import type { CatalogueTransaction } from "@llmgateway/actions";
 import type {
 	ProviderModelVerificationTarget,
 	SQLWrapper,
@@ -1245,6 +1246,10 @@ export async function updateListingImageLimit(
 export async function removeListing(
 	requester: AirsideRequester,
 	model: DraftModelRow,
+	beforeRemove?: (
+		tx: CatalogueTransaction,
+		status: string | null,
+	) => Promise<void>,
 ) {
 	const { id } = model;
 	if (model.status === "draft" || model.status === "rejected") {
@@ -1255,6 +1260,7 @@ export async function removeListing(
 				.where(eq(tables.providerDraftModel.id, id))
 				.for("update")
 				.$withCache(false);
+			await beforeRemove?.(tx, locked?.status ?? null);
 			if (
 				!locked ||
 				(locked.status !== "draft" && locked.status !== "rejected")
@@ -1272,7 +1278,7 @@ export async function removeListing(
 		});
 		return "deleted" as const;
 	}
-	if (model.status !== "delisted") {
+	if (model.status !== "delisted" || beforeRemove) {
 		await cdb.transaction(
 			async (tx) =>
 				await delistAirsideListing(
@@ -1281,6 +1287,7 @@ export async function removeListing(
 					"removed",
 					requester.userId,
 					requester.apiKeyId,
+					beforeRemove,
 				),
 		);
 	}

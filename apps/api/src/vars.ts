@@ -1,11 +1,19 @@
 import type { Variables } from "./auth/config.js";
 import type { Env } from "hono/types";
 
-export interface AirsideFilingPreview {
-	status: string;
-	currentPricing: unknown;
-	autoApprovesApiPrices: boolean;
-}
+export type AirsideFilingPreview =
+	| {
+			type: "prices";
+			status: string;
+			currentPricing: unknown;
+			autoApprovesApiPrices: boolean;
+	  }
+	| {
+			type: "fees";
+			currentFees: { landingFee: number; trafficDiscount: number } | null;
+			autoApprovesApiPrices: boolean;
+	  }
+	| { type: "delete"; status: string | null };
 
 export interface ServerTypes extends Env {
 	Bindings: { airsideFilingPreview?: AirsideFilingPreview };

@@ -34,7 +34,7 @@ import {
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 import { getClientIpHeaderName } from "@llmgateway/shared/client-ip";
 
 import type { ServerType } from "@hono/node-server";
@@ -1155,66 +1155,236 @@ it("does not imply an earlier confirmed delist did not happen", async () => {
 	});
 });
 
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function changeDuringConfirmation(
+	lock: "claim" | "listing",
+	id: string,
+	confirm: () => ReturnType<typeof call>,
+	change: (tx: DbTransaction) => Promise<unknown>,
+) {
+	const table =
+		lock === "claim" ? tables.providerClaim : tables.providerDraftModel;
+	let confirmation: ReturnType<typeof call> | undefined;
+	await db.transaction(async (tx) => {
+		const held = await tx
+			.select({ id: table.id })
+			.from(table)
+			.where(eq(table.id, id))
+			.for("update");
+		expect(held).toHaveLength(1);
+		confirmation = confirm();
+		await expect
+			.poll(
+				async () => {
+					await tx.execute(sql`SELECT pg_stat_clear_snapshot()`);
+					const { rows } = await tx.execute<{ waiting: boolean }>(sql`
+				SELECT EXISTS (
+					SELECT 1 FROM pg_stat_activity
+					WHERE datname = current_database()
+					AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+				) AS waiting
+			`);
+					return rows[0]?.waiting;
+				},
+				{ timeout: 5000 },
+			)
+			.toBe(true);
+		await change(tx);
+	});
+	return await confirmation;
+}
+
+const previewConflict = {
+	isError: true,
+	structuredContent: {
+		status: 409,
+		code: "conflict",
+		message: expect.stringMatching(/preview again/i),
+	},
+};
+const enableApiApproval = (tx: DbTransaction) =>
+	tx
+		.update(tables.providerClaim)
+		.set({ autoApproveFares: true, autoApproveApiFares: true })
+		.where(eq(tables.providerClaim.id, own.claimId));
+
 it.each(["prices", "approval mode", "unchanged"] as const)(
-	"checks %s again inside the price filing transaction",
+	"checks %s while holding the price filing locks",
 	async (change) => {
 		if (change !== "approval mode") {
 			await setAutoApprove(own);
 		}
-		const client = await connect((await seedAirsideKey(own)).token);
+		const key = await seedAirsideKey(own);
+		const client = await connect(key.token);
 		const tool = "airside_file_prices";
 		const args = priceArgs();
 		const confirmation = await confirmationFrom(client, tool, args);
-		const request = app.request.bind(app);
-		let reachedWrite = false;
-		vi.spyOn(app, "request").mockImplementation(async (path, init, ...rest) => {
-			if (path === `/v1/airside/models/${own.listingId}/price-filings`) {
-				reachedWrite = true;
-				if (change === "prices") {
-					await db
-						.update(tables.providerPriceFiling)
-						.set({
-							inputPrice: "0.0000007",
-							regionPrices: [
-								{
-									region: "ap",
-									inputPrice: "0.00000001",
-									outputPrice: "0.0000015",
-								},
-							],
-						})
-						.where(eq(tables.providerPriceFiling.id, own.liveFilingId));
-				}
-				if (change === "approval mode") {
-					await setAutoApprove(own);
-				}
-			}
-			return await request(path, init, ...rest);
-		});
-		const result = await call(client, tool, { ...args, confirmation });
-		expect(reachedWrite).toBe(true);
-		const filings = await db.query.providerPriceFiling.findMany({
-			where: { draftModelId: own.listingId },
-		});
-		const writes = await db.query.providerCompanyApiWrite.findMany();
+		const confirm = () => call(client, tool, { ...args, confirmation });
 		if (change === "unchanged") {
-			expect(result.structuredContent).toMatchObject({
+			expect((await confirm()).structuredContent).toMatchObject({
 				filingStatus: "approved",
 				livePricing: prices,
 			});
-			expect(filings).toHaveLength(2);
-			expect(writes).toHaveLength(1);
+			expect(await db.query.providerCompanyApiWrite.findMany()).toHaveLength(1);
 			return;
 		}
-		expect(result).toMatchObject({
-			isError: true,
-			structuredContent: {
-				status: 409,
-				code: "conflict",
-				message: expect.stringMatching(/preview again/i),
-			},
+		const result =
+			change === "prices"
+				? await changeDuringConfirmation(
+						"listing",
+						own.listingId,
+						confirm,
+						(tx) =>
+							tx
+								.update(tables.providerPriceFiling)
+								.set({
+									inputPrice: "0.0000007",
+									regionPrices: [
+										{
+											region: "ap",
+											inputPrice: "0.00000001",
+											outputPrice: "0.0000015",
+										},
+									],
+								})
+								.where(eq(tables.providerPriceFiling.id, own.liveFilingId)),
+					)
+				: await changeDuringConfirmation(
+						"claim",
+						own.claimId,
+						confirm,
+						enableApiApproval,
+					);
+		expect(result).toMatchObject(previewConflict);
+		const filings = await db.query.providerPriceFiling.findMany({
+			where: { draftModelId: own.listingId },
 		});
 		expect(filings.map(({ id }) => id)).toEqual([own.liveFilingId]);
-		expect(writes).toEqual([]);
+		expect(await db.query.providerCompanyApiWrite.findMany()).toEqual([]);
+		const hash = createHash("sha256").update(args.idempotencyKey).digest("hex");
+		expect(
+			await redisClient.get(`airside_api:idempotency:${key.id}:${hash}`),
+		).toBeNull();
+		if (change === "prices") {
+			const refreshed = await confirmationFrom(client, tool, args);
+			expect(
+				(await call(client, tool, { ...args, confirmation: refreshed }))
+					.structuredContent,
+			).toMatchObject({ filingStatus: "approved", livePricing: prices });
+			expect(await db.query.providerCompanyApiWrite.findMany()).toHaveLength(1);
+		}
 	},
+	15_000,
 );
+
+it.each(["fees", "approval mode"] as const)(
+	"rejects a landing fee after %s change while waiting on the claim",
+	async (change) => {
+		if (change === "fees") {
+			await setAutoApprove(own);
+		}
+		const client = await connect((await seedAirsideKey(own)).token);
+		const tool = "airside_file_landing_fee";
+		const args = {
+			providerId: own.providerId,
+			landingFee: 0.27,
+			trafficDiscount: 0.01,
+			idempotencyKey: randomUUID(),
+		};
+		const confirmation = await confirmationFrom(client, tool, args);
+		const result = await changeDuringConfirmation(
+			"claim",
+			own.claimId,
+			() => call(client, tool, { ...args, confirmation }),
+			change === "fees"
+				? (tx) =>
+						tx.insert(tables.providerRoutingSettings).values({
+							providerCompanyId: own.id,
+							providerId: own.providerId,
+							marginPercent: "0.21",
+							discountPercent: "0.02",
+						})
+				: enableApiApproval,
+		);
+		expect(result).toMatchObject(previewConflict);
+		expect(await db.query.providerRoutingFiling.findMany()).toEqual([]);
+		expect(await db.query.providerCompanyApiWrite.findMany()).toEqual([]);
+	},
+	15_000,
+);
+
+it("does not ask for a new price preview when the model was already delisted", async () => {
+	await db
+		.update(tables.providerDraftModel)
+		.set({ status: "delisted" })
+		.where(eq(tables.providerDraftModel.id, own.listingId));
+	const client = await connect((await seedAirsideKey(own)).token);
+	const tool = "airside_file_prices";
+	const args = priceArgs();
+	const confirmation = await confirmationFrom(client, tool, args);
+	expect(await call(client, tool, { ...args, confirmation })).toMatchObject({
+		isError: true,
+		structuredContent: { status: 409, code: "model_delisted" },
+	});
+	expect(await db.query.providerCompanyApiWrite.findMany()).toEqual([]);
+});
+
+it.each(["active", "rejected"] as const)(
+	"does not delete a draft that became %s while waiting on its lock",
+	async (status) => {
+		const client = await connect((await seedAirsideKey(own)).token);
+		const tool = "airside_delist";
+		const args = { listingId: own.draftId };
+		const confirmation = await confirmationFrom(client, tool, args, {
+			outcome: "delete",
+		});
+		const result = await changeDuringConfirmation(
+			"listing",
+			own.draftId,
+			() => call(client, tool, { ...args, confirmation }),
+			(tx) =>
+				tx
+					.update(tables.providerDraftModel)
+					.set({ status })
+					.where(eq(tables.providerDraftModel.id, own.draftId)),
+		);
+		expect(result).toMatchObject(previewConflict);
+		expect(
+			await db.query.providerDraftModel.findFirst({
+				where: { id: own.draftId },
+			}),
+		).toMatchObject({ status });
+		expect(await db.query.providerCompanyApiWrite.findMany()).toEqual([]);
+	},
+	15_000,
+);
+
+it("does not turn a draft deletion into a delist when approval precedes the API lookup", async () => {
+	const client = await connect((await seedAirsideKey(own)).token);
+	const tool = "airside_delist";
+	const args = { listingId: own.draftId };
+	const confirmation = await confirmationFrom(client, tool, args, {
+		outcome: "delete",
+	});
+	const request = app.request.bind(app);
+	vi.spyOn(app, "request").mockImplementation(async (path, init, ...rest) => {
+		if (
+			path === `/v1/airside/models/${own.draftId}` &&
+			init?.method === "DELETE"
+		) {
+			await db
+				.update(tables.providerDraftModel)
+				.set({ status: "active" })
+				.where(eq(tables.providerDraftModel.id, own.draftId));
+		}
+		return await request(path, init, ...rest);
+	});
+	expect(await call(client, tool, { ...args, confirmation })).toMatchObject(
+		previewConflict,
+	);
+	expect(
+		await db.query.providerDraftModel.findFirst({ where: { id: own.draftId } }),
+	).toMatchObject({ status: "active" });
+	expect(await db.query.providerCompanyApiWrite.findMany()).toEqual([]);
+});

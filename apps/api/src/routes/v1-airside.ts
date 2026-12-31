@@ -813,7 +813,13 @@ v1Airside.openapi(removeModel, async (c) => {
 	const { id } = c.req.valid("param");
 	noteWrite(c, { resourceId: id });
 	const listing = await findListing(id, airsideActor(c).providerCompanyId);
-	const status = await removeListing(requester(c), listing);
+	const status = await removeListing(
+		requester(c),
+		listing,
+		c.env?.airsideFilingPreview?.type === "delete"
+			? (tx, status) => checkFilingPreview(c, tx, { type: "delete", status })
+			: undefined,
+	);
 	noteWrite(c, { changes: { status: { old: listing.status, new: status } } });
 	return c.json({ status });
 });
@@ -1046,16 +1052,21 @@ v1Airside.openapi(createPriceFiling, async (c) => {
 			},
 		},
 	});
+	const preview = c.env?.airsideFilingPreview;
 	const filing = await fileListingPrices(
 		requester(c),
 		listing,
 		{ ...filedPrices, note },
-		c.env?.airsideFilingPreview
-			? (tx, { current, ...state }) =>
-					checkFilingPreview(c, tx, {
-						...state,
-						currentPricing: current ? publicPricing(current) : null,
-					})
+		preview?.type === "prices"
+			? {
+					status: preview.status,
+					beforeFile: (tx, { current, ...state }) =>
+						checkFilingPreview(c, tx, {
+							type: "prices",
+							...state,
+							currentPricing: current ? publicPricing(current) : null,
+						}),
+				}
 			: undefined,
 	);
 	noteWrite(c, { filingId: filing.id });
@@ -1159,12 +1170,19 @@ v1Airside.openapi(createLandingFeeFiling, async (c) => {
 			trafficDiscount: { old: live?.discountPercent, new: trafficDiscount },
 		},
 	});
-	const filing = await fileRoutingChange(requester(c), providerId, {
-		providerCompanyId,
-		modelId,
-		marginPercent: landingFee,
-		discountPercent: trafficDiscount,
-	});
+	const filing = await fileRoutingChange(
+		requester(c),
+		providerId,
+		{
+			providerCompanyId,
+			modelId,
+			marginPercent: landingFee,
+			discountPercent: trafficDiscount,
+		},
+		c.env?.airsideFilingPreview?.type === "fees"
+			? (tx, state) => checkFilingPreview(c, tx, { type: "fees", ...state })
+			: undefined,
+	);
 	noteWrite(c, { filingId: filing.id });
 	return c.json({ filing: publicRoutingFiling(filing) }, 201);
 });

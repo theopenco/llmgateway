@@ -126,6 +126,8 @@ export function refusalMessage(status: number, code: string) {
 			return "This idempotency key already belongs to a different request.";
 		case "conflict":
 			return "The state changed. Preview again before confirming.";
+		case "model_delisted":
+			return "A delisted model cannot be changed. Request a relist first.";
 		case "filing_pending":
 			return "A filing is already under review. Check its status before trying again.";
 		default:
@@ -621,6 +623,7 @@ export function registerAirsideTools(
 					await api(prices, {
 						...request,
 						filingPreview: {
+							type: "prices",
 							autoApprovesApiPrices: automatic,
 							status: current.status,
 							currentPricing: impact.currentPricing,
@@ -667,7 +670,18 @@ export function registerAirsideTools(
 					},
 					confirmation,
 					response.requestId,
-				) ?? filingAnswer(await api(fees, request), false)
+				) ??
+				filingAnswer(
+					await api(fees, {
+						...request,
+						filingPreview: {
+							type: "fees",
+							autoApprovesApiPrices: automatic,
+							currentFees,
+						},
+					}),
+					false,
+				)
 			);
 		},
 		true,
@@ -717,7 +731,18 @@ export function registerAirsideTools(
 			};
 			return (
 				gate(action, request, effect, confirmation, response.requestId) ??
-				answer(await api(action, request), priceUnits)
+				answer(
+					await api(
+						action,
+						region
+							? request
+							: {
+									...request,
+									filingPreview: { type: "delete", status: current.status },
+								},
+					),
+					priceUnits,
+				)
 			);
 		},
 		true,

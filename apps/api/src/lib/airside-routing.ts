@@ -36,6 +36,8 @@ import {
 	tables,
 } from "@llmgateway/db";
 
+import type { CatalogueTransaction } from "@llmgateway/actions";
+
 export const routingSettingsSchema = z.object({
 	providerId: z.string(),
 	providerCompanyId: z.string(),
@@ -177,6 +179,13 @@ export async function fileRoutingChange(
 	requester: AirsideRequester,
 	providerId: string,
 	body: z.infer<typeof routingChangeSchema> & { providerCompanyId: string },
+	beforeFile?: (
+		tx: CatalogueTransaction,
+		state: {
+			autoApprovesApiPrices: boolean;
+			currentFees: { landingFee: number; trafficDiscount: number };
+		},
+	) => Promise<void>,
 ) {
 	const claim = await db.query.providerClaim.findFirst({
 		where: {
@@ -193,23 +202,23 @@ export async function fileRoutingChange(
 		);
 	}
 	const modelId = body.modelId ?? null;
-	if (modelId) {
-		const model = await db.query.providerDraftModel.findFirst({
-			where: {
-				providerCompanyId: { eq: body.providerCompanyId },
-				providerId: { eq: providerId },
-				modelName: { eq: modelId },
-				status: { eq: "active" },
-			},
-			columns: { id: true },
-		});
-		if (!model) {
-			throw new AirsideError(
-				"not_found",
-				"The provider has no active model with this ID.",
-				"Active model not found.",
-			);
-		}
+	const model = modelId
+		? await db.query.providerDraftModel.findFirst({
+				where: {
+					providerCompanyId: { eq: body.providerCompanyId },
+					providerId: { eq: providerId },
+					modelName: { eq: modelId },
+					status: { eq: "active" },
+				},
+				columns: { id: true },
+			})
+		: undefined;
+	if (modelId && !model) {
+		throw new AirsideError(
+			"not_found",
+			"The provider has no active model with this ID.",
+			"Active model not found.",
+		);
 	}
 
 	try {
@@ -219,7 +228,7 @@ export async function fileRoutingChange(
 		// cdb: the gateway prices the routing election from provider_routing_settings.
 		const filing = await cdb.transaction(async (tx) => {
 			await lockAirsideFares(tx, providerId);
-			const [activeClaim] = await tx
+			const active = tx
 				.select({
 					autoApproveFares: tables.providerClaim.autoApproveFares,
 					autoApproveApiFares: tables.providerClaim.autoApproveApiFares,
@@ -231,14 +240,37 @@ export async function fileRoutingChange(
 						eq(tables.providerClaim.status, "active"),
 					),
 				)
-				.limit(1)
-				.$withCache(false);
+				.limit(1);
+			const [activeClaim] = await (
+				beforeFile ? active.for("share") : active
+			).$withCache(false);
+			if (!activeClaim && beforeFile) {
+				throw new AirsideError(
+					"conflict",
+					"The provider changed. Preview again before filing.",
+				);
+			}
 			if (!activeClaim) {
 				throw new AirsideError(
 					"provider_not_active",
 					"Your company does not run this provider at the moment.",
 					"This provider is not claimed by the company.",
 				);
+			}
+			if (beforeFile && model) {
+				const listing = tables.providerDraftModel;
+				const [activeModel] = await tx
+					.select({ id: listing.id })
+					.from(listing)
+					.where(and(eq(listing.id, model.id), eq(listing.status, "active")))
+					.for("share")
+					.$withCache(false);
+				if (!activeModel) {
+					throw new AirsideError(
+						"conflict",
+						"The model changed. Preview again before filing.",
+					);
+				}
 			}
 			const autoApprove = claimAutoApproves(activeClaim, requester);
 			const t = tables.providerRoutingSettings;
@@ -264,6 +296,13 @@ export async function fileRoutingChange(
 				settings.find((row) => row.modelId === null);
 			const currentMargin =
 				current?.marginPercent ?? String(AIRSIDE_BASELINE_MARGIN);
+			await beforeFile?.(tx, {
+				autoApprovesApiPrices: autoApprove,
+				currentFees: {
+					landingFee: Number(currentMargin),
+					trafficDiscount: Number(current?.discountPercent ?? 0),
+				},
+			});
 			if (
 				body.discountPercent === Number(current?.discountPercent ?? 0) &&
 				body.marginPercent === Number(currentMargin)
