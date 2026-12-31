@@ -205,19 +205,20 @@ export default async function BlogEntryPage({ params }: BlogEntryPageProps) {
 								</div>
 							</header>
 
-							{entry.image && (
-								<div className="mb-8">
-									<Image
-										src={entry.image.src}
-										alt={entry.image.alt ?? entry.title}
-										width={entry.image.width}
-										height={entry.image.height}
-										sizes="(max-width: 768px) 100vw, 768px"
-										className="w-full rounded-lg object-cover"
-										priority
-									/>
-								</div>
-							)}
+							{entry.image &&
+								!entry.content.trimStart().startsWith("<video") && (
+									<div className="mb-8">
+										<Image
+											src={entry.image.src}
+											alt={entry.image.alt ?? entry.title}
+											width={entry.image.width}
+											height={entry.image.height}
+											sizes="(max-width: 768px) 100vw, 768px"
+											className="w-full rounded-lg object-cover"
+											priority
+										/>
+									</div>
+								)}
 
 							<div className="prose prose-lg dark:prose-invert max-w-none">
 								<Markdown options={getMarkdownOptions()}>
