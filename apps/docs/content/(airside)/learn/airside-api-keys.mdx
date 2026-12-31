@@ -1,0 +1,73 @@
+---
+title: Airside API keys
+description: Create a key for your own systems, choose its access, and revoke it
+icon: KeyRound
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { ThemedImage } from "@/components/themed-image";
+
+The API keys page in [Airside](/features/airside) is where an owner of your company creates the keys for the [Airside API](/features/airside-api). These keys manage your listing. They do not send requests to models.
+
+<ThemedImage
+	alt="Airside API keys"
+	basePath="/learn/airside-api-keys"
+	width={1440}
+	height={900}
+/>
+
+## Creating a key
+
+You need to be an owner, and your company needs an approved provider. Other crew members see a note to ask an owner.
+
+1. Open **API keys** and click **New key**. The first time, the button is **Create your first key**.
+2. Give it a **Name** that says which system uses it. One key per system makes it easy to revoke just that one.
+3. Choose the **Access**: **Read** or **Read and write**.
+4. Choose when it **Expires after**: 30 days, 90 days, 1 year or no expiry. 1 year is preselected.
+5. Click **Create key**, copy it and store it in a secret store.
+
+<ThemedImage
+	alt="New API key dialog"
+	basePath="/learn/airside-api-keys-create"
+	width={1440}
+	height={900}
+/>
+
+<Callout type="warning">
+	We show the key once and keep only a hash of it. If you lose it, create a new
+	key and revoke the old one.
+</Callout>
+
+Check that it works:
+
+```bash
+curl "https://internal.llmgateway.io/v1/airside/key" \
+  -H "Authorization: Bearer $AIRSIDE_API_KEY"
+```
+
+## Read, or read and write
+
+| Your system                                               | Access             |
+| --------------------------------------------------------- | ------------------ |
+| Reports on traffic and payouts                            | **Read**           |
+| Alerts on incidents                                       | **Read**           |
+| A job that files prices or landing fees                   | **Read and write** |
+| A job that tests, adds, changes, pauses or removes models | **Read and write** |
+
+A read key sees everything the API shows, payout statements included, but changes nothing. A write request with it gets `403` with the code `read_only_key`. You cannot change the access of a key later, so create another one.
+
+A read and write key can take a model out of service at once. New prices still [wait for our approval](/learn/airside-fleet#why-is-my-price-pending) by default.
+
+## When a key stops working
+
+| Badge       | Why                                              | What to do                             |
+| ----------- | ------------------------------------------------ | -------------------------------------- |
+| **expired** | It reached its expiry date                       | Create a new key                       |
+| **blocked** | Its creator is no longer an owner of the company | Create a new key and revoke this one   |
+| **revoked** | An owner revoked it                              | Create a new key if you still need one |
+
+A company can have 10 active keys. All [error codes and request limits](/features/airside-api#errors) are in the API docs.
+
+## Revoking a key
+
+Click **Revoke** next to the key and confirm. Everything that uses it stops working at once, and you cannot undo it. Changes it already filed stay as they are.

@@ -101,6 +101,16 @@ pricing until the filing is approved. Only one filing per model can be pending
 at a time, and every filing — with its review outcome and notes — is listed in
 the console's filings history.
 
+### Why is my price pending?
+
+A new price waits until the LLM Gateway team approves it. Your approved price stays live, so developers pay the old price until then.
+
+- **You have automatic approval, and it still waits.** [Automatic fare approval](/features/airside#automatic-fare-approval) covers prices filed in the console and prices we read from your `/v1/models`. A price filed with an [API key](/learn/airside-api-keys) waits unless we agreed on that too. `autoApprovesApiPrices` in [`/providers`](/airside_providers_list) shows what applies to you.
+- **It is the first price of a new model.** That one is always reviewed.
+- **You want to file another one.** Wait for the decision first. Until then the API refuses a second price filing with `filing_pending`.
+
+**Filings** shows the decision and our note. In the API, read [`/filings/{id}`](/airside_filings_retrieve). [What needs approval](/features/airside-api#what-needs-approval) lists the rule for every other change.
+
 ## Pausing a model
 
 **Pause** takes an in-service model out of routing without review: it stops
