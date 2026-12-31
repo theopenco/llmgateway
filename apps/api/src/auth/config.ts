@@ -1,4 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
@@ -72,7 +75,7 @@ import { validateEmail } from "@/utils/email-validation.js";
 import {
 	EmailTimeoutError,
 	sendTransactionalEmail,
-	isReservedEmailAddress,
+	parseEmailAddress,
 } from "@/utils/email.js";
 import { resolveSignupName } from "@/utils/infer-name.js";
 import { getOrCreatePersonalOrg } from "@/utils/personal-org.js";
@@ -391,7 +394,7 @@ async function deliverVerificationEmail(
 			timeoutMs: BACKGROUND_MAIL_TIMEOUT_MS,
 			strict: true,
 		});
-		return sent || process.env.NODE_ENV !== "production" ? "sent" : "skipped";
+		return sent ? "sent" : "skipped";
 	} catch (error) {
 		logger.error("Verification email not sent", { flow });
 		return error instanceof EmailTimeoutError ? "timed-out" : "failed";
@@ -511,14 +514,23 @@ function readEnvNumber(name: string): number | undefined {
 /** `?error=` code and JSON `code` of a sign-up rejected by the per-IP cap. */
 export const SIGNUP_IP_LIMIT_ERROR_CODE = "signup_ip_limit";
 
-function assertSignupEmail(email: string): void {
+function authEmail(email: string, signup: boolean): string {
+	const parsed = parseEmailAddress(email);
+	if (!parsed) {
+		throw new APIError("BAD_REQUEST", {
+			code: "INVALID_EMAIL",
+			message: "Invalid email address",
+		});
+	}
 	if (
+		signup &&
 		isHosted &&
 		process.env.NODE_ENV === "production" &&
-		isReservedEmailAddress(email)
+		parsed.reserved
 	) {
 		throw new APIError("BAD_REQUEST", RESERVED_EMAIL_ERROR);
 	}
+	return parsed.address;
 }
 
 // The OAuth callback is a browser navigation: Better Auth redirects to the page
@@ -885,6 +897,10 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					message: string,
 					...args: unknown[]
 				) => {
+					if (message.startsWith("Sign-up attempt for existing email:")) {
+						logger.info("[Better Auth] Sign-up attempt for existing email");
+						return;
+					}
 					const text = `[Better Auth] ${message}`;
 					const effectiveLevel =
 						level === "error" &&
@@ -957,18 +973,16 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 								request?: Request;
 							} | null,
 						) => {
-							// Stored with the new account itself, so a taken email costs
-							// and changes nothing.
+							if (!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))) {
+								return;
+							}
+							const email = authEmail(user.email, true);
 							const accepted = asksForNewsletter(ctx?.path, ctx?.body)
-								? { data: { newsletterRequestedFor: user.email } }
-								: undefined;
-							if (
-								process.env.NODE_ENV === "development" ||
-								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))
-							) {
+								? { data: { email, newsletterRequestedFor: email } }
+								: { data: { email } };
+							if (process.env.NODE_ENV === "development") {
 								return accepted;
 							}
-							assertSignupEmail(user.email);
 							const ipAddress = getClientIpFromHeaders(
 								ctx?.headers ?? ctx?.request?.headers,
 							);
@@ -1315,14 +1329,35 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							);
 							const url = `${apiUrl}/auth/verify-email?token=${token}&callbackURL=${encodeURIComponent(callback)}`;
 
+							if (process.env.NODE_ENV === "development") {
+								const previewPath = join(
+									tmpdir(),
+									"llmgateway-verify-" + randomUUID() + ".txt",
+								);
+								await writeFile(previewPath, url, { flag: "wx", mode: 0o600 });
+								logger.info("Verification email preview (not sent)", {
+									previewPath,
+								});
+							}
 							const path = request ? new URL(request.url).pathname : "";
-							const failed = (result: "failed" | "timed-out" | "skipped") =>
-								result === "skipped"
+							const failed = (result: "failed" | "timed-out" | "skipped") => {
+								if (
+									result === "skipped" &&
+									process.env.NODE_ENV === "development"
+								) {
+									return new APIError("BAD_REQUEST", {
+										code: "verification_preview",
+										message:
+											"No email was sent. See the API log for the local verification preview.",
+									});
+								}
+								return result === "skipped"
 									? new APIError("BAD_REQUEST", RESERVED_EMAIL_ERROR)
 									: new APIError("SERVICE_UNAVAILABLE", {
 											message:
 												"We could not send the verification email. Please try again in a few minutes.",
 										});
+							};
 
 							// Sign-in protection asks existing accounts to verify before
 							// a session; they get a sign-in mail, not the welcome.
@@ -1541,6 +1576,21 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
+					// Normalize before Better Auth validates or looks up the address.
+					if (
+						[
+							"/sign-up/email",
+							"/sign-in/email",
+							"/send-verification-email",
+							"/request-password-reset",
+						].includes(ctx.path)
+					) {
+						const body = ctx.body as { email?: string } | undefined;
+						if (body?.email) {
+							body.email = authEmail(body.email, ctx.path === "/sign-up/email");
+						}
+					}
+
 					// SSO-only enforcement for password sign-in/sign-up. Social and
 					// passkey flows don't expose the email here; they are caught in the
 					// `after` hook once the session (and user email) exist.
@@ -1548,10 +1598,6 @@ The LLM Gateway Team`.trim();
 						const body = ctx.body as { email?: string } | undefined;
 						if (await isSSOEnforcedForEmail(body?.email)) {
 							return ssoRequiredResponse();
-						}
-						if (ctx.path === "/sign-up/email" && body?.email) {
-							// Give a taken address the same answer as a new one, before the lookup or backoff.
-							assertSignupEmail(body.email);
 						}
 					}
 

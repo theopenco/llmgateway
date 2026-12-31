@@ -40,8 +40,10 @@ describe("sendTransactionalEmail", () => {
 		"admin@example",
 		"admin@invalid",
 		"admin@service.test",
+		"admin@example.com".replace(".", "。"),
+		"admin@example.com".replace("example", "bad\u200d"),
 		"admin@localhost",
-	])("skips reserved production address %s", async (to) => {
+	])("skips reserved or invalid production domains (case %#)", async (to) => {
 		await expect(
 			sendTransactionalEmail({
 				to,

@@ -1180,9 +1180,10 @@ export function signInProtection(
 									}
 									if (
 										isAPIError(error) &&
-										error.body?.code === RESERVED_EMAIL_ERROR.code
+										(error.body?.code === RESERVED_EMAIL_ERROR.code ||
+											error.body?.code === "verification_preview")
 									) {
-										link = RESERVED_EMAIL_ERROR.message;
+										link = error.body.message ?? link;
 									} else {
 										logger.error(
 											"Failed to send sign-in verification email",

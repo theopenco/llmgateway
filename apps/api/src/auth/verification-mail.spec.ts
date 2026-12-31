@@ -1,8 +1,9 @@
+import { readFile, unlink } from "node:fs/promises";
 import { inspect } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { redisClient } from "@/auth/config.js";
+import { redisClient, apiAuth } from "@/auth/config.js";
 import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
 import { drainBackgroundTasks } from "@/lib/background-tasks.js";
 import { signUp } from "@/testing-signup-newsletter.js";
@@ -87,7 +88,13 @@ describe("verification mail", () => {
 		await setSignInProtection({ verification: "all" });
 		const taken = email.replace("mail-test.dev", "example.com");
 		await createUnverifiedUser("existing", taken);
-		for (const domain of ["example.com", "sub.Example.ORG", "domain.test"]) {
+		for (const domain of [
+			"example.com",
+			"sub.Example.ORG",
+			"domain.test",
+			"example。com",
+			"ｅxample.net",
+		]) {
 			const address = email.replace("mail-test.dev", domain);
 			const response = await signUp(address);
 			expect(response.status).toBe(400);
@@ -104,8 +111,19 @@ describe("verification mail", () => {
 		expect(error).not.toHaveBeenCalled();
 	});
 
+	test("redacts the repeat sign-up event when info logging is enabled", () => {
+		apiAuth.options.logger?.log?.(
+			"info",
+			`Sign-up attempt for existing email: ${email}`,
+		);
+		expect(info).toHaveBeenCalledWith(
+			"[Better Auth] Sign-up attempt for existing email",
+		);
+		expect(inspect(info.mock.calls)).not.toContain(email);
+	});
+
 	test("refuses a reserved address supplied by a social provider", async () => {
-		const address = email.replace("mail-test.dev", "example.net");
+		const address = email.replace("mail-test.dev", "example。net");
 		const response = await signInWithGoogle(address, { emailVerified: true });
 		expect(response.status).toBe(400);
 		expect(await codeOf(response)).toBe("reserved_email");
@@ -113,6 +131,32 @@ describe("verification mail", () => {
 			await db.query.user.findFirst({ where: { email: { eq: address } } }),
 		).toBeUndefined();
 		expect(provider.send).not.toHaveBeenCalled();
+	});
+
+	test("rejects an invalid internationalized domain without creating or mailing a user", async () => {
+		const invalid = email.replace("mail-test.dev", "bad\u200d.de");
+		const response = await signUp(invalid);
+		expect(response.status).toBe(400);
+		expect(await codeOf(response)).toBe("INVALID_EMAIL");
+		expect(
+			await db.query.user.findFirst({ where: { email: { eq: invalid } } }),
+		).toBeUndefined();
+		expect(provider.send).not.toHaveBeenCalled();
+		expect(error).not.toHaveBeenCalled();
+	});
+
+	test("stores and delivers a real internationalized domain in its ASCII spelling", async () => {
+		const address = email.replace("mail-test.dev", "bücher.de");
+		const ascii = email.replace("mail-test.dev", "xn--bcher-kva.de");
+		expect((await signUp(address)).status).toBe(200);
+		await drainBackgroundTasks(3000);
+		expect(
+			await db.query.user.findFirst({ where: { email: { eq: ascii } } }),
+		).toBeDefined();
+		expect(provider.send).toHaveBeenCalledWith(
+			expect.objectContaining({ to: [ascii] }),
+		);
+		await openSession(address);
 	});
 
 	test("sends the link for a deliverable address without logging the recipient", async () => {
@@ -126,6 +170,7 @@ describe("verification mail", () => {
 			expect.objectContaining({ to: [address] }),
 		);
 		expect(inspect(info.mock.calls)).not.toContain(address);
+		expect(inspect(info.mock.calls)).not.toMatch(/token=|previewPath/);
 		expect(notSent()).toEqual([]);
 	});
 
@@ -145,6 +190,29 @@ describe("verification mail", () => {
 		expect(await codeOf(response)).toBe("EMAIL_NOT_VERIFIED");
 		expect(provider.send).not.toHaveBeenCalled();
 		expect(inspect(info.mock.calls)).not.toContain(address);
+		expect(error).not.toHaveBeenCalled();
+	});
+
+	test("development points to a private preview instead of claiming delivery", async () => {
+		vi.stubEnv("NODE_ENV", "development");
+		const response = await resend(email, session.cookie);
+		expect(response.status).toBe(400);
+		expect(await codeOf(response)).toBe("verification_preview");
+		const preview = info.mock.calls.find(
+			([message]: unknown[]) =>
+				message === "Verification email preview (not sent)",
+		);
+		expect(preview).toBeDefined();
+		const { previewPath } = preview![1] as { previewPath: string };
+		try {
+			const link = new URL(await readFile(previewPath, "utf8"));
+			expect(link.pathname).toBe("/auth/verify-email");
+			expect(link.searchParams.has("token")).toBe(true);
+		} finally {
+			await unlink(previewPath);
+		}
+		expect(provider.send).not.toHaveBeenCalled();
+		expect(inspect(info.mock.calls)).not.toContain("token=");
 		expect(error).not.toHaveBeenCalled();
 	});
 

@@ -27,6 +27,7 @@ import { assertMayAct } from "@/lib/unverified-account-gate.js";
 import { getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 import { notifyUserAccountDeleted } from "@/utils/discord.js";
+import { parseEmailAddress } from "@/utils/email.js";
 import { computeProfileData, profileSchema } from "@/utils/profile.js";
 
 import { and, db, eq, isNotNull, tables, type SQL } from "@llmgateway/db";
@@ -214,7 +215,7 @@ const updateUserSchema = z.object({
 	// them up lowercased on sign-in — a mixed-case stored email is unloginable.
 	email: z
 		.string()
-		.transform((v) => v.trim().toLowerCase())
+		.transform((v) => parseEmailAddress(v.trim())?.address.toLowerCase() ?? "")
 		.pipe(z.string().email("Invalid email address"))
 		.optional(),
 	username: z
