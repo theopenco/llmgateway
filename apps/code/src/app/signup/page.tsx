@@ -116,11 +116,13 @@ function SignupForm() {
 		);
 
 		if (error?.code === RESERVED_EMAIL_ERROR.code) {
-			form.setError(
-				"email",
-				{ message: RESERVED_EMAIL_ERROR.message },
-				{ shouldFocus: true },
-			);
+			if (form.getValues("email") === values.email) {
+				form.setError(
+					"email",
+					{ message: RESERVED_EMAIL_ERROR.message },
+					{ shouldFocus: true },
+				);
+			}
 		} else if (error) {
 			toast.error(error.message ?? "Failed to sign up", {
 				style: {

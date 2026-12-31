@@ -69,11 +69,13 @@ function SignupForm() {
 				password: values.password,
 			});
 			if (res.error?.code === RESERVED_EMAIL_ERROR.code) {
-				form.setError(
-					"email",
-					{ message: RESERVED_EMAIL_ERROR.message },
-					{ shouldFocus: true },
-				);
+				if (form.getValues("email") === values.email) {
+					form.setError(
+						"email",
+						{ message: RESERVED_EMAIL_ERROR.message },
+						{ shouldFocus: true },
+					);
+				}
 				return;
 			}
 			if (res.error) {
