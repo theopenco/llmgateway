@@ -45,6 +45,7 @@ import {
 	listRealtimeTranscriptionMappings,
 	type RealtimeMappingMatch,
 } from "./catalog.js";
+import { alibabaKeyServesLive } from "./connect-upstream.js";
 import { RealtimeConnectError } from "./errors.js";
 
 import type { InferSelectModel, tables } from "@llmgateway/db";
@@ -436,6 +437,10 @@ async function runRealtimePreflightInner(
 	let configIndex = 0;
 	let envVarName: string | undefined;
 	const envVariant = getLicensedOrganizationEnvVariant(organization);
+	const byokKeyFilter = buildByokKeyFilter(
+		match.modelId,
+		providerId === "alibaba" ? alibabaKeyServesLive : undefined,
+	);
 
 	const resolveCredits = async () => {
 		const platformCredential = await resolvePlatformCredential(
@@ -472,13 +477,15 @@ async function runRealtimePreflightInner(
 			providerId,
 			match.modelId,
 			undefined,
-			buildByokKeyFilter(match.modelId),
+			byokKeyFilter,
 		);
 		if (!providerKey) {
 			throw new RealtimeConnectError(
 				400,
 				"no_provider_key",
-				`No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
+				providerId === "alibaba"
+					? "Qwen-Audio-Live sessions need an Alibaba provider key for the Singapore region with its workspace ID. Please add one in your settings or add credits and switch to credits or hybrid mode."
+					: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 			);
 		}
 		upstreamToken = readProviderKey(providerKey);
@@ -491,7 +498,7 @@ async function runRealtimePreflightInner(
 			providerId,
 			match.modelId,
 			undefined,
-			buildByokKeyFilter(match.modelId),
+			byokKeyFilter,
 		);
 		if (providerKey) {
 			upstreamToken = readProviderKey(providerKey);

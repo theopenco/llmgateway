@@ -51,6 +51,18 @@ export interface UpstreamTarget {
 
 const ALIBABA_LIVE_REGION = "singapore";
 
+/** Whether an organization's own Alibaba key reaches Qwen-Audio-Live. */
+export function alibabaKeyServesLive(
+	key: Pick<NonNullable<RealtimePreflightResult["providerKey"]>, "options">,
+): boolean {
+	const { alibaba_region: region, alibaba_workspace_id: workspaceId } =
+		key.options ?? {};
+	return (
+		(!region || region === ALIBABA_LIVE_REGION) &&
+		Boolean(workspaceId && isProviderHostnameLabel(workspaceId))
+	);
+}
+
 /**
  * Qwen-Audio-Live is served only by the workspace's own host, never by the
  * shared DashScope one. Sessions run in Singapore, the region the catalogue
@@ -58,14 +70,6 @@ const ALIBABA_LIVE_REGION = "singapore";
  */
 function getAlibabaLiveBaseUrl(preflight: RealtimePreflightResult): string {
 	const { providerKey, managedKey } = preflight;
-	const keyRegion = providerKey?.options?.alibaba_region;
-	if (keyRegion && keyRegion !== ALIBABA_LIVE_REGION) {
-		throw new RealtimeConnectError(
-			400,
-			"unsupported_region",
-			"Qwen-Audio-Live sessions require an Alibaba provider key for the Singapore region.",
-		);
-	}
 	const workspaceId = providerKey
 		? providerKey.options?.alibaba_workspace_id
 		: managedKey

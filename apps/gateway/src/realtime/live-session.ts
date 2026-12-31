@@ -250,6 +250,11 @@ export class LiveProxySession {
 	private readonly onClosed: (session: LiveProxySession) => void;
 	/** Whether the provider speaks Alibaba's variant of the protocol. */
 	private readonly isQwen: boolean;
+	/**
+	 * Sent with each Qwen-Audio-Live update that names no delegation until the
+	 * provider has accepted one, which it does only with a delegation.
+	 */
+	private pendingDelegation: unknown = { type: "none" };
 
 	private bytesIn = 0;
 	private bytesOut = 0;
@@ -506,7 +511,7 @@ export class LiveProxySession {
 			return;
 		}
 		this.startSent = true;
-		if (this.isQwen) {
+		if (this.isQwen && this.upstream.readyState === WebSocket.OPEN) {
 			this.startedAt ??= Date.now();
 		}
 		this.forwardToUpstream(forwarded);
@@ -649,8 +654,7 @@ export class LiveProxySession {
 
 	/**
 	 * A Qwen-Audio-Live session.update as it goes to the provider, or null once
-	 * it was rejected. The first one starts the session and has to name the
-	 * delegation, which defaults to none here.
+	 * it was rejected. The first one starts the session.
 	 */
 	private validQwenUpdate(
 		event: Record<string, unknown>,
@@ -690,10 +694,13 @@ export class LiveProxySession {
 			);
 			return null;
 		}
+		if (this.pendingDelegation !== undefined) {
+			config.delegation ??= this.pendingDelegation;
+			this.pendingDelegation = config.delegation;
+		}
 		return JSON.stringify({
 			...event,
 			session: {
-				...(this.startSent ? {} : { delegation: { type: "none" } }),
 				...config,
 				...(variant && { model: variant }),
 			},
@@ -761,6 +768,9 @@ export class LiveProxySession {
 				}
 				break;
 			}
+			case "session.updated":
+				this.pendingDelegation = undefined;
+				break;
 			case "session.usage.updated":
 			case "session.closed": {
 				const normalized = normalizeLiveUsage(event.usage, this.isQwen);

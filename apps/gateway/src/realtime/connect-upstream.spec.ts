@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as credentialHelpers from "@/chat/tools/resolve-platform-credential.js";
 
-import { resolveUpstreamTarget } from "./connect-upstream.js";
+import {
+	alibabaKeyServesLive,
+	resolveUpstreamTarget,
+} from "./connect-upstream.js";
 
 import type { RealtimePreflightResult } from "./preflight.js";
 
@@ -166,15 +169,19 @@ describe("resolveUpstreamTarget", () => {
 		expect(
 			resolve({ providerKey: { options: { alibaba_workspace_id: "ws-abc" } } }),
 		).toEqual(expected);
-		for (const options of [
-			{},
-			{ alibaba_workspace_id: "ws/../x" },
-			{ alibaba_region: "eu-frankfurt", alibaba_workspace_id: "ws-abc" },
-		]) {
-			expect(() => resolve({ providerKey: { options } })).toThrow(
-				/workspace ID|Singapore region/,
-			);
-		}
+		expect(() => resolve({ providerKey: { options: {} } })).toThrow(
+			/workspace ID/,
+		);
+	});
+
+	it.each([
+		[{ alibaba_workspace_id: "ws-abc" }, true],
+		[{ alibaba_region: "singapore", alibaba_workspace_id: "ws-abc" }, true],
+		[{ alibaba_region: "eu-frankfurt", alibaba_workspace_id: "ws-abc" }, false],
+		[{ alibaba_workspace_id: "ws/../x" }, false],
+		[null, false],
+	])("picks an own Alibaba key with %j for Live: %s", (options, serves) => {
+		expect(alibabaKeyServesLive({ options })).toBe(serves);
 	});
 
 	it("connects transcription sessions with intent=transcription and no model", () => {

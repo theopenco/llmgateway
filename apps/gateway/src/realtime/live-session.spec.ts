@@ -208,19 +208,22 @@ describe("LiveProxySession with Qwen-Audio-Live", () => {
 	});
 
 	it("starts with session.update, without a delegation or the gateway's model id", async () => {
-		const { clientSends, upstreamEvents, errorCodes, session } = createSession(
-			Date.now(),
-			true,
-		);
+		const { clientSends, upstreamSends, upstreamEvents, errorCodes, session } =
+			createSession(Date.now(), true);
 		clientSends({ type: "session.start", session: {} });
 		clientSends(update({ model: "alibaba/qwen-audio-4-live", voice: "xiyu" }));
 		clientSends(update({ model: "alpha", delegation: { type: "client" } }));
+		clientSends(update({ voice: "zhixia" }));
+		await flush();
+		upstreamSends({ type: "session.updated", session: { id: "sess_1" } });
+		await flush();
 		clientSends(update({ instructions: "Be brief." }));
 		await flush();
 		expect(errorCodes()).toEqual(["session_not_started"]);
 		expect(upstreamEvents().map((event) => event.session)).toEqual([
 			{ delegation: { type: "none" }, voice: "xiyu" },
 			{ delegation: { type: "client" }, model: "alpha" },
+			{ delegation: { type: "client" }, voice: "zhixia" },
 			{ instructions: "Be brief." },
 		]);
 		session.shutdown(1000, "test");
@@ -304,6 +307,16 @@ describe("LiveProxySession with Qwen-Audio-Live", () => {
 			12,
 		);
 		expect(client.closed).toHaveLength(1);
+	});
+
+	it("bills nothing when the provider left before the first update", async () => {
+		const { clientSends, upstream } = createSession(Date.now(), true);
+		upstream.readyState = 2;
+		clientSends(update({}));
+		await flush();
+		upstream.emit("close", 1006, Buffer.from(""));
+		await flush();
+		expect(billedCalls()).toEqual([]);
 	});
 
 	it("bills the clock from the first update when the provider drops", async () => {
