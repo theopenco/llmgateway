@@ -8,6 +8,7 @@ import {
 } from "./connect-upstream.js";
 
 import type { RealtimePreflightResult } from "./preflight.js";
+import type { ProviderKeyOptions } from "@llmgateway/db";
 
 function buildPreflight(
 	providerId: string,
@@ -174,7 +175,7 @@ describe("resolveUpstreamTarget", () => {
 		);
 	});
 
-	it.each([
+	it.each<[ProviderKeyOptions | null, boolean]>([
 		[{ alibaba_workspace_id: "ws-abc" }, true],
 		[{ alibaba_region: "singapore", alibaba_workspace_id: "ws-abc" }, true],
 		[{ alibaba_region: "eu-frankfurt", alibaba_workspace_id: "ws-abc" }, false],
