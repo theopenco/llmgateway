@@ -39,11 +39,11 @@ Send the key as `Authorization: Bearer <key>`. It belongs to one company, so no 
 | **Read**           | Every `GET`                                           |
 | **Read and write** | Every `GET`, and every request that changes something |
 
-- Only owners of the company create, see and revoke keys. A company can have 10 active keys.
-- We store a hash of the key and show the key once. If you lose it, create a new one.
+- Only owners of the company create, see and revoke keys. A company can have up to 10 keys. Blocked keys count toward the limit. Expired and revoked keys do not.
+- We store a hash of the key and show the key once. If you lose it, revoke it before creating a replacement.
 - A key can expire after a time you pick, or never.
-- A key acts for the owner who created it. It stops working when that person is no longer an owner.
-- A key works only while the company has an approved provider.
+- A key works only while its creator is an active company owner with a verified email.
+- The company must have an approved provider.
 - Revoking a key cannot be undone. What it filed stays.
 
 <Callout type="warning">
