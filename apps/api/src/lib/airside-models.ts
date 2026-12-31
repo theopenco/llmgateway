@@ -999,7 +999,7 @@ export async function updateListing(
 		if (locked.status !== model.status) {
 			throw new AirsideError(
 				"conflict",
-				"The listing changed. Preview again before confirming.",
+				"The listing changed while you were editing. Reload and try again.",
 			);
 		}
 	}
@@ -1157,7 +1157,9 @@ export async function updateListing(
 				priceFilings: filings.map((f) => (f.id === pending.id ? replaced : f)),
 			});
 		}
-		const insert = async (target: Pick<CatalogueTransaction, "insert">) =>
+		const insert = async (
+			target: Pick<CatalogueTransaction, "insert" | "select">,
+		) =>
 			await target
 				.insert(tables.providerPriceFiling)
 				.values({
@@ -1171,7 +1173,7 @@ export async function updateListing(
 					regionPrices: current.regionPrices,
 					metadata: updates,
 					historyOldValue: { ...currentMetadataFor(model, updates) },
-					...(await requesterFields(cdb, requester)),
+					...(await requesterFields(target, requester)),
 				})
 				.returning()
 				.catch((err: unknown) => {

@@ -1483,7 +1483,11 @@ it("refuses a REST metadata edit when a draft goes live before the direct write"
 		(tx) => setStatus(tx, own.draftId, "active"),
 	);
 	expect(response?.status).toBe(409);
-	expect(await response?.json()).toMatchObject({ code: "conflict" });
+	expect(await response?.json()).toMatchObject({
+		code: "conflict",
+		message:
+			"The listing changed while you were editing. Reload and try again.",
+	});
 	expect(
 		await db.query.providerDraftModel.findFirst({ where: { id: own.draftId } }),
 	).toMatchObject({ status: "active", description: null });
@@ -1501,6 +1505,20 @@ it("does not ask for a new price preview when the model was already delisted", a
 	expect(await call(client, tool, { ...args, confirmation })).toMatchObject({
 		isError: true,
 		structuredContent: { status: 409, code: "model_delisted" },
+	});
+	expect(await db.query.providerCompanyApiWrite.findMany()).toEqual([]);
+});
+
+it("returns model_not_active when confirming region removal for a delisted model with approved prices", async () => {
+	await setRegions(db, regionPrices);
+	await setStatus(db, own.listingId, "delisted");
+	const client = await connect((await seedAirsideKey(own)).token);
+	const tool = "airside_delist";
+	const args = { listingId: own.listingId, region: regionPrices[0].region };
+	const confirmation = await confirmationFrom(client, tool, args);
+	expect(await call(client, tool, { ...args, confirmation })).toMatchObject({
+		isError: true,
+		structuredContent: { status: 409, code: "model_not_active" },
 	});
 	expect(await db.query.providerCompanyApiWrite.findMany()).toEqual([]);
 });

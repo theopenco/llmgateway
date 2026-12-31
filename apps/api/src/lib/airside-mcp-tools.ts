@@ -726,6 +726,10 @@ export function registerAirsideTools(
 			const request = {
 				params: { id: listingId, ...(region ? { region } : {}) },
 			};
+			const previewedRegionPricing =
+				region && current.status === "active"
+					? regionPricing(current.pricing, region)
+					: null;
 			const outcome = region
 				? "drop_region"
 				: current.status === "delisted"
@@ -741,7 +745,7 @@ export function registerAirsideTools(
 				...(region
 					? {
 							region,
-							regionPricing: regionPricing(current.pricing, region),
+							regionPricing: previewedRegionPricing,
 							...priceUnits,
 						}
 					: {}),
@@ -757,7 +761,7 @@ export function registerAirsideTools(
 									filingPreview: {
 										type: "region",
 										status: current.status,
-										regionPricing: regionPricing(current.pricing, region),
+										regionPricing: previewedRegionPricing,
 									},
 								}
 							: {
