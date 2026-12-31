@@ -140,7 +140,12 @@ export default function ListingGuide() {
 						Airside API
 					</a>{" "}
 					files prices, changes models and reads traffic, incidents and payouts.
-					New prices still wait for our approval by default.
+					The&nbsp;
+					<a href="https://docs.llmgateway.io/features/airside-mcp">
+						Airside MCP server
+					</a>{" "}
+					gives an AI agent the same access. New prices still wait for our
+					approval by default.
 				</p>
 			</section>
 			<section>

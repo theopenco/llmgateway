@@ -14,6 +14,7 @@ Last updated: 2026-12-31
 - Win traffic: routing scores carriers on price (after your discount and the gateway margin you accept), availability, throughput and latency. Lower scores win the request.
 - Watch your traffic: requests, errors, tokens and billed traffic, aggregated per model and per day across every gateway tenant. Aggregates never expose tenant identities, and prompts and responses are never shown to carriers.
 - Run it from your own systems: the Airside API (https://internal.llmgateway.io/v1/airside) lists and changes models, files prices and landing fees, runs preflight tests, pauses and delists models, and reads traffic, incidents, payouts and the approval history. Company owners create keys with read, or read and write access. Prices and fees filed through the API wait for approval unless LLM Gateway agreed otherwise with the provider.
+- Let an agent help: the Airside MCP server (https://internal.llmgateway.io/v1/airside/mcp) uses the same keys. Filing a price, pausing or delisting a model needs a confirmed preview first.
 
 ## Economics
 
@@ -44,6 +45,7 @@ Last updated: 2026-12-31
 - Docs: https://docs.llmgateway.io
 - Airside feature docs: https://docs.llmgateway.io/features/airside
 - Airside API docs: https://docs.llmgateway.io/features/airside-api
+- Airside MCP docs: https://docs.llmgateway.io/features/airside-mcp
 - API keys guide: https://docs.llmgateway.io/learn/airside-api-keys
 - Brand & profile guide: https://docs.llmgateway.io/learn/airside-brand-profile
 - Fares guide: https://docs.llmgateway.io/learn/airside-fares

@@ -1,5 +1,6 @@
 import {
 	BadgeCheck,
+	Bot,
 	Code,
 	FileCheck2,
 	Gauge,
@@ -96,6 +97,11 @@ const OWN_SYSTEMS = [
 		body: "Change models, file prices and landing fees, run preflight, and read traffic, incidents and payouts.",
 	},
 	{
+		icon: Bot,
+		title: "MCP server for agents",
+		body: "An agent looks up your listing and prepares the filing. It has to confirm a preview before a price is filed or a model leaves service.",
+	},
+	{
 		icon: KeyRound,
 		title: "Keys you control",
 		body: "Give each system its own key: read, or read and write. Revoke one and only that system stops.",
@@ -167,6 +173,11 @@ const FAQ: {
 		id: "own-systems",
 		q: "Can we manage prices from our own systems?",
 		a: "Yes. An owner creates an API key in the console, and your code files the price through the Airside API. It waits for our approval, unless we agreed with you that API filings apply at once. Your current price stays live until then.",
+	},
+	{
+		id: "agent-changes",
+		q: "What can an AI agent change?",
+		a: "That depends on the key you give it. With a read key it can only look. With a read and write key it can also file prices and pause or delist models, but the server first returns a preview that has to be confirmed. Filed prices then wait for our approval by default.",
 	},
 	{
 		id: "more-traffic",
@@ -437,12 +448,12 @@ export default function LandingPage() {
 					</div>
 				</section>
 
-				{/* API */}
+				{/* API and MCP */}
 				<section id="api" className="mx-auto max-w-6xl px-4 py-16 sm:px-6">
 					<div className="grid gap-10 lg:grid-cols-2 lg:items-center">
 						<div className="min-w-0">
 							<p className="text-primary mb-3 font-mono text-xs tracking-[0.3em] uppercase">
-								Airside API
+								Airside API and MCP server
 							</p>
 							<h2 className="font-display text-3xl font-black tracking-tight">
 								File from your own systems.
@@ -468,6 +479,11 @@ export default function LandingPage() {
 								<Button asChild variant="outline">
 									<a href="https://docs.llmgateway.io/features/airside-api">
 										Read the API docs
+									</a>
+								</Button>
+								<Button asChild variant="outline">
+									<a href="https://docs.llmgateway.io/features/airside-mcp">
+										Connect an agent
 									</a>
 								</Button>
 							</div>

@@ -3,7 +3,7 @@ id: "157"
 slug: "airside-api"
 date: "2026-12-31"
 title: "Airside From Your Own Code"
-summary: "Airside now has an API. List and change models, file prices and landing fees, run preflight tests, and read traffic, incidents and payouts from your own systems. New prices still wait for our approval by default."
+summary: "Airside now has an API and an MCP server. List and change models, file prices and landing fees, run preflight tests, and read traffic, incidents and payouts from your own systems or an AI agent. New prices still wait for our approval by default."
 tags: ["airside"]
 image:
   src: "/changelog/airside-api.png"
@@ -12,7 +12,7 @@ image:
   height: 630
 ---
 
-A provider's prices usually live in its own systems. Filing a new one on LLM Gateway still meant opening [Airside](https://airside.llmgateway.io) and typing it in again. The **Airside API** takes the change from your own code.
+A provider's prices usually live in its own systems. Filing a new one on LLM Gateway still meant opening [Airside](https://airside.llmgateway.io) and typing it in again. The **Airside API** takes the change from your own code, and the **Airside MCP server** gives an AI agent the same access.
 
 ## What you can do
 
@@ -37,6 +37,12 @@ A price or landing fee filed through the API waits for our approval, and your li
 
 Pausing, resuming and delisting a model apply at once, as they do in the console.
 
+## Connect an agent
+
+The MCP server runs at `https://internal.llmgateway.io/v1/airside/mcp` and uses the same keys. It has 18 tools. An agent with a read key sees only the 10 that read.
+
+Before an agent files a price or takes a model out of service, the server answers with a preview and changes nothing. The agent has to send the same request again with the confirmation from that preview, within five minutes.
+
 ---
 
-**[Read the Airside API docs →](https://docs.llmgateway.io/features/airside-api)** | **[Create a key →](https://docs.llmgateway.io/learn/airside-api-keys)**
+**[Read the Airside API docs →](https://docs.llmgateway.io/features/airside-api)** | **[Connect an agent →](https://docs.llmgateway.io/features/airside-mcp)**

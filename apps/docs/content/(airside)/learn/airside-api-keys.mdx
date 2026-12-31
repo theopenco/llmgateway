@@ -1,13 +1,13 @@
 ---
 title: Airside API keys
-description: Create a key for your own systems, choose its access, and revoke it
+description: Create a key for your own systems or an AI agent, choose its access, and revoke it
 icon: KeyRound
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 import { ThemedImage } from "@/components/themed-image";
 
-The API keys page in [Airside](/features/airside) is where an owner of your company creates the keys for the [Airside API](/features/airside-api). These keys manage your listing. They do not send requests to models.
+The API keys page in [Airside](/features/airside) is where an owner of your company creates the keys for the [Airside API](/features/airside-api) and the [Airside MCP server](/features/airside-mcp). These keys manage your listing. They do not send requests to models.
 
 <ThemedImage
 	alt="Airside API keys"
@@ -51,12 +51,22 @@ curl "https://internal.llmgateway.io/v1/airside/key" \
 | --------------------------------------------------------- | ------------------ |
 | Reports on traffic and payouts                            | **Read**           |
 | Alerts on incidents                                       | **Read**           |
+| An AI agent that answers questions about your listing     | **Read**           |
 | A job that files prices or landing fees                   | **Read and write** |
 | A job that tests, adds, changes, pauses or removes models | **Read and write** |
 
 A read key sees everything the API shows, payout statements included, but changes nothing. A write request with it gets `403` with the code `read_only_key`. You cannot change the access of a key later, so create another one.
 
 A read and write key can take a model out of service at once. New prices still [wait for our approval](/learn/airside-fleet#why-is-my-price-pending) by default.
+
+## Connecting an AI agent
+
+1. Create a **Read** key for the agent.
+2. Set it as `AIRSIDE_API_KEY` in the environment of your client, not in the chat.
+3. Follow the [setup for Claude Code, Codex, Cursor or another client](/features/airside-mcp#connect-a-client).
+4. Ask the agent: "Which of our Airside models had errors in the last 24 hours?"
+
+Move to a read and write key only when the agent should prepare changes. It then gets a preview first and has to confirm it, so keep your client's approval prompt on.
 
 ## When a key stops working
 

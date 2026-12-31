@@ -2282,7 +2282,7 @@ npm install @llmgateway/client     # headless / non-React`,
 		description:
 			"The self-serve console where inference providers claim their catalogue entry, file prices, pass preflight checks and get routed traffic.",
 		longDescription:
-			"Airside lets a provider list its fleet, file reviewed prices, set traffic discounts, and watch its traffic and incidents. The same work runs from its own systems through the Airside API. Every listing passes automated preflight checks for usage, streaming and reasoning. Adding a SOC 2 or ISO 27001 claim takes the auditor's document, and carriers can earn an Airworthy AW-1 certificate that verifies their data handling, jurisdiction and audit claims.",
+			"Airside lets a provider list its fleet, file reviewed prices, set traffic discounts, and watch its traffic and incidents. The same work runs from its own systems through the Airside API, or from an AI agent through the Airside MCP server. Every listing passes automated preflight checks for usage, streaming and reasoning. Adding a SOC 2 or ISO 27001 claim takes the auditor's document, and carriers can earn an Airworthy AW-1 certificate that verifies their data handling, jurisdiction and audit claims.",
 		icon: PlaneTakeoff,
 		category: "build",
 		docsPath: "/features/airside",
