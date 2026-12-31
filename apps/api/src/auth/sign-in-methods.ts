@@ -207,7 +207,7 @@ function socialContext(ctx: GenericEndpointContext): AuthContext {
 			// A bound provider already identified its owner. Only a new login
 			// needs to check the spelling stored before IDN normalization.
 			findUserByEmail: async (email, options) => {
-				const current = await internalAdapter.findUserByEmail(email, options);
+				let current = await internalAdapter.findUserByEmail(email, options);
 				const [local, domain] = email.split("@");
 				if (!domain?.includes("xn--")) {
 					return current;
@@ -216,17 +216,23 @@ function socialContext(ctx: GenericEndpointContext): AuthContext {
 				if (!unicode || unicode === domain) {
 					return current;
 				}
-				const legacy = await internalAdapter.findUserByEmail(
-					`${local}@${unicode}`,
-					options,
-				);
-				if (current && legacy && current.user.id !== legacy.user.id) {
-					throw new APIError("CONFLICT", {
-						code: "account_not_linked",
-						message: "Please use your original sign-in method.",
-					});
+				for (const spelling of new Set([unicode, unicode.normalize("NFD")])) {
+					const legacy = await internalAdapter.findUserByEmail(
+						`${local}@${spelling}`,
+						options,
+					);
+					if (!legacy) {
+						continue;
+					}
+					if (current && current.user.id !== legacy.user.id) {
+						throw new APIError("CONFLICT", {
+							code: "account_not_linked",
+							message: "Please use your original sign-in method.",
+						});
+					}
+					current = legacy;
 				}
-				return current ?? legacy;
+				return current;
 			},
 			// Only linking reads a session here: the one that asked for it.
 			findSession: async (token) => {
