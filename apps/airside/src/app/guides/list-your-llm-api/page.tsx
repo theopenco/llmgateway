@@ -109,15 +109,14 @@ export default function ListingGuide() {
 					Enter input, output and cached-input prices per million tokens; a
 					per-request charge uses a flat amount. For an existing canonical
 					model, “Use catalog price” copies a selected provider’s available flat
-					tariff for you to review. This is a starting point for your own
-					filing. It does not change what needs approval or support copying
-					complex tiered pricing.
+					tariff into the form. It cannot copy tiered prices. Check the rates
+					before you file.
 				</p>
 				<p className="mt-3">
 					Estimate the effect of your rates with the&nbsp;
 					<Link href="/tools/token-cost-calculator">token cost calculator</Link>
-					. We review the first price of every new model. For later price
-					changes, we decide per provider whether they need a review.
+					. We review launch prices. For each provider, we decide whether to
+					review later changes or approve them automatically.
 				</p>
 			</section>
 			<section>
@@ -144,8 +143,9 @@ export default function ListingGuide() {
 					<a href="https://docs.llmgateway.io/features/airside-mcp">
 						Airside MCP server
 					</a>{" "}
-					gives an AI agent the same access. New prices still wait for our
-					approval by default.
+					lets an agent prepare a price update with the same keys. Both routes
+					require review unless we enable automatic approval for the provider
+					and extend it to API filings.
 				</p>
 			</section>
 			<section>

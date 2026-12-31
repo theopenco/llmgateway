@@ -18,6 +18,7 @@ import { Footer } from "@/components/Footer";
 import { Header } from "@/components/Header";
 import { HeroScene } from "@/components/HeroScene";
 import { Button } from "@/components/ui/button";
+import { getConfig } from "@/lib/config-server";
 
 import { JsonLd } from "@llmgateway/shared/json-ld";
 import { DEFAULT_ROUTING_WEIGHTS } from "@llmgateway/shared/routing-defaults";
@@ -51,7 +52,7 @@ const STEPS = [
 	{
 		icon: Stamp,
 		title: "File your fares",
-		body: "Every price change is a tariff filing you can look up later. A new model's first price always waits for our review. For later changes, we decide per provider whether they need one too.",
+		body: "We review a new model's launch prices. For each provider, we decide whether to review later changes or approve them automatically.",
 	},
 	{
 		icon: Radar,
@@ -99,7 +100,7 @@ const OWN_SYSTEMS = [
 	{
 		icon: Bot,
 		title: "MCP server for agents",
-		body: "An agent looks up your listing and prepares the filing. It has to confirm a preview before a price is filed or a model leaves service.",
+		body: "An agent can prepare a price update. The server shows what would change and waits for the agent to confirm the preview.",
 	},
 	{
 		icon: KeyRound,
@@ -108,12 +109,14 @@ const OWN_SYSTEMS = [
 	},
 ];
 
-const PRICE_REQUEST = `AIRSIDE="https://internal.llmgateway.io/v1/airside"
+function priceRequest(apiUrl: string) {
+	return `AIRSIDE="${apiUrl.replace(/\/+$/, "")}/v1/airside"
 
 curl -X POST "$AIRSIDE/models/$LISTING_ID/price-filings" \\
   -H "Authorization: Bearer $AIRSIDE_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{ "inputPerMillion": "0.4", "outputPerMillion": "1.2" }'`;
+}
 
 const PRICE_ANSWER = `"status": "pending",
 "statusReason": "review_required"`;
@@ -167,17 +170,17 @@ const FAQ: {
 	{
 		id: "editing-prices",
 		q: "Why can't we edit prices directly?",
-		a: "Because your listed price is what developers are billed. Every change goes through a tariff filing, so there is a record of who changed what. We review the first price of every new model and changes to active model metadata. For later price changes, we decide per provider whether they need a review.",
+		a: "A filing keeps a record of each price change, even when approval is automatic. We review launch prices and changes to the details of a live model. For price updates, we set the approval method for each provider.",
 	},
 	{
 		id: "own-systems",
 		q: "Can we manage prices from our own systems?",
-		a: "Yes. An owner creates an API key in the console, and your code files the price through the Airside API. It waits for our approval, unless we agreed with you that API filings apply at once. Your current price stays live until then.",
+		a: "Yes. A company owner creates a key in Airside. Your code can then file a price update through the API. We review it unless we have enabled automatic approval for both the provider and its API filings.",
 	},
 	{
 		id: "agent-changes",
 		q: "What can an AI agent change?",
-		a: "That depends on the key you give it. With a read key it can only look. With a read and write key it can also file prices and pause or delist models, but the server first returns a preview that has to be confirmed. Filed prices then wait for our approval by default.",
+		a: "A read key lets an agent look up listings and filings but not change them. With a read and write key, it can also update prices or pause or delist a model. The MCP server previews those actions first. Ask your client to prompt you before it confirms.",
 	},
 	{
 		id: "more-traffic",
@@ -239,6 +242,7 @@ const JSON_LD = [
 ];
 
 export default function LandingPage() {
+	const { apiUrl, docsUrl } = getConfig();
 	return (
 		<div className="flex min-h-screen flex-col">
 			{JSON_LD.map((schema) => (
@@ -419,13 +423,13 @@ export default function LandingPage() {
 								},
 								{
 									icon: FileCheck2,
-									title: "We clear the tariffs",
-									body: "We review every new listing and its first price. For later price changes, we decide per provider whether they wait for our review.",
+									title: "You can trace each price",
+									body: "Filings shows the old and proposed prices, the decision and whether approval was automatic.",
 								},
 								{
 									icon: SlidersHorizontal,
 									title: "You set the economics",
-									body: "Slide your discount and the landing fee you accept; once a change is approved, it moves routing. We decide per provider whether that takes a review.",
+									body: "Set a discount and a landing fee. Like price updates, these changes affect routing once approved, either by our team or automatically.",
 								},
 								{
 									icon: Gauge,
@@ -477,12 +481,12 @@ export default function LandingPage() {
 							</dl>
 							<div className="mt-7 flex flex-wrap gap-3">
 								<Button asChild variant="outline">
-									<a href="https://docs.llmgateway.io/features/airside-api">
+									<a href={`${docsUrl}/features/airside-api`}>
 										Read the API docs
 									</a>
 								</Button>
 								<Button asChild variant="outline">
-									<a href="https://docs.llmgateway.io/features/airside-mcp">
+									<a href={`${docsUrl}/features/airside-mcp`}>
 										Connect an agent
 									</a>
 								</Button>
@@ -490,13 +494,13 @@ export default function LandingPage() {
 						</div>
 						<div className="border-border bg-card min-w-0 rounded-xl border p-6">
 							<div className="text-muted-foreground mb-4 font-mono text-[0.65rem] tracking-[0.25em] uppercase">
-								File a price
+								Replace a price schedule
 							</div>
 							<pre className="font-mono text-xs leading-relaxed [overflow-wrap:anywhere] whitespace-pre-wrap">
-								<code>{PRICE_REQUEST}</code>
+								<code>{priceRequest(apiUrl)}</code>
 							</pre>
 							<div className="text-muted-foreground border-border mt-5 mb-4 border-t pt-5 font-mono text-[0.65rem] tracking-[0.25em] uppercase">
-								From the answer
+								Example response when review is required
 							</div>
 							<pre className="text-primary font-mono text-xs leading-relaxed [overflow-wrap:anywhere] whitespace-pre-wrap">
 								<code>{PRICE_ANSWER}</code>
