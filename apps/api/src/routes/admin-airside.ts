@@ -3061,6 +3061,14 @@ adminAirside.openapi(updateClaimSettings, async (c) => {
 				message: "Only active claims can be edited.",
 			});
 		}
+		if (
+			body.autoApproveApiFares &&
+			!(body.autoApproveFares ?? before.autoApproveFares)
+		) {
+			throw new HTTPException(409, {
+				message: "Turn on automatic approval for the carrier first.",
+			});
+		}
 		const subject = {
 			providerCompanyId: before.providerCompanyId,
 			providerId: before.providerId,

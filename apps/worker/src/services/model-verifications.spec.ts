@@ -524,7 +524,10 @@ describe("model verification worker", () => {
 		expect(stored?.status).toBe("failed");
 		expect(stored?.credentialCiphertext).toBeNull();
 		expect(JSON.stringify(stored)).not.toContain("single-use-provider-key");
-		expect(stored?.checks[0]).toMatchObject({ status: "failed" });
+		const feedback =
+			"Verification stopped because of an error on our side. Run it again.";
+		expect(stored?.summary).toBe(feedback);
+		expect(stored?.checks[0]).toMatchObject({ status: "failed", feedback });
 	});
 
 	it("runs an admin job without a carrier from the managed credential", async () => {
@@ -1208,6 +1211,7 @@ it.each([401, 402, 404])(
 				Response.json({ error: "operator rejection" }, { status }),
 			),
 		);
+		let breaks = false;
 		const runner = async (options: RunModelVerificationOptions) => {
 			await expect(
 				options.fetchImplementation!(
@@ -1215,6 +1219,9 @@ it.each([401, 402, 404])(
 					{ method: "POST", body: JSON.stringify({ messages: [] }) },
 				),
 			).rejects.toThrow("Airside gateway inference is unavailable");
+			if (breaks) {
+				throw new Error("The runner broke afterwards");
+			}
 			return {
 				passed: false,
 				summary: "Failed",
@@ -1239,6 +1246,7 @@ it.each([401, 402, 404])(
 				.set({ attempts: 2 })
 				.where(eq(tables.providerModelVerification.id, verificationId));
 			await resetModelVerificationGatewayPause();
+			breaks = true;
 			await processNextModelVerification(runner);
 			const job = (await db.query.providerModelVerification.findFirst({
 				where: { id: { eq: verificationId } },

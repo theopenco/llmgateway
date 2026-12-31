@@ -1008,6 +1008,74 @@ it("passes through a wrong-key rate limit and the trusted address, without retry
 	);
 });
 
+it("counts wrong keys on the MCP address and the API together, never a key that works", async () => {
+	const address = "192.0.2.20";
+	const counter = `airside_api:wrong_key:${address}`;
+	const { token } = await seedAirsideKey(own, "read");
+	const headers = (bearer: string) => ({
+		[getClientIpHeaderName()]: address,
+		Authorization: `Bearer ${bearer}`,
+		Accept: "application/json, text/event-stream",
+		"Content-Type": "application/json",
+	});
+	const mcp = async (bearer: string) =>
+		await fetch(endpoint, {
+			method: "POST",
+			headers: headers(bearer),
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+		});
+	const rest = async (bearer: string) =>
+		await app.request("/v1/airside/key", { headers: headers(bearer) });
+	await redisClient.set(counter, "58", "EX", 60);
+	try {
+		expect((await mcp("llmgair_unknown")).status).toBe(401);
+		expect(await redisClient.get(counter)).toBe("59");
+		expect((await rest("llmgair_unknown")).status).toBe(401);
+		const limited = await mcp("llmgair_unknown");
+		expect(limited.status).toBe(429);
+		expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
+		expect((await rest("llmgair_unknown")).status).toBe(429);
+		expect((await mcp(token)).status).toBe(200);
+	} finally {
+		await redisClient.del(counter);
+	}
+});
+
+it("blocks the key of a filing whose answer was lost instead of filing again", async () => {
+	const key = await seedAirsideKey(own);
+	const client = await connect(key.token);
+	const args = priceArgs();
+	const confirmation = await confirmationFrom(
+		client,
+		"airside_file_prices",
+		args,
+	);
+	const { set } = redisClient;
+	vi.spyOn(redisClient, "set").mockImplementation(((
+		...input: Parameters<typeof set>
+	) =>
+		String(input[1]).includes('"answer"')
+			? Promise.reject(new Error("down"))
+			: set.apply(redisClient, input)) as typeof set);
+	const file = async () =>
+		await call(client, "airside_file_prices", { ...args, confirmation });
+	expect((await file()).structuredContent).toMatchObject({
+		filingStatus: "pending",
+	});
+	const hash = createHash("sha256").update(args.idempotencyKey).digest("hex");
+	expect(
+		await redisClient.ttl(`airside_api:idempotency:${key.id}:${hash}`),
+	).toBeGreaterThan(86_000);
+	expect(await file()).toMatchObject({
+		isError: true,
+		structuredContent: {
+			code: "idempotency_in_progress",
+			message: refusalMessage(409, "idempotency_in_progress"),
+		},
+	});
+	expect(await db.query.providerCompanyApiWrite.findMany()).toHaveLength(1);
+});
+
 it("rejects a stale price impact after another key adds a region", async () => {
 	await setAutoApprove(own);
 	const first = await connect((await seedAirsideKey(own)).token);

@@ -3095,9 +3095,8 @@ airside.openapi(deleteModelRegion, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const { id, region } = c.req.valid("param");
 	const model = await findMemberListing(user.id, id);
-	return c.json({
-		model: await removeListingRegion({ userId: user.id }, model, region),
-	});
+	const removed = await removeListingRegion({ userId: user.id }, model, region);
+	return c.json({ model: removed.model });
 });
 
 const createPriceFiling = createRoute({
