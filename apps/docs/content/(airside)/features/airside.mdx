@@ -1,6 +1,6 @@
 ---
 title: Airside for Providers
-description: The self-serve console where LLM providers claim their catalogue entry, list models with reviewed price filings, watch their traffic, and tune routing.
+description: The self-serve console where LLM providers claim their catalogue entry, list models, file prices, watch their traffic, and tune routing.
 icon: PlaneTakeoff
 ---
 
@@ -75,7 +75,7 @@ Listings accepted before this rule can sit below the model's full window. They k
 
 Draft listings save immediately. On a live listing, a metadata change (description, context size, capabilities, quantization, and so on) is filed for review and applies once approved. Saving again while that change is pending withdraws it and files the new one, and saving the live values withdraws it. A pending price filing blocks metadata edits until it is reviewed.
 
-Carriers claiming a catalogue provider can also **import their catalogue models** in one click: each active catalogue model becomes a managed listing with its current price as an approved filing. Once approved, the listing serves the model at its filed fares and keeps the catalogue entry's request handling. Pausing or delisting an imported model takes it out of service instead of falling back to the catalogue entry; an approved relist or resuming puts it back. The LLM Gateway team can then remove the provider's static definition and mappings; only its active Airside listings remain available.
+Carriers claiming a catalogue provider can also **import their catalogue models** in one click: each active catalogue model becomes a managed listing with its existing price recorded as an automatically approved filing. The listing serves the model at its filed fares and keeps the catalogue entry's request handling. Pausing or delisting an imported model takes it out of service instead of falling back to the catalogue entry; an approved relist or resuming puts it back. The LLM Gateway team can then remove the provider's static definition and mappings; only its active Airside listings remain available.
 
 ### Images per request
 
@@ -195,10 +195,10 @@ The model type is fixed once listed. While any listing of a model ID is in servi
 
 ## Price filings
 
-Listed prices are what developers are billed, so pricing only changes through a **price filing** that stays on record.
+Each **price filing** records the prices you submit and how they were approved.
 
-- The **initial** filing sets the launch pricing and activates the model on approval.
-- Every later price change is an **update** filing. The LLM Gateway team decides per carrier whether it waits for a review or is [approved automatically](#automatic-fare-approval).
+- We review the **initial** filing when you submit a new model. Approval activates the listing at its launch prices.
+- An **update** filing changes a live model’s prices after review or [automatic approval](#automatic-fare-approval). Until then, the current prices apply.
 
 A filing covers input, output, optional cached-input, and optional per-request prices (token prices in USD per million tokens, the per-request price in USD), plus a note for the reviewer. It can also carry **regional fares** — per-region price overrides developers reach with `<provider>/<model>:<region>`, while all other traffic pays the default fares. Each approved filing's regional set fully replaces the previous one, and while no filing is pending a region can be dropped from the Fleet page — removing an offering changes no price, so it applies immediately without review. The latest approved filing is the model's effective price.
 
@@ -206,9 +206,9 @@ A filing covers input, output, optional cached-input, and optional per-request p
 
 ### Automatic fare approval
 
-The LLM Gateway team can approve a carrier for **automatic fare changes**. For an approved carrier:
+LLM Gateway decides for each provider whether to review updates or approve them automatically. When automatic approval is on:
 
-- Price **update** filings and fare changes under **Fares** take effect as soon as they are filed. Initial filings and metadata changes still go through review, and so do changes filed through the [Airside API](/features/airside-api), unless we agreed otherwise.
+- Price updates, landing fees and traffic discounts filed in the console take effect when filed. We still review new model submissions and metadata changes to live listings. [API](/features/airside-api) and [MCP](/features/airside-mcp) filings need a separate setting as well.
 - About once an hour, LLM Gateway reads the carrier's `GET /v1/models` and applies any price that differs from the live one. Registered carriers are read on their registered endpoint; carriers that claimed a catalogue provider are read on that provider's API.
 
 Publish prices per model in a `pricing` object, as decimal strings in USD per token:
@@ -299,7 +299,7 @@ Under **Fares** each claimed provider has two knobs:
 
 The [Fares guide](/learn/airside-fares) shows what each setting does to your price and your earnings.
 
-Accepting more than the baseline margin or offering a discount makes your traffic effectively cheaper, which boosts you in the [smart routing election](/features/routing); accepting less prices you up. Like price changes, fare changes are filed for review and only reach routing once the LLM Gateway team approves them, unless the carrier has [automatic fare approval](#automatic-fare-approval). The election scores every candidate provider on weighted factors — expected token cost after your discount and margin (`%routing.weights.price%`), availability/uptime (`%routing.weights.uptime%`), throughput (`%routing.weights.throughput%`), and latency (`%routing.weights.latency%`) — and the lowest score wins. Cache-read savings count toward token cost; cache support alone receives no additional preference by default.
+Accepting more than the baseline margin or offering a discount makes your traffic effectively cheaper, which boosts you in the [smart routing election](/features/routing); accepting less prices you up. Like price updates, changes to discounts and landing fees affect routing after review or [automatic approval](#automatic-fare-approval). The election scores every candidate provider on weighted factors — expected token cost after your discount and margin (`%routing.weights.price%`), availability/uptime (`%routing.weights.uptime%`), throughput (`%routing.weights.throughput%`), and latency (`%routing.weights.latency%`) — and the lowest score wins. Cache-read savings count toward token cost; cache support alone receives no additional preference by default.
 
 <Callout type="info">
 	Routing reacts to live metrics: reliability and speed still matter. A cheap
@@ -314,9 +314,9 @@ Settings also shows each carrier's **billing mode**. It is view-only: the mode i
 
 ## API
 
-Everything your team does with models, prices, landing fees and filings also works from your own code, and so does reading traffic, incidents and payouts. An owner [creates a key](/learn/airside-api-keys) under **API keys**; see the [Airside API](/features/airside-api).
+Use the [Airside API](/features/airside-api) to submit and update models, file prices and landing fees, and read incidents, payout statements and approval history. A company owner [creates a key](/learn/airside-api-keys) under **API keys**. To import models from the catalogue, use the console.
 
-An AI agent can do the same work through the [Airside MCP server](/features/airside-mcp), with the same keys and approvals.
+The [Airside MCP server](/features/airside-mcp) uses the same keys and approval settings. For payout CSVs over 64 KiB, the agent gets a preview and the API path to download the full report.
 
 ## Provider resources
 
