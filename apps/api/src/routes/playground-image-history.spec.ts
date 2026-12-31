@@ -266,11 +266,16 @@ describe("playground image history binary routes", () => {
 	});
 
 	test("hides images of other users and deleted generations", async () => {
-		const etag = (await get("/images/0/0")).headers.get("etag")!;
+		const cached = await Promise.all(
+			["/thumbnail", "/images/0/0", "/input-images/0"].map(async (path) => ({
+				path,
+				etag: (await get(path)).headers.get("etag")!,
+			})),
+		);
 		const statuses = async () =>
 			await Promise.all(
-				["/thumbnail", "/images/0/0", "/input-images/0"].map(
-					async (path) =>
+				cached.map(
+					async ({ path, etag }) =>
 						(
 							await app.request(`/playground/image-history/${itemId}${path}`, {
 								headers: { Cookie: authCookie, "If-None-Match": etag },
@@ -278,6 +283,7 @@ describe("playground image history binary routes", () => {
 						).status,
 				),
 			);
+		expect(await statuses()).toEqual([304, 304, 304]);
 		await db.insert(tables.user).values({
 			id: "other-user-id",
 			name: "Other",
