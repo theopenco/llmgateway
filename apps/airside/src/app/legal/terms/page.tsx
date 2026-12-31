@@ -21,7 +21,7 @@ export default function TermsPage() {
 			<p>
 				<strong>Effective Date:</strong> August 27, 2026
 				<br />
-				<strong>Last Updated:</strong> December 31, 2026
+				<strong>Last Updated:</strong> November 11, 2026
 			</p>
 			<p>
 				<strong>Airside</strong> is the carrier console operated by{" "}
@@ -82,7 +82,9 @@ export default function TermsPage() {
 				<li>
 					List models with their context window, capabilities, and rate limits
 				</li>
-				<li>File pricing (&ldquo;tariff filings&rdquo;) for approval</li>
+				<li>
+					File pricing (&ldquo;tariff filings&rdquo;) for review and approval
+				</li>
 				<li>
 					Set a routing discount and the gateway margin you accept, which feed
 					our routing selection
@@ -169,11 +171,9 @@ export default function TermsPage() {
 					until that filing is approved.
 				</li>
 				<li>
-					Changing a price creates an <strong>update filing</strong>. We decide
-					for each provider whether to review updates individually or approve
-					them automatically. The previously approved price stays in effect
-					until the new filing is approved. Only one filing may be pending per
-					model at a time.
+					Changing a price creates an <strong>update filing</strong>. The
+					previously approved price stays in effect until the new filing is
+					approved. Only one filing may be pending per model at a time.
 				</li>
 				<li>
 					Changes to other attributes, including display name, description,
@@ -227,12 +227,12 @@ export default function TermsPage() {
 				which overrides automatic selection entirely.
 			</p>
 			<p>
-				Changes to the discount and margin controls in the console take effect
-				on approval, either automatically or after our review, as with price
-				updates. Your previously effective values remain in force until then.
-				Approved changes apply prospectively to requests routed after the
-				change. They change how your models are scored and what you are paid;
-				they do not change prices already billed.
+				Changes to the discount and margin controls in the console are filed for
+				review, like tariff filings, and take effect only once we approve them;
+				your previously effective values remain in force until then. Approved
+				changes apply prospectively to requests routed after the change. They
+				change how your models are scored and what you are paid; they do not
+				change prices already billed.
 			</p>
 			<hr />
 
