@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { redisClient, apiAuth } from "@/auth/config.js";
 import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
+import { hashSignInEmail } from "@/auth/sign-in-protection.js";
 import { drainBackgroundTasks } from "@/lib/background-tasks.js";
 import { signUp } from "@/testing-signup-newsletter.js";
 import {
@@ -157,12 +158,19 @@ describe("verification mail", () => {
 		expect((await resend(address)).status).toBe(200);
 		await drainBackgroundTasks(3000);
 		await setSignInProtection({ verification: "all" });
+		const quota = `auth:sign-in:verification-email:${hashSignInEmail(address)}`;
+		await redisClient.set(quota, 1, "EX", 3600);
 		const response = await send("POST", "/auth/sign-in/email", {
 			email: address,
 			password: TEST_PASSWORD,
 		});
 		expect(response.status).toBe(403);
-		expect(await codeOf(response)).toBe("EMAIL_NOT_VERIFIED");
+		expect.soft(await response.json()).toMatchObject({
+			code: "EMAIL_NOT_VERIFIED",
+			message:
+				"Please verify your email address to sign in. We could not send the verification link. Please try again in a few minutes.",
+		});
+		expect(await redisClient.get(quota)).toBe("1");
 		expect(provider.send).not.toHaveBeenCalled();
 		expect(inspect(info.mock.calls)).not.toContain(address);
 		expect(error).not.toHaveBeenCalled();

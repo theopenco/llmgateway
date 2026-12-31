@@ -30,6 +30,7 @@ import {
 import {
 	signInProtection,
 	signUpHidesExistingAccounts,
+	VerificationEmailSkipped,
 } from "@/auth/sign-in-protection.js";
 import { signInRecorder } from "@/auth/sign-in-recorder.js";
 import {
@@ -1359,6 +1360,9 @@ If this wasn't you, someone else knows your password. Reset it now at ${uiUrl}/f
 								});
 								if (result === "timed-out") {
 									throw new EmailTimeoutError("Sign-in mail timed out");
+								}
+								if (result === "skipped") {
+									throw new VerificationEmailSkipped();
 								}
 								if (result === "failed") {
 									throw failed();
