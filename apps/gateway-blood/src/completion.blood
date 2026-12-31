@@ -80,6 +80,7 @@ pub struct Reply {
     /// Images in the answer, and what the log row keeps in place of the text when there are some.
     pub images: u64 = 0,
     pub logged_images: Option<str> = .None,
+    pub downloaded: Option<Vec<str>> = .None,
     /// Their URLs, until [[gateway.drawing.take_reply]] has brought in those that are links.
     pub pictures: Vec<str> = [],
     /// What [[heal]] did, for the log.

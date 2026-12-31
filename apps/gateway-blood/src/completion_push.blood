@@ -129,7 +129,16 @@ priv fn push_message(mut out: std.bytes.Bytes, message: std.json.DocNode, reply:
         } else if cites && field.key_eq("annotations") {
             push_citations(mut out, field.value)
         } else if is_first && !reply.built && field.key_eq("images") && is_truthy(.Some(field.value)) {
-            push_images(mut out, field.value)
+            if !reply.shows_order && reply.downloaded is .Some(urls) {
+                out.push_byte('[')
+                for at in 0..urls.len() {
+                    if at > 0 { out.push_byte(',') }
+                    out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                    gateway.js.push_str(mut out, urls[at])
+                    out.push_str("}}")
+                }
+                out.push_byte(']')
+            } else { push_images(mut out, field.value) }
         } else {
             push_value(mut out, field.value)
         }
@@ -302,6 +311,7 @@ priv fn push_usage(mut out: std.bytes.Bytes, usage: Option<std.json.DocNode>, re
         return
     }
     let billed = completion ?? 0
+    let images = if !reply.shows_order && reply.downloaded.is_some() { reply.usage.image_output_tokens ?? 0 } else { 0 }
     out.push_byte('{')
     let first = true
     let fields = given.fields()
@@ -320,7 +330,7 @@ priv fn push_usage(mut out: std.bytes.Bytes, usage: Option<std.json.DocNode>, re
         } else if field.key_eq("prompt_tokens_details") {
             push_known_prompt_details(mut out, field.value, reply.usage)
         } else if field.key_eq("completion_tokens_details") {
-            push_completion_details(mut out, .Some(field.value), shown_reasoning(given, reply))
+            push_completion_details(mut out, .Some(field.value), shown_reasoning(given, reply), images)
         } else {
             push_value(mut out, field.value)
         }
@@ -339,7 +349,7 @@ priv fn push_usage(mut out: std.bytes.Bytes, usage: Option<std.json.DocNode>, re
     }
     if given.get("completion_tokens_details") is .None {
         push_key(mut out, "completion_tokens_details", mut first)
-        push_completion_details(mut out, .None, shown_reasoning(given, reply))
+        push_completion_details(mut out, .None, shown_reasoning(given, reply), images)
     }
     if given.get("prompt_tokens") is .None {
         push_key(mut out, "prompt_tokens", mut first)
@@ -535,14 +545,14 @@ pub fn push_completion_details(mut out: std.bytes.Bytes, existing: Option<std.js
         let fields = node.fields()
         while fields.next(node) is .Some(field) {
             push_key(mut out, field.key(), mut first)
-            if field.value.is_null() && COMPLETION_DETAILS.any({ name => field.key_eq(name) }) {
+            if field.key_eq("image_tokens") && images > 0 { out.push_u64(images) } else if field.value.is_null() && COMPLETION_DETAILS.any({ name => field.key_eq(name) }) {
                 out.push_u64(if field.key_eq("reasoning_tokens") { reasoning ?? 0 } else { 0 })
             } else {
                 push_value(mut out, field.value)
             }
         }
         for name in COMPLETION_DETAILS {
-            if node.get(name) is .None { push_count(mut out, name, if name == "reasoning_tokens" { reasoning ?? 0 } else { 0 }, mut first) }
+            if node.get(name) is .None { push_count(mut out, name, if name == "reasoning_tokens" { reasoning ?? 0 } else if name == "image_tokens" { images } else { 0 }, mut first) }
         }
     } else {
         push_count(mut out, "reasoning_tokens", reasoning ?? 0, mut first)

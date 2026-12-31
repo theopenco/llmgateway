@@ -269,6 +269,7 @@ import {
 	managedCredentialOptions,
 	parseGoogleUpstreamDocumentError,
 	prepareRequestBody,
+	processImageUrl,
 	providerKeyLabel,
 	providerSupportsCaching,
 	readProviderKey,
@@ -2901,6 +2902,7 @@ chat.openapi(completions, async (c) => {
 	// /v1/messages, /v1/responses or /v1/images re-dispatched the request through
 	// here. Declared ahead of the log wrappers so every log path can record it.
 	const apiOrigin = resolveChatApiOrigin(c);
+	let providerTokens: number | undefined;
 
 	// Extract and validate source from x-source header with HTTP-Referer fallback
 	let source = validateSource(
@@ -9287,7 +9289,11 @@ chat.openapi(completions, async (c) => {
 			// Default the retention level from the resolved organization so payload
 			// fields are stripped before publishing to the log queue for
 			// non-retaining orgs. A caller-supplied value still wins.
-			{ retentionLevel, ...options },
+			{
+				retentionLevel,
+				providerTokens: logData.retried ? undefined : providerTokens,
+				...options,
+			},
 		);
 	};
 	const insertLog = async (
@@ -18102,7 +18108,6 @@ chat.openapi(completions, async (c) => {
 		cacheCreation5mTokens,
 		cacheCreation1hTokens,
 		imageInputTokens,
-		imageOutputTokens,
 		audioInputTokens,
 		cachedAudioInputTokens,
 		toolResults,
@@ -18224,16 +18229,39 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
+	const imageLimit = mostDeliveredImages(c);
+	const forImages = imageLimit !== Infinity;
+	// Run the Images endpoint's last attempt before billing, not after it.
+	if (forImages) {
+		const delivered = [];
+		for (const [i, image] of convertedImages.entries()) {
+			const { url } = image.image_url;
+			const source = images[i].image_url.url;
+			if (
+				source.startsWith("data:") ||
+				(url.startsWith("data:") && !url.endsWith(";base64,"))
+			) {
+				delivered.push(image);
+				continue;
+			}
+			const result = await processImageUrl(source).catch(() => null);
+			if (result?.data) {
+				const link = `data:${result.mimeType};base64,${result.data}`;
+				delivered.push({ ...image, image_url: { url: link } });
+			}
+		}
+		convertedImages = delivered;
+	}
+	const failedDownloads = images.length - convertedImages.length;
+	const noneDelivered = failedDownloads > 0 && !convertedImages.length;
+
 	// Generated images are screened like inputs before they are returned. A
 	// blocked or unscreenable image is withheld; the generation is still billed.
 	let generatedImagesWithheld = false;
 	// Billing counts what the provider generated, withheld or not, but no image
 	// that the images endpoints drop because it was not asked for.
 	const returnedImageCount = convertedImages?.length ?? 0;
-	const generatedImageCount = Math.min(
-		returnedImageCount,
-		mostDeliveredImages(c),
-	);
+	const generatedImageCount = Math.min(returnedImageCount, imageLimit);
 	if (generatedImageCount < returnedImageCount) {
 		logger.warn("Provider returned more images than requested", {
 			usedProvider,
@@ -18297,7 +18325,30 @@ chat.openapi(completions, async (c) => {
 		completionTokens,
 	);
 	let calculatedPromptTokens = estimatedTokens.calculatedPromptTokens;
-	const calculatedCompletionTokens = estimatedTokens.calculatedCompletionTokens;
+	let { calculatedCompletionTokens } = estimatedTokens;
+	let { imageOutputTokens } = parsedResponse;
+	if (failedDownloads && getUsedProviderMapping()?.imageOutputPrice) {
+		const details =
+			json.usage?.completion_tokens_details ??
+			json.usage?.output_tokens_details;
+		const other =
+			(reasoningTokens ?? details?.reasoning_tokens ?? 0) +
+			(details?.text_tokens ?? 0);
+		const tokens =
+			imageOutputTokens ??
+			details?.image_tokens ??
+			Math.max(0, (completionTokens ?? 0) - other);
+		providerTokens =
+			Number(totalTokens) ||
+			(calculatedPromptTokens ?? 0) + (calculatedCompletionTokens ?? 0);
+		const lost = Math.floor((tokens * failedDownloads) / images.length);
+		imageOutputTokens = tokens - lost;
+		calculatedCompletionTokens &&= Math.max(
+			0,
+			calculatedCompletionTokens - lost,
+		);
+		totalTokens &&= Math.max(0, totalTokens - lost);
+	}
 
 	// Approximate reasoning tokens when the provider returned reasoning content
 	// but no count (e.g. AWS Bedrock). Display/logging only — never fed into
@@ -18410,16 +18461,16 @@ chat.openapi(completions, async (c) => {
 			unifiedFinishReason,
 			false,
 		);
-
+	}
+	if (failedResponse || noneDelivered) {
 		zeroInferenceCosts(costs);
 	}
-
 	costs.dataStorageCost = toDataStorageCostNumber(
 		costs.promptTokens ?? calculatedPromptTokens,
 		cachedTokens,
 		costs.completionTokens ?? calculatedCompletionTokens,
 		calculatedReasoningTokens,
-		retentionLevel,
+		noneDelivered ? "none" : retentionLevel,
 	);
 
 	// Use costs.promptTokens as canonical value (includes image input
@@ -18751,7 +18802,7 @@ chat.openapi(completions, async (c) => {
 			cachedTokens,
 			calculatedCompletionTokens,
 			calculatedReasoningTokens,
-			retentionLevel,
+			noneDelivered ? "none" : retentionLevel,
 		),
 		cached: false,
 		tools,
@@ -18787,7 +18838,8 @@ chat.openapi(completions, async (c) => {
 		!failedResponse &&
 		// The caller has to retry a schema failure, so never replay one.
 		finishReason !== "schema_enforcement_failed" &&
-		!generatedImagesWithheld
+		!generatedImagesWithheld &&
+		!failedDownloads
 	) {
 		await setCache(
 			cacheKey,
@@ -18854,6 +18906,15 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
+	// A pass-through reply still carries the original URLs. Hand the bytes to Images only.
+	const imageMessage = forImages && transformedResponse.choices?.[0]?.message;
+	if (imageMessage?.images && json.choices?.[0]?.message?.images) {
+		imageMessage.images = convertedImages;
+		const details = transformedResponse.usage?.completion_tokens_details;
+		if (failedDownloads && details && imageOutputTokens !== null) {
+			details.image_tokens = imageOutputTokens;
+		}
+	}
 	const replyBody = isInternalApiOrigin(c)
 		? transformedResponse
 		: stripRefusalOrderFlag(transformedResponse);
