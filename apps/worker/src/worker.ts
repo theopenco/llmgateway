@@ -1049,10 +1049,17 @@ let logRetentionCursor: {
 	createdAt: string;
 	since: number;
 } | null = null;
+let errorDetailsBackfillCursor: {
+	held: string;
+	createdAt: string;
+	since: number;
+} | null = null;
 const LOG_RETENTION_CURSOR_MAX_AGE_MS = 60 * 60 * 1000;
+const ERROR_DETAILS_BACKFILL_MAX_BATCHES_PER_RUN = 100;
 
 export function resetLogRetentionCursor(): void {
 	logRetentionCursor = null;
+	errorDetailsBackfillCursor = null;
 }
 
 export async function cleanupExpiredLogData(): Promise<void> {
@@ -1212,18 +1219,41 @@ export async function cleanupExpiredLogData(): Promise<void> {
 		}
 
 		// Backfill: rows already cleaned before error details were included.
+		const backfillCursorAgeMs = errorDetailsBackfillCursor
+			? Date.now() - errorDetailsBackfillCursor.since
+			: 0;
+		if (
+			!held ||
+			errorDetailsBackfillCursor?.held !== held ||
+			backfillCursorAgeMs > LOG_RETENTION_CURSOR_MAX_AGE_MS
+		) {
+			errorDetailsBackfillCursor = null;
+		}
+
 		let hasMoreErrorDetails = true;
 		let totalErrorDetailsCleaned = 0;
-		while (hasMoreErrorDetails && !isStopRequested()) {
-			const batchResult = await db.transaction(async (tx) => {
+		let backfillBatches = 0;
+		while (
+			hasMoreErrorDetails &&
+			!isStopRequested() &&
+			backfillBatches < ERROR_DETAILS_BACKFILL_MAX_BATCHES_PER_RUN
+		) {
+			const batch = await db.transaction(async (tx) => {
 				await tx.execute(sql`SET LOCAL random_page_cost = 1.1`);
 
+				const cursor = errorDetailsBackfillCursor?.createdAt;
 				const recordsToClean = await tx
-					.select({ id: log.id })
+					.select({
+						id: log.id,
+						createdAt: sql<string>`${log.createdAt}::text`,
+					})
 					.from(log)
 					.where(
 						and(
 							lt(log.createdAt, cutoffDate),
+							cursor
+								? sql`${log.createdAt} >= ${cursor}::timestamp`
+								: undefined,
 							sql`${log.dataRetentionCleanedUp} = true`,
 							or(
 								isNotNull(log.errorDetails),
@@ -1241,7 +1271,7 @@ export async function cleanupExpiredLogData(): Promise<void> {
 					.for("update", { skipLocked: true });
 
 				if (recordsToClean.length === 0) {
-					return 0;
+					return { count: 0, last: undefined };
 				}
 
 				const idsToClean = recordsToClean.map((r) => r.id);
@@ -1258,16 +1288,27 @@ export async function cleanupExpiredLogData(): Promise<void> {
 						),
 					);
 
-				return recordsToClean.length;
+				return {
+					count: recordsToClean.length,
+					last: recordsToClean[recordsToClean.length - 1].createdAt,
+				};
 			});
 
-			totalErrorDetailsCleaned += batchResult;
-			if (batchResult < CLEANUP_BATCH_SIZE) {
+			totalErrorDetailsCleaned += batch.count;
+			backfillBatches++;
+			if (held && batch.last) {
+				errorDetailsBackfillCursor = {
+					held,
+					createdAt: batch.last,
+					since: errorDetailsBackfillCursor?.since ?? Date.now(),
+				};
+			}
+			if (batch.count < CLEANUP_BATCH_SIZE) {
 				hasMoreErrorDetails = false;
 			}
-			if (batchResult > 0) {
+			if (batch.count > 0) {
 				logger.info(
-					`Cleaned up error details from ${batchResult} logs in batch`,
+					`Cleaned up error details from ${batch.count} logs in batch`,
 				);
 			}
 		}
