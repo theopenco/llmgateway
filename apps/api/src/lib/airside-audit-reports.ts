@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
+
 import { HTTPException } from "hono/http-exception";
 import { getDocumentProxy } from "unpdf";
 import { z } from "zod";
 
-import { and, db, desc, eq, inArray, tables } from "@llmgateway/db";
+import { and, db, desc, eq, inArray, sql, tables } from "@llmgateway/db";
 import {
 	AUDIT_REPORT_KINDS,
 	AUDIT_REPORT_LABELS,
@@ -52,6 +54,7 @@ export const MAX_PROFILE_BODY_BYTES =
 export const AUDIT_REPORT_TOO_LARGE = `A report can be up to ${MAX_AUDIT_REPORT_SIZE_LABEL}.`;
 
 const auditReportUploadSchema = z.object({
+	previousReportId: z.string().nullable().optional(),
 	fileName: z.string().trim().min(1).max(255),
 	contentBase64: z
 		.string()
@@ -167,6 +170,7 @@ export function assertNoAuditedCertifications(
 
 interface AttachedReport {
 	kind: AuditReportKind;
+	previousReportId?: string | null;
 	fileName: string;
 	content: Buffer;
 }
@@ -180,20 +184,26 @@ export async function readAuditReports(
 		const upload = uploads?.[kind];
 		if (upload) {
 			const content = Buffer.from(upload.contentBase64, "base64");
-			await assertReadablePdf(upload.fileName, content);
-			attached.push({ kind, fileName: upload.fileName, content });
+			await assertReadablePdf(kind, content);
+			attached.push({
+				kind,
+				fileName: upload.fileName,
+				content,
+				previousReportId: upload.previousReportId,
+			});
 		}
 	}
 	return attached;
 }
 
-async function assertReadablePdf(fileName: string, content: Buffer) {
+async function assertReadablePdf(kind: AuditReportKind, content: Buffer) {
+	const label = AUDIT_REPORT_LABELS[kind];
 	if (content.length > MAX_AUDIT_REPORT_BYTES) {
 		throw new HTTPException(413, { message: AUDIT_REPORT_TOO_LARGE });
 	}
 	if (!hasPdfHeader(content)) {
 		throw new HTTPException(400, {
-			message: `${fileName} is not a PDF. Attach the document as a PDF.`,
+			message: `The ${label} is not a PDF. Attach the document as a PDF.`,
 		});
 	}
 	try {
@@ -206,8 +216,8 @@ async function assertReadablePdf(fileName: string, content: Buffer) {
 		throw new HTTPException(400, {
 			message:
 				error instanceof Error && error.name === "PasswordException"
-					? `${fileName} is password protected. Attach a copy that opens without a password.`
-					: `${fileName} could not be opened. Export the PDF again and attach the new file.`,
+					? `The ${label} is password protected. Attach a copy that opens without a password.`
+					: `The ${label} could not be opened. Export the PDF again and attach the new file.`,
 		});
 	}
 }
@@ -239,16 +249,41 @@ export async function syncAuditReports(
 		}
 	}
 	const onFile = await tx
-		.select(auditUploadColumns)
+		.select({
+			...auditUploadColumns,
+			digest: save.attached.length
+				? sql<string>`encode(sha256(${report.content}), 'hex')`
+				: sql<null>`NULL`,
+		})
 		.from(report)
 		.where(eq(report.providerClaimId, save.claimId));
 	assertNothingMissing(
 		missingAuditReports(save.stated, [...onFile, ...save.attached]),
 	);
+	// A retry after a lost answer must keep the original report and receipt.
+	const fresh = save.attached.filter(({ kind, content, previousReportId }) => {
+		const prior = onFile.find((row) => row.kind === kind);
+		if (
+			prior?.uploadedBy === save.uploadedBy &&
+			prior.digest === createHash("sha256").update(content).digest("hex")
+		) {
+			return false;
+		}
+		if (
+			previousReportId !== undefined &&
+			previousReportId !== (prior?.id ?? null)
+		) {
+			throw new HTTPException(409, {
+				message:
+					"The audit report changed. Reload and check the current report before replacing it.",
+			});
+		}
+		return true;
+	});
 	const removed = onFile.filter(
 		({ kind }) =>
 			!required.includes(kind) ||
-			save.attached.some((attached) => attached.kind === kind),
+			fresh.some((attached) => attached.kind === kind),
 	);
 	if (removed.length > 0) {
 		await tx.delete(report).where(
@@ -261,14 +296,14 @@ export async function syncAuditReports(
 			),
 		);
 	}
-	if (!save.attached.length) {
-		return removed;
+	if (!fresh.length) {
+		return { removed, uploaded: [] };
 	}
 	const createdAt = new Date();
 	const uploaded = await tx
 		.insert(report)
 		.values(
-			save.attached.map(({ kind, fileName, content }) => ({
+			fresh.map(({ kind, fileName, content }) => ({
 				providerClaimId: save.claimId,
 				createdAt,
 				kind,
@@ -279,7 +314,7 @@ export async function syncAuditReports(
 			})),
 		)
 		.returning(auditUploadColumns);
-	return [...removed, ...uploaded];
+	return { removed, uploaded };
 }
 
 const HEADER_UNSAFE_CHARS = /['()*]/g;

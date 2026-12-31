@@ -1434,7 +1434,7 @@ const listApprovalHistory = endpoint(
 		operationId: "airside_approval_history_list",
 		summary: "List the approval history",
 		description:
-			"Every request and decision on the console's Filings page, newest first: claims, new models, prices, landing fees, model details, branding, delisting, relisting, audit report uploads, certification, your upstream credential, settings and ownership. Set `auditHistory=true` to include upload and supersession events. Uploads show the time, sender and `newValue.reportType`, never the file or its name. An issued certificate takes its request date and sender from the latest new report reviewed. Renewals mark the previous certificate `superseded`, not `revoked`. Each names who asked, with which API key, and who decided. `filingId` leads to the filing in `/filings`. Never holds a credential.",
+			"Every request and decision on the console's Filings page, newest first: claims, new models, prices, landing fees, model details, branding, delisting, relisting, audit report uploads, certification, your upstream credential, settings and ownership. Set `auditHistory=true` to include uploads and superseded certificates. History types and statuses can be added; accept unknown values. Uploads show the time, sender and `newValue.reportType`, never the file or its name. An issued certificate takes its request date and sender from the latest new report reviewed. Renewals mark the previous certificate `superseded`, not `revoked`. Each names who asked, with which API key, and who decided. `filingId` leads to the filing in `/filings`. Never holds a credential.",
 		request: {
 			query: z.object({
 				type: publicApprovalTypeSchema.optional(),

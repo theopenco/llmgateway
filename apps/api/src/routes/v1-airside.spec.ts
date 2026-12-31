@@ -1868,7 +1868,7 @@ describe("the approval history of the public Airside API", () => {
 			.set({ kind: "custom", ...profile })
 			.where(eq(tables.providerClaim.id, own.claimId));
 		const headers = { Cookie: cookie, "Content-Type": "application/json" };
-		const upload = async () => {
+		const upload = async (version: string) => {
 			vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "");
 			const response = await app.request(
 				`/airside/claims/${own.claimId}/profile`,
@@ -1879,7 +1879,9 @@ describe("the approval history of the public Airside API", () => {
 						auditReports: {
 							iso27001: {
 								fileName: "private.pdf",
-								contentBase64: buildPdf([["Private audit"]]).toString("base64"),
+								contentBase64: buildPdf([
+									[`Private audit ${version}`],
+								]).toString("base64"),
 							},
 						},
 					}),
@@ -1888,18 +1890,22 @@ describe("the approval history of the public Airside API", () => {
 			expect(response.status).toBe(200);
 			return (await response.json()).claim.auditReports[0];
 		};
-		const replaced = await upload();
-		const reviewed = await upload();
+		const replaced = await upload("old");
+		const reviewed = await upload("reviewed");
 		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "admin@example.com");
-		const issue = () =>
+		const issue = (previousCertificateId?: string) =>
 			admin(`/claims/${own.claimId}/certification`, {
+				previousCertificateId,
 				attested: profile,
 				reviewNote: "Internal evidence",
 				auditReportIds: [reviewed.id],
 			});
 		await issue();
-		await issue();
-		await upload();
+		const first = await db.query.providerCertification.findFirst({
+			where: { providerClaimId: { eq: own.claimId } },
+		});
+		await issue(first!.id);
+		await upload("later");
 		const reader = (await seedAirsideKey(own, "read")).token;
 		const history = async (filter: string) => {
 			const path = `/approval-history?${filter}`;

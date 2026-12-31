@@ -684,7 +684,9 @@ export function publicApproval(
 	return {
 		id: item.id,
 		filingId: /^(?:price|fare):(.+)$/.exec(item.id)?.[1] ?? null,
-		type: APPROVAL_TYPES[item.type],
+		type: Object.hasOwn(APPROVAL_TYPES, item.type)
+			? APPROVAL_TYPES[item.type]
+			: (item.type as PublicApprovalType),
 		status: item.status,
 		providerId: item.providerId,
 		modelId: item.modelName,

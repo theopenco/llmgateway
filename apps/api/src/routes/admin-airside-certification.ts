@@ -31,7 +31,7 @@ import {
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
-import { and, db, eq, inArray, sql, tables } from "@llmgateway/db";
+import { and, db, desc, eq, inArray, sql, tables } from "@llmgateway/db";
 import { providers as catalogueProviders } from "@llmgateway/models";
 
 import type { ServerTypes } from "@/vars.js";
@@ -293,6 +293,7 @@ const certifyClaim = createRoute({
 						// The audit reports the reviewer had on screen. Issuing fails if
 						// others are on file, so a page that shows none sends none.
 						auditReportIds: z.array(z.string()).default([]),
+						previousCertificateId: z.string().nullable().default(null),
 					}),
 				},
 			},
@@ -318,6 +319,7 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 		reviewNote,
 		attested: reviewed,
 		auditReportIds,
+		previousCertificateId,
 	} = c.req.valid("json");
 	await db.transaction(async (tx) => {
 		// Lock the claim so a concurrent carrier profile edit either lands
@@ -346,6 +348,26 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 		if (changed.length > 0) {
 			throw new HTTPException(409, {
 				message: `The carrier changed its ${describeAttestedKeys(changed)} since you opened the review. Reload and review the new values.`,
+			});
+		}
+		// A renewal must name the certificate seen by the reviewer. After commit,
+		// sending the same review again cannot replace the certificate it issued.
+		const cert = tables.providerCertification;
+		const [previous] = await tx
+			.select({ id: cert.id })
+			.from(cert)
+			.where(eq(cert.providerClaimId, claim.id))
+			.orderBy(
+				desc(sql`${cert.status} = 'active'`),
+				desc(cert.issuedAt),
+				desc(cert.createdAt),
+			)
+			.limit(1)
+			.for("update");
+		if ((previous?.id ?? null) !== previousCertificateId) {
+			throw new HTTPException(409, {
+				message:
+					"The certificate changed. Reload and check the latest certificate before issuing another.",
 			});
 		}
 		const reports = await tx

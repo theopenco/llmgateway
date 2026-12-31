@@ -686,6 +686,10 @@ export function AirsideCertificationClient() {
 									params: { path: { id: certifying.claimId } },
 									body: {
 										reviewNote: reviewNote.trim(),
+										previousCertificateId:
+											certifying.certification?.id ??
+											certifying.history[0]?.id ??
+											null,
 										attested: reviewedClaims(certifying.profile),
 										auditReportIds: certifying.auditReports.map(
 											(report) => report.id,

@@ -1,10 +1,12 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { listAirsideApprovalHistory } from "@/lib/airside-approval-history.js";
+import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser } from "@/testing.js";
+import * as discord from "@/utils/discord.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 
 const originalAdminEmails = process.env.ADMIN_FULL_ACCESS_EMAILS;
 const originalViewerEmails = process.env.ADMIN_VIEWER_EMAILS;
@@ -70,6 +72,7 @@ describe("Airworthy certification", () => {
 	const certify = (
 		attested: Record<string, unknown> = REVIEWED,
 		auditReportIds?: string[],
+		previousCertificateId?: string,
 		claimId = CLAIM_ID,
 	) =>
 		app.request(`/admin/airside/claims/${claimId}/certification`, {
@@ -79,6 +82,7 @@ describe("Airworthy certification", () => {
 				reviewNote: "DPA, registry extract and SOC 2 report",
 				attested,
 				auditReportIds,
+				previousCertificateId,
 			}),
 		});
 
@@ -262,9 +266,11 @@ describe("Airworthy certification", () => {
 			requestedAt: expect.any(String),
 			newValue: { reportType: "soc2_type2" },
 		});
-		const issue = () => certify(REVIEWED, ["legacy"]);
-		expect((await issue()).status).toBe(200);
-		expect((await issue()).status).toBe(200);
+		const issued = await certify(REVIEWED, ["legacy"]);
+		const { carrier } = (await issued.json()) as { carrier: Carrier };
+		expect(
+			(await certify(REVIEWED, ["legacy"], carrier.certification!.id)).status,
+		).toBe(200);
 		expect((await uploads()).items).toMatchObject([
 			{ id: before.id, requestedAt: before.requestedAt },
 		]);
@@ -278,50 +284,80 @@ describe("Airworthy certification", () => {
 		]);
 	});
 
-	test.each([true, false])(
-		"an upload dated before a prior issue counts only with a fresh receipt (recorded: %s)",
-		async (recorded) => {
-			expect((await certify()).status).toBe(200);
-			const requestedAt = new Date("2024-01-01T12:00:00Z");
-			await fileReport("delayed");
-			await db
-				.update(tables.providerAuditReport)
-				.set({ createdAt: requestedAt })
-				.where(eq(tables.providerAuditReport.providerClaimId, CLAIM_ID));
-			if (recorded) {
-				await db.insert(tables.providerApprovalHistory).values({
-					providerCompanyId: COMPANY_ID,
-					providerId: CARRIER_ID,
-					subjectId: "delayed",
-					type: "audit_report",
-					status: "uploaded",
-					requestedAt,
-					newValue: { reportType: "soc2_type2" },
-				});
-			}
-			const issue = () => certify(REVIEWED, ["delayed"]);
-			const { carrier } = (await (await issue()).json()) as {
-				carrier: Carrier;
-			};
-			expect((await issue()).status).toBe(200);
+	test("only the next review sees a report queued behind issuance", async () => {
+		vi.spyOn(discord, "notifyAirsideFiling").mockResolvedValue(undefined);
+		await db
+			.insert(tables.providerCompanyMember)
+			.values({ providerCompanyId: COMPANY_ID, userId: "test-user-id" });
+		const running: (Response | Promise<Response>)[] = [];
+		const waitForLock = (count: number) =>
+			vi.waitUntil(
+				async () => {
+					const { rows } = await db.execute<{ count: number }>(sql`
+						SELECT count(*)::int AS count FROM pg_stat_activity
+						WHERE datname = current_database() AND wait_event_type = 'Lock'
+					`);
+					return rows[0].count >= count;
+				},
+				{ timeout: 5000 },
+			);
+		try {
+			await db.transaction(async (tx) => {
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, CLAIM_ID))
+					.for("update");
+				running.push(certify());
+				await waitForLock(1);
+				process.env.ADMIN_FULL_ACCESS_EMAILS = "";
+				running.push(
+					app.request(`/airside/claims/${CLAIM_ID}/profile`, {
+						method: "PATCH",
+						headers: { Cookie: cookie, "Content-Type": "application/json" },
+						body: JSON.stringify({
+							auditReports: {
+								soc2_type2: {
+									fileName: "report.pdf",
+									contentBase64: buildPdf([["Renewal"]]).toString("base64"),
+								},
+							},
+						}),
+					}),
+				);
+				await waitForLock(2);
+			});
+			const [issued, uploaded] = await Promise.all(running);
+			expect([issued.status, uploaded.status]).toEqual([200, 200]);
+			const first = (await issued.json()).carrier.certification;
+			const [report] = (await uploaded.json()).claim.auditReports;
+			process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+			const renewed = await certify(REVIEWED, [report.id], first.id);
+			expect(renewed.status).toBe(200);
+			const second = (await renewed.json()).carrier.certification;
+			process.env.ADMIN_FULL_ACCESS_EMAILS = "";
 			const { items } = await listAirsideApprovalHistory(COMPANY_ID, {
 				type: "certification",
 				status: "approved",
 			});
-			const attributed = items.filter((item) => item.requestedAt);
-			expect(attributed).toMatchObject(
-				recorded
-					? [
-							{
-								newValue: {
-									certificate: carrier.certification!.certificateNumber,
-								},
-							},
-						]
-					: [],
+			expect(items).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						id: `certificate:${first.id}`,
+						requestedAt: null,
+					}),
+					expect.objectContaining({
+						id: `certificate:${second.id}`,
+						requestedBy: "Test User",
+						requestedAt: report.uploadedAt.replace("Z", "000Z"),
+					}),
+				]),
 			);
-		},
-	);
+		} finally {
+			await Promise.allSettled(running);
+			vi.restoreAllMocks();
+		}
+	}, 15000);
 
 	test("recognizes a replacement after the same company reclaims its provider", async () => {
 		expect((await certify()).status).toBe(200);
@@ -334,7 +370,9 @@ describe("Airworthy certification", () => {
 			.insert(tables.providerClaim)
 			.values({ ...previous, id: undefined, status: "active" })
 			.returning();
-		expect((await certify(REVIEWED, [], current.id)).status).toBe(200);
+		expect((await certify(REVIEWED, [], undefined, current.id)).status).toBe(
+			200,
+		);
 		expect(
 			(await listAirsideApprovalHistory(COMPANY_ID, { status: "superseded" }))
 				.items,
@@ -407,10 +445,20 @@ describe("Airworthy certification", () => {
 	});
 
 	test("re-certifying supersedes the previous certificate", async () => {
+		const count = () =>
+			db.$count(
+				tables.providerCertification,
+				eq(tables.providerCertification.providerClaimId, CLAIM_ID),
+			);
 		const first = ((await (await certify()).json()) as { carrier: Carrier })
 			.carrier.certification;
-		const second = ((await (await certify()).json()) as { carrier: Carrier })
+		expect((await certify()).status).toBe(409);
+		expect(await count()).toBe(1);
+		const renew = () => certify(REVIEWED, [], first!.id);
+		const second = ((await (await renew()).json()) as { carrier: Carrier })
 			.carrier;
+		expect((await renew()).status).toBe(409);
+		expect(await count()).toBe(2);
 
 		expect(second.certification?.certificateNumber).not.toBe(
 			first?.certificateNumber,

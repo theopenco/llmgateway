@@ -202,7 +202,9 @@ describe("audit reports behind carrier certifications", () => {
 			auditReports: reports,
 		});
 		await saved({ gdpr: true });
-		const next = await saved({ auditReports: { iso27001: reports.iso27001 } });
+		const next = await saved({
+			auditReports: { iso27001: attach(pdf("New audit")) },
+		});
 		await saved({ soc2: 0, iso27001: false });
 		const response = await get(
 			`/airside/filings?providerCompanyId=${COMPANY_ID}&type=audit_report`,
@@ -277,6 +279,30 @@ describe("audit reports behind carrier certifications", () => {
 			profile: { soc2: null, iso27001: null },
 			auditReports: [],
 		});
+	});
+
+	it("keeps one receipt and notification for a retry but replaces a changed PDF", async () => {
+		const body = (version: string, previousReportId: string | null) => ({
+			iso27001: true,
+			auditReports: { iso27001: { ...attach(pdf(version)), previousReportId } },
+		});
+		const original = body("First", null);
+		const [first, retry] = await Promise.all([
+			saved(original),
+			saved(original),
+		]);
+		expect(retry.auditReports).toEqual(first.auditReports);
+		expect((await saved(original)).auditReports).toEqual(first.auditReports);
+		expect(await db.$count(tables.providerApprovalHistory)).toBe(1);
+		expect(discordUtils.notifyAirsideFiling).toHaveBeenCalledTimes(1);
+		const next = body("Later", first.auditReports[0].id);
+		const replacement = await saved(next);
+		expect((await saved(next)).auditReports).toEqual(replacement.auditReports);
+		expect((await save(original)).status).toBe(409);
+		expect((await listed()).auditReports).toEqual(replacement.auditReports);
+		expect(replacement.auditReports[0].id).not.toBe(first.auditReports[0].id);
+		expect(await db.$count(tables.providerApprovalHistory)).toBe(2);
+		expect(discordUtils.notifyAirsideFiling).toHaveBeenCalledTimes(2);
 	});
 
 	it("replaces a report without touching the profile", async () => {
@@ -374,15 +400,13 @@ describe("audit reports behind carrier certifications", () => {
 		["could not be opened", Buffer.from("%PDF-1.4 without a document")],
 		["is password protected", buildPdf([["locked"]], LOCKED_PDF_TRAILER)],
 	])("refuses a file a reviewer cannot read: %s", async (reason, content) => {
-		expect(
-			await refusal({
-				iso27001: true,
-				auditReports: { iso27001: attach(content, "iso.pdf") },
-			}),
-		).toMatchObject({
-			status: 400,
-			message: expect.stringContaining(`iso.pdf ${reason}`),
+		const error = await refusal({
+			iso27001: true,
+			auditReports: { iso27001: attach(content, "confidential.pdf") },
 		});
+		expect(error.status).toBe(400);
+		expect(error.message).toContain(`ISO 27001 certificate ${reason}`);
+		expect(error.message).not.toContain("confidential.pdf");
 		expect((await listed()).profile.iso27001).toBeNull();
 	});
 

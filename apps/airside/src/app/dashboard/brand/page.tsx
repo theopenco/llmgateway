@@ -268,10 +268,17 @@ function readBase64(file: File): Promise<string> {
 	});
 }
 
-async function reportUploads(files: { kind: AuditReportKind; file: File }[]) {
+async function reportUploads(
+	files: {
+		kind: AuditReportKind;
+		file: File;
+		previousReportId: string | null;
+	}[],
+) {
 	const uploads: NonNullable<ProfilePatchBody["auditReports"]> = {};
-	for (const { kind, file } of files) {
+	for (const { kind, file, previousReportId } of files) {
 		uploads[kind] = {
+			previousReportId,
 			fileName: file.name,
 			contentBase64: await readBase64(file),
 		};
@@ -335,8 +342,8 @@ function BrandEditor({
 	const statedReports = AUDITED_CERTIFICATIONS.flatMap(
 		(certification) => statedReport(certification) ?? [],
 	);
-	const newReports = statedReports.flatMap(({ kind, file }) =>
-		file ? [{ kind, file }] : [],
+	const newReports = statedReports.flatMap(({ kind, file, report }) =>
+		file ? [{ kind, file, previousReportId: report?.id ?? null }] : [],
 	);
 	const reportsToAttach = statedReports.flatMap(
 		({ kind, report, missing, file }) =>

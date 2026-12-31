@@ -8,7 +8,12 @@ import { useCompany } from "@/components/dashboard/company-context";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { csvRow, approvalHistoryCsv } from "@/lib/approval-history-csv";
-import { APPROVAL_TYPES } from "@/lib/approval-history-labels";
+import {
+	APPROVAL_TYPES,
+	STATUSES,
+	approvalStatus,
+	approvalTypeLabel,
+} from "@/lib/approval-history-labels";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
 import { formatPerMillion, formatRegionalPrices } from "@/lib/format";
 
@@ -26,17 +31,6 @@ type Filters = Pick<
 	NonNullable<Filings["parameters"]["query"]>,
 	"type" | "status" | "from"
 >;
-
-const STATUSES = {
-	pending: { label: "Pending review", variant: "pending" },
-	approved: { label: "Approved", variant: "success" },
-	rejected: { label: "Rejected", variant: "destructive" },
-	withdrawn: { label: "Withdrawn", variant: "outline" },
-	revoked: { label: "Revoked", variant: "destructive" },
-	superseded: { label: "Superseded", variant: "outline" },
-	uploaded: { label: "Uploaded", variant: "secondary" },
-	closed: { label: "Closed · outcome unavailable", variant: "outline" },
-} as const;
 
 const UTC = new Intl.DateTimeFormat("en-GB", {
 	timeZone: "UTC",
@@ -144,14 +138,14 @@ function ApiKeyName({ name }: { name: string | null }) {
 }
 
 function HistoryEntry({ filing }: { filing: Filing }) {
-	const { label, variant } = STATUSES[filing.status];
+	const { label, variant } = approvalStatus(filing.status);
 	const upload = filing.type === "audit_report";
 	return (
 		<li className="border-border bg-card grid min-w-0 gap-4 rounded-xl border p-4 sm:p-5">
 			<div className="flex flex-wrap items-start justify-between gap-2">
 				<div className="min-w-0">
 					<h2 className="font-display text-lg font-bold">
-						{APPROVAL_TYPES[filing.type]}
+						{approvalTypeLabel(filing.type)}
 					</h2>
 					{filing.providerId && (
 						<p className="text-muted-foreground font-mono text-xs break-all">

@@ -99,3 +99,5 @@ still shows **Revoked**.
 To include both new events in the [Airside API](/features/airside-api) or
 [MCP](/features/airside-mcp), set `auditHistory` to `"true"`. You can also
 filter for `type=audit_report`, `status=uploaded` or `status=superseded` directly.
+New history types and statuses may be added. API and MCP clients should accept
+unknown values and show a neutral label rather than reject the page.
