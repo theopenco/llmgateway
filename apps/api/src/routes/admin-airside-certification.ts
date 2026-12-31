@@ -140,6 +140,19 @@ function serializeCertification(
 	};
 }
 
+function certificationOrder(cert: typeof tables.providerCertification) {
+	return [
+		desc(sql`${cert.status} = 'active'`),
+		desc(cert.createdAt),
+		desc(cert.id),
+	];
+}
+
+const candidateRelations = {
+	providerCompany: true,
+	certifications: { orderBy: certificationOrder },
+} as const;
+
 async function serializeCandidate(
 	claim: ClaimRow & {
 		providerCompany: { id: string; name: string } | null;
@@ -149,10 +162,7 @@ async function serializeCandidate(
 	auditReports: AdminAuditReport[],
 ) {
 	const profile = effectiveCarrierProfile(claim);
-	const sorted = [...claim.certifications].sort(
-		(a, b) => b.issuedAt.getTime() - a.issuedAt.getTime(),
-	);
-	const active = sorted.find((row) => row.status === "active");
+	const active = claim.certifications.find((row) => row.status === "active");
 	return {
 		claimId: claim.id,
 		providerId: claim.providerId,
@@ -171,7 +181,7 @@ async function serializeCandidate(
 		certification: active
 			? serializeCertification(active, claim, emails)
 			: null,
-		history: sorted
+		history: claim.certifications
 			.filter((row) => row !== active)
 			.map((row) => serializeCertification(row, claim, emails)),
 	};
@@ -180,7 +190,7 @@ async function serializeCandidate(
 async function loadCandidate(claimId: string) {
 	const claim = await db.query.providerClaim.findFirst({
 		where: { id: { eq: claimId } },
-		with: { providerCompany: true, certifications: true },
+		with: candidateRelations,
 	});
 	if (!claim) {
 		throw new HTTPException(404, { message: "Claim not found" });
@@ -215,7 +225,7 @@ const listCertifications = createRoute({
 adminAirsideCertification.openapi(listCertifications, async (c) => {
 	const claims = await db.query.providerClaim.findMany({
 		where: { status: { eq: "active" } },
-		with: { providerCompany: true, certifications: true },
+		with: candidateRelations,
 		orderBy: { createdAt: "asc" },
 	});
 	const [emails, reports] = await Promise.all([
@@ -360,11 +370,7 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 			.select({ id: cert.id, status: cert.status })
 			.from(cert)
 			.where(eq(cert.providerClaimId, claim.id))
-			.orderBy(
-				desc(sql`${cert.status} = 'active'`),
-				desc(cert.issuedAt),
-				desc(cert.createdAt),
-			)
+			.orderBy(...certificationOrder(cert))
 			.limit(1)
 			.for("update");
 		if (

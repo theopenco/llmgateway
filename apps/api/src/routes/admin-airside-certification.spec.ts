@@ -516,6 +516,29 @@ describe("Airworthy certification", () => {
 		expect((await adminCarrier())?.certification?.id).not.toBe(previous);
 	});
 
+	test("rejects a stale review when the newer revoked certificate was issued on a slower clock", async () => {
+		expect((await certify()).status).toBe(200);
+		const first = (await adminCarrier())!.certification!;
+		expect((await revoke(first.id)).status).toBe(200);
+		const submitReview = () =>
+			certify(REVIEWED, [], first.id, CLAIM_ID, "revoked");
+
+		try {
+			vi.setSystemTime(new Date(Date.now() - 60_000));
+			expect((await submitReview()).status).toBe(200);
+		} finally {
+			vi.useRealTimers();
+		}
+		const second = (await adminCarrier())!.certification!;
+		const revoked = await revoke(second.id);
+		expect(revoked.status).toBe(200);
+		const { carrier } = (await revoked.json()) as { carrier: Carrier };
+		const latest = { id: second.id, status: "revoked" };
+		expect.soft(carrier.history[0]).toMatchObject(latest);
+		expect.soft((await adminCarrier())?.history[0]).toMatchObject(latest);
+		expect((await submitReview()).status).toBe(409);
+	});
+
 	test("revoking removes the stamp, and a second revoke conflicts", async () => {
 		const { carrier } = (await (await certify()).json()) as {
 			carrier: Carrier;
