@@ -47,13 +47,13 @@ per million tokens — `2` means $2 per million tokens.
 />
 
 <Callout type="info">
-	New listings and every later price change are reviewed by the LLM Gateway team
-	before taking effect. Drafts save immediately; on a live listing, metadata
-	changes such as description, context size, capabilities, or quantization are
-	filed for review too.
+	We review launch prices when you submit a new model. For each provider, LLM
+	Gateway decides whether to review later price changes or [approve them
+	automatically](/features/airside#automatic-fare-approval). Draft edits save
+	immediately. Changes to a live model’s metadata still require review.
 </Callout>
 
-Every new listing must pass preflight before it is filed. So must an edit that
+Each new model you submit must pass preflight before you file it. So must an edit that
 adds a capability, raises the context size or output limit, or adds accepted
 modes or reasoning tiers: run **Run preflight** in the edit dialog and save once
 it passes. Narrowing a capability or editing descriptive fields needs no new
@@ -95,11 +95,18 @@ independently trusted reference. [Read about the pilot](https://llmgateway.io/bl
 
 ## Changing a price
 
-Pricing is never edited in place. **File fare** opens a tariff filing with the
-new input/output prices; the model keeps serving at its current approved
-pricing until the filing is approved. Only one filing per model can be pending
-at a time, and every filing — with its review outcome and notes — is listed in
-the console's filings history.
+Use **File fare** to submit a new price schedule. With automatic approval, it applies when you file it. Otherwise, your current prices stay in effect during review. Only one filing per model can be pending at a time.
+
+### Why is my price pending?
+
+A pending filing is waiting for review. If your model is live, developers keep paying the current price.
+
+- **You filed through the API or MCP.** [Automatic fare approval](/features/airside#automatic-fare-approval) covers the console and prices we read from your `/v1/models`. We must also enable it for [API key](/learn/airside-api-keys) filings. Check `autoApprovesApiPrices` in [`GET /providers`](/airside_providers_list).
+- **Your provider uses manual approval.** We review each price update.
+- **You submitted a new model.** It stays offline until we approve its launch prices, even if later changes qualify for automatic approval.
+- **You want to file another one.** Wait for the decision first. Until then the API refuses a second price filing with `filing_pending`.
+
+**Filings** shows the decision and any review note. In the API, read [`/filings/{id}`](/airside_filings_retrieve). [What needs approval](/features/airside-api#what-needs-approval) lists the rule for every other change.
 
 ## Pausing a model
 

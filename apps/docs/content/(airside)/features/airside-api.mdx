@@ -6,7 +6,7 @@ icon: Code
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-The Airside API does what your team does in the [Airside console](https://airside.llmgateway.io): add and change models, pause them, file prices and landing fees, and read filings, the approval history, traffic, incidents and payout statements. The rules are the same. What needs our approval in the console needs it here too.
+The Airside API does what your team does in the [Airside console](https://airside.llmgateway.io): add and change models, pause them, file prices and landing fees, and read filings, the approval history, traffic, incidents and payout statements. [Automatic approval](#prices-and-landing-fees) in the console does not by itself cover API filings.
 
 ## Quick start
 
@@ -39,11 +39,11 @@ Send the key as `Authorization: Bearer <key>`. It belongs to one company, so no 
 | **Read**           | Every `GET`                                           |
 | **Read and write** | Every `GET`, and every request that changes something |
 
-- Only owners of the company create, see and revoke keys. A company can have 10 active keys.
-- We store a hash of the key and show the key once. If you lose it, create a new one.
+- Only owners of the company create, see and revoke keys. A company can have up to 10 keys. Blocked keys count toward the limit. Expired and revoked keys do not.
+- We store a hash of the key and show the key once. If you lose it, revoke it before creating a replacement.
 - A key can expire after a time you pick, or never.
-- A key acts for the owner who created it. It stops working when that person is no longer an owner.
-- A key works only while the company has an approved provider.
+- A key works only while its creator is an active company owner with a verified email.
+- The company must have an approved provider.
 - Revoking a key cannot be undone. What it filed stays.
 
 <Callout type="warning">
@@ -88,19 +88,19 @@ Send the key as `Authorization: Bearer <key>`. It belongs to one company, so no 
 
 ## What needs approval
 
-| Change                                      | Takes effect                                                       |
-| ------------------------------------------- | ------------------------------------------------------------------ |
-| New model                                   | When we approve its first filing                                   |
-| Prices, landing fee, traffic discount       | When we approve the filing, unless we agreed otherwise (see below) |
-| Metadata or capabilities of an active model | When we approve the filing                                         |
-| Metadata of a draft                         | At once                                                            |
-| Relist                                      | When we approve the request                                        |
-| Pause, resume, delist, drop a region        | At once                                                            |
-| Image limit                                 | Once its test passes                                               |
+| Change                                      | Takes effect                                       |
+| ------------------------------------------- | -------------------------------------------------- |
+| New model                                   | When we approve its first filing                   |
+| Prices, landing fee, traffic discount       | After review or automatic approval for API filings |
+| Metadata or capabilities of an active model | When we approve the filing                         |
+| Metadata of a draft                         | At once                                            |
+| Relist                                      | When we approve the request                        |
+| Pause, resume, delist, drop a region        | At once                                            |
+| Image limit                                 | Once its test passes                               |
 
 ### Prices and landing fees
 
-A price or landing fee filed through the API waits for our approval. That also holds for a provider with [automatic fare approval](/features/airside#automatic-fare-approval) in the console, because a key can leak. On request we can agree with you that changes through the API apply at once too.
+We review launch prices for new models. For price updates, landing fees and traffic discounts filed through the API or MCP, review is the default. Updates apply immediately only if LLM Gateway has enabled both [automatic fare approval](/features/airside#automatic-fare-approval) for the provider and automatic approval for its API filings.
 
 The answer always says what happened, in `status` and `statusReason`:
 
@@ -111,7 +111,7 @@ The answer always says what happened, in `status` and `statusReason`:
 | `approved`, `rejected` | `reviewed`           | We decided it; `reviewNote` may say why         |
 | `withdrawn`            | `withdrawn`          | Your company took it back or replaced it        |
 
-[`/providers`](/airside_providers_list) shows what we agreed: `autoApprovesPrices` for the console, `autoApprovesApiPrices` for the API.
+Check [`GET /providers`](/airside_providers_list): `autoApprovesPrices` covers the console. `autoApprovesApiPrices` is true only when both settings are on.
 
 ### Where a change under review shows
 
@@ -151,9 +151,9 @@ A model or price change under review shows as `pendingFiling` on the model. A la
 
 ### Safe retries
 
-Send an `Idempotency-Key` header with a `POST` or `PATCH`, for example a UUID. If you repeat the same request with the same value within 24 hours, you get the first answer with `Idempotency-Replayed: true`, and nothing is filed twice. The same value with a different request returns `422`. Only successful answers are kept, so you can retry a failed request with the same value.
+Send an `Idempotency-Key` header with a `POST` or `PATCH`, for example a UUID. Repeat the same method, path and exact request body with the same API key and header value. For 24 hours, a saved success returns the original answer with `Idempotency-Replayed: true`, without filing twice. Reusing a reserved value with a different request returns `422`. Only successful answers are kept, so you can retry a failed request with the same value.
 
-This works per API key: finish open retries before you switch to a new key. If the answer stays `idempotency_in_progress` for more than two minutes, we lost the first answer. Check whether the change was made, and if not, send it with a new value.
+If we cannot save the answer, the `Idempotency-Key` stays reserved for 24 hours. If `409 idempotency_in_progress` lasts more than two minutes, check the listing or filing. Use a new `Idempotency-Key` only if you confirm the change did not go through.
 
 The same `PATCH` on a live model does nothing while the first one is under review.
 
@@ -176,12 +176,12 @@ Branch on `code`: it is stable. `message` says the same in words, and its wordin
 | Status | `code`                        | Meaning                                                                      |
 | ------ | ----------------------------- | ---------------------------------------------------------------------------- |
 | 400    | `invalid_request`             | A field is missing or wrong; `message` names it                              |
-| 400    | `no_change`                   | The values you sent are live already                                         |
+| 400    | `no_change`                   | The landing fee and traffic discount are unchanged                           |
 | 400    | `provider_credential_missing` | We hold no working credential for your API                                   |
 | 401    | `invalid_api_key`             | The key is missing, wrong or revoked                                         |
 | 401    | `api_key_expired`             | The key has expired                                                          |
 | 403    | `read_only_key`               | The key can only read                                                        |
-| 403    | `key_creator_not_owner`       | The owner who created the key no longer owns the company                     |
+| 403    | `key_creator_not_owner`       | The creator is no longer an active owner with a verified email               |
 | 403    | `no_active_provider`          | The company has no approved provider                                         |
 | 403    | `provider_not_active`         | Your company does not run this provider at the moment                        |
 | 403    | `permission_denied`           | The change is not allowed                                                    |
@@ -229,7 +229,7 @@ Branch on `code`: it is stable. `message` says the same in words, and its wordin
 
 Answers carry `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` (seconds). After a `429`, wait for `Retry-After` seconds. If we cannot count requests for a moment, writes and incident errors return `503` and other reads go on.
 
-An IP address that sends too many wrong keys gets `429` instead of `401` for them until the minute is over. Valid keys from the same address keep working.
+An IP address (or IPv6 /64) that sends too many wrong keys gets `429` instead of `401` for them until the minute is over. Valid keys from the same address keep working.
 
 ## Not in the API
 

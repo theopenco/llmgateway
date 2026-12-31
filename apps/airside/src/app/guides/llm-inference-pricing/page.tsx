@@ -117,10 +117,13 @@ export default function PricingGuide() {
 			<section>
 				<h2>When do updated prices go live?</h2>
 				<p>
-					A price change is filed for review and applies after approval. Review
-					your units, optional charges and regional prices before filing. Follow
-					the&nbsp;<Link href="/guides/list-your-llm-api">listing guide</Link>{" "}
-					to prepare a new deployment.
+					We review launch prices. For updates, LLM Gateway sets the approval
+					method for each provider. With automatic approval, the new prices
+					apply as soon as you file them. Otherwise, your current prices stay in
+					effect until we approve the change. Check your units, optional charges
+					and regional prices before filing. Follow the&nbsp;
+					<Link href="/guides/list-your-llm-api">listing guide</Link> to prepare
+					a new deployment.
 				</p>
 			</section>
 		</ResourcePage>
