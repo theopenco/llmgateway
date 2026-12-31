@@ -63,6 +63,32 @@ for (const redirect of [
 	});
 }
 
+test("a delayed sign-up error only marks the submitted email", async ({
+	page,
+}) => {
+	await page.goto("/signup");
+	const email = page.getByLabel("Email", { exact: true });
+	const submit = page.getByRole("button", { name: "Start free", exact: true });
+	const address = (local: string) => `${local}@example.test`;
+	await page.route(`${apiUrl}/auth/sign-up/email`, async (route) => {
+		if (route.request().postDataJSON().email === address("first")) {
+			await email.fill(address("corrected"));
+		}
+		await route.fulfill({ status: 400, json: { code: "reserved_email" } });
+	});
+	await email.fill(address("first"));
+	await page.locator('input[type="password"]').fill("test-password-for-signup");
+	await submit.click();
+	await expect(email).toHaveValue(address("corrected"));
+	await expect(submit).toBeEnabled();
+	await expect(email).toHaveAttribute("aria-invalid", "false");
+	await submit.click();
+	await expect(page.locator("form").getByRole("alert")).toContainText(
+		"different email address",
+	);
+	await expect(email).toBeFocused();
+});
+
 test.describe("social signup return paths", () => {
 	test.skip(
 		process.env.PW_SOCIAL_AUTH_FIXTURE !== "true",

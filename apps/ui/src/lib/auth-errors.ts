@@ -5,10 +5,13 @@ import { useEffect } from "react";
 
 import { toast } from "@/lib/components/use-toast";
 
+import { RESERVED_EMAIL_ERROR } from "@llmgateway/shared/unverified-accounts";
+
 // Error codes emitted by better-auth's social OAuth callback as the `?error=`
 // query param. The callback derives them from `result.error.split(" ").join("_")`
 // (see better-auth dist/api/routes/callback.mjs and dist/oauth2/link-account.mjs).
 const authErrorMessages: Record<string, string> = {
+	[RESERVED_EMAIL_ERROR.code]: RESERVED_EMAIL_ERROR.message,
 	account_not_linked:
 		"An account with this email already exists. Please sign in with your email and password, or use the provider you originally signed up with.",
 	account_already_linked_to_different_user:

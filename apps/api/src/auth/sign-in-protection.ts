@@ -79,6 +79,8 @@ const LIVE_SESSIONS_CHECKED = 200;
 
 const VERIFICATION_EMAILS_PER_HOUR = 3;
 
+export class VerificationEmailSkipped extends Error {}
+
 /** Failed sign-ins across all accounts per 10 minutes that engage the brake. */
 export function getBrakeThreshold(): number {
 	const value = Number(process.env.SIGN_IN_BRAKE_THRESHOLD);
@@ -1174,10 +1176,12 @@ export function signInProtection(
 									if (!(error instanceof EmailTimeoutError)) {
 										await refundQuota(redis, quotaKey, windowLeftMs);
 									}
-									logger.error(
-										"Failed to send sign-in verification email",
-										error instanceof Error ? error : new Error(String(error)),
-									);
+									if (!(error instanceof VerificationEmailSkipped)) {
+										logger.error(
+											"Failed to send sign-in verification email",
+											error instanceof Error ? error : new Error(String(error)),
+										);
+									}
 								}
 							}
 							throw APIError.from("FORBIDDEN", {
