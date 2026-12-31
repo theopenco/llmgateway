@@ -7,16 +7,17 @@ summary: "Providers can now manage their LLM API listing on LLM Gateway without 
 categories: ["Guides", "Engineering"]
 faqs:
   - question: "Can I change my LLM API prices on LLM Gateway from my own system?"
-    answer: "Yes. Send the full price schedule to the Airside API with a read and write key. The new price waits for approval by LLM Gateway, unless we agreed with you that API prices apply at once. Your current price stays live until then."
+    answer: "Yes. Use a read and write key to send the full schedule to the Airside API. The current price stays live during review. Updates apply immediately only if LLM Gateway has enabled automatic approval for both the provider and its API filings."
   - question: "Which Airside API key should I use?"
     answer: "Use a read key for reports, monitoring and a first agent. It can call every GET endpoint and change nothing. Use a read and write key only for a system that files prices or changes models."
   - question: "Can an AI agent change my prices without asking?"
-    answer: "The Airside MCP server answers the first price request with a preview and changes nothing. The agent must send the same request again with the confirmation from that preview. Set your client to ask you before it does. The filing then waits for our approval by default."
+    answer: "The Airside MCP server previews a price update before accepting it. It checks the agent’s confirmation, not your personal consent. Set your client to ask you before it confirms. Use a read key if you only want the agent to inspect prices."
 image:
   src: "/blog/airside-api.png"
   alt: "LLM Gateway card with the headline Manage Your LLM API Listing From Your Own Code"
   width: 1200
   height: 630
+  useAsSocialCard: true
 ---
 
 You lower a price on your own platform. Then someone has to remember that the same model is listed elsewhere, sign in there and type the number again. If they forget, developers keep seeing the old price.
@@ -59,13 +60,21 @@ A key belongs to one company, so no request takes a company ID.
 
 ## File a price from your own system
 
-List your models first with `GET /models?status=active`. Each one has an `id`, which is the listing, and a `modelId`, which is what developers send. The price goes to the listing's `id` and needs a read and write key:
+List your models with `GET /models?status=active`. Set `LISTING_ID` to the listing’s `id`, not the public `modelId` developers send.
+
+Before filing, create a **Read and write** key and replace the read key in `AIRSIDE_API_KEY`. Generate one `Idempotency-Key` for this change:
+
+```bash
+IDEMPOTENCY_KEY=$(uuidgen)
+```
+
+Send the complete price schedule. This example replaces all existing rates with just two token prices:
 
 ```bash
 curl -X POST "https://internal.llmgateway.io/v1/airside/models/$LISTING_ID/price-filings" \
   -H "Authorization: Bearer $AIRSIDE_API_KEY" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -d '{
     "inputPerMillion": "0.4",
     "outputPerMillion": "1.2",
@@ -73,7 +82,7 @@ curl -X POST "https://internal.llmgateway.io/v1/airside/models/$LISTING_ID/price
   }'
 ```
 
-Prices are strings in USD per 1 million tokens. The answer is the filing:
+These input and output prices are decimal strings in USD per million tokens. Here is a filing that needs review:
 
 ```json
 {
@@ -106,9 +115,9 @@ Prices are strings in USD per 1 million tokens. The answer is the filing:
 
 Three details matter when you automate this:
 
-- **Send the whole schedule.** A filing replaces all prices of the model. If you leave out the cached input price or the regions, the new schedule does not have them.
-- **Reuse the `Idempotency-Key` when you retry.** The same request with the same key returns the first answer and files nothing twice. The key counts for 24 hours, so make a new one for each new change. If you get `idempotency_in_progress` for more than two minutes, we lost the first answer. Check whether the change was made, and only if it was not, send it with a new key.
-- **Expect one open filing per model.** A second one gets `409` with the code `filing_pending`. Sending the prices that are live already gets `400` with `no_change`.
+- **Send the whole schedule.** Once approved, it replaces the previous one. Include any cached input price, per-request charge and regional prices you want to keep.
+- **Retry with the same values.** Keep the same API key, `Idempotency-Key`, method, path and exact request body. For 24 hours, a saved success returns the original answer without filing twice. If Airside cannot save the answer, the `Idempotency-Key` stays blocked for 24 hours. After two minutes of `409 idempotency_in_progress`, check the listing and its filings. Use a new `Idempotency-Key` only if you confirm the change did not go through.
+- **Check for an open filing.** A second price filing for the same model gets `409 filing_pending` while the first is under review. Compare schedules before filing: even unchanged prices can create a new filing.
 
 ## Check incidents on a schedule
 
@@ -119,20 +128,20 @@ curl "https://internal.llmgateway.io/v1/airside/incidents?window=1h" \
   -H "Authorization: Bearer $AIRSIDE_API_KEY"
 ```
 
-You get the failing models with `requestCount`, `errorCount` and `errorRate`, which is a fraction: `0.05` is 5%. Failures of your API and of our gateway are counted apart. Pick the threshold that makes sense for you and send the alert from your side.
+For each affected model, `requestCount` and `errorCount` give you the totals. `errorRate` is a fraction: `0.05` means 5%. `upstreamErrorCount` and `gatewayErrorCount` distinguish failures on your side from failures on ours. Choose a threshold and have your job send the alert.
 
 `GET /incidents/errors` adds the status codes and when they happened. It does not repeat the error text your API sent, because that can hold customer content. You find it in your own logs.
 
 ## Let an agent prepare the filing
 
-The MCP server uses the same keys. In Claude Code, one command connects it:
+Use a **Read and write** key for `AIRSIDE_API_KEY` if you want the agent to prepare a price update. To connect in Claude Code:
 
 ```bash
 claude mcp add --transport http --scope user airside https://internal.llmgateway.io/v1/airside/mcp \
   --header "Authorization: Bearer $AIRSIDE_API_KEY"
 ```
 
-Then ask for the change in plain words:
+This command saves the expanded header in your user configuration. Keep it private. Then ask for the change in plain words:
 
 > Find our example-chat listing in Airside. Prepare a price filing for $0.40 input and $1.20 output per million tokens. Show me the preview and wait for my answer.
 
@@ -167,26 +176,26 @@ That first call files nothing. It returns a preview, shortened here:
 }
 ```
 
-`changes` lists only prices that move by more than ten times, or that appear or disappear. It is there to catch a slipped decimal point. `removedRegions` names regions the new schedule would drop.
+`changes` flags prices that rise more than tenfold, fall below a tenth, change to or from zero, or appear or disappear. `removedRegions` lists the regions your schedule would drop.
 
-If you agree, the agent sends the same request again with the `confirmation` from the preview. That works for five minutes, and only for exactly this change. Airside compares the live price, the status and the approval setting once more at the moment it files. If one of them changed, it files nothing, says that the state changed and the agent needs a new preview.
+After you agree, the agent has five minutes from the preview to repeat the request with its `confirmation`. Airside checks the price, listing status and approval setting again when it files. If a value no longer matches, the change does not go through. Review a new preview before confirming again.
 
 The server cannot see who agreed. It asks the agent to check with you, so keep your client's own approval prompt on for tools that write. Or start with a read key: the agent then sees 10 of the 18 tools, and none of them can change anything.
 
 ## How approval works
 
-New models and changes to an active model are reviewed, as in the console. Prices filed through the API wait for us by default:
+Confirming a preview tells the agent to submit the change. It does not replace LLM Gateway’s review.
 
-| Change                                  | Takes effect            |
-| --------------------------------------- | ----------------------- |
-| New model                               | When we approve it      |
-| Prices, landing fee, traffic discount   | When we approve them \* |
-| Details of an active model              | When we approve them    |
-| Pause, resume, delist, or drop a region | At once                 |
+| Change                                  | Takes effect               |
+| --------------------------------------- | -------------------------- |
+| New model                               | When we approve it         |
+| Price updates, landing fees, discounts  | After review by default \* |
+| Details of an active model              | When we approve them       |
+| Pause, resume, delist, or drop a region | At once                    |
 
-\* We can agree with you that prices and fees filed through the API apply at once. This is a second setting on top of automatic approval in the console, because a key can leak.
+\* LLM Gateway decides for each provider whether to review updates or approve them automatically. API and MCP updates apply immediately only if we also enable automatic approval for API filings. Check `autoApprovesApiPrices` in `GET /providers`.
 
-Read `status` and `statusReason` in every answer. `pending` means that your old price is still live. To follow up, read `GET /filings/{id}`. When we decide, `status` changes to `approved` or `rejected`, and `reviewNote` may say why. The approval history also records which key asked for a change.
+For a price update, read `filing.status` in the API response or `filingStatus` in the MCP result. Both include `statusReason`. A new `pending` filing leaves the current price in effect. A replay returns the original answer, not the latest decision. Check `GET /filings/{id}` for the current status and any `reviewNote`. The approval history also names the key used to file the change.
 
 ## Limits
 
@@ -199,9 +208,9 @@ Read `status` and `statusReason` in every answer. `pending` means that your old 
 | Keys                    | 10 active      | Company     |
 | Wrong keys              | 60 per minute  | IP address  |
 
-After a `429`, wait for the number of seconds in `Retry-After`. Wrong keys are unknown, revoked or expired ones; a valid key keeps working from the same address. Requests from an agent count toward the same limits.
+The API and MCP share these limits. After 60 requests in a minute with unknown, revoked or expired keys from one IP address, further attempts with those keys get `429` instead of `401`. Valid keys from the same address still work. An IPv6 /64 counts as one address. After a `429`, wait for the number of seconds in `Retry-After`.
 
-Some things stay in the console on purpose: bank details, crew, your upstream provider key and the API keys themselves. A key works only while its creator is an owner of the company, so plan for that when someone leaves.
+Bank details, crew management, provider credentials and key management stay in the console. A key works only while its creator is an active company owner with a verified email and the company has an approved provider.
 
 ## Start with a read key
 

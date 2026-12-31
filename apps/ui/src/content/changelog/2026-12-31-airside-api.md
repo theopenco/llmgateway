@@ -3,16 +3,17 @@ id: "157"
 slug: "airside-api"
 date: "2026-12-31"
 title: "Airside From Your Own Code"
-summary: "Airside now has an API and an MCP server. List and change models, file prices and landing fees, run preflight tests, and read traffic, incidents and payouts from your own systems or an AI agent. New prices still wait for our approval by default."
+summary: "Airside now has an API and an MCP server. List and change models, file prices and landing fees, run preflight tests, and read traffic, incidents and payouts from your own systems or an AI agent. Price updates wait for review by default."
 tags: ["airside"]
 image:
   src: "/changelog/airside-api.png"
   alt: "Airside card with the headline Airside From Your Own Code beside a paper plane"
   width: 1200
   height: 630
+  useAsSocialCard: true
 ---
 
-A provider's prices usually live in its own systems. Filing a new one on LLM Gateway still meant opening [Airside](https://airside.llmgateway.io) and typing it in again. The **Airside API** takes the change from your own code, and the **Airside MCP server** gives an AI agent the same access.
+A provider's prices usually live in its own systems. Filing a new one on LLM Gateway still meant opening [Airside](https://airside.llmgateway.io) and typing it in again. The **Airside API** takes the change from your own code, and the **Airside MCP server** lets an agent prepare it with the same key.
 
 ## What you can do
 
@@ -33,20 +34,22 @@ curl "https://internal.llmgateway.io/v1/airside/key" \
 
 ## What still needs approval
 
-A price or landing fee filed through the API waits for our approval, and your live price stays in effect until then. The answer says so with `"status": "pending"` and `"statusReason": "review_required"`. We can agree with a provider that these changes apply at once.
+We review launch prices for new models. For each provider, we decide whether to review price, landing fee and discount updates or approve them automatically. API and MCP updates wait for review unless we also enable automatic approval for API filings.
+
+If the API returns `"status": "pending"` and `"statusReason": "review_required"`, the current price stays in effect during review.
 
 Pausing, resuming and delisting a model apply at once, as they do in the console.
 
 ## Connect an agent
 
-The MCP server runs at `https://internal.llmgateway.io/v1/airside/mcp` and uses the same keys. It has 18 tools. An agent with a read key sees only the 10 that read.
+The MCP server runs at `https://internal.llmgateway.io/v1/airside/mcp` and uses the same keys. A read key gives an agent 10 read tools. A read and write key adds 8 more.
 
-Before an agent files a price or takes a model out of service, the server answers with a preview and changes nothing. The agent has to send the same request again with the confirmation from that preview, within five minutes. If the price, fee, status or approval setting changes in between, nothing is filed and the agent needs a new preview.
+The server previews price and fee updates, pauses and delistings. The agent must repeat the request with the preview’s confirmation within five minutes. Airside checks the relevant values again before filing. If a price, fee, status or approval setting in that preview has changed, the agent needs a new preview.
 
 ## Also new in the console
 
-- **Approval history:** **Filings** shows who filed what, with which API key, the old and new values we have on record, and our decision. You can download it as CSV.
-- **Billing details:** owners enter on the **Payouts** page where we pay them. The API and the MCP server cannot read or change this.
+- **Approval history:** see who filed a change, which key they used and the decision under **Filings**, or download the history as CSV.
+- **Billing details:** company owners manage bank details under **Payouts**. Neither the API nor MCP can read or change them.
 
 ---
 

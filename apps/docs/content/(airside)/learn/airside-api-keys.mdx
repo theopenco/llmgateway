@@ -34,8 +34,8 @@ You need to be an owner, and your company needs an approved provider. Other crew
 />
 
 <Callout type="warning">
-	We show the key once and keep only a hash of it. If you lose it, create a new
-	key and revoke the old one.
+	We show the full key once. We keep a hash and a masked version. If you lose
+	it, create a new key and revoke the old one.
 </Callout>
 
 Check that it works:
@@ -57,27 +57,26 @@ curl "https://internal.llmgateway.io/v1/airside/key" \
 
 A read key sees everything the API shows, payout statements included, but changes nothing. A write request with it gets `403` with the code `read_only_key`. You cannot change the access of a key later, so create another one.
 
-A read and write key can take a model out of service at once. New prices still [wait for our approval](/learn/airside-fleet#why-is-my-price-pending) by default.
+A read and write key can take a model out of service at once. Price updates [wait for review](/learn/airside-fleet#why-is-my-price-pending) unless we enable automatic approval for the provider and extend it to API filings.
 
 ## Connecting an AI agent
 
 1. Create a **Read** key for the agent.
 2. Set it as `AIRSIDE_API_KEY` in the environment of your client, not in the chat.
-3. Follow the [setup for Claude Code, Codex, Cursor or another client](/features/airside-mcp#connect-a-client).
-   The **Connect with MCP** card on the API keys page has the same setup to copy.
+3. Under **Connect with MCP**, select your client and click **Copy setup**. Follow the [connection instructions](/features/airside-mcp#connect-a-client) for your client.
 4. Ask the agent: "Which of our Airside models had errors in the last 24 hours?"
 
-Move to a read and write key only when the agent should prepare changes. Before it files a price or fee, or pauses or delists a model, it gets a preview and has to confirm it. Keep your client's approval prompt on. If the answer says that the state changed, let the agent prepare a new preview.
+Use a read and write key only if the agent needs to make changes. For price or fee updates, pauses and delistings, the agent must confirm a preview. Keep your client’s approval prompt on. If the state changes, review a fresh preview before confirming again.
 
 ## When a key stops working
 
-| Badge       | Why                                                                        | What to do                             |
-| ----------- | -------------------------------------------------------------------------- | -------------------------------------- |
-| **expired** | It reached its expiry date                                                 | Create a new key                       |
-| **blocked** | Its creator is no longer an owner of the company, or can no longer sign in | Create a new key and revoke this one   |
-| **revoked** | An owner revoked it                                                        | Create a new key if you still need one |
+| Badge       | Why                                                                              | What to do                             |
+| ----------- | -------------------------------------------------------------------------------- | -------------------------------------- |
+| **expired** | It reached its expiry date                                                       | Create a new key                       |
+| **blocked** | Its creator lost ownership, has an unverified email or has a deactivated account | Create a new key and revoke this one   |
+| **revoked** | An owner revoked it                                                              | Create a new key if you still need one |
 
-A company can have 10 active keys. All [error codes and request limits](/features/airside-api#errors) are in the API docs.
+A company can have 10 active keys. Stop retrying a key that returns `401`. After 60 requests with unknown, revoked or expired keys in a minute from one IP address, further attempts get `429` instead. Valid keys from that address still work. See [API limits](/features/airside-api#limits).
 
 ## Revoking a key
 
