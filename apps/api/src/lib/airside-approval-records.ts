@@ -90,6 +90,35 @@ export async function recordApproval(
 	return true;
 }
 
+/** A report may predate upload history. Preserve it once, before replacement or review. */
+export async function recordAuditUpload(
+	tx: HistoryWrite,
+	claim: Pick<
+		typeof tables.providerClaim.$inferSelect,
+		"providerCompanyId" | "providerId"
+	>,
+	report: Pick<
+		typeof tables.providerAuditReport.$inferSelect,
+		"id" | "kind" | "createdAt" | "uploadedBy"
+	>,
+) {
+	await recordApproval(
+		tx,
+		{
+			id: `audit:${createHash("sha256").update(report.id).digest("hex")}`,
+			providerCompanyId: claim.providerCompanyId,
+			providerId: claim.providerId,
+			subjectId: report.id,
+			type: "audit_report",
+			status: "uploaded",
+			requestedAt: report.createdAt,
+			requestedBy: report.uploadedBy,
+			newValue: { reportType: report.kind },
+		},
+		true,
+	);
+}
+
 export async function settleApprovalHistory(
 	tx: HistoryWrite,
 	subject: Pick<Subject, "providerCompanyId" | "type" | "subjectId">,

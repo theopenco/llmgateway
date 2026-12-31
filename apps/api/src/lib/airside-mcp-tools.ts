@@ -367,7 +367,7 @@ export function registerAirsideTools(
 	);
 	tool(
 		"airside_approval_history",
-		"Page through company requests and decisions by type, status and UTC date range. From is inclusive, to is exclusive.",
+		"Page through company requests and decisions by type, status and UTC date range. Set auditHistory to 'true' to include audit uploads and superseded certificates, or filter by type audit_report or status uploaded or superseded. Uploads show the type, date and sender, never the file or its name. Types and statuses can be added; accept unknown values. From is inclusive, to is exclusive.",
 		z.strictObject(queryOf("airside_approval_history_list")),
 		["airside_approval_history_list"],
 		async (query) =>

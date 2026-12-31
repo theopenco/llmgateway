@@ -25,7 +25,7 @@ import {
 	CardTitle,
 } from "@/components/ui/card";
 import { useUser } from "@/hooks/useUser";
-import { APPROVAL_TYPES } from "@/lib/approval-history-labels";
+import { approvalTypeLabel } from "@/lib/approval-history-labels";
 import { useApi } from "@/lib/fetch-client";
 import { formatCompact, formatUsd } from "@/lib/format";
 
@@ -115,7 +115,7 @@ export default function OperationsPage() {
 		id: filing.id,
 		name: filing.modelName ?? filing.providerId ?? "Company",
 		createdAt: filing.requestedAt,
-		label: APPROVAL_TYPES[filing.type],
+		label: approvalTypeLabel(filing.type),
 	}));
 
 	return (

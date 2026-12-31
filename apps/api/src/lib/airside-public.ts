@@ -2,6 +2,11 @@ import { z } from "@hono/zod-openapi";
 import { Decimal } from "decimal.js";
 
 import {
+	approvalHistoryStatus,
+	type approvalHistoryItem,
+	type approvalHistoryType,
+} from "@/lib/airside-approval-history.js";
+import {
 	effectiveClaimKind,
 	serializeClaimProfile,
 } from "@/lib/airside-profile.js";
@@ -31,10 +36,6 @@ import type {
 } from "./airside-filings.js";
 import type { modelSchema } from "./airside-models.js";
 import type { modelVerificationSchema } from "./model-verification.js";
-import type {
-	approvalHistoryItem,
-	approvalHistoryType,
-} from "@/lib/airside-approval-history.js";
 import type { AirsideModelMetadataInput } from "@/lib/airside-metadata.js";
 import type { PayoutStatement } from "@/lib/airside-payouts.js";
 import type { CarrierProfile } from "@/lib/airside-profile.js";
@@ -554,6 +555,7 @@ const RECORDED_FIELDS: Record<string, string> = {
 	logo: "logo",
 	icon: "icon",
 	certificate: "certificate",
+	reportType: "reportType",
 	expiresAt: "expiresAt",
 	key: "key",
 	description: "description",
@@ -611,6 +613,7 @@ const APPROVAL_TYPES = {
 	carrier_settings: "provider_settings",
 	company_settings: "company_settings",
 	ownership: "ownership",
+	audit_report: "audit_report",
 } as const satisfies Record<z.infer<typeof approvalHistoryType>, string>;
 
 type StoredApprovalType = keyof typeof APPROVAL_TYPES;
@@ -635,11 +638,10 @@ export const publicApprovalSchema = z.object({
 			"The `id` of the filing in `/filings`. Null for a record that is not a model, price or landing fee filing.",
 	}),
 	type: publicApprovalTypeSchema,
-	status: z
-		.enum(["pending", "approved", "rejected", "withdrawn", "revoked", "closed"])
-		.openapi({
-			description: "`closed`: decided, but the outcome was not recorded.",
-		}),
+	status: approvalHistoryStatus.openapi({
+		description:
+			"`uploaded`: an audit report was received. `superseded`: a new certificate replaced this one. `closed`: decided, but the outcome was not recorded.",
+	}),
 	providerId: z.string().nullable(),
 	modelId: z.string().nullable().openapi({
 		description: "The public model ID, if it is about one model.",
@@ -682,7 +684,9 @@ export function publicApproval(
 	return {
 		id: item.id,
 		filingId: /^(?:price|fare):(.+)$/.exec(item.id)?.[1] ?? null,
-		type: APPROVAL_TYPES[item.type],
+		type: Object.hasOwn(APPROVAL_TYPES, item.type)
+			? APPROVAL_TYPES[item.type]
+			: (item.type as PublicApprovalType),
 		status: item.status,
 		providerId: item.providerId,
 		modelId: item.modelName,

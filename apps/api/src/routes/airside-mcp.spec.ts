@@ -221,6 +221,53 @@ it("refuses expired keys and rechecks revocation after initialization", async ()
 	await expect(connect(key.token)).rejects.toThrow();
 });
 
+it("shows only the company's upload metadata in approval history", async () => {
+	for (const company of [own, other]) {
+		await db.insert(tables.providerApprovalHistory).values({
+			providerCompanyId: company.id,
+			providerId: company.providerId,
+			subjectId: randomUUID(),
+			type: "audit_report",
+			status: "uploaded",
+			requestedAt: new Date(),
+			requestedBy: company.ownerId,
+			newValue: { reportType: "soc2_type2" },
+		});
+	}
+	const client = await connect((await seedAirsideKey(own, "read")).token);
+	const tool = "airside_approval_history";
+	expect(
+		JSON.stringify((await call(client, tool)).structuredContent),
+	).not.toContain('"uploaded"');
+	expect(
+		JSON.stringify(
+			(await call(client, tool, { auditHistory: "true" })).structuredContent,
+		),
+	).toContain('"uploaded"');
+	const answer = await call(client, tool, {
+		type: "audit_report",
+		status: "uploaded",
+	});
+	expect(answer.structuredContent).toMatchObject({
+		untrustedData: {
+			approvals: [
+				{
+					type: "audit_report",
+					status: "uploaded",
+					providerId: own.providerId,
+					requestedAt: expect.any(String),
+					requestedBy: { untrusted: true, value: expect.any(String) },
+					newValue: {
+						untrusted: true,
+						source: "approval_record",
+						value: { reportType: "soc2_type2" },
+					},
+				},
+			],
+		},
+	});
+});
+
 it("keeps every tool scoped to the key's company", async () => {
 	const key = await seedAirsideKey(own, "read_write");
 	const client = await connect(key.token);

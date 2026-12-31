@@ -862,6 +862,90 @@ describe("airside provider portal", () => {
 		});
 	});
 
+	it("credits the last reviewed report even when the first uploader's clock is ahead", async () => {
+		const company = await createCompany(cookie);
+		const crew = await createSecondUser("audits@example.com");
+		await db.insert(tables.providerCompanyMember).values({
+			providerCompanyId: company.id,
+			userId: "crew-audits-example-com",
+			role: "member",
+		});
+		const attested = {
+			legalEntity: "Example",
+			headquarters: "NL",
+			apiTraining: false,
+			promptLogging: false,
+			retentionPeriod: "None",
+			gdpr: null,
+			soc2: 2 as const,
+			iso27001: true,
+			hipaa: null,
+		};
+		const [claim] = await db
+			.insert(tables.providerClaim)
+			.values({
+				providerCompanyId: company.id,
+				providerId: "audit-clock",
+				matchedDomain: "example.com",
+				kind: "custom",
+				status: "active",
+				...attested,
+				iso27001: null,
+			})
+			.returning();
+		const upload = async (session: string, kind: string, fields = {}) => {
+			const response = await app.request(
+				`/airside/claims/${claim.id}/profile`,
+				json(
+					session,
+					{
+						...fields,
+						auditReports: {
+							[kind]: {
+								fileName: "report.pdf",
+								contentBase64: buildPdf([[kind]]).toString("base64"),
+							},
+						},
+					},
+					"PATCH",
+				),
+			);
+			expect(response.status).toBe(200);
+			return (await response.json()).claim.auditReports as {
+				id: string;
+				kind: string;
+				uploadedAt: string;
+			}[];
+		};
+		try {
+			vi.setSystemTime(new Date(Date.now() + 60_000));
+			await upload(cookie, "soc2_type2");
+		} finally {
+			vi.useRealTimers();
+		}
+		const reports = await upload(crew, "iso27001", { iso27001: true });
+		expect(reports).toHaveLength(2);
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+		const issued = await app.request(
+			`/admin/airside/claims/${claim.id}/certification`,
+			json(cookie, {
+				attested,
+				reviewNote: "Both reviewed",
+				auditReportIds: reports.map((report) => report.id),
+			}),
+		);
+		expect(issued.status).toBe(200);
+		const [item] = await historyItems(
+			crew,
+			company.id,
+			"&type=certification&status=approved",
+		);
+		expect(item.requestedBy).toBe("Crew Member");
+		expect(new Date(item.requestedAt).toISOString()).toBe(
+			reports.find((r) => r.kind === "iso27001")!.uploadedAt,
+		);
+	});
+
 	it("lets catalogue carriers declare their own certifications", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);

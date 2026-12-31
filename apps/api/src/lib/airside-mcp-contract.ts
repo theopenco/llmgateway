@@ -265,6 +265,8 @@ const withheld = new Set([
 ]);
 const historyValues = new Set([
 	"status",
+	"reportType",
+	"certificate",
 	"displayName",
 	"description",
 	"family",
