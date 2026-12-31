@@ -95,3 +95,7 @@ When we issue a certificate, **Filings** shows the date and sender of the latest
 new report we reviewed. Older certificates may have no request date. A renewal
 marks the previous certificate **Superseded**. A revocation without a replacement
 still shows **Revoked**.
+
+To include both new events in the [Airside API](/features/airside-api) or
+[MCP](/features/airside-mcp), set `auditHistory` to `"true"`. You can also
+filter for `type=audit_report`, `status=uploaded` or `status=superseded` directly.

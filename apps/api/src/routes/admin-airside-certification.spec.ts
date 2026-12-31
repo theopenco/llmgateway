@@ -278,6 +278,51 @@ describe("Airworthy certification", () => {
 		]);
 	});
 
+	test.each([true, false])(
+		"an upload dated before a prior issue counts only with a fresh receipt (recorded: %s)",
+		async (recorded) => {
+			expect((await certify()).status).toBe(200);
+			const requestedAt = new Date("2024-01-01T12:00:00Z");
+			await fileReport("delayed");
+			await db
+				.update(tables.providerAuditReport)
+				.set({ createdAt: requestedAt })
+				.where(eq(tables.providerAuditReport.providerClaimId, CLAIM_ID));
+			if (recorded) {
+				await db.insert(tables.providerApprovalHistory).values({
+					providerCompanyId: COMPANY_ID,
+					providerId: CARRIER_ID,
+					subjectId: "delayed",
+					type: "audit_report",
+					status: "uploaded",
+					requestedAt,
+					newValue: { reportType: "soc2_type2" },
+				});
+			}
+			const issue = () => certify(REVIEWED, ["delayed"]);
+			const { carrier } = (await (await issue()).json()) as {
+				carrier: Carrier;
+			};
+			expect((await issue()).status).toBe(200);
+			const { items } = await listAirsideApprovalHistory(COMPANY_ID, {
+				type: "certification",
+				status: "approved",
+			});
+			const attributed = items.filter((item) => item.requestedAt);
+			expect(attributed).toMatchObject(
+				recorded
+					? [
+							{
+								newValue: {
+									certificate: carrier.certification!.certificateNumber,
+								},
+							},
+						]
+					: [],
+			);
+		},
+	);
+
 	test("recognizes a replacement after the same company reclaims its provider", async () => {
 		expect((await certify()).status).toBe(200);
 		const [previous] = await db

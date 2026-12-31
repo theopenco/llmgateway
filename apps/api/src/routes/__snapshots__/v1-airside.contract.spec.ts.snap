@@ -302,6 +302,7 @@ exports[`the contract of the public Airside API > 'GET /approval-history' 1`] = 
 "airside_approval_history_list (read)
 query type?: string {"enum":["claim","claim_revocation","new_model","prices","model_details","landing_fee","branding","delisting","relisting","certification","provider_key","provider_settings","company_settings","ownership","audit_report"]}
 query status?: string {"enum":["pending","approved","rejected","withdrawn","revoked","closed","uploaded","superseded"]}
+query auditHistory?: string {"enum":["true","false"]}
 query from?: string {"maxLength":40,"format":"date-time"}
 query to?: string {"maxLength":40,"format":"date-time"}
 query limit?: integer {"minimum":1,"maximum":100,"default":50}

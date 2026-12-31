@@ -49,6 +49,7 @@ const values = z.record(z.string(), z.unknown()).nullable();
 export const approvalHistoryQuery = z.object({
 	type: approvalHistoryType.optional(),
 	status: approvalHistoryStatus.optional(),
+	auditHistory: z.enum(["true", "false"]).optional(),
 	from: queryTime.optional(),
 	to: queryTime.optional(),
 	limit: z.coerce.number().int().min(1).max(100).optional(),
@@ -113,6 +114,7 @@ export async function listAirsideApprovalHistory(
 	{
 		type,
 		status,
+		auditHistory,
 		from,
 		to,
 		limit = 30,
@@ -126,6 +128,12 @@ export async function listAirsideApprovalHistory(
 			"The filing period must end after it starts.",
 		);
 	}
+	// Old console tabs and clients with closed enums cannot read the new statuses.
+	const includeAudit =
+		auditHistory === "true" ||
+		type === "audit_report" ||
+		status === "uploaded" ||
+		status === "superseded";
 	const after = cursor ? parseCursor(cursor) : null;
 	const [result, coverage] = await Promise.all([
 		db.execute<HistoryRow>(sql`
@@ -281,6 +289,7 @@ export async function listAirsideApprovalHistory(
 				LEFT JOIN provider_company_api_key rk ON rk.id = h.requested_key AND rk.provider_company_id = ${providerCompanyId}
 				LEFT JOIN provider_company_api_key wk ON wk.id = h.withdrawn_key AND wk.provider_company_id = ${providerCompanyId}
 			WHERE true
+				${includeAudit ? sql`` : sql`AND h.status NOT IN ('uploaded', 'superseded')`}
 				${type ? sql`AND h.type = ${type}` : sql``}
 				${status ? sql`AND h.status = ${status}` : sql``}
 				${from ? sql`AND coalesce(h.requested_at, h.decided_at) >= ${from}::timestamp` : sql``}

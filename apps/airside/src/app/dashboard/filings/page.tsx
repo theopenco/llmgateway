@@ -274,6 +274,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 			query: {
 				...filters,
 				providerCompanyId: companyId,
+				auditHistory: "true",
 				limit: 20,
 				cursor: pages.at(-1),
 			},
@@ -316,6 +317,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 						query: {
 							...filters,
 							providerCompanyId: companyId,
+							auditHistory: "true",
 							cursor,
 							limit: 100,
 						},

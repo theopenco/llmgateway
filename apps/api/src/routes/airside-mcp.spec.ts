@@ -235,7 +235,16 @@ it("shows only the company's upload metadata in approval history", async () => {
 		});
 	}
 	const client = await connect((await seedAirsideKey(own, "read")).token);
-	const answer = await call(client, "airside_approval_history", {
+	const tool = "airside_approval_history";
+	expect(
+		JSON.stringify((await call(client, tool)).structuredContent),
+	).not.toContain('"uploaded"');
+	expect(
+		JSON.stringify(
+			(await call(client, tool, { auditHistory: "true" })).structuredContent,
+		),
+	).toContain('"uploaded"');
+	const answer = await call(client, tool, {
 		type: "audit_report",
 		status: "uploaded",
 	});

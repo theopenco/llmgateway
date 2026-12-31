@@ -264,11 +264,13 @@ export async function syncAuditReports(
 	if (!save.attached.length) {
 		return removed;
 	}
+	const createdAt = new Date();
 	const uploaded = await tx
 		.insert(report)
 		.values(
 			save.attached.map(({ kind, fileName, content }) => ({
 				providerClaimId: save.claimId,
+				createdAt,
 				kind,
 				fileName,
 				size: content.length,

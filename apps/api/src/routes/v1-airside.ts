@@ -1434,11 +1434,15 @@ const listApprovalHistory = endpoint(
 		operationId: "airside_approval_history_list",
 		summary: "List the approval history",
 		description:
-			"Every request and decision on the console's Filings page, newest first: claims, new models, prices, landing fees, model details, branding, delisting, relisting, audit report uploads, certification, your upstream credential, settings and ownership. Filter by `audit_report` for upload times, senders and `newValue.reportType`, never the file or its name. An issued certificate takes its request date and sender from the latest new report reviewed. Renewals mark the previous certificate `superseded`, not `revoked`. Each names who asked, with which API key, and who decided. `filingId` leads to the filing in `/filings`. Never holds a credential.",
+			"Every request and decision on the console's Filings page, newest first: claims, new models, prices, landing fees, model details, branding, delisting, relisting, audit report uploads, certification, your upstream credential, settings and ownership. Set `auditHistory=true` to include upload and supersession events. Uploads show the time, sender and `newValue.reportType`, never the file or its name. An issued certificate takes its request date and sender from the latest new report reviewed. Renewals mark the previous certificate `superseded`, not `revoked`. Each names who asked, with which API key, and who decided. `filingId` leads to the filing in `/filings`. Never holds a credential.",
 		request: {
 			query: z.object({
 				type: publicApprovalTypeSchema.optional(),
 				status: publicApprovalSchema.shape.status.optional(),
+				auditHistory: approvalHistoryQuery.shape.auditHistory.openapi({
+					description:
+						"Include audit uploads and supersessions. Off by default unless filtering for `audit_report`, `uploaded` or `superseded`.",
+				}),
 				from: approvalHistoryQuery.shape.from.openapi({
 					description: "Requests from this time on, in UTC.",
 					example: "2026-12-01T00:00:00Z",

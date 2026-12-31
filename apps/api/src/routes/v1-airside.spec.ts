@@ -1908,6 +1908,29 @@ describe("the approval history of the public Airside API", () => {
 			expect(response.status).toBe(200);
 			return (await response.json()).approvals;
 		};
+		const consoleHistory = async (option: string) => {
+			const res = await app.request(
+				`/airside/filings?providerCompanyId=${own.id}${option}`,
+				{ headers },
+			);
+			expect(res.status).toBe(200);
+			const { items } = await res.json();
+			return items.map(({ status }: { status: string }) => status);
+		};
+		const apiHistory = async (option: string) => {
+			const res = await call(reader, "get", `/approval-history?${option}`);
+			expect(res.status).toBe(200);
+			const { approvals } = await res.json();
+			return approvals.map(({ status }: { status: string }) => status);
+		};
+		for (const list of [consoleHistory, apiHistory]) {
+			const legacy = await list("");
+			expect(legacy).not.toContain("superseded");
+			expect(legacy).not.toContain("uploaded");
+			expect(await list("&auditHistory=true")).toEqual(
+				expect.arrayContaining(["superseded", "uploaded"]),
+			);
+		}
 		const uploads = await history("type=audit_report&status=uploaded");
 		expect(uploads).toHaveLength(3);
 		const certs = await history("type=certification&status=approved");

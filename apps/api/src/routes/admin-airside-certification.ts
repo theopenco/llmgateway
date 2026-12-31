@@ -349,7 +349,11 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 			});
 		}
 		const reports = await tx
-			.select(auditUploadColumns)
+			.select({
+				...auditUploadColumns,
+				predatesCertificate: sql<boolean>`EXISTS (SELECT 1 FROM provider_certification prior
+					WHERE prior.provider_claim_id = ${claim.id} AND prior.issued_at >= provider_audit_report.created_at)`,
+			})
 			.from(tables.providerAuditReport)
 			.where(eq(tables.providerAuditReport.providerClaimId, claim.id));
 		if (
@@ -380,7 +384,10 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 		// Link each upload to its first certificate only, even if a renewal reuses the report.
 		if (reports.length) {
 			for (const report of reports) {
-				await recordAuditUpload(tx, claim, report);
+				// Only infer eligibility for legacy reports. A recorded upload can have waited on the lock.
+				if (!report.predatesCertificate) {
+					await recordAuditUpload(tx, claim, report);
+				}
 			}
 			const history = tables.providerApprovalHistory;
 			await tx
@@ -395,8 +402,6 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 						eq(history.type, "audit_report"),
 						inArray(history.subjectId, auditReportIds),
 						sql`${history.newValue}->>'certificate' IS NULL`,
-						sql`NOT EXISTS (SELECT 1 FROM provider_certification prior
-							WHERE prior.provider_claim_id = ${claim.id} AND prior.issued_at >= ${history.requestedAt})`,
 					),
 				);
 		}
