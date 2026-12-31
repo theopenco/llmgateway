@@ -162,6 +162,39 @@ describe("verification mail", () => {
 		},
 	);
 
+	test("a second provider links to a legacy Unicode address without rewriting it", async () => {
+		const address = email.replace("mail-test.dev", "bücher.de");
+		await createUnverifiedUser("legacy", address, { verified: true });
+		const response = await signInWithGoogle(address, { emailVerified: true });
+		expect(response.status).toBe(200);
+		expect(
+			await db.query.account.findFirst({
+				where: { providerId: { eq: "google" } },
+				columns: { userId: true },
+			}),
+		).toEqual({ userId: "legacy" });
+		expect(
+			await db.query.user.findFirst({ where: { email: { eq: address } } }),
+		).toBeDefined();
+	});
+
+	test("a new provider cannot choose between two existing spellings", async () => {
+		const address = email.replace("mail-test.dev", "bücher.de");
+		await createUnverifiedUser("legacy", address, { verified: true });
+		await createUnverifiedUser(
+			"ascii",
+			email.replace("mail-test.dev", "xn--bcher-kva.de"),
+			{ verified: true },
+		);
+		const response = await signInWithGoogle(address, { emailVerified: true });
+		expect(response.status).toBe(409);
+		expect(
+			await db.query.account.findFirst({
+				where: { providerId: { eq: "google" } },
+			}),
+		).toBeUndefined();
+	});
+
 	test("refuses a reserved address supplied by a social provider", async () => {
 		const address = email.replace("mail-test.dev", "example。net");
 		const response = await signInWithGoogle(address, { emailVerified: true });
