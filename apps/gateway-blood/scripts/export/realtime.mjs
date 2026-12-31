@@ -21,7 +21,11 @@ export const realtime = models.flatMap((model) =>
 	model.providers
 		.filter(
 			(mapping) =>
-				mapping.realtime === true || mapping.realtimeTranscription === true,
+				(mapping.realtime === true || mapping.realtimeTranscription === true) &&
+				// Qwen-Audio-Live is not ported: the TypeScript gateway keeps its sessions.
+				!(
+					mapping.providerId === "alibaba" && mapping.realtimeProtocol === "live"
+				),
 		)
 		.map((mapping) => ({
 			model: model.id,

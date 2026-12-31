@@ -73,7 +73,7 @@ export interface RealtimePreflightInput {
 	 * works without the extra parameter.
 	 */
 	intent?: string;
-	/** The connection targets `/v1/live/sessions`: resolve OpenAI Live mappings only. */
+	/** The connection targets `/v1/live/sessions`: resolve Live mappings only. */
 	live?: boolean;
 	clientIp?: string;
 	/** The caller's end-user identifier, only logged as params.safety_identifier. */

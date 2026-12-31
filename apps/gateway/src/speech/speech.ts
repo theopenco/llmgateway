@@ -1122,8 +1122,8 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 								}
 							: {
 									// DashScope SpeechSynthesizer shape: format and sample rate live
-									// inside `input`. Language is auto-detected; `instructions` and
-									// `speed` have no upstream equivalent on Qwen-Audio-TTS, matching
+									// inside `input`. Language is auto-detected; `speed`, and
+									// `instructions` before Qwen-Audio-4, are not forwarded, matching
 									// the tts-1 behavior of forwarding only what the model accepts.
 									model: upstreamModel,
 									input: {
@@ -1131,6 +1131,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 										voice,
 										format: responseFormat,
 										sample_rate: 24000,
+										...(mapping.speechInstruction && request.instructions
+											? { instruction: request.instructions }
+											: {}),
 									},
 								}
 						: musicFormat

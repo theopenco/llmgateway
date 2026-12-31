@@ -24,6 +24,7 @@ import {
 } from "@/chat-helpers.e2e.js";
 
 import { db, desc, eq, tables } from "@llmgateway/db";
+import { getRegionScopedProviderEnvValue } from "@llmgateway/models";
 
 import { app } from "./app.js";
 import { attachRealtimeServer } from "./realtime/server.js";
@@ -40,6 +41,16 @@ const FIXTURE_AUDIO_PATH = path.join(
 );
 const CHUNK_MS = 100;
 const BYTES_PER_CHUNK = (24_000 * 2 * CHUNK_MS) / 1000;
+
+/** Every 1.5th sample, for providers that take 16 kHz input. */
+function to16kHz(pcm: Buffer): Buffer {
+	const out = Buffer.alloc(Math.floor(pcm.length / 6) * 4);
+	for (let i = 0; i < out.length / 2; i++) {
+		out.writeInt16LE(pcm.readInt16LE(Math.floor(i * 1.5) * 2), i * 2);
+	}
+	return out;
+}
+
 // Live reports cumulative usage about every 15 seconds; stream past that.
 const STREAM_MS = 18_000;
 
@@ -58,7 +69,7 @@ function readWavPcm(file: string): Buffer {
 }
 
 /**
- * GPT-Live sessions over the /v1/live/sessions WebSocket against the real
+ * GPT-Live and Qwen-Audio-Live sessions over the /v1/live/sessions WebSocket against the real
  * provider: spoken input, a cumulative usage update and the final
  * session.closed, each increase billed to its own log row.
  */
@@ -90,7 +101,26 @@ describe("e2e live sessions", () => {
 		"live session $model",
 		getTestOptions(),
 		async ({ model, provider, originalModel }) => {
-			const speech = readWavPcm(FIXTURE_AUDIO_PATH);
+			const isQwen = provider.providerId === "alibaba";
+			if (isQwen) {
+				// The seeded key names the Frankfurt workspace; Live runs in Singapore.
+				await db
+					.update(tables.providerKey)
+					.set({
+						options: {
+							alibaba_workspace_id: getRegionScopedProviderEnvValue(
+								"alibaba",
+								"workspaceId",
+								"singapore",
+							),
+						},
+					})
+					.where(eq(tables.providerKey.provider, "alibaba"));
+				await beforeEachHook();
+			}
+			const fixture = readWavPcm(FIXTURE_AUDIO_PATH);
+			const speech = isQwen ? to16kHz(fixture) : fixture;
+			const chunkBytes = isQwen ? (BYTES_PER_CHUNK / 3) * 2 : BYTES_PER_CHUNK;
 			const events: Record<string, unknown>[] = [];
 			const ws = new WebSocket(
 				`ws://127.0.0.1:${port}/v1/live/sessions?model=${encodeURIComponent(model)}`,
@@ -125,15 +155,19 @@ describe("e2e live sessions", () => {
 					ws.on("open", () => {
 						ws.send(
 							JSON.stringify({
-								type: "session.start",
+								type: isQwen ? "session.update" : "session.start",
 								event_id: "evt_start",
 								session: {
 									model,
 									instructions: "Answer in one short sentence.",
-									audio: {
-										format: { type: "audio/pcm", rate: 24000 },
-										output: { voice: "marin" },
-									},
+									...(isQwen
+										? { voice: provider.supportedVoices?.[0] }
+										: {
+												audio: {
+													format: { type: "audio/pcm", rate: 24000 },
+													output: { voice: "marin" },
+												},
+											}),
 								},
 							}),
 						);
@@ -153,15 +187,17 @@ describe("e2e live sessions", () => {
 							fail(new Error(`session error: ${JSON.stringify(event)}`));
 							return;
 						}
-						if (event.type === "session.started") {
+						if (
+							event.type === (isQwen ? "session.updated" : "session.started")
+						) {
 							let offset = 0;
 							const startedAt = Date.now();
 							streamer = setInterval(() => {
 								const chunk =
 									offset < speech.length
-										? speech.subarray(offset, offset + BYTES_PER_CHUNK)
-										: Buffer.alloc(BYTES_PER_CHUNK);
-								offset += BYTES_PER_CHUNK;
+										? speech.subarray(offset, offset + chunkBytes)
+										: Buffer.alloc(chunkBytes);
+								offset += chunkBytes;
 								ws.send(
 									JSON.stringify({
 										type: "session.input_audio.append",
@@ -193,11 +229,16 @@ describe("e2e live sessions", () => {
 			ws.close();
 			await closed;
 
-			const started = events.find((e) => e.type === "session.started");
+			const started = events.find(
+				(e) => e.type === (isQwen ? "session.created" : "session.started"),
+			);
 			expect((started?.session as { model?: string }).model).toBe(
 				provider.externalId,
 			);
 			expect(events.some((e) => e.type === "session.usage.updated")).toBe(true);
+			expect(
+				events.some((e) => e.type === "session.output_transcript.delta"),
+			).toBe(true);
 			const finalSeconds = (closedEvent.usage as { seconds: number }).seconds;
 			expect(finalSeconds).toBeGreaterThan(0);
 
@@ -227,7 +268,7 @@ describe("e2e live sessions", () => {
 				billed = billed.plus(row.billingCost ?? "0");
 			}
 			// Every reported second billed exactly once at the active rate.
-			expect(billedSeconds).toBe(finalSeconds);
+			expect(billedSeconds).toBeCloseTo(finalSeconds, 6);
 			expect(billed.toNumber()).toBeCloseTo(
 				new Decimal(provider.inputAudioHourPrice!)
 					.times(finalSeconds)

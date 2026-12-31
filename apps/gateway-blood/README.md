@@ -138,6 +138,7 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
 
 ## What differs
 
+- Sessions of Qwen-Audio-Live, Alibaba's variant of OpenAI Live, are not ported. The TypeScript gateway keeps them for every organization.
 - Whether accounts without a verified address are held back is looked up every 20 seconds while the setting is off, not with every
   request, so switching it on takes that long to work. Once it is on, changes are seen as fast as in TypeScript.
 - The prompts of up to eight canceled requests are counted at the same time. In TypeScript one waits for the other, in both a ninth is guessed

@@ -146,6 +146,37 @@ describe("resolveUpstreamTarget", () => {
 		});
 	});
 
+	it("connects Qwen-Audio-Live to the credential's Singapore workspace", () => {
+		const preflight = {
+			...buildPreflight("alibaba", "qwen-audio-4-live"),
+			sessionType: "live",
+		};
+		const resolve = (credential: Record<string, unknown>) =>
+			resolveUpstreamTarget({
+				...preflight,
+				...credential,
+			} as unknown as RealtimePreflightResult);
+		const expected = {
+			url: "wss://ws-abc.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-4-live",
+			headers: { Authorization: "Bearer upstream-secret" },
+		};
+		expect(
+			resolve({ managedKey: { config: { workspaceId: "ws-abc" } } }),
+		).toEqual(expected);
+		expect(
+			resolve({ providerKey: { options: { alibaba_workspace_id: "ws-abc" } } }),
+		).toEqual(expected);
+		for (const options of [
+			{},
+			{ alibaba_workspace_id: "ws/../x" },
+			{ alibaba_region: "eu-frankfurt", alibaba_workspace_id: "ws-abc" },
+		]) {
+			expect(() => resolve({ providerKey: { options } })).toThrow(
+				/workspace ID|Singapore region/,
+			);
+		}
+	});
+
 	it("connects transcription sessions with intent=transcription and no model", () => {
 		const target = resolveUpstreamTarget({
 			...buildPreflight("openai", "gpt-live-transcribe"),
