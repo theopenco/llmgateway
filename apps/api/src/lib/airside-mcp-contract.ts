@@ -3,6 +3,7 @@ import { STATUS_CODES } from "node:http";
 import { z } from "zod";
 
 import { AIRSIDE_API_PATH, v1Airside } from "@/routes/v1-airside.js";
+import { AIRSIDE_IMAGE_LIMIT_TEST_HEADER } from "@/vars.js";
 
 import { redactToken } from "@llmgateway/actions";
 import { redactSecrets } from "@llmgateway/guardrails";
@@ -213,6 +214,7 @@ export function airsideMcpApi(
 			idempotencyReplayed:
 				response.headers.get("Idempotency-Replayed") === "true",
 			raw,
+			imageLimitTestId: response.headers.get(AIRSIDE_IMAGE_LIMIT_TEST_HEADER),
 			data: csv
 				? csvPreview(
 						scrub(String(raw), authorization),

@@ -87,7 +87,7 @@ export function mountAirsideMcp(app: OpenAPIHono<ServerTypes>) {
 			const authorization = c.req.header("Authorization");
 			const api = airsideMcpApi(
 				(path, init, airsideFilingPreview) =>
-					app.request(path, init, { airsideFilingPreview }),
+					app.request(path, init, { airsideFilingPreview, airsideMcp: true }),
 				authorization,
 				forwardedIpHeaders(c.req.raw.headers),
 			);

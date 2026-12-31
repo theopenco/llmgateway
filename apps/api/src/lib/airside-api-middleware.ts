@@ -18,7 +18,12 @@ import { logger } from "@llmgateway/logger";
 import { getRateLimitHeaders } from "@llmgateway/shared/rate-limit-headers";
 
 import type { AirsideActor } from "@/lib/airside-api-keys.js";
-import type { ServerTypes, AirsideFilingPreview } from "@/vars.js";
+import type {
+	ServerTypes,
+	AirsideFilingPreview,
+	AirsidePreviewCheck,
+	AirsidePreviewStates,
+} from "@/vars.js";
 import type { CatalogueTransaction } from "@llmgateway/actions";
 import type { AirsideApiWriteChanges } from "@llmgateway/db";
 import type { Context } from "hono";
@@ -452,4 +457,14 @@ export async function checkFilingPreview(
 		throw new Error("Missing Airside filing audit.");
 	}
 	await start(tx);
+}
+export function filingPreviewCheck<K extends keyof AirsidePreviewStates>(
+	c: Context<ServerTypes>,
+	type: K,
+): AirsidePreviewCheck<K> | undefined {
+	if (c.env?.airsideFilingPreview?.type === type) {
+		return (tx, current) =>
+			checkFilingPreview(c, tx, { type, ...current } as AirsideFilingPreview);
+	}
+	return undefined;
 }

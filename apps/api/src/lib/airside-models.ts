@@ -92,6 +92,7 @@ import {
 	PROVIDER_API_FORMATS,
 } from "@llmgateway/models";
 
+import type { AirsidePreviewCheck } from "@/vars.js";
 import type { CatalogueTransaction } from "@llmgateway/actions";
 import type {
 	ProviderModelVerificationTarget,
@@ -451,7 +452,10 @@ export function serializeModel(
 export async function serializeModelById(row: DraftModelRow) {
 	const withRelations = await db.query.providerDraftModel.findFirst({
 		where: { id: { eq: row.id } },
-		with: { priceFilings: true, ...modelEvidence() },
+		with: {
+			priceFilings: { orderBy: { createdAt: "desc", id: "desc" } },
+			...modelEvidence(),
+		},
 	});
 	// The fresh row wins: the worker may have settled a test since the write.
 	return serializeModel({ ...row, ...withRelations });
@@ -486,7 +490,10 @@ export async function findCompanyListings(
 			providerCompanyId: { eq: providerCompanyId },
 			...(ids ? { id: { in: ids } } : {}),
 		},
-		with: { priceFilings: true, ...modelEvidence() },
+		with: {
+			priceFilings: { orderBy: { createdAt: "desc", id: "desc" } },
+			...modelEvidence(),
+		},
 		orderBy: { createdAt: "desc" },
 	});
 }
@@ -974,8 +981,28 @@ export async function updateListing(
 	requester: AirsideRequester,
 	model: Listing,
 	body: AirsideModelMetadataInput,
+	beforeUpdate?: AirsidePreviewCheck<"metadata">,
 ) {
 	const { id } = model;
+	async function checkStatus(tx: CatalogueTransaction) {
+		const listing = tables.providerDraftModel;
+		const [locked] = await tx
+			.select({ status: listing.status })
+			.from(listing)
+			.where(eq(listing.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!locked) {
+			throw new HTTPException(404, { message: "Model not found" });
+		}
+		await beforeUpdate?.(tx, locked);
+		if (locked.status !== model.status) {
+			throw new AirsideError(
+				"conflict",
+				"The listing changed. Preview again before confirming.",
+			);
+		}
+	}
 	if (model.status === "delisted") {
 		throw new AirsideError(
 			"model_delisted",
@@ -1029,6 +1056,9 @@ export async function updateListing(
 		if (Object.keys(updates).length === 0) {
 			if (pending && Object.keys(changes).length > 0) {
 				const withdrawn = await cdb.transaction(async (tx) => {
+					if (beforeUpdate) {
+						await checkStatus(tx);
+					}
 					const [deleted] = await tx
 						.delete(tables.providerPriceFiling)
 						.where(
@@ -1055,6 +1085,9 @@ export async function updateListing(
 					priceFilings: filings.filter((f) => f.id !== pending.id),
 				});
 			}
+			if (beforeUpdate) {
+				await cdb.transaction(checkStatus);
+			}
 			return serializeModel({ ...model, priceFilings: filings });
 		}
 		const current = filings.find((f) => f.status === "approved");
@@ -1067,6 +1100,9 @@ export async function updateListing(
 		}
 		if (pending) {
 			const [replaced] = await cdb.transaction(async (tx) => {
+				if (beforeUpdate) {
+					await checkStatus(tx);
+				}
 				const [prior] = await tx
 					.select()
 					.from(tables.providerPriceFiling)
@@ -1121,32 +1157,39 @@ export async function updateListing(
 				priceFilings: filings.map((f) => (f.id === pending.id ? replaced : f)),
 			});
 		}
-		const filing = await db
-			.insert(tables.providerPriceFiling)
-			.values({
-				draftModelId: id,
-				providerCompanyId: model.providerCompanyId,
-				kind: "metadata",
-				inputPrice: current.inputPrice,
-				outputPrice: current.outputPrice,
-				cachedInputPrice: current.cachedInputPrice,
-				requestPrice: current.requestPrice,
-				regionPrices: current.regionPrices,
-				metadata: updates,
-				historyOldValue: { ...currentMetadataFor(model, updates) },
-				...(await requesterFields(cdb, requester)),
-			})
-			.returning()
-			.catch((err: unknown) => {
-				if (isUniqueViolation(err)) {
-					throw new AirsideError(
-						"filing_pending",
-						"A filing for this model is already under review. Wait for our decision.",
-						"A filing for this model is already pending review.",
-					);
-				}
-				throw err;
-			});
+		const insert = async (target: Pick<CatalogueTransaction, "insert">) =>
+			await target
+				.insert(tables.providerPriceFiling)
+				.values({
+					draftModelId: id,
+					providerCompanyId: model.providerCompanyId,
+					kind: "metadata",
+					inputPrice: current.inputPrice,
+					outputPrice: current.outputPrice,
+					cachedInputPrice: current.cachedInputPrice,
+					requestPrice: current.requestPrice,
+					regionPrices: current.regionPrices,
+					metadata: updates,
+					historyOldValue: { ...currentMetadataFor(model, updates) },
+					...(await requesterFields(cdb, requester)),
+				})
+				.returning()
+				.catch((err: unknown) => {
+					if (isUniqueViolation(err)) {
+						throw new AirsideError(
+							"filing_pending",
+							"A filing for this model is already under review. Wait for our decision.",
+							"A filing for this model is already pending review.",
+						);
+					}
+					throw err;
+				});
+		const filing = beforeUpdate
+			? await cdb.transaction(async (tx) => {
+					await checkStatus(tx);
+					return await insert(tx);
+				})
+			: await insert(db);
 		await notifyAirsideFiling({
 			kind: "metadata",
 			id: filing[0].id,
@@ -1160,12 +1203,16 @@ export async function updateListing(
 	}
 	// An empty diff is a no-op, not a drizzle "No values to set" 500.
 	if (Object.keys(updates).length === 0) {
+		if (beforeUpdate) {
+			await cdb.transaction(checkStatus);
+		}
 		const unchangedFilings = await db.query.providerPriceFiling.findMany({
 			where: { draftModelId: { eq: id } },
 		});
 		return serializeModel({ ...model, priceFilings: unchangedFilings });
 	}
 	const updated = await cdb.transaction(async (tx) => {
+		await checkStatus(tx);
 		const [row] = await tx
 			.update(tables.providerDraftModel)
 			.set(updates)
@@ -1194,6 +1241,7 @@ export async function updateListingImageLimit(
 	userId: string,
 	model: DraftModelRow,
 	maxChatInputImages: number | null,
+	beforeClear?: AirsidePreviewCheck<"image">,
 ) {
 	assertNoCatalogueImageLimit(model.providerId, model.modelName);
 	const target = draftVerificationTarget(model);
@@ -1228,6 +1276,7 @@ export async function updateListingImageLimit(
 			maxChatInputImages,
 			target,
 			userId,
+			beforeClear,
 		);
 	} catch (error) {
 		if (isUniqueViolation(error)) {
@@ -1347,6 +1396,7 @@ export async function requestRelist(
 export async function withdrawRelistRequest(
 	requester: AirsideRequester,
 	id: string,
+	beforeWithdraw?: AirsidePreviewCheck<"withdraw">,
 ) {
 	const row = await cdb.transaction(async (tx) => {
 		const [locked] = await tx
@@ -1355,6 +1405,9 @@ export async function withdrawRelistRequest(
 			.where(eq(tables.providerDraftModel.id, id))
 			.for("update")
 			.$withCache(false);
+		await beforeWithdraw?.(tx, {
+			requestedAt: locked?.relistRequestedAt?.toISOString() ?? null,
+		});
 		if (!locked?.relistRequestedAt || locked.status !== "delisted") {
 			throw new AirsideError(
 				"no_relist_request",
@@ -1386,7 +1439,11 @@ export async function withdrawRelistRequest(
 }
 
 /** Takes a live listing out of service, or returns it, without review. */
-export async function setListingPaused(id: string, paused: boolean) {
+export async function setListingPaused(
+	id: string,
+	paused: boolean,
+	beforePause?: AirsidePreviewCheck<"pause">,
+) {
 	// cdb: the gateway caches listing resolution off the mapping table. The
 	// row lock serializes against a concurrent approval re-materializing it.
 	const updated = await cdb.transaction(async (tx) => {
@@ -1396,6 +1453,12 @@ export async function setListingPaused(id: string, paused: boolean) {
 			.where(eq(tables.providerDraftModel.id, id))
 			.for("update")
 			.$withCache(false);
+		if (locked) {
+			await beforePause?.(tx, {
+				status: locked.status,
+				pausedAt: locked.pausedAt?.toISOString() ?? null,
+			});
+		}
 		if (!locked || locked.status !== "active") {
 			throw new AirsideError(
 				"model_not_active",
@@ -1424,6 +1487,11 @@ export async function removeListingRegion(
 	requester: AirsideRequester,
 	model: DraftModelRow,
 	region: string,
+	beforeRemove?: (
+		tx: CatalogueTransaction,
+		current: PriceFilingRow | undefined,
+		status?: DraftModelRow["status"],
+	) => Promise<void>,
 ) {
 	const { id } = model;
 	// cdb: the gateway caches these tables for listing resolution. The model
@@ -1438,6 +1506,9 @@ export async function removeListingRegion(
 			.for("update")
 			// A cached read would skip the row lock entirely.
 			.$withCache(false);
+		if (locked && locked.status !== "active") {
+			await beforeRemove?.(tx, undefined, locked.status);
+		}
 		if (!locked || locked.status !== "active") {
 			throw new AirsideError(
 				"model_not_active",
@@ -1462,6 +1533,7 @@ export async function removeListingRegion(
 		const remaining = (current?.regionPrices ?? []).filter(
 			(entry) => entry.region !== region,
 		);
+		await beforeRemove?.(tx, current);
 		if (!current || remaining.length === (current.regionPrices ?? []).length) {
 			throw new AirsideError(
 				"not_found",

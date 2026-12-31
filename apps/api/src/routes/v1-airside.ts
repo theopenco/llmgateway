@@ -17,6 +17,7 @@ import {
 	noteWrite,
 	withPreflightLimit,
 	checkFilingPreview,
+	filingPreviewCheck,
 } from "@/lib/airside-api-middleware.js";
 import {
 	approvalHistoryQuery,
@@ -34,6 +35,7 @@ import {
 	queryCompanyIncidentErrors,
 	queryCompanyIncidents,
 } from "@/lib/airside-incidents.js";
+import { regionPricing } from "@/lib/airside-mcp-prices.js";
 import {
 	airsideModelMetadataSchema,
 	diffMetadataChanges,
@@ -120,6 +122,7 @@ import {
 	serializeVerification,
 } from "@/lib/model-verification.js";
 import { createRoute } from "@/utils/create-route.js";
+import { AIRSIDE_IMAGE_LIMIT_TEST_HEADER } from "@/vars.js";
 
 import { and, db, eq, inArray, sql, tables } from "@llmgateway/db";
 
@@ -634,6 +637,9 @@ v1Airside.openapi(getModel, async (c) => {
 		airsideActor(c).providerCompanyId,
 		c.req.valid("param").id,
 	);
+	if (c.env?.airsideMcp && listing.imageLimitVerificationId) {
+		c.header(AIRSIDE_IMAGE_LIMIT_TEST_HEADER, listing.imageLimitVerificationId);
+	}
 	return c.json({ model: publicModel(serializeModel(listing)) });
 });
 
@@ -733,7 +739,12 @@ v1Airside.openapi(updateModel, async (c) => {
 	]);
 	noteWrite(c, { changes: Object.fromEntries(changes) });
 	const open = serializeModel(listing).pendingFiling;
-	const model = await updateListing(requester(c), listing, body);
+	const model = await updateListing(
+		requester(c),
+		listing,
+		body,
+		filingPreviewCheck(c, "metadata"),
+	);
 	if (model.pendingFiling && model.pendingFiling.id !== open?.id) {
 		noteWrite(c, { filingId: model.pendingFiling.id });
 	} else if (open && !model.pendingFiling) {
@@ -785,7 +796,12 @@ v1Airside.openapi(updateImageLimit, async (c) => {
 	});
 	return c.json({
 		model: publicModel(
-			await updateListingImageLimit(userId, listing, maxChatInputImages),
+			await updateListingImageLimit(
+				userId,
+				listing,
+				maxChatInputImages,
+				filingPreviewCheck(c, "image"),
+			),
 		),
 	});
 });
@@ -851,13 +867,19 @@ const resumeModel = endpoint(
 	{ path: LISTING },
 );
 
-async function pauseListing(c: Context, id: string, paused: boolean) {
+async function pauseListing(
+	c: Context<ServerTypes>,
+	id: string,
+	paused: boolean,
+) {
 	noteWrite(c, { resourceId: id });
 	const { pausedAt } = await findListing(id, airsideActor(c).providerCompanyId);
 	noteWrite(c, {
 		changes: { paused: { old: pausedAt !== null, new: paused } },
 	});
-	return publicModel(await setListingPaused(id, paused));
+	return publicModel(
+		await setListingPaused(id, paused, filingPreviewCheck(c, "pause")),
+	);
 }
 
 v1Airside.openapi(pauseModel, async (c) =>
@@ -909,7 +931,13 @@ v1Airside.openapi(deleteRelist, async (c) => {
 	noteWrite(c, { resourceId: id });
 	await findListing(id, airsideActor(c).providerCompanyId);
 	return c.json({
-		model: publicModel(await withdrawRelistRequest(requester(c), id)),
+		model: publicModel(
+			await withdrawRelistRequest(
+				requester(c),
+				id,
+				filingPreviewCheck(c, "withdraw"),
+			),
+		),
 	});
 });
 
@@ -1092,7 +1120,21 @@ v1Airside.openapi(deleteRegion, async (c) => {
 	const { id, region } = c.req.valid("param");
 	noteWrite(c, { resourceId: id, changes: { region: { old: region } } });
 	const listing = await findListing(id, providerCompanyId);
-	const model = await removeListingRegion(requester(c), listing, region);
+	const check = filingPreviewCheck(c, "region");
+	const model = await removeListingRegion(
+		requester(c),
+		listing,
+		region,
+		check &&
+			((tx, current, status = "active") =>
+				check(tx, {
+					status,
+					regionPricing: regionPricing(
+						current ? publicPricing(current) : null,
+						region,
+					),
+				})),
+	);
 	noteWrite(c, { filingId: model.currentPricing?.id });
 	return c.json({ model: publicModel(model) });
 });

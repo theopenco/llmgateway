@@ -73,6 +73,7 @@ const listingShape = z.object({
 	model: z.object({
 		providerId: z.string(),
 		status: z.string(),
+		pausedAt: z.string().nullable(),
 		pricing: z.unknown(),
 		imageLimit: z.object({
 			carrier: z.number().nullable(),
@@ -521,16 +522,22 @@ export function registerAirsideTools(
 				) {
 					return answer(response, { imageLimitUnchanged: true });
 				}
-				const request = { params, body: { maxChatInputImages } };
+				const state = { status: current.status, currentLimit: carrier, test };
+				const request: ApiArguments = { params, body: { maxChatInputImages } };
+				if (maxChatInputImages === null) {
+					request.filingPreview = {
+						type: "image",
+						...state,
+						testId: response.imageLimitTestId,
+					};
+				}
 				const preview =
 					maxChatInputImages === null
 						? gate(
 								imageLimit,
 								request,
 								{
-									status: current.status,
-									currentLimit: carrier,
-									test,
+									...state,
 									proposedLimit: null,
 								},
 								confirmation,
@@ -539,7 +546,12 @@ export function registerAirsideTools(
 						: undefined;
 				return preview ?? answer(await api(imageLimit, request));
 			}
-			const request = { params, body: changes, idempotencyKey };
+			const request: ApiArguments = {
+				params,
+				body: changes,
+				idempotencyKey,
+				filingPreview: { type: "metadata", status: current.status },
+			};
 			const proposedChanges = {
 				untrusted: true,
 				source: "operator",
@@ -574,12 +586,17 @@ export function registerAirsideTools(
 		async ({ listingId, paused, confirmation, idempotencyKey }) => {
 			const { response, current } = await lookup(listingId);
 			const action = paused ? "airside_models_pause" : "airside_models_resume";
-			const request = { params: { id: listingId }, idempotencyKey };
+			const state = { status: current.status, pausedAt: current.pausedAt };
+			const request: ApiArguments = {
+				params: { id: listingId },
+				idempotencyKey,
+				filingPreview: { type: "pause", ...state },
+			};
 			return (
 				gate(
 					action,
 					request,
-					{ status: current.status, paused },
+					{ ...state, paused },
 					confirmation,
 					response.requestId,
 				) ?? answer(await api(action, request), priceUnits)
@@ -735,7 +752,14 @@ export function registerAirsideTools(
 					await api(
 						action,
 						region
-							? request
+							? {
+									...request,
+									filingPreview: {
+										type: "region",
+										status: current.status,
+										regionPricing: regionPricing(current.pricing, region),
+									},
+								}
 							: {
 									...request,
 									filingPreview: { type: "delete", status: current.status },
@@ -786,11 +810,20 @@ export function registerAirsideTools(
 					confirmation,
 					response.requestId,
 				) ??
-				answer(await api(action, { params }), {
-					...priceUnits,
-					filingStatus: "withdrawn",
-					statusReason: "withdrawn",
-				})
+				answer(
+					await api(action, {
+						params,
+						filingPreview: {
+							type: "withdraw",
+							requestedAt: current.relistRequestedAt,
+						},
+					}),
+					{
+						...priceUnits,
+						filingStatus: "withdrawn",
+						statusReason: "withdrawn",
+					},
+				)
 			);
 		},
 		true,

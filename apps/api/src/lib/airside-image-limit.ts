@@ -14,6 +14,7 @@ import { AirsideError } from "./airside-errors.js";
 import { enqueueModelVerification } from "./model-verification.js";
 
 import type { ModelVerificationRow } from "./model-verification.js";
+import type { AirsidePreviewCheck } from "@/vars.js";
 import type { ProviderModelVerificationTarget } from "@llmgateway/db";
 import type { ModelDefinition } from "@llmgateway/models";
 
@@ -194,6 +195,7 @@ export async function setCarrierImageLimit(
 	maxChatInputImages: number | null,
 	target: ProviderModelVerificationTarget,
 	userId: string,
+	beforeClear?: AirsidePreviewCheck<"image">,
 ): Promise<DraftModelRow> {
 	// cdb: the gateway caches listing resolution off these tables.
 	return await cdb.transaction(async (tx) => {
@@ -210,6 +212,28 @@ export async function setCarrierImageLimit(
 			.where(eq(tables.providerDraftModel.id, model.id))
 			.for("no key update")
 			.$withCache(false);
+		if (locked && beforeClear) {
+			const testId = locked.imageLimitVerificationId;
+			const verification = tables.providerModelVerification;
+			const [run] = testId
+				? await tx
+						.select()
+						.from(verification)
+						.where(eq(verification.id, testId))
+						.for("share")
+						.$withCache(false)
+				: [];
+			const { carrier, test } = serializeImageLimit({
+				...locked,
+				imageLimitVerification: run,
+			});
+			await beforeClear(tx, {
+				status: locked.status,
+				currentLimit: carrier,
+				testId,
+				test: test && { value: test.value, status: test.status },
+			});
+		}
 		if (!locked || locked.status === "delisted") {
 			throw new AirsideError(
 				"model_delisted",
