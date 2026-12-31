@@ -13,7 +13,7 @@ export const RESOURCE_PAGES = [
 		title: "LLM inference pricing for providers",
 		description:
 			"Understand token prices, cached input, per-request charges and the difference between traffic estimates and settlement.",
-		modified: "2026-09-11",
+		modified: "2026-12-31",
 	},
 	{
 		href: "/tools/token-cost-calculator",

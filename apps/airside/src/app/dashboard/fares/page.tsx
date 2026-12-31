@@ -144,8 +144,8 @@ function FareEditor({
 						Filed <RelativeDate date={pending.createdAt} />.
 					</p>
 					<p className="text-muted-foreground mt-1 text-xs">
-						Our team reviews every fare change before it reaches dispatch. Your
-						live fares stay in effect until then.
+						Our team reviews this change before it reaches dispatch. Your live
+						fares stay in effect until then.
 					</p>
 				</div>
 			) : null}
@@ -405,8 +405,9 @@ export default function FaresPage() {
 						<p className="text-muted-foreground border-border border-t pt-3 text-xs">
 							Cost dominates: your fares, discount and landing fee all feed the
 							price score. Availability is next — sustained downtime carries an
-							extra penalty — then throughput and latency. Fare changes are
-							filed for review and reach dispatch within minutes of approval.
+							extra penalty — then throughput and latency. Fare changes reach
+							dispatch within minutes of approval. We decide per carrier whether
+							that takes a review.
 						</p>
 					</CardContent>
 				</Card>

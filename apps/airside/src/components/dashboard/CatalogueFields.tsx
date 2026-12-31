@@ -107,8 +107,8 @@ export function CataloguePriceButton({
 				</Button>
 			</div>
 			<p className="text-muted-foreground text-xs">
-				Copies this provider’s flat prices. Review before filing; approval is
-				still required.
+				Copies this provider’s flat prices. Review before filing; the usual
+				approval rules apply.
 			</p>
 		</div>
 	);

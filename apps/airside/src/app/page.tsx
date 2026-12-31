@@ -51,7 +51,7 @@ const STEPS = [
 	{
 		icon: Stamp,
 		title: "File your fares",
-		body: "Pricing never changes silently. Every price change is a tariff filing — drafted by you, approved by us, and only then in effect.",
+		body: "Every price change is a tariff filing you can look up later. A new model's first price always waits for our review. For later changes, we decide per provider whether they need one too.",
 	},
 	{
 		icon: Radar,
@@ -167,7 +167,7 @@ const FAQ: {
 	{
 		id: "editing-prices",
 		q: "Why can't we edit prices directly?",
-		a: "Because your listed price is what developers are billed. Prices enter service only through an approved tariff filing, so nobody's bill jumps because of a typo at 2am. Changes to active model metadata also go through review.",
+		a: "Because your listed price is what developers are billed. Every change goes through a tariff filing, so there is a record of who changed what. We review the first price of every new model and changes to active model metadata. For later price changes, we decide per provider whether they need a review.",
 	},
 	{
 		id: "own-systems",
@@ -420,12 +420,12 @@ export default function LandingPage() {
 								{
 									icon: FileCheck2,
 									title: "We clear the tariffs",
-									body: "Initial listings and every later price change land in our approval queue before taking effect.",
+									body: "We review every new listing and its first price. For later price changes, we decide per provider whether they wait for our review.",
 								},
 								{
 									icon: SlidersHorizontal,
 									title: "You set the economics",
-									body: "Slide your discount and the landing fee you accept; fare changes clear our approval queue, then move routing.",
+									body: "Slide your discount and the landing fee you accept; once a change is approved, it moves routing. We decide per provider whether that takes a review.",
 								},
 								{
 									icon: Gauge,

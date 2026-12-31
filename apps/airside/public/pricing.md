@@ -1,6 +1,6 @@
 # Airside — What It Costs To List
 
-Last updated: 2026-12-30
+Last updated: 2026-12-31
 
 > Airside is the carrier console where an AI model provider lists its models on LLM Gateway. There is no subscription and no minimum volume: you set the prices developers pay, you choose the gateway margin you accept, and you share margin only on traffic you win.
 
@@ -16,14 +16,14 @@ Last updated: 2026-12-30
 
 - You set per-token input and output prices, and optionally a cached-input price and a flat per-request price.
 - Your filed price is what developers are billed for requests routed to your models. LLM Gateway does not mark your token prices up.
-- Prices change only through an approved tariff filing. The previously approved price stays in effect until the new filing is approved.
+- Prices change only through an approved tariff filing. LLM Gateway reviews the first price of every new model and decides per provider whether later changes also need a review or are approved automatically. While a filing waits, the previously approved price stays in effect.
 
 ## What you keep
 
 - You keep your billed traffic less the gateway margin you accept.
 - The margin is a control in your console, not a fixed rate: accept anywhere from 5% to 90%, with 20% as the standard. Raising it improves your routing score, lowering it keeps more revenue per request.
 - An optional traffic discount lowers your effective price in the routing election and, once approved, the price developers are billed for your models. It is shown on your model cards, and you keep the discounted billed traffic less the margin you accept.
-- Margin and discount changes are filed like tariffs: they are reviewed by the LLM Gateway team and only reach routing once approved.
+- Margin and discount changes are filed like tariffs: they only reach routing once approved, and LLM Gateway decides per provider whether that takes a review.
 - Traffic figures are not amounts owed. Carriers on the Payout billing mode also get a monthly statement on the 1st: last month's billed traffic less the gateway margin, shown as a preview subject to manual adjustment until approved, then marked paid once wired. Settlement — schedule, currency, minimums — is governed by a separate written agreement.
 
 ## How traffic is allocated

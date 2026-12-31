@@ -110,14 +110,14 @@ export default function ListingGuide() {
 					per-request charge uses a flat amount. For an existing canonical
 					model, “Use catalog price” copies a selected provider’s available flat
 					tariff for you to review. This is a starting point for your own
-					filing. It does not bypass approval or support copying complex tiered
-					pricing.
+					filing. It does not change what needs approval or support copying
+					complex tiered pricing.
 				</p>
 				<p className="mt-3">
 					Estimate the effect of your rates with the&nbsp;
 					<Link href="/tools/token-cost-calculator">token cost calculator</Link>
-					. Initial fares and later price changes take effect only after
-					approval.
+					. We review the first price of every new model. For later price
+					changes, we decide per provider whether they need a review.
 				</p>
 			</section>
 			<section>

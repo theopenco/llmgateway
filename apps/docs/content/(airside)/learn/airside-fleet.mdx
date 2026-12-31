@@ -47,10 +47,11 @@ per million tokens — `2` means $2 per million tokens.
 />
 
 <Callout type="info">
-	New listings and every later price change are reviewed by the LLM Gateway team
-	before taking effect. Drafts save immediately; on a live listing, metadata
-	changes such as description, context size, capabilities, or quantization are
-	filed for review too.
+	The LLM Gateway team reviews every new listing and its first price. For later
+	price changes, we decide per carrier whether they need a review or are
+	[approved automatically](/features/airside#automatic-fare-approval). Drafts
+	save immediately; on a live listing, metadata changes such as description,
+	context size, capabilities, or quantization are filed for review too.
 </Callout>
 
 Every new listing must pass preflight before it is filed. So must an edit that
@@ -103,9 +104,10 @@ the console's filings history.
 
 ### Why is my price pending?
 
-A new price waits until the LLM Gateway team approves it. Your approved price stays live, so developers pay the old price until then.
+A pending price waits until the LLM Gateway team approves it. Your approved price stays live, so developers pay the old price until then.
 
 - **You have automatic approval, and it still waits.** [Automatic fare approval](/features/airside#automatic-fare-approval) covers prices filed in the console and prices we read from your `/v1/models`. A price filed with an [API key](/learn/airside-api-keys), also by an agent, waits unless we agreed on that too. `autoApprovesApiPrices` in [`/providers`](/airside_providers_list) shows what applies to you.
+- **Your price changes need a review.** We decide this per carrier.
 - **It is the first price of a new model.** That one is always reviewed.
 - **You want to file another one.** Wait for the decision first. Until then the API refuses a second price filing with `filing_pending`.
 

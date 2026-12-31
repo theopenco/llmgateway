@@ -117,7 +117,9 @@ export default function PricingGuide() {
 			<section>
 				<h2>When do updated prices go live?</h2>
 				<p>
-					A price change is filed for review and applies after approval. Review
+					Once the filing is approved. We review the first price of every new
+					model. For later changes, we decide per provider whether they need a
+					review; without one, a change applies as soon as it is filed. Check
 					your units, optional charges and regional prices before filing. Follow
 					the&nbsp;<Link href="/guides/list-your-llm-api">listing guide</Link>{" "}
 					to prepare a new deployment.
