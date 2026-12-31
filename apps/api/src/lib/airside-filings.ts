@@ -33,6 +33,8 @@ import {
 	tables,
 } from "@llmgateway/db";
 
+import type { CatalogueTransaction } from "@llmgateway/actions";
+
 // Plain decimal or scientific notation only — Number("") and Number("0x1F")
 // would otherwise slip through as 0 / 31. The exponent is short, so no price
 // takes long to write out in full. The worker's price sync has the same limits.
@@ -248,15 +250,35 @@ export async function fileListingPrices(
 	requester: AirsideRequester,
 	model: Pick<
 		typeof tables.providerDraftModel.$inferSelect,
-		"id" | "providerId" | "modelName"
+		"id" | "providerCompanyId" | "providerId" | "modelName"
 	>,
 	body: z.infer<typeof pricingSchema> & { note?: string },
+	preview?: {
+		status: string;
+		beforeFile: (
+			tx: CatalogueTransaction,
+			state: {
+				status: string;
+				current: PriceFilingRow | undefined;
+				autoApprovesApiPrices: boolean;
+			},
+		) => Promise<void>;
+	},
 ) {
 	const { id } = model;
 	// The model row lock serializes filing creation against a concurrent
 	// region removal, whose auto-approved write must not interleave with a
 	// new filing's pending check.
 	const filing = await cdb.transaction(async (tx) => {
+		const approval = preview
+			? await carrierAutoApprovesFares(
+					tx,
+					model.providerCompanyId,
+					model.providerId,
+					requester,
+					true,
+				)
+			: undefined;
 		const [locked] = await tx
 			.select()
 			.from(tables.providerDraftModel)
@@ -264,6 +286,12 @@ export async function fileListingPrices(
 			.for("update")
 			// A cached read would skip the row lock entirely.
 			.$withCache(false);
+		if (preview && locked?.status !== preview.status) {
+			throw new AirsideError(
+				"conflict",
+				"The listing changed. Preview again before filing.",
+			);
+		}
 		if (!locked || locked.status === "delisted") {
 			throw new AirsideError(
 				"model_delisted",
@@ -292,7 +320,7 @@ export async function fileListingPrices(
 		}
 		const kind = locked.status === "active" ? "update" : "initial";
 		const [current] =
-			kind === "update"
+			kind === "update" || preview
 				? await tx
 						.select()
 						.from(tables.providerPriceFiling)
@@ -313,12 +341,18 @@ export async function fileListingPrices(
 		// listing can skip it.
 		const autoApprove =
 			kind === "update" &&
-			(await carrierAutoApprovesFares(
-				tx,
-				locked.providerCompanyId,
-				locked.providerId,
-				requester,
-			));
+			(approval ??
+				(await carrierAutoApprovesFares(
+					tx,
+					locked.providerCompanyId,
+					locked.providerId,
+					requester,
+				)));
+		await preview?.beforeFile(tx, {
+			status: locked.status,
+			current,
+			autoApprovesApiPrices: approval ?? false,
+		});
 		if (locked.status === "rejected") {
 			await tx
 				.update(tables.providerDraftModel)
@@ -337,7 +371,8 @@ export async function fileListingPrices(
 				cachedInputPrice: body.cachedInputPrice ?? null,
 				requestPrice: body.requestPrice ?? null,
 				regionPrices: body.regionPrices?.length ? body.regionPrices : null,
-				historyOldValue: current ? priceSnapshot(current) : null,
+				historyOldValue:
+					kind === "update" && current ? priceSnapshot(current) : null,
 				...(await requesterFields(tx, requester)),
 				note: body.note ?? null,
 				...(autoApprove ? autoApprovedFilingFields() : {}),
