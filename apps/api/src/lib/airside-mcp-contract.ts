@@ -7,6 +7,8 @@ import { AIRSIDE_API_PATH, v1Airside } from "@/routes/v1-airside.js";
 import { redactToken } from "@llmgateway/actions";
 import { redactSecrets } from "@llmgateway/guardrails";
 
+import type { AirsideFilingPreview } from "@/vars.js";
+
 const methods = ["get", "post", "patch", "put", "delete"] as const;
 const { paths } = v1Airside.getOpenAPI31Document({
 	openapi: "3.1.0",
@@ -108,6 +110,7 @@ export interface ApiArguments {
 	query?: Record<string, unknown>;
 	body?: unknown;
 	idempotencyKey?: string;
+	filingPreview?: AirsideFilingPreview;
 }
 
 export class AirsideMcpRefusal extends Error {
@@ -125,7 +128,11 @@ export class AirsideMcpRefusal extends Error {
 const codeSchema = z.object({ code: z.string().regex(/^[a-z][a-z_]{0,80}$/) });
 
 export function airsideMcpApi(
-	request: (path: string, init: RequestInit) => Response | Promise<Response>,
+	request: (
+		path: string,
+		init: RequestInit,
+		preview?: AirsideFilingPreview,
+	) => Response | Promise<Response>,
 	authorization: string | undefined,
 	clientIpHeaders: Record<string, string> = {},
 ) {
@@ -168,6 +175,7 @@ export function airsideMcpApi(
 				headers,
 				body: args.body === undefined ? undefined : JSON.stringify(args.body),
 			},
+			args.filingPreview,
 		);
 		const requestId = response.headers.get("X-Request-Id");
 		const retry = response.headers.get("Retry-After");

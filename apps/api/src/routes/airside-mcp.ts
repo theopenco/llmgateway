@@ -13,8 +13,10 @@ import {
 	refusalMessage,
 	registerAirsideTools,
 } from "@/lib/airside-mcp-tools.js";
+import { errorClass } from "@/lib/log-safe.js";
 import { AIRSIDE_API_PATH } from "@/routes/v1-airside.js";
 
+import { logger } from "@llmgateway/logger";
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 
 import type { ServerTypes } from "@/vars.js";
@@ -84,7 +86,8 @@ export function mountAirsideMcp(app: OpenAPIHono<ServerTypes>) {
 		try {
 			const authorization = c.req.header("Authorization");
 			const api = airsideMcpApi(
-				(path, init) => app.request(path, init),
+				(path, init, airsideFilingPreview) =>
+					app.request(path, init, { airsideFilingPreview }),
 				authorization,
 				forwardedIpHeaders(c.req.raw.headers),
 			);
@@ -163,6 +166,7 @@ export function mountAirsideMcp(app: OpenAPIHono<ServerTypes>) {
 			if (error instanceof HTTPException && error.status < 500) {
 				return rpcError(c, error.status, -32600, "Invalid MCP request.");
 			}
+			logger.error("Airside MCP request failed", { error: errorClass(error) });
 			return rpcError(c, 500, -32603, "Internal server error.");
 		}
 	});

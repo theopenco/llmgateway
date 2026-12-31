@@ -1154,3 +1154,67 @@ it("does not imply an earlier confirmed delist did not happen", async () => {
 		},
 	});
 });
+
+it.each(["prices", "approval mode", "unchanged"] as const)(
+	"checks %s again inside the price filing transaction",
+	async (change) => {
+		if (change !== "approval mode") {
+			await setAutoApprove(own);
+		}
+		const client = await connect((await seedAirsideKey(own)).token);
+		const tool = "airside_file_prices";
+		const args = priceArgs();
+		const confirmation = await confirmationFrom(client, tool, args);
+		const request = app.request.bind(app);
+		let reachedWrite = false;
+		vi.spyOn(app, "request").mockImplementation(async (path, init, ...rest) => {
+			if (path === `/v1/airside/models/${own.listingId}/price-filings`) {
+				reachedWrite = true;
+				if (change === "prices") {
+					await db
+						.update(tables.providerPriceFiling)
+						.set({
+							inputPrice: "0.0000007",
+							regionPrices: [
+								{
+									region: "ap",
+									inputPrice: "0.00000001",
+									outputPrice: "0.0000015",
+								},
+							],
+						})
+						.where(eq(tables.providerPriceFiling.id, own.liveFilingId));
+				}
+				if (change === "approval mode") {
+					await setAutoApprove(own);
+				}
+			}
+			return await request(path, init, ...rest);
+		});
+		const result = await call(client, tool, { ...args, confirmation });
+		expect(reachedWrite).toBe(true);
+		const filings = await db.query.providerPriceFiling.findMany({
+			where: { draftModelId: own.listingId },
+		});
+		const writes = await db.query.providerCompanyApiWrite.findMany();
+		if (change === "unchanged") {
+			expect(result.structuredContent).toMatchObject({
+				filingStatus: "approved",
+				livePricing: prices,
+			});
+			expect(filings).toHaveLength(2);
+			expect(writes).toHaveLength(1);
+			return;
+		}
+		expect(result).toMatchObject({
+			isError: true,
+			structuredContent: {
+				status: 409,
+				code: "conflict",
+				message: expect.stringMatching(/preview again/i),
+			},
+		});
+		expect(filings.map(({ id }) => id)).toEqual([own.liveFilingId]);
+		expect(writes).toEqual([]);
+	},
+);

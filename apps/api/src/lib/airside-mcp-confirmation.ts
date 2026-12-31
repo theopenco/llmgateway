@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 import { z } from "zod";
 
-import { getAuthSecret } from "@/auth/secret.js";
+import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 
 const MAX_CONFIRMATION_AGE_MS = 5 * 60 * 1000;
 
@@ -22,7 +22,7 @@ export function confirmationFor(
 	const now = Date.now();
 	function sign(issuedAt: number) {
 		const payload = ["airside-mcp-confirmation-v1", bearer, issuedAt, proposal];
-		const signature = createHmac("sha256", getAuthSecret())
+		const signature = createHmac("sha256", getApiKeyHashSecret())
 			.update(JSON.stringify(payload))
 			.digest("hex");
 		return `${issuedAt}.${signature}`;

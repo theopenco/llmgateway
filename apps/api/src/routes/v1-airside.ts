@@ -16,6 +16,7 @@ import {
 	limitErrorDetails,
 	noteWrite,
 	withPreflightLimit,
+	checkFilingPreview,
 } from "@/lib/airside-api-middleware.js";
 import {
 	approvalHistoryQuery,
@@ -1045,10 +1046,18 @@ v1Airside.openapi(createPriceFiling, async (c) => {
 			},
 		},
 	});
-	const filing = await fileListingPrices(requester(c), listing, {
-		...filedPrices,
-		note,
-	});
+	const filing = await fileListingPrices(
+		requester(c),
+		listing,
+		{ ...filedPrices, note },
+		c.env?.airsideFilingPreview
+			? (tx, { current, ...state }) =>
+					checkFilingPreview(c, tx, {
+						...state,
+						currentPricing: current ? publicPricing(current) : null,
+					})
+			: undefined,
+	);
 	noteWrite(c, { filingId: filing.id });
 	return c.json({ filing: publicPriceFiling(filing, listing) }, 201);
 });

@@ -22,6 +22,9 @@ import {
 	priceUnits,
 	regionPricing,
 } from "@/lib/airside-mcp-prices.js";
+import { errorClass } from "@/lib/log-safe.js";
+
+import { logger } from "@llmgateway/logger";
 
 import type {
 	ApiArguments,
@@ -121,6 +124,8 @@ export function refusalMessage(status: number, code: string) {
 			return "Wait and retry the same operation with the same idempotency key.";
 		case "idempotency_key_reused":
 			return "This idempotency key already belongs to a different request.";
+		case "conflict":
+			return "The state changed. Preview again before confirming.";
 		case "filing_pending":
 			return "A filing is already under review. Check its status before trying again.";
 		default:
@@ -612,7 +617,17 @@ export function registerAirsideTools(
 			};
 			return (
 				gate(prices, request, effect, confirmation, response.requestId) ??
-				filingAnswer(await api(prices, request), true)
+				filingAnswer(
+					await api(prices, {
+						...request,
+						filingPreview: {
+							autoApprovesApiPrices: automatic,
+							status: current.status,
+							currentPricing: impact.currentPricing,
+						},
+					}),
+					true,
+				)
 			);
 		},
 		true,
@@ -782,6 +797,10 @@ export function registerAirsideTools(
 					true,
 				);
 			}
+			logger.error("Airside MCP tool failed", {
+				error: errorClass(error),
+				tool: params.name,
+			});
 			return result(
 				{
 					code: "internal_error",
