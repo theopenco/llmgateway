@@ -8,15 +8,19 @@ import Dashboard from "./page.js";
 import type { DehydratedState } from "@tanstack/react-query";
 import type { ReactElement } from "react";
 
-const { getUserMe, getOrganizations, apiFetch } = vi.hoisted(() => ({
-	getUserMe: vi.fn(),
-	getOrganizations: vi.fn(),
-	apiFetch: vi.fn(),
-}));
+const { getUserMe, getOrganizations, getOrgProjects, apiFetch } = vi.hoisted(
+	() => ({
+		getUserMe: vi.fn(),
+		getOrganizations: vi.fn(),
+		getOrgProjects: vi.fn(),
+		apiFetch: vi.fn(),
+	}),
+);
 
 vi.mock("@/lib/server-api", () => ({
 	getUserMe,
 	getOrganizations,
+	getOrgProjects,
 	createServerApiClient: async () =>
 		createFetchClient({ baseUrl: "http://api.test", fetch: apiFetch }),
 }));
@@ -51,6 +55,8 @@ describe("project dashboard page", () => {
 	beforeEach(() => {
 		getUserMe.mockReset();
 		getOrganizations.mockReset();
+		getOrgProjects.mockReset();
+		getOrgProjects.mockResolvedValue({ projects: [{ id: "project-1" }] });
 		apiFetch.mockReset();
 	});
 
@@ -69,6 +75,26 @@ describe("project dashboard page", () => {
 		expect(result.props).not.toHaveProperty("state");
 		expect(apiFetch).not.toHaveBeenCalled();
 	});
+
+	test.each([
+		{ projects: "omit the project", data: { projects: [{ id: "other" }] } },
+		{ projects: "cannot be loaded", data: null },
+	])(
+		"skips the activity request when the org's projects $projects",
+		async ({ data }) => {
+			getUserMe.mockResolvedValue({ user: { id: "user-1" } });
+			getOrganizations.mockResolvedValue({ organizations: [] });
+			getOrgProjects.mockResolvedValue(data);
+			apiFetch.mockResolvedValue(jsonResponse(403, { message: "Forbidden" }));
+
+			const result = (await Dashboard(props)) as ReactElement<
+				Record<string, unknown>
+			>;
+
+			expect(result.type).toBe(DashboardClient);
+			expect(apiFetch).not.toHaveBeenCalled();
+		},
+	);
 
 	test.each([
 		{ lookup: "succeeds", userData: { user: { id: "user-1" } } },
