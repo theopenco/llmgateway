@@ -32,6 +32,7 @@ import {
 import { mergeVideoModelResults } from "@llmgateway/shared/video-generation-config";
 
 import type { ServerTypes } from "@/vars.js";
+import type { SQL } from "@llmgateway/db";
 import type { Context } from "hono";
 
 // Stored media types are client-supplied and become the Content-Type of the
@@ -499,6 +500,34 @@ playground.openapi(getImageHistoryItem, async (c) => {
 	});
 });
 
+type StoredImageHistory = typeof tables.playgroundImageHistory.$inferSelect;
+type GeneratedImage = StoredImageHistory["models"][number]["images"][number];
+type InputImage = NonNullable<StoredImageHistory["inputImages"]>[number];
+
+// A row holds every image of a generation as base64 and a page requests many of
+// them at once, so the binary routes check ownership without the payload
+// columns and then read only the image they serve. Loading whole rows here
+// exhausts the connection pool.
+async function assertOwnedImageHistory(id: string, userId: string) {
+	const row = await db.query.playgroundImageHistory.findFirst({
+		columns: { prompt: true },
+		where: { id: { eq: id }, userId: { eq: userId } },
+	});
+	// Deleted generations keep a row with an empty prompt.
+	if (!row?.prompt) {
+		throw new HTTPException(404, { message: "Not found" });
+	}
+}
+
+async function loadStoredImage<T>(id: string, userId: string, image: SQL) {
+	const table = tables.playgroundImageHistory;
+	const [row] = await db
+		.select({ image: sql<T | null>`${image}` })
+		.from(table)
+		.where(and(eq(table.id, id), eq(table.userId, userId)));
+	return row?.image;
+}
+
 // ── GET /image-history/:id/thumbnail ─────────────────────────────────────────
 // Serves the first generated image downscaled for sidebar rows so the list
 // endpoint can stay free of base64 payloads.
@@ -511,21 +540,17 @@ playground.get("/image-history/:id/thumbnail", async (c) => {
 
 	const id = c.req.param("id");
 
-	const row = await db.query.playgroundImageHistory.findFirst({
-		where: { id: { eq: id }, userId: { eq: user.id } },
-	});
-
-	if (!row) {
-		throw new HTTPException(404, { message: "Not found" });
+	await assertOwnedImageHistory(id, user.id);
+	if (notModified(c, `"${id}:thumbnail"`)) {
+		return c.body(null, 304);
 	}
-
-	const image = row.models.flatMap((m) => m.images)[0];
+	const image = await loadStoredImage<GeneratedImage>(
+		id,
+		user.id,
+		sql`jsonb_path_query_first(${tables.playgroundImageHistory.models}, '$[*].images[*]')`,
+	);
 	if (!image) {
 		throw new HTTPException(404, { message: "No image available" });
-	}
-
-	if (notModified(c, `"${row.id}:thumbnail"`)) {
-		return c.body(null, 304);
 	}
 	const rendered = await renderImageVariant(image, "thumbnail");
 	setStoredImageHeaders(c, rendered.mediaType);
@@ -601,21 +626,17 @@ playground.get(
 		const imageIndex = parseImageIndex(c.req.param("imageIndex"));
 		const variant = parseImageVariant(c.req.query("variant"));
 
-		const row = await db.query.playgroundImageHistory.findFirst({
-			where: { id: { eq: id }, userId: { eq: user.id } },
-		});
-
-		if (!row) {
-			throw new HTTPException(404, { message: "Not found" });
+		await assertOwnedImageHistory(id, user.id);
+		if (notModified(c, `"${id}:${modelIndex}:${imageIndex}:${variant}"`)) {
+			return c.body(null, 304);
 		}
-
-		const image = row.models[modelIndex]?.images[imageIndex];
+		const image = await loadStoredImage<GeneratedImage>(
+			id,
+			user.id,
+			sql`${tables.playgroundImageHistory.models} #> array[${String(modelIndex)}, 'images', ${String(imageIndex)}]::text[]`,
+		);
 		if (!image) {
 			throw new HTTPException(404, { message: "No image available" });
-		}
-
-		if (notModified(c, `"${row.id}:${modelIndex}:${imageIndex}:${variant}"`)) {
-			return c.body(null, 304);
 		}
 		const rendered = await renderImageVariant(image, variant);
 		setStoredImageHeaders(c, rendered.mediaType);
@@ -637,21 +658,17 @@ playground.get("/image-history/:id/input-images/:index", async (c) => {
 	const index = parseImageIndex(c.req.param("index"));
 	const variant = parseImageVariant(c.req.query("variant"));
 
-	const row = await db.query.playgroundImageHistory.findFirst({
-		where: { id: { eq: id }, userId: { eq: user.id } },
-	});
-
-	if (!row) {
-		throw new HTTPException(404, { message: "Not found" });
+	await assertOwnedImageHistory(id, user.id);
+	if (notModified(c, `"${id}:input:${index}:${variant}"`)) {
+		return c.body(null, 304);
 	}
-
-	const input = row.inputImages?.[index];
+	const input = await loadStoredImage<InputImage>(
+		id,
+		user.id,
+		sql`${tables.playgroundImageHistory.inputImages} #> array[${String(index)}]::text[]`,
+	);
 	if (!input) {
 		throw new HTTPException(404, { message: "No input image available" });
-	}
-
-	if (notModified(c, `"${row.id}:input:${index}:${variant}"`)) {
-		return c.body(null, 304);
 	}
 	const rendered = await renderImageVariant(
 		{ base64: input.dataUrl.split(",")[1] ?? "", mediaType: input.mediaType },
