@@ -533,6 +533,11 @@ function authEmail(email: string, signup: boolean): string {
 	return parsed.address;
 }
 
+// Better Auth looks up a provider's email before it runs the user creation hook.
+function mapSocialEmail({ email }: { email: string | null }) {
+	return email ? { email: authEmail(email, false) } : {};
+}
+
 // The OAuth callback is a browser navigation: Better Auth redirects to the page
 // that started the flow with `?error=<code>` only when the error carries a
 // code, and answers with bare JSON on the API host otherwise.
@@ -1253,6 +1258,7 @@ If you didn't request this, you can safely ignore this email. Your password won'
 					github: {
 						clientId: process.env.GITHUB_CLIENT_ID,
 						clientSecret: process.env.GITHUB_CLIENT_SECRET!,
+						mapProfileToUser: mapSocialEmail,
 						disableImplicitSignUp: true,
 					},
 				}),
@@ -1260,6 +1266,7 @@ If you didn't request this, you can safely ignore this email. Your password won'
 					google: {
 						clientId: process.env.GOOGLE_CLIENT_ID,
 						clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
+						mapProfileToUser: mapSocialEmail,
 						disableImplicitSignUp: true,
 					},
 				}),

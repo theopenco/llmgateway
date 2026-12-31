@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { redisClient, apiAuth } from "@/auth/config.js";
 import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
 import { drainBackgroundTasks } from "@/lib/background-tasks.js";
+import { signInWithSocial } from "@/testing-sign-in-methods.js";
 import { signUp } from "@/testing-signup-newsletter.js";
 import {
 	codeOf,
@@ -23,6 +24,8 @@ import { logger } from "@llmgateway/logger";
 
 vi.hoisted(() => {
 	process.env.HOSTED = "true";
+	process.env.GITHUB_CLIENT_ID = "test-github-client";
+	process.env.GITHUB_CLIENT_SECRET = "test-github-secret";
 	process.env.GOOGLE_CLIENT_ID = "test-google-client";
 	process.env.GOOGLE_CLIENT_SECRET = "test-google-secret";
 });
@@ -122,14 +125,51 @@ describe("verification mail", () => {
 		expect(inspect(info.mock.calls)).not.toContain(email);
 	});
 
+	test.each(["google", "github"] as const)(
+		"links the same verified internationalized address after %s signup",
+		async (first) => {
+			const address = email.replace("mail-test.dev", "bücher.de");
+			const ascii = email.replace("mail-test.dev", "xn--bcher-kva.de");
+			const second = first === "google" ? "github" : "google";
+			for (const method of [first, second, first] as const) {
+				if (method === "google") {
+					const response = await signInWithGoogle(address, {
+						emailVerified: true,
+					});
+					expect(response.status).toBe(200);
+				} else {
+					const response = await signInWithSocial(method, {
+						email: address,
+						signUp: true,
+					});
+					expect(response.headers.get("location")).toBe(
+						"http://localhost:3002/dashboard",
+					);
+				}
+			}
+			const user = await db.query.user.findFirst({
+				where: { email: { eq: ascii } },
+			});
+			expect(user).toBeDefined();
+			const accounts = await db.query.account.findMany({
+				where: { userId: { eq: user!.id } },
+				columns: { providerId: true },
+			});
+			expect(accounts.map(({ providerId }) => providerId).sort()).toEqual([
+				"github",
+				"google",
+			]);
+		},
+	);
+
 	test("refuses a reserved address supplied by a social provider", async () => {
 		const address = email.replace("mail-test.dev", "example。net");
 		const response = await signInWithGoogle(address, { emailVerified: true });
 		expect(response.status).toBe(400);
 		expect(await codeOf(response)).toBe("reserved_email");
-		expect(
-			await db.query.user.findFirst({ where: { email: { eq: address } } }),
-		).toBeUndefined();
+		expect(await db.query.user.findMany({ columns: { email: true } })).toEqual([
+			{ email },
+		]);
 		expect(provider.send).not.toHaveBeenCalled();
 	});
 
