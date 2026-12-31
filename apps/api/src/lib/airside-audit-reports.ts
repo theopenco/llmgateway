@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import { HTTPException } from "hono/http-exception";
 import { getDocumentProxy } from "unpdf";
 import { z } from "zod";
@@ -54,8 +52,6 @@ export const MAX_PROFILE_BODY_BYTES =
 export const AUDIT_REPORT_TOO_LARGE = `A report can be up to ${MAX_AUDIT_REPORT_SIZE_LABEL}.`;
 
 const auditReportUploadSchema = z.object({
-	previousReportId: z.string().nullable().optional(),
-	previousProfileUpdatedAt: z.iso.datetime().nullable().optional(),
 	fileName: z.string().trim().min(1).max(255),
 	contentBase64: z
 		.string()
@@ -171,8 +167,6 @@ export function assertNoAuditedCertifications(
 
 interface AttachedReport {
 	kind: AuditReportKind;
-	previousReportId?: string | null;
-	previousProfileUpdatedAt?: string | null;
 	fileName: string;
 	content: Buffer;
 }
@@ -187,13 +181,7 @@ export async function readAuditReports(
 		if (upload) {
 			const content = Buffer.from(upload.contentBase64, "base64");
 			await assertReadablePdf(kind, content);
-			attached.push({
-				kind,
-				fileName: upload.fileName,
-				content,
-				previousReportId: upload.previousReportId,
-				previousProfileUpdatedAt: upload.previousProfileUpdatedAt,
-			});
+			attached.push({ kind, fileName: upload.fileName, content });
 		}
 	}
 	return attached;
@@ -235,10 +223,7 @@ async function assertReadablePdf(kind: AuditReportKind, content: Buffer) {
 export async function syncAuditReports(
 	tx: Transaction,
 	save: {
-		claim: Pick<
-			typeof tables.providerClaim.$inferSelect,
-			"id" | "providerCompanyId" | "providerId" | "profileUpdatedAt"
-		>;
+		claimId: string;
 		profile: StatedCertifications;
 		stated: StatedCertifications;
 		attached: AttachedReport[];
@@ -255,77 +240,21 @@ export async function syncAuditReports(
 		}
 	}
 	const onFile = await tx
-		.select({
-			...auditUploadColumns,
-			digest: save.attached.length
-				? sql<string>`encode(sha256(${report.content}), 'hex')`
-				: sql<null>`NULL`,
-		})
+		.select(auditUploadColumns)
 		.from(report)
-		.where(eq(report.providerClaimId, save.claim.id));
+		.where(eq(report.providerClaimId, save.claimId));
 	assertNothingMissing(
 		missingAuditReports(save.stated, [...onFile, ...save.attached]),
-	);
-	// Both SOC 2 types occupy the same slot. A withdrawn report leaves an empty
-	// slot again, so older forms without a profile version can only fill it once.
-	const sameSlot = (a: AuditReportKind, b: AuditReportKind) =>
-		(a === "iso27001") === (b === "iso27001");
-	const history = tables.providerApprovalHistory;
-	const previousUploads = save.attached.some(
-		(file) =>
-			!file.previousReportId && file.previousProfileUpdatedAt === undefined,
-	)
-		? await tx
-				.selectDistinct({
-					kind: sql<AuditReportKind>`${history.newValue}->>'reportType'`,
-				})
-				.from(history)
-				.where(
-					and(
-						eq(history.providerCompanyId, save.claim.providerCompanyId),
-						eq(history.providerId, save.claim.providerId),
-						eq(history.type, "audit_report"),
-					),
-				)
-		: [];
-	// A retry after a lost answer must keep the original report and receipt.
-	const fresh = save.attached.filter(
-		({ kind, content, previousReportId, previousProfileUpdatedAt }) => {
-			const prior = onFile.find((row) => sameSlot(row.kind, kind));
-			if (
-				prior?.kind === kind &&
-				prior.uploadedBy === save.uploadedBy &&
-				prior.digest === createHash("sha256").update(content).digest("hex")
-			) {
-				return false;
-			}
-			const staleEmptySlot =
-				!prior &&
-				(previousProfileUpdatedAt === undefined
-					? previousUploads.some((row) => sameSlot(row.kind, kind))
-					: previousProfileUpdatedAt !==
-						(save.claim.profileUpdatedAt?.toISOString() ?? null));
-			if (
-				staleEmptySlot ||
-				(previousReportId ?? null) !== (prior?.id ?? null)
-			) {
-				throw new HTTPException(409, {
-					message:
-						"The audit report changed. Reload and check the current report before replacing it.",
-				});
-			}
-			return true;
-		},
 	);
 	const removed = onFile.filter(
 		({ kind }) =>
 			!required.includes(kind) ||
-			fresh.some((attached) => attached.kind === kind),
+			save.attached.some((attached) => attached.kind === kind),
 	);
 	if (removed.length > 0) {
 		await tx.delete(report).where(
 			and(
-				eq(report.providerClaimId, save.claim.id),
+				eq(report.providerClaimId, save.claimId),
 				inArray(
 					report.id,
 					removed.map(({ id }) => id),
@@ -333,19 +262,19 @@ export async function syncAuditReports(
 			),
 		);
 	}
-	if (!fresh.length) {
-		return { removed, uploaded: [] };
+	if (!save.attached.length) {
+		return removed;
 	}
 	// This statement starts after the claim lock. Separate consecutive receipts
 	// even when their times round to the same millisecond in the JS driver.
 	const createdAt = sql`greatest(statement_timestamp() AT TIME ZONE 'UTC',
 		(SELECT max(created_at) + interval '1 millisecond' FROM provider_audit_report
-		 WHERE provider_claim_id = ${save.claim.id}))`;
+		 WHERE provider_claim_id = ${save.claimId}))`;
 	const uploaded = await tx
 		.insert(report)
 		.values(
-			fresh.map(({ kind, fileName, content }) => ({
-				providerClaimId: save.claim.id,
+			save.attached.map(({ kind, fileName, content }) => ({
+				providerClaimId: save.claimId,
 				createdAt,
 				kind,
 				fileName,
@@ -355,7 +284,7 @@ export async function syncAuditReports(
 			})),
 		)
 		.returning(auditUploadColumns);
-	return { removed, uploaded };
+	return [...removed, ...uploaded];
 }
 
 const HEADER_UNSAFE_CHARS = /['()*]/g;

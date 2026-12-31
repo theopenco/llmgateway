@@ -67,13 +67,7 @@ import type {
 } from "@/components/brand/carrier-profile";
 import type { ReactNode } from "react";
 
-interface SelectedReport {
-	kind: AuditReportKind;
-	file: File;
-	previousReportId: string | null;
-	previousProfileUpdatedAt: string | null;
-}
-type ReportFiles = Partial<Record<AuditReportKind, SelectedReport>>;
+type ReportFiles = Partial<Record<AuditReportKind, File>>;
 
 const NOT_STATED = "__none";
 
@@ -274,11 +268,10 @@ function readBase64(file: File): Promise<string> {
 	});
 }
 
-async function reportUploads(files: SelectedReport[]) {
+async function reportUploads(files: { kind: AuditReportKind; file: File }[]) {
 	const uploads: NonNullable<ProfilePatchBody["auditReports"]> = {};
-	for (const { kind, file, ...expected } of files) {
+	for (const { kind, file } of files) {
 		uploads[kind] = {
-			...expected,
 			fileName: file.name,
 			contentBase64: await readBase64(file),
 		};
@@ -342,7 +335,9 @@ function BrandEditor({
 	const statedReports = AUDITED_CERTIFICATIONS.flatMap(
 		(certification) => statedReport(certification) ?? [],
 	);
-	const newReports = statedReports.flatMap(({ file }) => file ?? []);
+	const newReports = statedReports.flatMap(({ kind, file }) =>
+		file ? [{ kind, file }] : [],
+	);
 	const reportsToAttach = statedReports.flatMap(
 		({ kind, report, missing, file }) =>
 			missing === "required" && !report && !file
@@ -403,24 +398,11 @@ function BrandEditor({
 					claimId={claim.id}
 					report={stated.report}
 					missing={stated.missing}
-					file={stated.file?.file}
+					file={stated.file}
 					disabled={saving}
-					onChange={(file) => {
-						// A company refresh must not rebase a selected file onto a teammate's upload.
-						const prior = requiredAuditReport(certification, claim.profile);
-						const selected = file && {
-							kind: stated.kind,
-							file,
-							previousReportId:
-								claim.auditReports.find((row) => row.kind === prior)?.id ??
-								null,
-							previousProfileUpdatedAt: claim.profileUpdatedAt,
-						};
-						setReportFiles((current) => ({
-							...current,
-							[stated.kind]: selected,
-						}));
-					}}
+					onChange={(next) =>
+						setReportFiles((current) => ({ ...current, [stated.kind]: next }))
+					}
 				/>
 			);
 		}
@@ -469,9 +451,7 @@ function BrandEditor({
 					body: {
 						...profilePatchBody(profile, initialProfile),
 						...(newReports.length > 0
-							? {
-									auditReports: await reportUploads(newReports),
-								}
+							? { auditReports: await reportUploads(newReports) }
 							: {}),
 					},
 				});

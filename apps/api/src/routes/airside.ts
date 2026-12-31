@@ -2198,7 +2198,7 @@ airside.openapi(updateClaimProfile, async (c) => {
 	assertNoRequiredCleared(body);
 	const attached = await readAuditReports(uploads);
 	const edited = Object.keys(profileColumns(body)).length > 0;
-	const uploadedCount = await db.transaction(async (tx) => {
+	await db.transaction(async (tx) => {
 		// Saves take turns, so each sees the reports the other left on file.
 		const [claim] = await tx
 			.select()
@@ -2214,30 +2214,30 @@ airside.openapi(updateClaimProfile, async (c) => {
 			});
 		}
 		assertEditableProfile(effectiveClaimKind(claim), body);
-		const changes =
-			effectiveClaimKind(claim) === "catalogue"
-				? catalogueProfileColumns(effectiveCarrierProfile(claim), body)
-				: profileColumns(body);
-		const { removed, uploaded } = await syncAuditReports(tx, {
-			claim,
+		const changes = edited
+			? {
+					...(effectiveClaimKind(claim) === "catalogue"
+						? catalogueProfileColumns(effectiveCarrierProfile(claim), body)
+						: profileColumns(body)),
+					profileUpdatedAt: new Date(),
+				}
+			: {};
+		const reports = await syncAuditReports(tx, {
+			claimId: id,
 			profile: effectiveCarrierProfile({ ...claim, ...changes }),
 			stated: body,
 			attached,
 			uploadedBy: user.id,
 		});
-		for (const report of [...removed, ...uploaded]) {
+		for (const report of reports) {
 			await recordAuditUpload(tx, claim, report);
 		}
 		if (edited) {
 			await tx
 				.update(tables.providerClaim)
-				.set({
-					...changes,
-					profileUpdatedAt: sql`greatest(statement_timestamp() AT TIME ZONE 'UTC', ${tables.providerClaim.profileUpdatedAt} + interval '1 millisecond')`,
-				})
+				.set(changes)
 				.where(eq(tables.providerClaim.id, id));
 		}
-		return uploaded.length;
 	});
 	if (edited) {
 		// After the commit: until then compliance routing can cache the old
@@ -2246,7 +2246,7 @@ airside.openapi(updateClaimProfile, async (c) => {
 			tables: [getTableName(tables.providerClaim)],
 		});
 	}
-	if (uploadedCount > 0) {
+	if (attached.length > 0) {
 		await notifyAirsideFiling({
 			kind: "audit-report",
 			id,
