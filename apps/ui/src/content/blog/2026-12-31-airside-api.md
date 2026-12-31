@@ -169,7 +169,7 @@ That first call files nothing. It returns a preview, shortened here:
 
 `changes` lists only prices that move by more than ten times, or that appear or disappear. It is there to catch a slipped decimal point. `removedRegions` names regions the new schedule would drop.
 
-If you agree, the agent sends the same request again with the `confirmation` from the preview. That works for five minutes, and only for exactly this change. If the live price moved in the meantime, the agent gets a new preview.
+If you agree, the agent sends the same request again with the `confirmation` from the preview. That works for five minutes, and only for exactly this change. Airside compares the live price, the status and the approval setting once more at the moment it files. If one of them changed, it files nothing, says that the state changed and the agent needs a new preview.
 
 The server cannot see who agreed. It asks the agent to check with you, so keep your client's own approval prompt on for tools that write. Or start with a read key: the agent then sees 10 of the 18 tools, and none of them can change anything.
 
@@ -190,12 +190,13 @@ Read `status` and `statusReason` in every answer. `pending` means that your old 
 
 ## Limits
 
-| What       | Limit          | Counted per |
-| ---------- | -------------- | ----------- |
-| Reads      | 120 per minute | Key         |
-| Writes     | 30 per minute  | Key         |
-| Preflights | 100 per day    | Company     |
-| Keys       | 10 active      | Company     |
+| What                    | Limit          | Counted per |
+| ----------------------- | -------------- | ----------- |
+| Reads                   | 120 per minute | Key         |
+| Writes                  | 30 per minute  | Key         |
+| `GET /incidents/errors` | 10 per minute  | Company     |
+| Preflights              | 100 per day    | Company     |
+| Keys                    | 10 active      | Company     |
 
 After a `429`, wait for the number of seconds in `Retry-After`. Requests from an agent count toward the same limits.
 

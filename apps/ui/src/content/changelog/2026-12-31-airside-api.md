@@ -41,7 +41,12 @@ Pausing, resuming and delisting a model apply at once, as they do in the console
 
 The MCP server runs at `https://internal.llmgateway.io/v1/airside/mcp` and uses the same keys. It has 18 tools. An agent with a read key sees only the 10 that read.
 
-Before an agent files a price or takes a model out of service, the server answers with a preview and changes nothing. The agent has to send the same request again with the confirmation from that preview, within five minutes.
+Before an agent files a price or takes a model out of service, the server answers with a preview and changes nothing. The agent has to send the same request again with the confirmation from that preview, within five minutes. If the price, fee, status or approval setting changes in between, nothing is filed and the agent needs a new preview.
+
+## Also new in the console
+
+- **Approval history:** **Filings** shows who filed what, with which API key, the old and new values we have on record, and our decision. You can download it as CSV.
+- **Billing details:** owners enter on the **Payouts** page where we pay them. The API and the MCP server cannot read or change this.
 
 ---
 
