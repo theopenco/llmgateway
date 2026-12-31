@@ -13,7 +13,7 @@ The API keys page in [Airside](/features/airside) is where an owner of your comp
 	alt="Airside API keys"
 	basePath="/learn/airside-api-keys"
 	width={1440}
-	height={900}
+	height={1180}
 />
 
 ## Creating a key
@@ -64,9 +64,10 @@ A read and write key can take a model out of service at once. New prices still [
 1. Create a **Read** key for the agent.
 2. Set it as `AIRSIDE_API_KEY` in the environment of your client, not in the chat.
 3. Follow the [setup for Claude Code, Codex, Cursor or another client](/features/airside-mcp#connect-a-client).
+   The **Connect with MCP** card on the API keys page has the same setup to copy.
 4. Ask the agent: "Which of our Airside models had errors in the last 24 hours?"
 
-Move to a read and write key only when the agent should prepare changes. It then gets a preview first and has to confirm it, so keep your client's approval prompt on.
+Move to a read and write key only when the agent should prepare changes. Before it files a price or fee, or pauses or delists a model, it gets a preview and has to confirm it. Keep your client's approval prompt on. If the answer says that the state changed, let the agent prepare a new preview.
 
 ## When a key stops working
 
@@ -80,4 +81,4 @@ A company can have 10 active keys. All [error codes and request limits](/feature
 
 ## Revoking a key
 
-Click **Revoke** next to the key and confirm. Everything that uses it stops working at once, and you cannot undo it. Changes it already filed stay as they are.
+Click **Revoke** next to the key and confirm. Everything that uses it stops working at once, and you cannot undo it. Changes it already filed stay as they are, and the approval history under **Filings** still names the key.
