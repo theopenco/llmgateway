@@ -1735,6 +1735,8 @@ describe("changes through the public Airside API", () => {
 		["Your auth token is not valid", null],
 		["Invalid key.", null],
 		["Invalid key: ab_cd1234", null],
+		["Invalid provider key: ab_cd1234", null],
+		["Invalid JSON key: answer", "Invalid JSON key: answer"],
 		["Unknown key: answer", "Unknown key: answer"],
 		[
 			"Model not enabled for account zq12***wv89",

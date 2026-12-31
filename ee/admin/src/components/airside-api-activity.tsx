@@ -132,7 +132,10 @@ export function AirsideApiActivity({ companyId }: { companyId: string }) {
 			) : data.apiKeys.length === 0 ? (
 				<p className="text-sm text-muted-foreground">No API keys yet.</p>
 			) : (
-				<div className={cn("mt-2 space-y-3", isFetching && "opacity-60")}>
+				<div
+					className={cn("mt-2 space-y-3", isFetching && "opacity-60")}
+					aria-busy={isFetching}
+				>
 					<ul className="space-y-1.5 text-sm">
 						{data.apiKeys.map((apiKey) => (
 							<KeyLine key={apiKey.id} apiKey={apiKey} />
@@ -155,6 +158,7 @@ export function AirsideApiActivity({ companyId }: { companyId: string }) {
 								size="sm"
 								variant="outline"
 								disabled={cursors.length === 0}
+								aria-disabled={isFetching}
 								onClick={() => {
 									// Disabled while loading, it would lose the focus.
 									if (!isFetching) {
@@ -168,6 +172,7 @@ export function AirsideApiActivity({ companyId }: { companyId: string }) {
 								size="sm"
 								variant="outline"
 								disabled={!data.pagination.nextCursor}
+								aria-disabled={isFetching}
 								onClick={() => {
 									const next = data.pagination.nextCursor;
 									if (next && !isFetching) {
