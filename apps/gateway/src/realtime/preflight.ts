@@ -453,6 +453,11 @@ async function runRealtimePreflightInner(
 				region: undefined,
 				requiresServiceTier: false,
 				advanceRoundRobin: input.advanceRoundRobin,
+				// Qwen-Audio-Live has no host without a workspace.
+				filter:
+					providerId === "alibaba"
+						? (key) => Boolean(key.config?.workspaceId)
+						: undefined,
 			},
 		);
 		managedKey = platformCredential.managedKey;

@@ -511,6 +511,12 @@ export class LiveProxySession {
 			return;
 		}
 		this.startSent = true;
+		if (starts && this.pendingDelegation !== undefined) {
+			const { session } = event;
+			this.pendingDelegation =
+				(isPlainObject(session) ? session.delegation : undefined) ??
+				this.pendingDelegation;
+		}
 		if (this.isQwen && this.upstream.readyState === WebSocket.OPEN) {
 			this.startedAt ??= Date.now();
 		}
@@ -696,7 +702,6 @@ export class LiveProxySession {
 		}
 		if (this.pendingDelegation !== undefined) {
 			config.delegation ??= this.pendingDelegation;
-			this.pendingDelegation = config.delegation;
 		}
 		return JSON.stringify({
 			...event,

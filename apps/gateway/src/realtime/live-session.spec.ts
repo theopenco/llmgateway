@@ -309,6 +309,26 @@ describe("LiveProxySession with Qwen-Audio-Live", () => {
 		expect(client.closed).toHaveLength(1);
 	});
 
+	it("forgets the delegation of an update it held back", async () => {
+		vi.mocked(authorizeAccount).mockResolvedValueOnce({
+			ok: false,
+			code: "gate_unavailable",
+			message: "try again",
+			severity: "transient",
+		});
+		const { clientSends, upstreamEvents, session } = createSession(
+			Date.now() - 10_000,
+			true,
+		);
+		clientSends(update({ delegation: { type: "client" } }));
+		clientSends(update({ voice: "xiyu" }));
+		await flush();
+		expect(upstreamEvents().map((event) => event.session)).toEqual([
+			{ delegation: { type: "none" }, voice: "xiyu" },
+		]);
+		session.shutdown(1000, "test");
+	});
+
 	it("bills nothing when the provider left before the first update", async () => {
 		const { clientSends, upstream } = createSession(Date.now(), true);
 		upstream.readyState = 2;

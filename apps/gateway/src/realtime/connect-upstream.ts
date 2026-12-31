@@ -9,7 +9,6 @@ import {
 	getUpstreamClientRequestIdHeader,
 	logRefusedUrl,
 } from "@llmgateway/actions";
-import { getRegionScopedProviderEnvValue } from "@llmgateway/models";
 import {
 	assertSafeUserUrl,
 	isProviderHostnameLabel,
@@ -69,18 +68,15 @@ export function alibabaKeyServesLive(
  * prices.
  */
 function getAlibabaLiveBaseUrl(preflight: RealtimePreflightResult): string {
-	const { providerKey, managedKey } = preflight;
+	const { providerKey, managedKey, configIndex, envVariant } = preflight;
 	const workspaceId = providerKey
 		? providerKey.options?.alibaba_workspace_id
-		: managedKey
-			? managedKey.config?.workspaceId
-			: getRegionScopedProviderEnvValue(
-					"alibaba",
-					"workspaceId",
-					ALIBABA_LIVE_REGION,
-					preflight.configIndex,
-					preflight.envVariant,
-				);
+		: getCredentialSetting(
+				"alibaba",
+				"workspaceId",
+				{ managedKey },
+				{ configIndex, variant: envVariant },
+			);
 	if (!workspaceId || !isProviderHostnameLabel(workspaceId)) {
 		throw new RealtimeConnectError(
 			providerKey ? 400 : 500,
