@@ -472,8 +472,7 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 			return {
 				path,
 				body,
-				// Azure's System One route takes neither images nor TypeSafe's
-				// opt-ins.
+				// Azure's System One route takes none of TypeSafe's opt-ins.
 				headers:
 					providerId === "typesafe"
 						? typeSafeRequestHeaders(body, {

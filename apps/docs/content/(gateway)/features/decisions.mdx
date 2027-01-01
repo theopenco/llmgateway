@@ -28,9 +28,10 @@ as a `/v1/decisions` request.
 
 ## Models
 
-`microsoft-decision-1` is served by Azure and works with LLMGateway credits.
-To use your own Azure key instead, deploy Microsoft-Decision-1 in Microsoft
-Foundry with the deployment name `Decision-1`, then add the Azure key and
+`microsoft-decision-1.1` and its predecessor `microsoft-decision-1` are served by
+Azure and work with LLMGateway credits. To use your own Azure key instead, deploy
+Microsoft-Decision-1.1 or Microsoft-Decision-1 in Microsoft Foundry with the
+deployment name `Decision-1.1` or `Decision-1`, then add the Azure key and
 resource in LLMGateway. The gateway calls the resource's Foundry host
 (`https://<resource>.services.ai.azure.com`).
 
@@ -208,6 +209,9 @@ TypeSafe's Jev models take PNG and JPEG images only. The gateway accepts up to
 request fits TypeSafe's body limit; TypeSafe rejects images under 280 or over
 1568 pixels per side. Requests with images run in TypeSafe's long-context mode
 (262k tokens). TypeSafe treats image input as experimental.
+
+`microsoft-decision-1.1` takes PNG and JPEG images between 280 and 1568 pixels
+per side, up to 8 per question.
 
 Perplexity's `guardian-1-decider` takes PNG, JPEG and WebP images, up to 8 per
 request. Perplexity accepts only inline images, so the gateway downloads image
