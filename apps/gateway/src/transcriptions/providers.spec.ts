@@ -9,6 +9,7 @@ import {
 	buildTranscriptionForm,
 	getTranscriptionUpstreamPath,
 	getUnsupportedTranscriptionParam,
+	hasTranscriptOutput,
 } from "./providers.js";
 
 describe("Gemini transcription provider", () => {
@@ -212,6 +213,40 @@ describe("Qwen-Audio-ASR transcription provider", () => {
 		expect(
 			extractTranscriptionTokenUsage("alibaba", { output: {} }),
 		).toBeNull();
+	});
+
+	test("reads Qwen-Audio-4-ASR's top-level answer, billed by duration", async () => {
+		const sentence = (speaker_id: number, text: string) => ({
+			speaker_id,
+			words: [{ begin_time: 0, end_time: 500, text, speaker_id }],
+		});
+		const raw = {
+			sentence: sentence(1, "there"),
+			sentences: [sentence(0, "Hi"), sentence(1, "there")],
+			text: "Hi there. ",
+			usage: { duration: 3, input_tokens: 0, output_tokens: 0 },
+		};
+		expect(hasTranscriptOutput("alibaba", raw)).toBe(true);
+		expect(hasTranscriptOutput("alibaba", { usage: {} })).toBe(false);
+		expect(extractTranscriptionTokenUsage("alibaba", raw)).toBeNull();
+		expect(normalizeTranscriptionResponse("alibaba", raw)).toEqual({
+			text: "Hi there.",
+			duration: 3,
+			words: [
+				{ text: "Hi", start: 0, end: 0.5, speaker: 0 },
+				{ text: "there", start: 0, end: 0.5, speaker: 1 },
+			],
+		});
+		const body = await buildTranscriptionBody("alibaba", "qwen-audio-4-asr", {
+			diarize: true,
+			fillerWords: false,
+			keyterms: [],
+			url: "https://example.com/a.wav",
+		});
+		expect(JSON.parse(body as string).parameters).toEqual({
+			format: "wav",
+			diarization_enabled: true,
+		});
 	});
 });
 

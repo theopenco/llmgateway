@@ -275,7 +275,11 @@ const cases = [];
 const { getDecisionWireFormat } = await load("packages/actions/dist/index.js");
 const routes = models.flatMap((model) =>
 	model.providers
-		.filter((mapping) => mapping.decisions)
+		.filter(
+			(mapping) =>
+				mapping.decisions &&
+				(!mapping.deactivatedAt || mapping.deactivatedAt > new Date()),
+		)
 		.map((mapping) => ({
 			name: `${mapping.providerId}/${model.id}`,
 			provider: mapping.providerId,
@@ -426,7 +430,7 @@ for (const body of [
 	{ ...good, model: LUNA, safety_identifier: "x".repeat(129) },
 	{
 		...good,
-		model: "microsoft-decision-1",
+		model: "nemotron-3.5-decision-8b",
 		input: [{ role: "user", content: [image(PNG)] }],
 	},
 	{

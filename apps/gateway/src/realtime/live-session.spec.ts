@@ -74,23 +74,35 @@ class FakeSocket extends EventEmitter {
 	}
 }
 
-function buildPreflight(): RealtimePreflightResult {
+const QWEN_MAPPING = {
+	providerId: "alibaba",
+	externalId: "qwen-audio-4-live",
+	inputAudioHourPrice: "2.34",
+	standbyAudioHourPrice: "1.17",
+	realtime: true,
+	realtimeProtocol: "live",
+};
+
+function buildPreflight(qwen = false): RealtimePreflightResult {
+	const modelId = qwen ? "qwen-audio-4-live" : "gpt-live-1.2";
 	return {
 		apiKey: { id: "key_1", status: "active", createdBy: "user_1" },
 		project: { id: "proj_1", organizationId: "org_1", mode: "credits" },
 		organization: { id: "org_1", status: "active" },
 		sessionType: "live",
 		match: {
-			modelId: "gpt-live-1.2",
-			modelDef: { id: "gpt-live-1.2" },
-			mapping: {
-				providerId: "openai",
-				externalId: "gpt-live-1.2",
-				inputAudioHourPrice: "3",
-				standbyAudioHourPrice: "1.2",
-				realtime: true,
-				realtimeProtocol: "live",
-			},
+			modelId,
+			modelDef: { id: modelId },
+			mapping: qwen
+				? QWEN_MAPPING
+				: {
+						providerId: "openai",
+						externalId: "gpt-live-1.2",
+						inputAudioHourPrice: "3",
+						standbyAudioHourPrice: "1.2",
+						realtime: true,
+						realtimeProtocol: "live",
+					},
 		},
 		providerKey: undefined,
 		managedKey: undefined,
@@ -111,17 +123,17 @@ async function flush(): Promise<void> {
 	}
 }
 
-function createSession(authorizedAt = Date.now()) {
+function createSession(authorizedAt = Date.now(), qwen = false) {
 	const client = new FakeSocket();
 	const upstream = new FakeSocket();
 	const onClosed = vi.fn();
 	const session = new LiveProxySession({
 		clientSocket: client as unknown as WebSocket,
 		upstreamSocket: upstream as unknown as WebSocket,
-		preflight: buildPreflight(),
+		preflight: buildPreflight(qwen),
 		authorizedAt,
 		gatewayToken: "llmgtwy_test",
-		requestedModel: "gpt-live-1.2",
+		requestedModel: qwen ? "qwen-audio-4-live" : "gpt-live-1.2",
 		sessionRecordId: "rts_live",
 		lease: {
 			sessionId: "rts_live",
@@ -183,6 +195,169 @@ function billedCalls() {
 		status: input.status,
 	}));
 }
+
+describe("LiveProxySession with Qwen-Audio-Live", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	const update = (session: Record<string, unknown>) => ({
+		type: "session.update",
+		event_id: "evt_1",
+		session,
+	});
+
+	it("starts with session.update, without a delegation or the gateway's model id", async () => {
+		const { clientSends, upstreamSends, upstreamEvents, errorCodes, session } =
+			createSession(Date.now(), true);
+		clientSends({ type: "session.start", session: {} });
+		clientSends(update({ model: "alibaba/qwen-audio-4-live", voice: "xiyu" }));
+		clientSends(update({ model: "alpha", delegation: { type: "client" } }));
+		clientSends(update({ voice: "zhixia" }));
+		await flush();
+		upstreamSends({ type: "session.updated", session: { id: "sess_1" } });
+		await flush();
+		clientSends(update({ instructions: "Be brief." }));
+		await flush();
+		expect(errorCodes()).toEqual(["session_not_started"]);
+		expect(upstreamEvents().map((event) => event.session)).toEqual([
+			{ delegation: { type: "none" }, voice: "xiyu" },
+			{ delegation: { type: "client" }, model: "alpha" },
+			{ delegation: { type: "client" }, voice: "zhixia" },
+			{ instructions: "Be brief." },
+		]);
+		session.shutdown(1000, "test");
+	});
+
+	it.each([
+		[{ model: "gpt-live-1.2" }, "model_mismatch"],
+		[
+			{ delegation: { type: "responses", responses: { model: "qwen4-max" } } },
+			"unsupported_delegation",
+		],
+		[{ transport: { type: "rtc", sdp: "offer" } }, "unsupported_transport"],
+		[{ transport: { type: "aoq" } }, "unsupported_transport"],
+	])("refuses %j", async (config, code) => {
+		const { clientSends, upstream, errorCodes, session } = createSession(
+			Date.now(),
+			true,
+		);
+		clientSends(update(config));
+		await flush();
+		expect(errorCodes()).toEqual([code]);
+		expect(upstream.sent).toHaveLength(0);
+		session.shutdown(1000, "test");
+	});
+
+	it("forwards foreground tool results and refuses backend commands", async () => {
+		const { clientSends, upstreamEvents, errorCodes, session } = createSession(
+			Date.now(),
+			true,
+		);
+		clientSends(update({}));
+		clientSends({
+			type: "session.item.create",
+			item: { type: "function_call_output", call_id: "c1", output: "7" },
+		});
+		clientSends({ type: "response.item.create" });
+		clientSends({ type: "response.create" });
+		await flush();
+		expect(upstreamEvents().map((event) => event.type)).toEqual([
+			"session.update",
+			"session.item.create",
+		]);
+		expect(errorCodes()).toEqual(["unsupported_event", "unsupported_event"]);
+		session.shutdown(1000, "test");
+	});
+
+	it("bills fractional active and standby seconds once", async () => {
+		const { clientSends, upstreamSends, client } = createSession(
+			Date.now(),
+			true,
+		);
+		clientSends(update({}));
+		await flush();
+		upstreamSends({ type: "session.created", session: { id: "sess_1" } });
+		for (const usage of [
+			{ seconds: 3, active_seconds: 3, paused_seconds: 0 },
+			{ seconds: 10.001, active_seconds: 10.001, paused_seconds: 0 },
+		]) {
+			upstreamSends({ type: "session.usage.updated", usage });
+		}
+		upstreamSends({
+			type: "session.closed",
+			usage: { seconds: 15.8, active_seconds: 11.8, paused_seconds: 4 },
+		});
+		await flush();
+		expect(billedCalls().map(({ increment }) => increment)).toEqual([
+			{ activeSeconds: 3, pausedSeconds: 0 },
+			{ activeSeconds: 7.001, pausedSeconds: 0 },
+			{ activeSeconds: 1.799, pausedSeconds: 4 },
+		]);
+		const total = billedCalls().reduce(
+			(sum, call) => sum.plus(call.cost),
+			new Decimal(0),
+		);
+		expect(total.toNumber()).toBeCloseTo(
+			new Decimal(11.8)
+				.times(2.34)
+				.plus(new Decimal(4).times(1.17))
+				.dividedBy(3600)
+				.toNumber(),
+			12,
+		);
+		expect(client.closed).toHaveLength(1);
+	});
+
+	it("forgets the delegation of an update it held back", async () => {
+		vi.mocked(authorizeAccount).mockResolvedValueOnce({
+			ok: false,
+			code: "gate_unavailable",
+			message: "try again",
+			severity: "transient",
+		});
+		const { clientSends, upstreamEvents, session } = createSession(
+			Date.now() - 10_000,
+			true,
+		);
+		clientSends(update({ delegation: { type: "client" } }));
+		clientSends(update({ voice: "xiyu" }));
+		await flush();
+		expect(upstreamEvents().map((event) => event.session)).toEqual([
+			{ delegation: { type: "none" }, voice: "xiyu" },
+		]);
+		session.shutdown(1000, "test");
+	});
+
+	it("bills nothing when the provider left before the first update", async () => {
+		const { clientSends, upstream } = createSession(Date.now(), true);
+		upstream.readyState = 2;
+		clientSends(update({}));
+		await flush();
+		upstream.emit("close", 1006, Buffer.from(""));
+		await flush();
+		expect(billedCalls()).toEqual([]);
+	});
+
+	it("bills the clock from the first update when the provider drops", async () => {
+		const start = Date.now();
+		const now = vi.spyOn(Date, "now").mockReturnValue(start);
+		try {
+			const { clientSends, upstream } = createSession(start, true);
+			clientSends(update({}));
+			await flush();
+			now.mockReturnValue(start + 4000);
+			upstream.readyState = 3;
+			upstream.emit("close", 1006, Buffer.from(""));
+			await flush();
+			expect(billedCalls()).toMatchObject([
+				{ seconds: 4, status: "estimated" },
+			]);
+		} finally {
+			now.mockRestore();
+		}
+	});
+});
 
 describe("LiveProxySession", () => {
 	beforeEach(() => {

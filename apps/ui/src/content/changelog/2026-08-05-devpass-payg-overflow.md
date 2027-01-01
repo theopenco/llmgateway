@@ -45,8 +45,6 @@ The dashboard is now split in two: **Overview** keeps your coding activity, a co
 
 ![The DevPass Overview page: activity heatmap and a compact plan summary with overflow status and balance](/changelog/devpass-payg-overflow-overview.png)
 
-Watch the whole flow — cap hit, enabling overflow, topping up, and requests resuming — in the [23-second demo](/changelog/devpass-payg-overflow-demo.mp4).
-
 ## Also New: GitHub Copilot Is A First-Class Agent
 
 GitHub Copilot's BYOK mode (VS Code's "OpenAI Compatible" provider and the Copilot CLI) sends no source header — it identifies only through its User-Agent, which our detection previously missed. The gateway now recognizes real Copilot traffic automatically, so it shows up in your agents dashboard, on the public leaderboard, and as a carrier in your passport, with no configuration needed.

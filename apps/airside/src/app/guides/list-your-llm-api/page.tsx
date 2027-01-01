@@ -109,15 +109,14 @@ export default function ListingGuide() {
 					Enter input, output and cached-input prices per million tokens; a
 					per-request charge uses a flat amount. For an existing canonical
 					model, “Use catalog price” copies a selected provider’s available flat
-					tariff for you to review. This is a starting point for your own
-					filing. It does not bypass approval or support copying complex tiered
-					pricing.
+					tariff into the form. It cannot copy tiered prices. Check the rates
+					before you file.
 				</p>
 				<p className="mt-3">
 					Estimate the effect of your rates with the&nbsp;
 					<Link href="/tools/token-cost-calculator">token cost calculator</Link>
-					. Initial fares and later price changes take effect only after
-					approval.
+					. We review launch prices. For each provider, we decide whether to
+					review later changes or approve them automatically.
 				</p>
 			</section>
 			<section>
@@ -129,6 +128,24 @@ export default function ListingGuide() {
 					aggregate requests, errors and tokens in your Airside Traffic page.
 					Rankings describe gateway usage, not the entire inference market, and
 					do not guarantee future traffic to a provider.
+				</p>
+			</section>
+			<section>
+				<h2>7. Keep the listing current</h2>
+				<p>
+					Once your provider is approved, you can run the listing from your own
+					systems. The&nbsp;
+					<a href="https://docs.llmgateway.io/features/airside-api">
+						Airside API
+					</a>{" "}
+					files prices, changes models and reads traffic, incidents and payouts.
+					The&nbsp;
+					<a href="https://docs.llmgateway.io/features/airside-mcp">
+						Airside MCP server
+					</a>{" "}
+					lets an agent prepare a price update with the same keys. Both routes
+					require review unless we enable automatic approval for the provider
+					and extend it to API filings.
 				</p>
 			</section>
 			<section>

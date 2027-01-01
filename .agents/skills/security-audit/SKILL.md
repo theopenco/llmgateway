@@ -82,6 +82,9 @@ Seed reconnaissance from these; they are not the whole attack surface.
   cluster, not content-only apps.
 - Billing: `apps/api/src/stripe.ts` webhook signature handling, credit math (`billing` skill).
 - Client IP trust: `packages/shared/src/client-ip.ts` (`infrastructure` skill).
+- Public Airside API: `apps/api/src/routes/v1-airside.ts`, keys in
+  `apps/api/src/lib/airside-api-keys.ts`. `v1-airside.spec.ts` aims every
+  operation at another company and fails until a new one is classified.
 - MCP: `apps/gateway/src/mcp/`.
 - Admin: `ee/admin`, `apps/api/src/routes/admin*.ts`.
 - Rendered user or model content: grep `dangerouslySetInnerHTML` in `apps/` and `ee/`.

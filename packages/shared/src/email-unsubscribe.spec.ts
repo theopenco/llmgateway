@@ -1,6 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { createHmac } from "node:crypto";
 
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { getApiKeyHashSecret } from "./api-key-hash.js";
 import {
+	LEGACY_UNSUBSCRIBE_UNTIL,
 	buildUnsubscribeHeaders,
 	buildUnsubscribeUrl,
 	renderFooterHtml,
@@ -79,10 +83,43 @@ describe("unsubscribe tokens", () => {
 		});
 	});
 
+	test("rejects a token MACed with the keyring secret itself", () => {
+		const payload = Buffer.from(
+			JSON.stringify({ e: "user@example.com", c: "marketing" }),
+		).toString("base64url");
+		const signature = createHmac("sha256", getApiKeyHashSecret())
+			.update(payload)
+			.digest("base64url");
+
+		expect(verifyUnsubscribeToken(`v2.${payload}.${signature}`)).toBeNull();
+		expect(verifyUnsubscribeToken(`v1.${payload}.${signature}`)).toBeNull();
+	});
+
+	test("takes a v1 link only where asked, until the cutoff", () => {
+		const payload = Buffer.from(
+			JSON.stringify({ e: "user@example.com", c: "marketing" }),
+		).toString("base64url");
+		const signature = createHmac("sha256", getApiKeyHashSecret())
+			.update(payload)
+			.digest("base64url");
+		const legacy = `v1.${payload}.${signature}`;
+		try {
+			vi.setSystemTime(LEGACY_UNSUBSCRIBE_UNTIL - 1);
+			expect(verifyUnsubscribeToken(legacy, { acceptLegacy: true })).toEqual({
+				email: "user@example.com",
+				category: "marketing",
+			});
+			vi.setSystemTime(LEGACY_UNSUBSCRIBE_UNTIL);
+			expect(verifyUnsubscribeToken(legacy, { acceptLegacy: true })).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	test("rejects malformed tokens", () => {
 		expect(verifyUnsubscribeToken("")).toBeNull();
 		expect(verifyUnsubscribeToken("not-a-token")).toBeNull();
-		expect(verifyUnsubscribeToken("v2.abc.def")).toBeNull();
+		expect(verifyUnsubscribeToken("v3.abc.def")).toBeNull();
 	});
 
 	test("rejects an unknown category", () => {
@@ -95,7 +132,7 @@ describe("unsubscribe tokens", () => {
 		});
 
 		expect(
-			verifyUnsubscribeToken(`v1.${payload}.${real.split(".")[2]}`),
+			verifyUnsubscribeToken(`v2.${payload}.${real.split(".")[2]}`),
 		).toBeNull();
 	});
 });

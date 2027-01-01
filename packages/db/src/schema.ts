@@ -2807,6 +2807,10 @@ export const providerKey = snakeCase.table(
 		// several credentials and the token itself is masked, so this is the
 		// only way to tell them apart.
 		comment: text(),
+		// Managed only: while true, requests this credential served count toward
+		// neither the failing-credential notices nor the model error-rate alerts,
+		// whenever they were made. Only the alert checks read it.
+		excludeFromErrorAlerts: boolean().notNull().default(false),
 		// Managed only: filed by an Airside carrier itself rather than added by
 		// an admin. Carrier keys bill the carrier's own upstream account.
 		carrierSubmitted: boolean().notNull().default(false),
@@ -7003,6 +7007,77 @@ export const providerCompanyBillingDetails = snakeCase.table(
 	],
 );
 
+// Keys of the public Airside API (/v1/airside). A key acts for its creator and
+// only while they own the company; revoking is permanent and keeps the row, so
+// `providerCompanyApiWrite` keeps pointing at it.
+export const providerCompanyApiKey = snakeCase.table(
+	"provider_company_api_key",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerCompanyId: text()
+			.notNull()
+			.references(() => providerCompany.id, { onDelete: "cascade" }),
+		name: text().notNull(),
+		tokenHash: text().notNull().unique(),
+		tokenMasked: text().notNull(),
+		access: text({ enum: ["read", "read_write"] })
+			.notNull()
+			.default("read"),
+		expiresAt: timestamp(),
+		lastUsedAt: timestamp(),
+		createdBy: text().references(() => user.id, { onDelete: "set null" }),
+		revokedAt: timestamp(),
+		revokedBy: text().references(() => user.id, { onDelete: "set null" }),
+	},
+	(table) => [
+		index("provider_company_api_key_company_idx").on(table.providerCompanyId),
+	],
+);
+
+export type AirsideApiWriteChanges = Record<
+	string,
+	{ old?: unknown; new?: unknown }
+>;
+
+// One row per write through the public Airside API, refused ones included. It
+// is inserted before the write runs and settled after it, so an interrupted
+// write stays visible with a null `statusCode`. Never holds a key or a body.
+export const providerCompanyApiWrite = snakeCase.table(
+	"provider_company_api_write",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		providerCompanyId: text()
+			.notNull()
+			.references(() => providerCompany.id, { onDelete: "cascade" }),
+		apiKeyId: text().references(() => providerCompanyApiKey.id, {
+			onDelete: "set null",
+		}),
+		// Whom the key acted for: its creator.
+		userId: text().references(() => user.id, { onDelete: "set null" }),
+		requestId: text().notNull(),
+		// The operation, e.g. "models.price_filings.create".
+		action: text().notNull(),
+		// The listing, provider or preflight the write was about.
+		resourceId: text(),
+		// The `providerPriceFiling` or `providerRoutingFiling` it filed, if any.
+		filingId: text(),
+		changes: jsonb().$type<AirsideApiWriteChanges>(),
+		statusCode: integer(),
+	},
+	(table) => [
+		index("provider_company_api_write_company_created_idx").on(
+			table.providerCompanyId,
+			table.createdAt,
+		),
+	],
+);
+
 // Listing invite codes waive the Airside listing fee for providers we already
 // work with. Admins generate them in the admin dashboard; a company redeems
 // one instead of paying through Stripe.
@@ -7120,6 +7195,9 @@ export const providerClaim = snakeCase.table(
 		// files are approved on arrival, and the worker applies the prices the
 		// carrier publishes on its /v1/models the same way.
 		autoApproveFares: boolean().notNull().default(false),
+		// Extends `autoApproveFares` to changes filed with an Airside API key;
+		// has no effect without it.
+		autoApproveApiFares: boolean().notNull().default(false),
 		// Self-declared public profile, shown on the provider page and read by
 		// compliance routing. SOC 2 and ISO 27001 need a `providerAuditReport`.
 		website: text(),
@@ -7139,6 +7217,7 @@ export const providerClaim = snakeCase.table(
 		hipaa: boolean(),
 		profileUpdatedAt: timestamp(),
 		claimedBy: text().references(() => user.id, { onDelete: "set null" }),
+		requestedByPlatform: boolean(),
 		status: text({ enum: ["pending", "active", "rejected", "revoked"] })
 			.notNull()
 			.default("pending"),
@@ -7674,16 +7753,26 @@ export const providerPriceFiling = snakeCase.table(
 		// listing's regional pricing. Null/empty = default-region pricing only.
 		regionPrices: jsonb().$type<AirsideRegionPrice[]>(),
 		metadata: jsonb().$type<AirsideModelMetadataChanges>(),
+		historyOldValue: jsonb().$type<Record<string, unknown>>(),
 		status: text({ enum: ["pending", "approved", "rejected"] })
 			.notNull()
 			.default("pending"),
 		requestedBy: text().references(() => user.id, { onDelete: "set null" }),
+		requestedByPlatform: boolean(),
+		// The `providerCompanyApiKey` it was filed with; null for the console.
+		requestedViaApiKeyId: text(),
 		note: text(),
 		// Approved without review under the claim's `autoApproveFares`.
 		autoApproved: boolean().notNull().default(false),
+		fromModelsEndpoint: boolean(),
 		reviewedBy: text(),
 		reviewNote: text(),
 		reviewedAt: timestamp(),
+		carrierWithdrawal: jsonb().$type<{
+			userId: string | null;
+			platform: boolean;
+			apiKeyId?: string | null;
+		}>(),
 	},
 	(table) => [
 		// One filing can be in flight per model at a time.
@@ -7747,6 +7836,8 @@ export const providerRoutingFiling = snakeCase.table(
 		modelId: text(),
 		discountPercent: decimal().notNull(),
 		marginPercent: decimal().notNull(),
+		previousMarginPercent: decimal(),
+		previousDiscountPercent: decimal(),
 		status: text({ enum: ["pending", "approved", "rejected"] })
 			.notNull()
 			.default("pending"),
@@ -7761,9 +7852,16 @@ export const providerRoutingFiling = snakeCase.table(
 		// Approved without review under the claim's `autoApproveFares`.
 		autoApproved: boolean().notNull().default(false),
 		requestedBy: text().references(() => user.id, { onDelete: "set null" }),
+		requestedByPlatform: boolean(),
+		requestedViaApiKeyId: text(),
 		reviewedBy: text(),
 		reviewNote: text(),
 		reviewedAt: timestamp(),
+		carrierWithdrawal: jsonb().$type<{
+			userId: string | null;
+			platform: boolean;
+			apiKeyId?: string | null;
+		}>(),
 	},
 	(table) => [
 		uniqueIndex("provider_routing_filing_pending_default_uidx")
@@ -7774,6 +7872,71 @@ export const providerRoutingFiling = snakeCase.table(
 			.where(sql`model_id IS NOT NULL AND status = 'pending'`),
 		index("provider_routing_filing_company_idx").on(table.providerCompanyId),
 		index("provider_routing_filing_status_idx").on(table.status),
+	],
+);
+
+export const providerApprovalHistory = snakeCase.table(
+	"provider_approval_history",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		providerCompanyId: text()
+			.notNull()
+			.references(() => providerCompany.id, { onDelete: "cascade" }),
+		providerId: text(),
+		modelName: text(),
+		subjectId: text().notNull(),
+		// The listing of an archived `providerPriceFiling`.
+		listingId: text(),
+		type: text({
+			enum: [
+				"claim",
+				"claim_revocation",
+				"audit_report",
+				"listing",
+				"price",
+				"metadata",
+				"branding",
+				"delisting",
+				"relisting",
+				"provider_key",
+				"carrier_settings",
+				"company_settings",
+				"ownership",
+			],
+		}).notNull(),
+		status: text({
+			enum: [
+				"pending",
+				"approved",
+				"rejected",
+				"withdrawn",
+				"revoked",
+				"closed",
+				"uploaded",
+			],
+		}).notNull(),
+		requestedAt: timestamp(),
+		requestedBy: text(),
+		requestedByPlatform: boolean().notNull().default(false),
+		requestedViaApiKeyId: text(),
+		decidedAt: timestamp(),
+		withdrawnBy: text(),
+		withdrawnByPlatform: boolean().notNull().default(false),
+		withdrawnViaApiKeyId: text(),
+		// Who of us decided it. For admins only, never shown to the company.
+		decidedByUserId: text(),
+		decisionMode: text({ enum: ["manual", "automatic", "withdrawn"] }),
+		oldValue: jsonb().$type<Record<string, unknown>>(),
+		newValue: jsonb().$type<Record<string, unknown>>(),
+		note: text(),
+		requestNote: text(),
+	},
+	(table) => [
+		index("provider_approval_history_company_idx").on(table.providerCompanyId),
+		uniqueIndex("provider_approval_history_pending_subject_uidx")
+			.on(table.providerCompanyId, table.type, table.subjectId)
+			.where(sql`status = 'pending'`),
 	],
 );
 

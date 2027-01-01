@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import { AirsideApiActivity } from "@/components/airside-api-activity";
 import { AuditReports } from "@/components/airside-audit-reports";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,7 +26,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { canWrite } from "@/lib/admin-role";
+import { canReadFinancials, canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
@@ -541,27 +542,49 @@ function AutoApproveFaresField({
 		"/admin/airside/claims/{id}/settings",
 		useRefreshOnSuccess("Fare approval saved."),
 	);
+	const save = (
+		body: { autoApproveFares: boolean } | { autoApproveApiFares: boolean },
+	) => update.mutate({ params: { path: { id: settings.claimId } }, body });
 	return (
-		<div className="flex items-center gap-2">
-			<Switch
-				id="auto-approve-fares"
-				checked={settings.autoApproveFares}
-				disabled={!editable || update.isPending}
-				onCheckedChange={(checked) =>
-					update.mutate({
-						params: { path: { id: settings.claimId } },
-						body: { autoApproveFares: checked },
-					})
-				}
-			/>
-			<Label
-				htmlFor="auto-approve-fares"
-				className="text-xs font-normal text-muted-foreground"
-			>
-				{settings.autoApproveFares
-					? "Automatic: filed changes and /v1/models prices apply without review"
-					: "Manual review"}
-			</Label>
+		<div className="mt-1 space-y-2">
+			<div className="flex items-center gap-2">
+				<Switch
+					id="auto-approve-fares"
+					checked={settings.autoApproveFares}
+					disabled={!editable || update.isPending}
+					onCheckedChange={(checked) => save({ autoApproveFares: checked })}
+				/>
+				<Label
+					htmlFor="auto-approve-fares"
+					className="text-xs font-normal text-muted-foreground"
+				>
+					{settings.autoApproveFares
+						? "Automatic: changes from the console and /v1/models prices apply without review"
+						: "Manual review"}
+				</Label>
+			</div>
+			<div className="flex items-center gap-2">
+				<Switch
+					id="auto-approve-api-fares"
+					checked={settings.autoApproveApiFares}
+					disabled={!editable || update.isPending || !settings.autoApproveFares}
+					onCheckedChange={(checked) => save({ autoApproveApiFares: checked })}
+				/>
+				<Label
+					htmlFor="auto-approve-api-fares"
+					className="text-xs font-normal text-muted-foreground"
+				>
+					Also approve changes from the API automatically
+				</Label>
+			</div>
+			{settings.approvalChange ? (
+				<p className="text-xs text-muted-foreground">
+					Changed {formatDate(settings.approvalChange.changedAt)}
+					{settings.approvalChange.email
+						? ` by ${settings.approvalChange.email}`
+						: null}
+				</p>
+			) : null}
 		</div>
 	);
 }
@@ -881,7 +904,8 @@ export function AirsideSettingsSection({
 	providerId: string;
 	carrier: AirsideCarrier;
 }) {
-	const editable = canWrite(useAdminRole());
+	const role = useAdminRole();
+	const editable = canWrite(role);
 	const [editOpen, setEditOpen] = useState(false);
 	const { settings } = carrier;
 	const overridden = new Set(settings.modelOverrides.map((o) => o.modelId));
@@ -943,7 +967,7 @@ export function AirsideSettingsSection({
 					<SettingRow label="Billing">
 						<BillingModeField settings={settings} editable={editable} />
 					</SettingRow>
-					<SettingRow label="Fare approval">
+					<SettingRow label="Fare approval" className="sm:col-span-2">
 						<AutoApproveFaresField settings={settings} editable={editable} />
 					</SettingRow>
 					<SettingRow label="Claimed">
@@ -1077,6 +1101,9 @@ export function AirsideSettingsSection({
 						</ul>
 					)}
 				</div>
+				{canReadFinancials(role) ? (
+					<AirsideApiActivity companyId={carrier.company.id} />
+				) : null}
 			</div>
 		</section>
 	);

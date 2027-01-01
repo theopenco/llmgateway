@@ -50,7 +50,11 @@ export function getConfig(): AppConfig {
 			(process.env.NODE_ENV === "development"
 				? "http://localhost:3002"
 				: "https://llmgateway.io"),
-		docsUrl: process.env.DOCS_URL ?? "http://localhost:3005",
+		docsUrl:
+			process.env.DOCS_URL?.replace(/\/+$/, "") ||
+			(process.env.NODE_ENV === "development"
+				? "http://localhost:3005"
+				: "https://docs.llmgateway.io"),
 		githubUrl:
 			process.env.GITHUB_URL ?? "https://github.com/theopenco/llmgateway",
 		discordUrl: process.env.DISCORD_URL ?? "https://llmgateway.io/discord",

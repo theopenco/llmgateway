@@ -289,6 +289,11 @@
 			"import": "./dist/routing-defaults.js",
 			"default": "./dist/routing-defaults.js"
 		},
+		"./rate-limit-headers": {
+			"types": "./dist/rate-limit-headers.d.ts",
+			"import": "./dist/rate-limit-headers.js",
+			"default": "./dist/rate-limit-headers.js"
+		},
 		"./smart-routing": {
 			"types": "./dist/smart-routing.d.ts",
 			"import": "./dist/smart-routing.js",

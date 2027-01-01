@@ -20,7 +20,7 @@ The flagship model offering exceptional performance across all tasks:
 
 **Model Identifiers**:
 
-- [`anthropic/claude-opus-4-1`](/models/claude-opus-4-1)
+- [`anthropic/claude-opus-4-1`](/models/claude-opus-4-1-20250805)
 
 **Context Window**: 200K tokens
 

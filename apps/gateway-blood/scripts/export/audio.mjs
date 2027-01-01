@@ -35,6 +35,7 @@ export function describe(mapping) {
 		music: mapping.musicGenerations === true,
 		textPrompt: mapping.speechTextPrompt === true,
 		styleMetadata: mapping.speechStyleMetadata === true,
+		instruction: mapping.speechInstruction === true ? true : undefined,
 		languages: mapping.supportedSpeechLanguages,
 		voices: (mapping.supportedVoices ?? []).map((name) => ({
 			name,

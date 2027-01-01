@@ -201,6 +201,7 @@ export const UNVERIFIED_EXEMPT_ROUTES: ExemptRoute[] = [
 		"/master-keys/:id",
 		"/sso/scim",
 		"/airside/claims/:id/provider-key",
+		"/airside/companies/:id/api-keys/:keyId",
 	].map((path) => ({ method: "DELETE", path, reason: REVOKES_KEY })),
 	...["/keys/api/:id", "/keys/provider/:id", "/master-keys/:id"].map(
 		(path) => ({

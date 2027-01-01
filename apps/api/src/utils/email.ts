@@ -1,3 +1,5 @@
+import { domainToASCII } from "node:url";
+
 import { isEmailSuppressed, isOrgOwnerEmailVerified } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -110,7 +112,9 @@ export function isReservedEmailAddress(email: string): boolean {
 		return false;
 	}
 
-	const domain = email.slice(separatorIndex + 1).toLowerCase();
+	const domain = domainToASCII(email.slice(separatorIndex + 1).trim())
+		.toLowerCase()
+		.replace(/\.$/, "");
 	const reservedDomains = [
 		"example",
 		"invalid",
@@ -146,7 +150,7 @@ export async function sendTransactionalEmail({
 	const subject = sanitizeEmailSubject(rawSubject);
 	const logFields = logAs ?? { to, subject };
 	if (process.env.NODE_ENV === "production" && isReservedEmailAddress(to)) {
-		logger.info("Skipping transactional email to reserved domain", logFields);
+		logger.info("Skipping transactional email to reserved domain", logAs);
 		return false;
 	}
 
@@ -184,8 +188,7 @@ export async function sendTransactionalEmail({
 				filename: a.filename,
 				size: a.content.length,
 			})),
-			from: fromEmail,
-			replyTo: replyToEmail,
+			...(logAs ? {} : { from: fromEmail, replyTo: replyToEmail }),
 		});
 		return false;
 	}

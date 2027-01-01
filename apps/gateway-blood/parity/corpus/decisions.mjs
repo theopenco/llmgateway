@@ -202,7 +202,7 @@ const PROVIDERS = {
 	"typesafe-alias": ["typesafe/jev-latest", ofJev()],
 	openai: [LUNA, ofLuna()],
 	azure: [`azure/${LUNA}`, ofLuna()],
-	"azure-system-one": ["microsoft-decision-1", ofJev()],
+	"azure-system-one": ["microsoft-decision-1.1", ofJev()],
 	perplexity: ["guardian-1-decider", ofJev()],
 	deepinfra: ["nemotron-3.5-decision-8b", ofJev()],
 	cloudflare: ["clef-2", ofClef()],
@@ -412,7 +412,7 @@ for (const [name, [model, answer]] of Object.entries(SEEING)) {
 }
 decide(
 	"pictures/unseen",
-	{ model: "microsoft-decision-1", ...seen(inline()) },
+	{ model: "nemotron-3.5-decision-8b", ...seen(inline()) },
 	{ upstream: silence(), expect: 400 },
 );
 decide(
@@ -761,11 +761,11 @@ pays(
 	"decides_wrong",
 	400,
 	{},
-	{ model: "microsoft-decision-1" },
+	{ model: "microsoft-decision-1.1" },
 );
 pays("no-account", "decides_wrong", 400, {}, CLEF);
 for (const [name, model, upstream] of [
-	["azure", "microsoft-decision-1", ofJev()],
+	["azure", "microsoft-decision-1.1", ofJev()],
 	["cloudflare", "clef-2", ofClef()],
 	["deepinfra", "nemotron-3.5-decision-8b", ofJev()],
 ]) {

@@ -35,6 +35,12 @@ describe("parsePublishedPrices", () => {
 					id: "bad-optional",
 					pricing: { prompt: "1e-6", completion: "2e-6", request: "free" },
 				},
+				{ id: "exponent", pricing: { prompt: "1e-100", completion: "2e-6" } },
+				{ id: "number", pricing: { prompt: 1e-100, completion: "2e-6" } },
+				{
+					id: "length",
+					pricing: { prompt: `0.${"1".repeat(39)}`, completion: "2e-6" },
+				},
 				{ pricing: { prompt: "1e-6", completion: "2e-6" } },
 			],
 		});
@@ -156,6 +162,16 @@ describe("syncAirsideCarrierPrices", () => {
 			status: "approved",
 			autoApproved: true,
 			note: MODELS_ENDPOINT_FILING_NOTE,
+			fromModelsEndpoint: true,
+			historyOldValue: {
+				inputPrice: "1e-6",
+				outputPrice: "2e-6",
+				cachedInputPrice: "1e-7",
+				requestPrice: null,
+				regionPrices: [
+					{ region: "eu", inputPrice: "5e-6", outputPrice: "6e-6" },
+				],
+			},
 			inputPrice: "0.000003",
 			outputPrice: "4e-6",
 			// Unpublished prices and regional fares carry over.

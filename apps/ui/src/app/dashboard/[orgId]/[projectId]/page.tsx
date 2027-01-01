@@ -2,7 +2,7 @@ import { HydrationBoundary, dehydrate } from "@tanstack/react-query";
 import { redirect } from "next/navigation";
 
 import { DashboardClient } from "@/components/dashboard/dashboard-client";
-import { getOrganizations, getUserMe } from "@/lib/server-api";
+import { getOrganizations, getOrgProjects, getUserMe } from "@/lib/server-api";
 import { createServerQuery } from "@/lib/server-query";
 import { getTimeZonePreference } from "@/lib/timezone-server";
 
@@ -21,10 +21,11 @@ export default async function Dashboard({
 		signup_method?: string | string[];
 	}>;
 }) {
-	const [{ orgId, projectId }, orgsData, userData] = await Promise.all([
-		params,
+	const { orgId, projectId } = await params;
+	const [orgsData, userData, projectsData] = await Promise.all([
 		getOrganizations(),
 		getUserMe(),
+		getOrgProjects(orgId),
 	]);
 
 	const searchParamsData = await searchParams;
@@ -39,9 +40,11 @@ export default async function Dashboard({
 		);
 	}
 
-	// Layouts can redirect in parallel. On a failed user lookup, leave
-	// activity to the client instead of streaming a potential 401.
-	if (!userData?.user) {
+	// Layouts render in parallel and may redirect or show the unauthorized view.
+	// Without a confirmed user and project access, leave activity to the client
+	// instead of streaming a 401 or 403.
+	const hasProject = projectsData?.projects.some((p) => p.id === projectId);
+	if (!userData?.user || !hasProject) {
 		return <DashboardClient />;
 	}
 

@@ -32,5 +32,14 @@ export function queryErrorForLog(error: DrizzleQueryError) {
 	};
 }
 
+/** An unexpected error as the server log may keep it. */
+export function loggableError(error: unknown) {
+	return error instanceof DrizzleQueryError
+		? queryErrorForLog(error)
+		: error instanceof Error
+			? error
+			: new Error(String(error));
+}
+
 /** Its message is for the admin who asked: the server log gets its class only. */
 export class AdminOnlyHTTPException extends HTTPException {}

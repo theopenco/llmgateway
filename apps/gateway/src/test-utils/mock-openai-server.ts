@@ -2510,6 +2510,14 @@ mockOpenAIServer.post(
 				},
 			],
 		};
+		if (body.model === "qwen-audio-4-asr") {
+			return c.json({
+				sentence,
+				text: "Hello world. ",
+				usage: { duration: 2, input_tokens: 0, output_tokens: 0 },
+				request_id: "mock-dashscope-asr-request-id",
+			});
+		}
 		return c.json({
 			output: {
 				sentence,

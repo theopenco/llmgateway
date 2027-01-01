@@ -33,6 +33,9 @@ export const quantizationValue = z.enum([
 	"fp32",
 ]);
 
+/** A positive number that fits its `integer` column. */
+export const positiveInteger = z.number().int().positive().max(2_147_483_647);
+
 /** Non-price fields a carrier may change on a listing. On an active listing
  *  the diff is filed for admin approval instead of applied. */
 export const airsideModelMetadataSchema = z.object({
@@ -40,8 +43,8 @@ export const airsideModelMetadataSchema = z.object({
 	displayName: z.string().max(200).nullish(),
 	description: z.string().max(2000).nullish(),
 	family: z.string().min(1).max(100).optional(),
-	contextSize: z.number().int().positive().nullish(),
-	maxOutput: z.number().int().positive().nullish(),
+	contextSize: positiveInteger.nullish(),
+	maxOutput: positiveInteger.nullish(),
 	streaming: z.boolean().optional(),
 	vision: z.boolean().optional(),
 	audio: z.boolean().optional(),
@@ -59,8 +62,8 @@ export const airsideModelMetadataSchema = z.object({
 	reasoningMaxTokens: z.boolean().optional(),
 	webSearch: z.boolean().optional(),
 	reasoningEfforts: reasoningEffortsValue.nullish(),
-	maxRpm: z.number().int().positive().nullish(),
-	maxRpd: z.number().int().positive().nullish(),
+	maxRpm: positiveInteger.nullish(),
+	maxRpd: positiveInteger.nullish(),
 	rateLimitScope: z.enum(["global", "per_org"]).optional(),
 	rateLimitMode: z.enum(["strict", "soft"]).optional(),
 });
@@ -107,4 +110,15 @@ export function currentMetadataFor(
 		current[key] = row[key];
 	}
 	return current as AirsideModelMetadataChanges;
+}
+
+export function listingMetadataSnapshot(
+	row: DraftModelRow,
+): AirsideModelMetadataChanges {
+	return Object.fromEntries(
+		airsideModelMetadataSchema
+			.keyof()
+			.options.filter((key) => key !== "family" || row.family !== null)
+			.map((key) => [key, row[key]]),
+	) as AirsideModelMetadataChanges;
 }

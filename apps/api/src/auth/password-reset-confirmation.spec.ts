@@ -477,7 +477,10 @@ describe("sign-in methods after a password reset", () => {
 		},
 	);
 
-	test("an account whose address was confirmed before keeps them", async () => {
+	// A device code approved by a revoked session must not mint a new one.
+	const keptMethods = allMethods.filter((method) => method !== "device");
+
+	test("an account whose address was confirmed before keeps them, but not device codes", async () => {
 		await db
 			.update(tables.user)
 			.set({ emailVerified: true })
@@ -485,10 +488,12 @@ describe("sign-in methods after a password reset", () => {
 
 		expect((await reset(await requestLink())).status).toBe(200);
 
-		expect(await signInMethods()).toEqual(allMethods);
+		expect(await signInMethods()).toEqual(keptMethods);
 		expect(await sessionUser()).toBeNull();
 		expect((await signInWithPasskey()).status).toBe(200);
-		expect((await signInDevice(deviceCode)).status).toBe(200);
+		const device = await signInDevice(deviceCode);
+		expect(device.status).toBe(400);
+		expect(await device.json()).toMatchObject({ error: "invalid_grant" });
 		const sso = await signInWithSso(otherProviderId);
 		expect(sso.headers.get("location")).toBe("http://localhost:3002/dashboard");
 	});
@@ -503,7 +508,7 @@ describe("sign-in methods after a password reset", () => {
 		expect((await reset(token)).status).toBe(200);
 
 		expect(await isConfirmed()).toBe(false);
-		expect(await signInMethods()).toEqual(allMethods);
+		expect(await signInMethods()).toEqual(keptMethods);
 	});
 
 	test("methods added after the reset stay after another reset", async () => {

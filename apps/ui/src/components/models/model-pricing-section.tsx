@@ -11,7 +11,7 @@ import {
 } from "@/lib/components/table";
 import {
 	comparisonPath,
-	featuredComparisonsForModel,
+	comparisonsForModel,
 	formatUsd,
 	workloadCost,
 } from "@/lib/model-comparisons";
@@ -50,7 +50,7 @@ export function ModelPricingSection({
 	if (!cheapest) {
 		return null;
 	}
-	const comparisons = featuredComparisonsForModel(modelId);
+	const comparisons = comparisonsForModel(modelId);
 	const cachedPrices = rows
 		.map((row) => row.cachedInputPrice)
 		.filter((price): price is number => price !== null);

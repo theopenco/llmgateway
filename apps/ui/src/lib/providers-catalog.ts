@@ -1,10 +1,12 @@
 import {
 	applyDeclaredCompliance,
+	getProviderCountries,
 	getProviderDefinition,
 	models as modelDefinitions,
 	providers as providerDefinitions,
 	type ModelDefinition,
 } from "@llmgateway/models";
+import { COUNTRY_CODES } from "@llmgateway/shared/airside-billing-details";
 import {
 	isMappingDeactivated,
 	isPublicDirectoryProvider,
@@ -107,12 +109,14 @@ function carrierProfile(
 ): Omit<DirectoryProvider, "modelsCount"> {
 	const profile = provider.airsideProfile;
 	const policy = profile?.dataPolicy;
+	const headquarters = profile?.headquarters ?? null;
 	return {
 		id: provider.id,
 		name: provider.name ?? provider.id,
 		description:
 			provider.description === "(empty)" ? null : provider.description,
-		headquarters: profile?.headquarters ?? null,
+		headquarters:
+			headquarters && COUNTRY_CODES.has(headquarters) ? headquarters : null,
 		website: profile?.website ?? provider.website,
 		dataPolicy: policy
 			? { ...policy, soc2: policy.soc2 === 0 ? null : policy.soc2 }
@@ -163,6 +167,40 @@ export function buildProviderDirectory(
 		}
 	}
 	return { providers, modelCount: modelIds.size };
+}
+
+/** Countries with a provider in the live directory. Country pages, their
+ * metadata, their links and the sitemap all use this set. */
+export function liveProviderCountries(
+	apiProviders: ApiProvider[],
+	apiModels: DirectoryModel[],
+) {
+	return getProviderCountries(
+		buildProviderDirectory(apiProviders, apiModels).providers,
+	);
+}
+
+// Not providers anyone can open: both pages redirect (see next.config.ts).
+const PLACEHOLDER_PROVIDER_IDS = new Set<string>(["llmgateway", "custom"]);
+
+/** Provider pages in the sitemap: every catalogue provider that has a page,
+ * also when the directory leaves it out (no active model, or not self-serve),
+ * because the page stays up and may already rank. A carrier known only from
+ * Airside is in while the live directory lists it. */
+export function indexableProviderIds(
+	apiProviders: ApiProvider[],
+	apiModels: DirectoryModel[],
+): string[] {
+	return Array.from(
+		new Set<string>([
+			...providerDefinitions
+				.map((provider) => provider.id)
+				.filter((id) => !PLACEHOLDER_PROVIDER_IDS.has(id)),
+			...buildProviderDirectory(apiProviders, apiModels).providers.map(
+				(provider) => provider.id,
+			),
+		]),
+	);
 }
 
 /** Carrier-uploaded marks per provider: square icon first, wordmark as fallback. */

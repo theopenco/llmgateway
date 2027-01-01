@@ -11,6 +11,7 @@ import {
 } from "@llmgateway/actions";
 import {
 	assertSafeUserUrl,
+	isProviderHostnameLabel,
 	isProviderUrlGuardEnabled,
 	isRefusedUrlError,
 	REFUSED_URL_MESSAGE,
@@ -45,6 +46,45 @@ export interface UpstreamConnectOptions {
 export interface UpstreamTarget {
 	url: string;
 	headers: Record<string, string>;
+}
+
+const ALIBABA_LIVE_REGION = "singapore";
+
+/** Whether an organization's own Alibaba key reaches Qwen-Audio-Live. */
+export function alibabaKeyServesLive(
+	key: Pick<NonNullable<RealtimePreflightResult["providerKey"]>, "options">,
+): boolean {
+	const { alibaba_region: region, alibaba_workspace_id: workspaceId } =
+		key.options ?? {};
+	return (
+		(!region || region === ALIBABA_LIVE_REGION) &&
+		Boolean(workspaceId && isProviderHostnameLabel(workspaceId))
+	);
+}
+
+/**
+ * Qwen-Audio-Live is served only by the workspace's own host, never by the
+ * shared DashScope one. Sessions run in Singapore, the region the catalogue
+ * prices.
+ */
+function getAlibabaLiveBaseUrl(preflight: RealtimePreflightResult): string {
+	const { providerKey, managedKey, configIndex, envVariant } = preflight;
+	const workspaceId = providerKey
+		? providerKey.options?.alibaba_workspace_id
+		: getCredentialSetting(
+				"alibaba",
+				"workspaceId",
+				{ managedKey },
+				{ configIndex, variant: envVariant },
+			);
+	if (!workspaceId || !isProviderHostnameLabel(workspaceId)) {
+		throw new RealtimeConnectError(
+			providerKey ? 400 : 500,
+			"upstream_config_missing",
+			"Alibaba requires a workspace ID on the provider key for live sessions.",
+		);
+	}
+	return `https://${workspaceId}.ap-southeast-1.maas.aliyuncs.com`;
 }
 
 /**
@@ -109,6 +149,14 @@ export function resolveUpstreamTarget(
 			headers: {
 				Authorization: `Bearer ${preflight.upstreamToken}`,
 			},
+		};
+	}
+
+	if (providerId === "alibaba") {
+		const baseUrl = credentialBaseUrl ?? getAlibabaLiveBaseUrl(preflight);
+		return {
+			url: `${baseUrl.replace(/^http/, "ws")}/api-ws/v1/live?model=${encodeURIComponent(preflight.match.mapping.externalId)}`,
+			headers: { Authorization: `Bearer ${preflight.upstreamToken}` },
 		};
 	}
 

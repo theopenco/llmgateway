@@ -1,9 +1,12 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
+import { listAirsideApprovalHistory } from "@/lib/airside-approval-history.js";
+import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser } from "@/testing.js";
+import * as discord from "@/utils/discord.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 
 const originalAdminEmails = process.env.ADMIN_FULL_ACCESS_EMAILS;
 const originalViewerEmails = process.env.ADMIN_VIEWER_EMAILS;
@@ -69,14 +72,19 @@ describe("Airworthy certification", () => {
 	const certify = (
 		attested: Record<string, unknown> = REVIEWED,
 		auditReportIds?: string[],
+		previousCertificateId?: string,
+		claimId = CLAIM_ID,
+		previousCertificateStatus?: "active" | "revoked",
 	) =>
-		app.request(`/admin/airside/claims/${CLAIM_ID}/certification`, {
+		app.request(`/admin/airside/claims/${claimId}/certification`, {
 			method: "POST",
 			headers: { Cookie: cookie, "Content-Type": "application/json" },
 			body: JSON.stringify({
 				reviewNote: "DPA, registry extract and SOC 2 report",
 				attested,
 				auditReportIds,
+				previousCertificateId,
+				previousCertificateStatus,
 			}),
 		});
 
@@ -194,6 +202,29 @@ describe("Airworthy certification", () => {
 			certificateNumber: carrier.certification?.certificateNumber,
 			attested: { headquarters: "NL", apiTraining: false, soc2: 2 },
 		});
+
+		expect((await revoke(carrier.certification!.id)).status).toBe(200);
+		const { items } = await listAirsideApprovalHistory(COMPANY_ID, {
+			type: "certification",
+		});
+		expect(items).toHaveLength(2);
+		expect(items).toEqual(
+			expect.arrayContaining(
+				["approved", "revoked"].map((status) =>
+					expect.objectContaining({
+						status,
+						decidedAt: expect.any(String),
+						decidedBy: "LLM Gateway",
+						requestedAt: null,
+						requestedBy: "LLM Gateway",
+						note: null,
+					}),
+				),
+			),
+		);
+		expect(JSON.stringify(items)).not.toMatch(
+			/admin@example.com|registry extract|Retention claim withdrawn/,
+		);
 	});
 
 	test("refuses to certify values the reviewer never saw", async () => {
@@ -225,6 +256,129 @@ describe("Airworthy certification", () => {
 		}
 		expect((await adminCarrier())?.certification).toBeNull();
 		expect((await certify(REVIEWED, ["report-2026"])).status).toBe(200);
+	});
+
+	test("keeps a legacy upload's identity and date on first issue, not on renewal", async () => {
+		await fileReport("legacy");
+		const uploads = () =>
+			listAirsideApprovalHistory(COMPANY_ID, { type: "audit_report" });
+		const [before] = (await uploads()).items;
+		expect(before).toMatchObject({
+			requestedBy: null,
+			requestedAt: expect.any(String),
+			newValue: { reportType: "soc2_type2" },
+		});
+		const issued = await certify(REVIEWED, ["legacy"]);
+		const { carrier } = (await issued.json()) as { carrier: Carrier };
+		expect(
+			(await certify(REVIEWED, ["legacy"], carrier.certification!.id)).status,
+		).toBe(200);
+		expect((await uploads()).items).toMatchObject([
+			{ id: before.id, requestedAt: before.requestedAt },
+		]);
+		const { items } = await listAirsideApprovalHistory(COMPANY_ID, {
+			type: "certification",
+			status: "approved",
+		});
+		expect(items).toMatchObject([
+			{ requestedAt: null },
+			{ requestedAt: before.requestedAt, requestedBy: null },
+		]);
+	});
+
+	test("only the next review sees a report queued behind issuance", async () => {
+		vi.spyOn(discord, "notifyAirsideFiling").mockResolvedValue(undefined);
+		await db
+			.insert(tables.providerCompanyMember)
+			.values({ providerCompanyId: COMPANY_ID, userId: "test-user-id" });
+		const running: (Response | Promise<Response>)[] = [];
+		const waitForLock = (count: number) =>
+			vi.waitUntil(
+				async () => {
+					const { rows } = await db.execute<{ count: number }>(sql`
+						SELECT count(*)::int AS count FROM pg_stat_activity
+						WHERE datname = current_database() AND wait_event_type = 'Lock'
+					`);
+					return rows[0].count >= count;
+				},
+				{ timeout: 5000 },
+			);
+		try {
+			await db.transaction(async (tx) => {
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, CLAIM_ID))
+					.for("update");
+				running.push(certify());
+				await waitForLock(1);
+				process.env.ADMIN_FULL_ACCESS_EMAILS = "";
+				running.push(
+					app.request(`/airside/claims/${CLAIM_ID}/profile`, {
+						method: "PATCH",
+						headers: { Cookie: cookie, "Content-Type": "application/json" },
+						body: JSON.stringify({
+							auditReports: {
+								soc2_type2: {
+									fileName: "report.pdf",
+									contentBase64: buildPdf([["Renewal"]]).toString("base64"),
+								},
+							},
+						}),
+					}),
+				);
+				await waitForLock(2);
+			});
+			const [issued, uploaded] = await Promise.all(running);
+			expect([issued.status, uploaded.status]).toEqual([200, 200]);
+			const first = (await issued.json()).carrier.certification;
+			const [report] = (await uploaded.json()).claim.auditReports;
+			process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+			const renewed = await certify(REVIEWED, [report.id], first.id);
+			expect(renewed.status).toBe(200);
+			const second = (await renewed.json()).carrier.certification;
+			process.env.ADMIN_FULL_ACCESS_EMAILS = "";
+			const { items } = await listAirsideApprovalHistory(COMPANY_ID, {
+				type: "certification",
+				status: "approved",
+			});
+			expect(items).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						id: `certificate:${first.id}`,
+						requestedAt: null,
+					}),
+					expect.objectContaining({
+						id: `certificate:${second.id}`,
+						requestedBy: "Test User",
+						requestedAt: report.uploadedAt.replace("Z", "000Z"),
+					}),
+				]),
+			);
+		} finally {
+			await Promise.allSettled(running);
+			vi.restoreAllMocks();
+		}
+	}, 15000);
+
+	test("recognizes a replacement after the same company reclaims its provider", async () => {
+		expect((await certify()).status).toBe(200);
+		const [previous] = await db
+			.update(tables.providerClaim)
+			.set({ status: "revoked" })
+			.where(eq(tables.providerClaim.id, CLAIM_ID))
+			.returning();
+		const [current] = await db
+			.insert(tables.providerClaim)
+			.values({ ...previous, id: undefined, status: "active" })
+			.returning();
+		expect((await certify(REVIEWED, [], undefined, current.id)).status).toBe(
+			200,
+		);
+		expect(
+			(await listAirsideApprovalHistory(COMPANY_ID, { status: "superseded" }))
+				.items,
+		).toHaveLength(1);
 	});
 
 	test("hides the stamp once the carrier changes an attested claim", async () => {
@@ -293,10 +447,20 @@ describe("Airworthy certification", () => {
 	});
 
 	test("re-certifying supersedes the previous certificate", async () => {
+		const count = () =>
+			db.$count(
+				tables.providerCertification,
+				eq(tables.providerCertification.providerClaimId, CLAIM_ID),
+			);
 		const first = ((await (await certify()).json()) as { carrier: Carrier })
 			.carrier.certification;
-		const second = ((await (await certify()).json()) as { carrier: Carrier })
+		expect((await certify()).status).toBe(409);
+		expect(await count()).toBe(1);
+		const renew = () => certify(REVIEWED, [], first!.id);
+		const second = ((await (await renew()).json()) as { carrier: Carrier })
 			.carrier;
+		expect((await renew()).status).toBe(409);
+		expect(await count()).toBe(2);
 
 		expect(second.certification?.certificateNumber).not.toBe(
 			first?.certificateNumber,
@@ -311,6 +475,68 @@ describe("Airworthy certification", () => {
 			where: { providerId: { eq: CARRIER_ID }, status: { eq: "active" } },
 		});
 		expect(active).toHaveLength(1);
+		const history = (status: "superseded" | "revoked") =>
+			listAirsideApprovalHistory(COMPANY_ID, { type: "certification", status });
+		expect((await history("revoked")).items).toEqual([]);
+		expect((await history("superseded")).items).toMatchObject([
+			{
+				id: `certificate-revoked:${first!.id}`,
+				oldValue: { certificate: first!.certificateNumber },
+				newValue: { status: "superseded" },
+				note: null,
+			},
+		]);
+		expect((await revoke(second.certification!.id)).status).toBe(200);
+		expect((await history("revoked")).items).toMatchObject([
+			{
+				oldValue: { certificate: second.certification!.certificateNumber },
+				newValue: { status: "revoked" },
+			},
+		]);
+	});
+
+	test("a renewal opened before revocation cannot put the stamp back", async () => {
+		await fileReport("unchanged");
+		const issued = await certify(REVIEWED, ["unchanged"]);
+		const { carrier } = (await issued.json()) as { carrier: Carrier };
+		const previous = carrier.certification!.id;
+		const renew = () => certify(REVIEWED, ["unchanged"], previous);
+		expect((await revoke(previous)).status).toBe(200);
+		expect((await renew()).status).toBe(409);
+		expect((await adminCarrier())?.certification).toBeNull();
+		expect(await publicCertificate()).toBeNull();
+		const fresh = await certify(
+			REVIEWED,
+			["unchanged"],
+			previous,
+			CLAIM_ID,
+			"revoked",
+		);
+		expect(fresh.status).toBe(200);
+		expect((await adminCarrier())?.certification?.id).not.toBe(previous);
+	});
+
+	test("rejects a stale review when the newer revoked certificate was issued on a slower clock", async () => {
+		expect((await certify()).status).toBe(200);
+		const first = (await adminCarrier())!.certification!;
+		expect((await revoke(first.id)).status).toBe(200);
+		const submitReview = () =>
+			certify(REVIEWED, [], first.id, CLAIM_ID, "revoked");
+
+		try {
+			vi.setSystemTime(new Date(Date.now() - 60_000));
+			expect((await submitReview()).status).toBe(200);
+		} finally {
+			vi.useRealTimers();
+		}
+		const second = (await adminCarrier())!.certification!;
+		const revoked = await revoke(second.id);
+		expect(revoked.status).toBe(200);
+		const { carrier } = (await revoked.json()) as { carrier: Carrier };
+		const latest = { id: second.id, status: "revoked" };
+		expect.soft(carrier.history[0]).toMatchObject(latest);
+		expect.soft((await adminCarrier())?.history[0]).toMatchObject(latest);
+		expect((await submitReview()).status).toBe(409);
 	});
 
 	test("revoking removes the stamp, and a second revoke conflicts", async () => {

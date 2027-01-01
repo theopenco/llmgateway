@@ -103,9 +103,9 @@ The models page got a major upgrade:
 
 ### GLM-4.7 Family
 
-The latest GLM models are now available across multiple providers:
+The latest GLM models are now available across multiple providers. GLM-4.7 Flash has since been retired. For an active alternative, see [GLM-4.7 FlashX](/models/glm-4.7-flashx).
 
-**[zai/glm-4.7-flash](/models/glm-4.7-flash/zai)** — fast and efficient
+**zai/glm-4.7-flash**: fast and efficient
 
 ```
 zai/glm-4.7-flash
@@ -129,7 +129,7 @@ cerebras/glm-4.7
 
 **[Try in Playground](https://lounge.llmgateway.io/?model=cerebras/glm-4.7)**
 
-**[novita/glm-4.7-flash](/models/glm-4.7-flash/novita)** — cost-effective option
+**novita/glm-4.7-flash**: cost-effective option
 
 ```
 novita/glm-4.7-flash
@@ -151,13 +151,13 @@ zai/cogview-4
 zai/glm-image
 ```
 
-**[bytedance/seedream-4.0](/models/seedream-4.0/bytedance)** — high-quality image synthesis
+**[bytedance/seedream-4.0](/models/seedream-4-0/bytedance)** — high-quality image synthesis
 
 ```
 bytedance/seedream-4.0
 ```
 
-**[bytedance/seedream-4.5](/models/seedream-4.5/bytedance)** — high-quality image synthesis
+**[bytedance/seedream-4.5](/models/seedream-4-5/bytedance)** — high-quality image synthesis
 
 ```
 bytedance/seedream-4.5

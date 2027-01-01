@@ -4,6 +4,8 @@ import { HTTPException } from "hono/http-exception";
 import { db, eq, tables } from "@llmgateway/db";
 import { models as catalogueModels } from "@llmgateway/models";
 
+import { AirsideError } from "./airside-errors.js";
+
 import type { CatalogueTransaction } from "@llmgateway/actions";
 import type { ModelDefinition } from "@llmgateway/models";
 
@@ -58,9 +60,10 @@ export async function assertListingKind(
 		const catalogueDecisions =
 			catalogueModel.output?.includes("decision") ?? false;
 		if (catalogueDecisions !== decisions) {
-			throw new HTTPException(409, {
-				message: `${modelName} is ${kindLabel(catalogueDecisions)} in the LLM Gateway catalogue and cannot be listed as ${kindLabel(decisions)}.`,
-			});
+			throw new AirsideError(
+				"model_kind_mismatch",
+				`${modelName} is ${kindLabel(catalogueDecisions)} in the LLM Gateway catalogue and cannot be listed as ${kindLabel(decisions)}.`,
+			);
 		}
 	}
 	// Only listings in service fix a model's kind; drafts are checked again
@@ -88,9 +91,10 @@ export async function assertListingKind(
 		(listing) => listing.status === "active" && listing.decisions !== decisions,
 	);
 	if (conflicting) {
-		throw new HTTPException(409, {
-			message: `${modelName} is already listed as ${kindLabel(!decisions)} and cannot be listed as ${kindLabel(decisions)}.`,
-		});
+		throw new AirsideError(
+			"model_kind_mismatch",
+			`${modelName} is already listed as ${kindLabel(!decisions)} and cannot be listed as ${kindLabel(decisions)}.`,
+		);
 	}
 }
 
@@ -159,10 +163,11 @@ export function assertDecisionPricing(
 		return;
 	}
 	if (!new Decimal(pricing.outputPrice).isZero()) {
-		throw new HTTPException(400, {
-			message:
-				"Decision models are billed on input tokens only — file an output price of 0.",
-		});
+		throw new AirsideError(
+			"invalid_request",
+			"Decision models are billed on input tokens only. Send an output price of 0.",
+			"Decision models are billed on input tokens only — file an output price of 0.",
+		);
 	}
 	if (pricing.cachedInputPrice) {
 		throw new HTTPException(400, {
@@ -170,9 +175,11 @@ export function assertDecisionPricing(
 		});
 	}
 	if (pricing.regionPrices?.length) {
-		throw new HTTPException(400, {
-			message: "Decision models take one fare; regional fares do not apply.",
-		});
+		throw new AirsideError(
+			"invalid_request",
+			"Decision models take one price. Leave out `regions`.",
+			"Decision models take one fare; regional fares do not apply.",
+		);
 	}
 }
 

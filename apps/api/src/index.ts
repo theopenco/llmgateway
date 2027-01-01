@@ -8,16 +8,17 @@ import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { airsideApiErrorResponse } from "@/lib/airside-api-middleware.js";
 import {
 	AdminOnlyHTTPException,
 	errorClass,
-	queryErrorForLog,
+	loggableError,
 	withoutAddresses,
 } from "@/lib/log-safe.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import { withRefusedUrlContext } from "@llmgateway/actions";
-import { db, DrizzleQueryError } from "@llmgateway/db";
+import { db } from "@llmgateway/db";
 import {
 	createHonoRequestLogger,
 	createRequestLifecycleMiddleware,
@@ -35,6 +36,7 @@ import { authHandler } from "./auth/handler.js";
 import { EmailNotVerifiedError } from "./lib/unverified-account-gate.js";
 import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
+import { mountAirsideMcp } from "./routes/airside-mcp.js";
 import { beacon } from "./routes/beacon.js";
 import { channelCommands } from "./routes/channel-commands.js";
 import { cliSkills } from "./routes/cli-skills.js";
@@ -74,6 +76,7 @@ import { publicUnsubscribe } from "./routes/public-unsubscribe.js";
 import { publicUsageReport } from "./routes/public-usage-report.js";
 import { referral } from "./routes/referral.js";
 import { scim } from "./routes/scim.js";
+import { v1Airside } from "./routes/v1-airside.js";
 import { v1Master } from "./routes/v1-master.js";
 import { stripeRoutes } from "./stripe.js";
 
@@ -159,6 +162,10 @@ app.use("*", requestBodyMiddleware);
 app.use("*", (c, next) => withRefusedUrlContext({ route: c.req.path }, next));
 
 app.onError((error, c) => {
+	if (/^\/v1\/airside(\/|$)/.test(c.req.path)) {
+		return airsideApiErrorResponse(error, c);
+	}
+
 	if (error instanceof HTTPException) {
 		const status = error.status;
 
@@ -281,14 +288,7 @@ app.onError((error, c) => {
 	}
 
 	// For any other errors (non-HTTPException), return 500 Internal Server Error
-	logger.error(
-		"Unhandled error",
-		error instanceof DrizzleQueryError
-			? queryErrorForLog(error)
-			: error instanceof Error
-				? error
-				: new Error(String(error)),
-	);
+	logger.error("Unhandled error", loggableError(error));
 	return c.json(
 		{
 			error: true,
@@ -412,6 +412,8 @@ app.route("/", authHandler);
 app.route("/", emailChange);
 
 app.route("/v1/master", v1Master);
+mountAirsideMcp(app);
+app.route("/v1/airside", v1Airside);
 app.route("/mcp", mcp);
 
 app.route("/v1", platformSessions);

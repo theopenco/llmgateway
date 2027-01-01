@@ -261,6 +261,15 @@ export interface RealtimeServer {
 	closeAll: (code: number, reason: string) => void;
 }
 
+/** Whether a Live model speaks Alibaba's protocol, which Blood does not yet. */
+function speaksQwenLive(requestedModel: string | undefined): boolean {
+	return (
+		requestedModel !== undefined &&
+		findRealtimeMapping(requestedModel, undefined, "live")?.mapping
+			.providerId === "alibaba"
+	);
+}
+
 /**
  * Attach the /v1/realtime WebSocket upgrade handler to an HTTP server.
  * Authentication, catalogue resolution, credit checks, concurrency leases and
@@ -365,7 +374,7 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 
 			// Before anything is refused, counted or logged: the Blood gateway does
 			// all of it for the organizations it serves.
-			if (bloodGateway?.active) {
+			if (bloodGateway?.active && !(live && speaksQwenLive(requestedModel))) {
 				const upstream = await connectToBlood(bloodGateway, req, live);
 				if (upstream && accepting) {
 					upgraded = true;

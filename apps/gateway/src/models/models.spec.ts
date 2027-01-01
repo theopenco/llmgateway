@@ -105,7 +105,7 @@ describe("Models API", () => {
 
 	// Claude Code populates its /model picker from GET /v1/models?limit=1000 when
 	// CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1. It reads `id` and the optional
-	// `display_name` off each `data` entry and drops ids that don't start with
+	// `display_name` off each `data` entry and drops ids that don't contain
 	// "claude"/"anthropic", so our Claude models must keep carrying a label.
 	test("GET /v1/models serves the Claude Code gateway discovery contract", async () => {
 		const res = await app.request("/v1/models?limit=1000");

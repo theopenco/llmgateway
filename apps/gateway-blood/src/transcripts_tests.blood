@@ -146,7 +146,7 @@ test "paths, headers and types are TypeScript's" {
 test "answers are read like in TypeScript" {
     provide { std.sys.Host } {
         let answers = cells(golden("answers")?)
-        assert answers.len() == 570
+        assert answers.len() == 572
         for answer in answers {
             let case = cells(answer)
             let provider = text(case[0])

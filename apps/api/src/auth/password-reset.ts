@@ -14,7 +14,7 @@ import {
 	verifyEmail,
 } from "better-auth/api";
 
-import { confirmAddress } from "@/auth/confirm-address.js";
+import { confirmAddress, removeDeviceCodes } from "@/auth/confirm-address.js";
 import { createAuthDatabase, type AuthDatabase } from "@/auth/database.js";
 import { isConfirmedByPasswordReset } from "@/lib/email-confirmed.js";
 
@@ -323,7 +323,7 @@ export function serializedPasswordReset({
 					const result = await withUserTransaction(
 						ctx.context.session.user.id,
 						context,
-						async () => {
+						async (database) => {
 							const session = await ctx.context.internalAdapter.findSession(
 								ctx.context.session.session.token,
 							);
@@ -336,13 +336,16 @@ export function serializedPasswordReset({
 									message: "The authenticated session is no longer current",
 								});
 							}
-							return await changePassword({
+							const changed = await changePassword({
 								...ctx,
 								context,
 								asResponse: false,
 								returnHeaders: true,
 								returnStatus: false,
 							});
+							// It revokes the other sessions, and with them their device codes.
+							await removeDeviceCodes(database, session.user.id);
+							return changed;
 						},
 					);
 					if (newSession) {
@@ -439,6 +442,8 @@ export function serializedPasswordReset({
 								returnStatus: false,
 							});
 							if (token && verification) {
+								// The reset revokes every session, and with them their device codes.
+								await removeDeviceCodes(database, verification.value);
 								confirmed = await confirmMailedAddress(database, {
 									id: verification.id,
 									userId: verification.value,

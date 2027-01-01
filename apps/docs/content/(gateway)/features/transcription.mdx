@@ -32,9 +32,10 @@ Most transcription models are billed per hour of input audio, against the
 duration reported by the provider. Google AI Studio models are billed per token
 instead (input audio and text, plus output text); their `usage` reports
 `type: "tokens"` with the token counts, and `duration` is derived from the
-metered audio tokens. Alibaba Qwen-Audio-ASR is also billed per input and
-output token, and reports the processed `duration` in whole seconds. It
-accepts recordings up to 5 minutes. Groq bills every request as at least 10
+metered audio tokens. Alibaba Qwen-Audio-3.1-ASR is also billed per input and
+output token, while Qwen-Audio-4-ASR is billed per second of audio, silence
+included. Both report the processed `duration` in whole seconds and accept
+recordings up to 5 minutes. Groq bills every request as at least 10
 seconds of audio. Mistral Voxtral models are billed on the whole seconds of
 audio Mistral meters, which is also the reported `duration`. See the
 [models page](https://llmgateway.io/models) for available models and their

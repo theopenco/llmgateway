@@ -210,6 +210,16 @@ export function publicModelDefinition(
 	return merged.providers.length > 0 ? merged : null;
 }
 
+/** Models whose /models/{id} page renders. The timeline also lists retired
+ * releases, whose page is a 404. */
+export function publicModelIds(apiModels: ApiModel[]): ReadonlySet<string> {
+	return new Set(
+		apiModels
+			.filter((model) => resolvePublicModelDefinition(model.id, apiModels))
+			.map((model) => model.id),
+	);
+}
+
 /** Public model definition from both catalogue sources. */
 export const findPublicModelDefinition = cache(async (modelId: string) => {
 	return resolvePublicModelDefinition(modelId, await fetchModels());
