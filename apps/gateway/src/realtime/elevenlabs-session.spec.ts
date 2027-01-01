@@ -282,7 +282,7 @@ describe("ElevenLabsRealtimeProxySession", () => {
 			config: {},
 		});
 		upstreamSends({ message_type: "partial_transcript", text: "Hello," });
-		// The dropped comma is not taken back, and not sent again when it returns.
+		// A revision of delivered text is not forwarded.
 		upstreamSends({ message_type: "partial_transcript", text: "Hello world." });
 		upstreamSends({
 			message_type: "partial_transcript",
@@ -307,8 +307,8 @@ describe("ElevenLabsRealtimeProxySession", () => {
 		const [, started, first, second, stopped, committed, completed] = events();
 		const itemId = started!.item_id;
 		expect(started).toMatchObject({ audio_start_ms: 0 });
-		expect(first).toMatchObject({ item_id: itemId, delta: "Hello," });
-		expect(second).toMatchObject({ item_id: itemId, delta: " world." });
+		expect(first).toMatchObject({ item_id: itemId, delta: "Hello" });
+		expect(second).toMatchObject({ item_id: itemId, delta: " world" });
 		expect(stopped).toMatchObject({ item_id: itemId, audio_end_ms: 1500 });
 		expect(committed).toMatchObject({
 			item_id: itemId,
@@ -376,10 +376,10 @@ describe("ElevenLabsRealtimeProxySession", () => {
 			async (_name, manual) => {
 				const { events, deltas } = await play(HELLO, manual);
 				expect(deltas).toEqual([
-					"Hello,",
-					" world.",
-					" How are",
-					" you doing today?",
+					"Hello",
+					" world",
+					". How are",
+					" you doing today",
 				]);
 				const spoken = events.filter((event) => "content_index" in event);
 				expect(spoken).toHaveLength(5);
@@ -395,6 +395,103 @@ describe("ElevenLabsRealtimeProxySession", () => {
 				expect(billedSeconds()).toEqual([1]);
 			},
 		);
+
+		it.each<[string, Array<[partial: string, delta: string]>]>([
+			[
+				"does not keep a full stop that goes",
+				[
+					["No.", "No"],
+					["No smoking is allowed.", " smoking is allowed"],
+				],
+			],
+			[
+				"does not keep a comma that goes",
+				[
+					["No,", "No"],
+					["No smoking is allowed.", " smoking is allowed"],
+				],
+			],
+			[
+				"waits while the punctuation at the end changes",
+				[
+					["Hello", "Hello"],
+					["Hello.", ""],
+					["Hello! ", ""],
+					["Hello", ""],
+					["Hello, world", ", world"],
+				],
+			],
+			[
+				"pauses while a sent word differs",
+				[
+					["I can go", "I can go"],
+					["I can't go today", ""],
+					["I can go today", " today"],
+				],
+			],
+			[
+				"pauses while punctuation between sent words differs",
+				[
+					["No, smoking", "No, smoking"],
+					["No smoking is", ""],
+					["No, smoking is", " is"],
+				],
+			],
+			[
+				"does not repeat words after a shorter text",
+				[
+					["no no no.", "no no no"],
+					["no", ""],
+					["no no no no", " no"],
+				],
+			],
+			[
+				"keeps numbers whole",
+				[
+					["So 10,", "So 10"],
+					["So 10,000.", ",000"],
+					["So 10,000.5", ".5"],
+				],
+			],
+			[
+				"does not depend on how long the blanks are",
+				[
+					["Hi,", "Hi"],
+					[`Hi${" ".repeat(5_000)}`, ""],
+					[`Hi${" ".repeat(5_000)}... there`, `${" ".repeat(5_000)}... there`],
+				],
+			],
+			[
+				"compares combining marks as they are",
+				[
+					["Α\u1ab0Σ,", "Α\u1ab0Σ"],
+					["α\u1ab0ς next", ""],
+					["Α\u1ab0Σ next 👩‍👩‍👧.", " next 👩‍👩‍👧"],
+				],
+			],
+			[
+				"holds dashes and punctuation of other scripts",
+				[
+					["Hello—", "Hello"],
+					["Hello 你好，", " 你好"],
+					["Hello 你好世界。", "世界"],
+				],
+			],
+			[
+				"sends unlisted symbols at once",
+				[
+					["Hello (", "Hello ("],
+					["Hello world", ""],
+				],
+			],
+		])("%s", async (_name, steps) => {
+			const { events, deltas } = await play(
+				steps.map(([partial]) => partial),
+				false,
+			);
+			expect(deltas).toEqual(steps.map(([, delta]) => delta));
+			expect(events.at(-1)).toMatchObject({ transcript: "The final text." });
+		});
 
 		it.each([
 			["after a commit", "committed_transcript"],
@@ -420,8 +517,8 @@ describe("ElevenLabsRealtimeProxySession", () => {
 			}
 			const spoken = test.events().filter((event) => "content_index" in event);
 			const turn = [
-				"Hello,",
-				" world.",
+				"Hello",
+				" world",
 				...(end === "input_audio_buffer.clear" ? [] : ["Hello world."]),
 			];
 			expect(spoken.map((event) => event.delta ?? event.transcript)).toEqual([

@@ -357,13 +357,13 @@ wss://api.llmgateway.io/v1/realtime?intent=transcription&model=scribe-v3-live
   progress or a commit awaits its transcript, the change is rejected with
   `session_update_in_progress`; wait for `.completed` and retry. Audio with no
   transcript yet is dropped, as with `input_audio_buffer.clear`.
-- Deltas only extend the text already sent, and the `.completed` transcript is
-  authoritative. When ElevenLabs revises only the punctuation or capitalization
-  around words already sent, new words keep arriving. When it changes, adds or
-  removes a word already sent, deltas pause until the live text matches again or
-  the turn completes. Text without spaces between words, such as Chinese or
-  Japanese, can pause on punctuation revisions too. Replace the live text with
-  the `.completed` transcript, which reports
+- Deltas only extend the text already sent. Common punctuation at the end of the
+  live text is held back until more words follow, because ElevenLabs often
+  revises it. When ElevenLabs revises anything already sent, including
+  punctuation between words or capitalization, deltas pause until the live text
+  matches again or the turn completes. Always replace the live text with the
+  `.completed` transcript: it is authoritative and has the final punctuation.
+  Each `.completed` event reports
   `usage: {"type": "duration", "seconds": …}`.
 - Optional ElevenLabs URL parameters: `secondary_languages`, `no_verbatim`,
   `multilang_mode`, `min_speech_duration_ms`, `min_silence_duration_ms`,

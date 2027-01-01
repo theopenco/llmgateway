@@ -11,6 +11,9 @@ priv const REAUTHORIZE_MS: i64 = 5000
 priv const LEAST_COMMIT_SECONDS: f64 = 0.3
 /// Connections may break so often in a row without a transcript.
 priv const MOST_FAILURES: u64 = 3
+/// Punctuation that ElevenLabs puts at the end of a text so far and often drops or changes once more words follow. The
+/// TypeScript gateway has the same list.
+priv const PROVISIONAL_ENDING: str = " \t\r\n.,!?;:\u{2026}-\u{2013}\u{2014}\"\u{201d}\u{bb}\u{3002}\u{ff0c}\u{3001}\u{ff01}\u{ff1f}\u{ff1b}\u{ff1a}\u{60c}\u{61f}\u{61b}\u{964}"
 
 /// Audio of the client's on its way to the provider.
 priv struct Piece {
@@ -819,8 +822,9 @@ priv fn text_of(message: gateway.value.Value, key: str) -> Option<str> {
     if gateway.value.text_at(message, key) is .Some(found) { .Some(found.to_owned()) } else { .None }
 }
 
-/// ElevenLabs sends the whole text so far and may change it. Clients of OpenAI add what they get to what they have, so only new
-/// words go on, and the finished text settles the rest.
+/// ElevenLabs sends the whole text so far and may change it. Clients of OpenAI add what they get to what they have, so only a
+/// longer text goes on, and the finished one settles the rest. Punctuation at the end waits for the words after it, so that
+/// "Hello," revised to "Hello world" is still a longer text.
 priv fn heard(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, text: str) {
     if s.item.is_none() {
         // Late words of audio that is committed already. Its transcript follows.
@@ -837,14 +841,28 @@ priv fn heard(mut s: Session, about: gateway.realtime.About, mut turn: gateway.r
         }
     }
     s.partial = text.clone()
-    let more = gateway.realtime_scribe_deltas.unsent(s.delivered, text)
-    if more.is_empty() { return }
+    if !text.starts_with(s.delivered) { return }
+    let from = s.delivered.len()
+    let end = from
+    let at = from
+    while at < text.len() {
+        let found = std.text.decode_char(text, at)
+        at += found.len
+        if !is_provisional(found.c) { end = at }
+    }
+    if end == from { return }
+    let more = text[from..end]
     let out = event(mut s, turn, "conversation.item.input_audio_transcription.delta")
     push_text(mut out, "item_id", s.item ?? "")
     out.push_str(",\"content_index\":0")
     push_text(mut out, "delta", more)
     send(mut s, mut turn, out)
     s.delivered.push(more)
+}
+
+priv fn is_provisional(c: u32) -> bool {
+    for each in PROVISIONAL_ENDING.chars() { if each == c { return true } }
+    false
 }
 
 /// The commit a finished text belongs to: the client's oldest, or one the provider made itself. None when nothing was said.
