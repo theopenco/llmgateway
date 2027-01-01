@@ -420,3 +420,30 @@ export async function fetchProvidersFromApi(
 	const result = await fetchProvidersResultFromApi(apiBackendUrl);
 	return result.ok ? result.providers : [];
 }
+
+const API_PROVIDER_KEYS = {
+	id: true,
+	createdAt: true,
+	name: true,
+	description: true,
+	cancellation: true,
+	color: true,
+	website: true,
+	announcement: true,
+	modelCardBadge: true,
+	serviceTiers: true,
+	airsideLogoUrl: true,
+	airsideIconUrl: true,
+	airsideProfile: true,
+	airsideCertification: true,
+	status: true,
+} satisfies Record<keyof ApiProvider, true>;
+
+export function toDirectoryProviders(providers: ApiProvider[]): ApiProvider[] {
+	return providers.map((provider) => ({
+		...pickKeys(provider, API_PROVIDER_KEYS),
+		airsideLogoUrl: provider.airsideIconUrl
+			? null
+			: (provider.airsideLogoUrl ?? null),
+	}));
+}

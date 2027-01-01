@@ -3,7 +3,7 @@ import { Suspense } from "react";
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { AllModels } from "@/components/models/all-models";
-import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { fetchDirectoryProviders, fetchModels } from "@/lib/fetch-models";
 
 export const metadata = {
 	title: "Embedding Models - AI Text Embeddings",
@@ -20,7 +20,7 @@ export const metadata = {
 export default async function EmbeddingModelsPage() {
 	const [models, providers] = await Promise.all([
 		fetchModels(),
-		fetchProviders(),
+		fetchDirectoryProviders(),
 	]);
 
 	return (

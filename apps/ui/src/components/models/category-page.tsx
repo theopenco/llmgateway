@@ -8,7 +8,7 @@ import { CategorySeoContent } from "@/components/models/category-seo-content";
 import { JsonLd } from "@/components/seo/json-ld";
 import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
 import { isLiveApiMapping } from "@/lib/eu-models";
-import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { fetchDirectoryProviders, fetchModels } from "@/lib/fetch-models";
 import {
 	modelCategoryContent,
 	type ModelCategorySlug,
@@ -52,7 +52,7 @@ export async function ModelCategoryPage({ slug }: { slug: ModelCategorySlug }) {
 	const content = modelCategoryContent[slug];
 	const [models, providers, stats] = await Promise.all([
 		fetchModels(),
-		fetchProviders(),
+		fetchDirectoryProviders(),
 		fetchServerData<ModelStats>("GET", "/public/models/stats", {
 			params: { query: { window: RANKING_WINDOW } },
 		}),

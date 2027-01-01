@@ -2,7 +2,13 @@ import { Buffer } from "node:buffer";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { fetchModelsFromApi, fetchModelsResponseFromApi } from "./api-types";
+import {
+	fetchModelsFromApi,
+	fetchModelsResponseFromApi,
+	toDirectoryProviders,
+} from "./api-types";
+
+import type { ApiProvider } from "./api-types";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -73,5 +79,48 @@ describe("fetchModelsFromApi", () => {
 				status: "active",
 			},
 		]);
+	});
+});
+
+describe("toDirectoryProviders", () => {
+	const base: ApiProvider = {
+		id: "spec-provider",
+		createdAt: "2026-01-01T00:00:00.000Z",
+		name: "Spec Provider",
+		description: null,
+		cancellation: null,
+		color: null,
+		website: null,
+		announcement: null,
+		status: "active",
+	};
+
+	it("ships the icon as the only mark and drops undeclared fields", () => {
+		const [provider] = toDirectoryProviders([
+			{
+				...base,
+				airsideLogoUrl: "data:image/svg+xml;base64,TE9HTw==",
+				airsideIconUrl: "data:image/svg+xml;base64,SUNPTg==",
+				logsCount: 12,
+			} as ApiProvider,
+		]);
+
+		expect(provider).toEqual({
+			...base,
+			airsideLogoUrl: null,
+			airsideIconUrl: "data:image/svg+xml;base64,SUNPTg==",
+		});
+	});
+
+	it("keeps the logo when there is no icon", () => {
+		const [provider] = toDirectoryProviders([
+			{
+				...base,
+				airsideLogoUrl: "data:image/svg+xml;base64,TE9HTw==",
+				airsideIconUrl: null,
+			},
+		]);
+
+		expect(provider.airsideLogoUrl).toBe("data:image/svg+xml;base64,TE9HTw==");
 	});
 });

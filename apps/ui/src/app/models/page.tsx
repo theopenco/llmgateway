@@ -5,7 +5,7 @@ import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { AllModels } from "@/components/models/all-models";
 import { JsonLd } from "@/components/seo/json-ld";
-import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { fetchDirectoryProviders, fetchModels } from "@/lib/fetch-models";
 import { pageTitle } from "@/lib/page-title";
 
 import { isVisibleMapping } from "@llmgateway/shared/components";
@@ -65,7 +65,7 @@ export const metadata = {
 export default async function ModelsPage() {
 	const [models, providers] = await Promise.all([
 		fetchModels(),
-		fetchProviders(),
+		fetchDirectoryProviders(),
 	]);
 
 	const now = new Date();
