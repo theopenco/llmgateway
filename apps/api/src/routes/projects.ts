@@ -32,7 +32,7 @@ import {
 } from "@/utils/zdr-settings.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { cdb, db, eq, tables } from "@llmgateway/db";
+import { and, cdb, db, eq, gte, tables } from "@llmgateway/db";
 import { normalizeStatementDescriptorSuffix } from "@llmgateway/shared";
 import {
 	canManageProject,
@@ -546,15 +546,37 @@ projects.openapi(updateProject, async (c) => {
 		});
 	}
 
+	// Recheck the bonus rule against the stored value, which an owner may have
+	// lowered since the read above.
+	const bonusCeiling =
+		updateData.endUserTopUpBonusPercent !== undefined &&
+		!isOrganizationAdmin(projectUserOrg?.role)
+			? gte(
+					tables.project.endUserTopUpBonusPercent,
+					updateData.endUserTopUpBonusPercent,
+				)
+			: undefined;
 	const [updatedProject] = await cdb
 		.update(tables.project)
 		.set(updateData)
-		.where(budget ? projectBudgetUnchanged(project) : eq(tables.project.id, id))
+		.where(
+			and(
+				budget ? projectBudgetUnchanged(project) : eq(tables.project.id, id),
+				bonusCeiling,
+			),
+		)
 		.returning();
 	if (!updatedProject) {
-		throw budget
-			? new HTTPException(409, { message: projectBudgetConflictMessage })
-			: new HTTPException(404, { message: "Project not found" });
+		if (budget) {
+			throw new HTTPException(409, { message: projectBudgetConflictMessage });
+		}
+		if (bonusCeiling) {
+			throw new HTTPException(409, {
+				message:
+					"The top-up bonus was changed by another request. Reload and try again.",
+			});
+		}
+		throw new HTTPException(404, { message: "Project not found" });
 	}
 
 	// Build changes metadata for audit log
