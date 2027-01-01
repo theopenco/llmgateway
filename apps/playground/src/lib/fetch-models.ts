@@ -113,6 +113,18 @@ const API_MODEL_KEYS = {
 	mappings: true,
 } satisfies Record<keyof ApiModel, true>;
 
+const API_PROVIDER_KEYS = {
+	id: true,
+	createdAt: true,
+	name: true,
+	description: true,
+	cancellation: true,
+	color: true,
+	website: true,
+	announcement: true,
+	status: true,
+} satisfies Record<keyof ApiProvider, true>;
+
 const API_MAPPING_KEYS = {
 	id: true,
 	createdAt: true,
@@ -240,7 +252,9 @@ export const fetchProviders = cache(async (): Promise<ApiProvider[]> => {
 			return [];
 		}
 		const data = await response.json();
-		return data.providers ?? [];
+		return ((data.providers ?? []) as ApiProvider[]).map((provider) =>
+			pickKeys(provider, API_PROVIDER_KEYS),
+		);
 	} catch (error) {
 		console.error("Error fetching providers:", error);
 		return [];

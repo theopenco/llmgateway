@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { fetchModels } from "./fetch-models";
+import { fetchModels, fetchProviders } from "./fetch-models";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -72,5 +72,38 @@ describe("fetchModels", () => {
 				mappings: target.mappings,
 			},
 		]);
+	});
+});
+
+describe("fetchProviders", () => {
+	it("keeps only the declared provider fields", async () => {
+		const provider = {
+			id: "spec-provider",
+			createdAt: "2026-01-01T00:00:00.000Z",
+			name: "Spec Provider",
+			description: null,
+			cancellation: null,
+			color: "#000000",
+			website: null,
+			announcement: null,
+			status: "active",
+		};
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(
+				JSON.stringify({
+					providers: [
+						{
+							...provider,
+							logsCount: 12,
+							airsideLogoUrl: "data:image/svg+xml;base64,AAAA",
+							airsideIconUrl: "data:image/svg+xml;base64,AAAA",
+							airsideProfile: null,
+						},
+					],
+				}),
+			),
+		);
+
+		expect(await fetchProviders()).toEqual([provider]);
 	});
 });
