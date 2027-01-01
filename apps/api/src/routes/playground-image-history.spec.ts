@@ -1,10 +1,10 @@
 import sharp from "sharp";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, pool, tables } from "@llmgateway/db";
 
 async function pngOf(width: number, height: number) {
 	return await sharp({
@@ -195,6 +195,112 @@ describe("playground image history binary routes", () => {
 		expect(unauthenticated.status).toBe(401);
 	});
 
+	test("reads only the requested image from the database", async () => {
+		const image = async (color: string) =>
+			(
+				await sharp({
+					create: { width: 8, height: 8, channels: 3, background: color },
+				})
+					.png()
+					.toBuffer()
+			).toString("base64");
+		const [first, second, input, otherInput] = await Promise.all(
+			["#ff0000", "#00ff00", "#0000ff", "#ffffff"].map(image),
+		);
+		const mediaType = "image/png";
+		await db
+			.update(tables.playgroundImageHistory)
+			.set({
+				inputImages: [otherInput, input].map((base64) => ({
+					dataUrl: `data:image/png;base64,${base64}`,
+					mediaType,
+				})),
+				models: [
+					{ modelId: "a", modelName: "A", images: [], error: "Failed" },
+					{
+						modelId: "b",
+						modelName: "B",
+						images: [
+							{ base64: first, mediaType },
+							{ base64: second, mediaType },
+						],
+					},
+				],
+			})
+			.where(eq(tables.playgroundImageHistory.id, itemId));
+
+		const payloads = [first, second, input, otherInput];
+		const query = vi.spyOn(pool, "query");
+		const readPayloads = async () => {
+			const results = JSON.stringify(
+				await Promise.all(query.mock.results.map((result) => result.value)),
+			);
+			query.mockClear();
+			return payloads.filter((payload) => results.includes(payload));
+		};
+		try {
+			for (const [path, payload] of [
+				["/thumbnail", first],
+				["/images/1/1", second],
+				["/input-images/1", input],
+			]) {
+				const res = await get(path);
+				expect(res.status).toBe(200);
+				expect(await readPayloads()).toEqual([payload]);
+
+				const revalidated = await app.request(
+					`/playground/image-history/${itemId}${path}`,
+					{
+						headers: {
+							Cookie: authCookie,
+							"If-None-Match": res.headers.get("etag")!,
+						},
+					},
+				);
+				expect(revalidated.status).toBe(304);
+				expect(await readPayloads()).toEqual([]);
+			}
+		} finally {
+			query.mockRestore();
+		}
+	});
+
+	test("hides images of other users and deleted generations", async () => {
+		const cached = await Promise.all(
+			["/thumbnail", "/images/0/0", "/input-images/0"].map(async (path) => ({
+				path,
+				etag: (await get(path)).headers.get("etag")!,
+			})),
+		);
+		const statuses = async () =>
+			await Promise.all(
+				cached.map(
+					async ({ path, etag }) =>
+						(
+							await app.request(`/playground/image-history/${itemId}${path}`, {
+								headers: { Cookie: authCookie, "If-None-Match": etag },
+							})
+						).status,
+				),
+			);
+		expect(await statuses()).toEqual([304, 304, 304]);
+		await db.insert(tables.user).values({
+			id: "other-user-id",
+			name: "Other",
+			email: "other@example.com",
+			emailVerified: true,
+		});
+		const setRow = (values: { userId?: string; prompt?: string }) =>
+			db
+				.update(tables.playgroundImageHistory)
+				.set(values)
+				.where(eq(tables.playgroundImageHistory.id, itemId));
+		await setRow({ userId: "other-user-id" });
+		expect(await statuses()).toEqual([404, 404, 404]);
+		await setRow({ userId: "test-user-id", prompt: "" });
+		expect(await statuses()).toEqual([404, 404, 404]);
+	});
+
 	test("serves the original bytes for the full variant", async () => {
 		const res = await get("/images/0/0");
 		expect(res.status).toBe(200);
@@ -212,6 +318,7 @@ describe("playground image history binary routes", () => {
 	test("rejects unknown indexes and variants", async () => {
 		expect((await get("/images/0/1")).status).toBe(404);
 		expect((await get("/images/1/0")).status).toBe(404);
+		expect((await get("/images/0/99999999999")).status).toBe(404);
 		expect((await get("/images/x/0")).status).toBe(400);
 		expect((await get("/images/0/0?variant=huge")).status).toBe(400);
 		expect((await get("/input-images/1")).status).toBe(404);
