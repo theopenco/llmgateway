@@ -2,6 +2,7 @@ import { HTTPException } from "hono/http-exception";
 import { getPublicSuffix } from "tldts";
 
 import { confirmAddress } from "@/auth/confirm-address.js";
+import { mayOrganizationVouchFor } from "@/lib/sso-domain-verification.js";
 
 import {
 	and,
@@ -132,6 +133,7 @@ export async function verifyProvisionedMembersOnDomains(
 	for (const { id, email } of candidates) {
 		if (
 			isEmailOnSsoDomains(email, domainList) &&
+			mayOrganizationVouchFor(email) &&
 			(await db.transaction(async (tx) => await confirmAddress(tx, id, email)))
 		) {
 			verified++;

@@ -39,12 +39,16 @@ import {
 	type PlanClass,
 	type ResolvedSpendTier,
 } from "@llmgateway/shared";
+import { isIpAllowedByIamRules } from "@llmgateway/shared/client-ip";
 
 import { findApiKeyByToken, findProjectById } from "./cached-queries.js";
+import { findRequestIamRules } from "./iam.js";
 import {
 	admitSortedSetEntry,
 	checkAndAddSlidingWindow,
 } from "./rate-limit-windows.js";
+
+import type { Context } from "hono";
 
 /**
  * Per-organization, per-path rate limiting for the gateway.
@@ -87,25 +91,37 @@ export function getWindowSeconds(): number {
 	return getRateLimitEnvNumber("GATEWAY_RATE_LIMIT_WINDOW_SECONDS", 60);
 }
 
+// Request contexts passed to their handler without counting against the
+// org's buckets, so their rejection logs can be sampled. Keyed by context:
+// body limits replace `c.req.raw`.
+const uncountedRequests = new WeakSet<Context>();
+
+export function markUncountedRequest(c: Context): void {
+	uncountedRequests.add(c);
+}
+
+export function isUncountedRequest(c: Context): boolean {
+	return uncountedRequests.has(c);
+}
+
+type CachedApiKey = NonNullable<Awaited<ReturnType<typeof findApiKeyByToken>>>;
+type CachedProject = Awaited<ReturnType<typeof findProjectById>>;
+
 /**
- * Resolve the organization id for an API token via the cached
- * token -> api key -> project -> organization chain. Returns `null` when the
- * token cannot be resolved (the downstream handler will reject it).
+ * Whether requests with this key count against its organization's buckets.
+ * Downstream handlers reject the rest, and counting them would let anyone
+ * holding one throttle the org's valid keys.
  */
-export async function resolveOrganizationIdForToken(
-	token: string,
-): Promise<string | null> {
-	const apiKey = await findApiKeyByToken(token);
-	// Inactive, revoked and expired keys must not consume the organization's
-	// buckets: downstream handlers reject them with a 401 anyway, and counting
-	// them would let anyone holding one throttle the org's valid keys.
-	if (!apiKey || !isUsableApiKeyRecord(apiKey)) {
-		return null;
+export function countsAgainstOrgLimits(
+	apiKey: CachedApiKey,
+	project: CachedProject,
+): project is NonNullable<CachedProject> {
+	// Inactive, revoked and expired keys.
+	if (!isUsableApiKeyRecord(apiKey)) {
+		return false;
 	}
-	// Same for end-user session tokens whose session can no longer serve
-	// requests (expired, or frozen wallet/customer/project) — downstream
-	// rejects them, so they must not throttle the developer org's valid keys.
-	// Mirrors the checks in lib/end-user-session.ts.
+	// End-user sessions that can no longer serve requests (expired, or frozen
+	// wallet/customer/project). Mirrors the checks in lib/end-user-session.ts.
 	const session = apiKey.endUserSession;
 	if (
 		session &&
@@ -114,15 +130,103 @@ export async function resolveOrganizationIdForToken(
 			session.endCustomerStatus !== "active" ||
 			session.projectStatus !== "active")
 	) {
+		return false;
+	}
+	// Keys of archived projects stay "active" in the DB.
+	return !!project && project.status !== "deleted";
+}
+
+/**
+ * Resolve the organization id for an API token via the cached
+ * token -> api key -> project -> organization chain. Returns `null` when the
+ * token cannot be resolved or does not count against the org's buckets (the
+ * downstream handler will reject it).
+ */
+export async function resolveOrganizationIdForToken(
+	token: string,
+): Promise<string | null> {
+	const apiKey = await findApiKeyByToken(token);
+	if (!apiKey || !isUsableApiKeyRecord(apiKey)) {
 		return null;
 	}
 	const project = await findProjectById(apiKey.projectId);
-	// Keys of archived projects stay "active" in the DB but every request is
-	// rejected downstream — don't let them consume the shared buckets either.
-	if (!project || project.status === "deleted") {
-		return null;
+	return countsAgainstOrgLimits(apiKey, project)
+		? project.organizationId
+		: null;
+}
+
+/**
+ * Whether the key's IAM IP rules refuse this client. Handlers refuse it (or
+ * list no models) anyway; checked before the org bucket so a leaked,
+ * IP-restricted key cannot spend the organization's budget.
+ */
+export async function isClientIpDeniedForToken(
+	token: string,
+	organizationId: string,
+	clientIp: string | undefined,
+): Promise<boolean> {
+	const apiKey = await findApiKeyByToken(token);
+	if (!apiKey || apiKey.endUserSession) {
+		return false;
 	}
-	return project.organizationId;
+	const rules = await findRequestIamRules(apiKey, organizationId);
+	return [rules.team, rules.member, rules.key].some(
+		(set) => !isIpAllowedByIamRules(set, clientIp),
+	);
+}
+
+/** The end customer an end-user session token serves, if it is one. */
+export async function findEndCustomerIdForToken(
+	token: string,
+): Promise<string | undefined> {
+	return (await findApiKeyByToken(token))?.endUserSession?.endCustomerId;
+}
+
+/**
+ * One end customer may use at most this share of the organization's per-path
+ * budget, so an end user holding a session cannot lock out the developer and
+ * its other end users.
+ */
+function getEndCustomerShare(): number {
+	return getRateLimitEnvNumber("GATEWAY_END_CUSTOMER_RPM_SHARE", 0.25);
+}
+
+/**
+ * Per-end-customer sliding window, checked before the org bucket: a share of
+ * the org's effective limit, spend-tier multiplier included.
+ */
+export async function checkEndCustomerRateLimit(
+	endCustomerId: string,
+	config: PathRateLimitConfig,
+	planClass: PlanClass,
+	getMultiplier: () => Promise<number>,
+): Promise<RateLimitResult> {
+	const baseLimit = getBaseLimit(config, planClass);
+	if (baseLimit <= 0) {
+		return { allowed: true, remaining: 0, limit: 0 };
+	}
+	try {
+		const multiplier = await getMultiplier();
+		const limit = Math.max(
+			1,
+			Math.floor(baseLimit * multiplier * getEndCustomerShare()),
+		);
+		const now = Date.now();
+		const { allowed, currentCount, retryAfter } =
+			await checkAndAddSlidingWindow(
+				`rate_limit:end_customer_path:${endCustomerId}:${config.key}`,
+				getWindowSeconds(),
+				limit,
+				now,
+				`${now}:${randomUUID()}`,
+			);
+		return allowed
+			? { allowed, remaining: Math.max(0, limit - currentCount - 1), limit }
+			: { allowed, retryAfter, remaining: 0, limit };
+	} catch (error) {
+		logger.error("Error checking end-customer rate limit:", error as Error);
+		return { allowed: true, remaining: 0, limit: 0 };
+	}
 }
 
 const projectHourlyStatsTableName = getTableName(projectHourlyStats);

@@ -843,7 +843,7 @@ describe("the first confirmation by a corrected address", () => {
 		expect((await change.confirm()).status).toBe(200);
 	});
 
-	test("keeps everything on an account confirmed before", async () => {
+	test("keeps everything but device codes on an account confirmed before", async () => {
 		await db
 			.update(tables.user)
 			.set({ emailVerified: true })
@@ -853,7 +853,10 @@ describe("the first confirmation by a corrected address", () => {
 
 		expect((await change.confirm()).status).toBe(200);
 
-		expect(await signInMethods()).toEqual(allMethods);
+		// The change ends every session, and with them their device codes.
+		expect(await signInMethods()).toEqual(
+			allMethods.filter((method) => method !== "device"),
+		);
 	});
 
 	describe("without a password", () => {

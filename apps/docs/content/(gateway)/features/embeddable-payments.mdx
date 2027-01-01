@@ -56,7 +56,7 @@ Your backend ──(secret key sk_)──▶ POST /v1/sessions ──▶ ephemer
 - Your **secret key** (`sk_…`) never leaves your backend. It mints short-lived **ephemeral session tokens** (`es_…`) scoped to one end-user wallet.
 - The **browser** only ever holds the `es_…` token (and a publishable Stripe key). It calls the gateway directly; usage is billed to that user's wallet.
 - **Markup is applied at top-up time**: if you set a 20% markup and a user buys $10, their wallet is credited the net spend power and your **margin accrues to your organization** for later payout.
-- **Top-up bonus (optional)**: set a bonus percent to credit end-users _more_ than they pay — e.g. a 50% bonus turns a $10 top-up into $15 of spend power. The extra credits are funded from **your organization's credit balance** at top-up time (capped at your available credits), so it's a promotional lever you can switch on or off anytime. Markup and bonus are independent: the bonus is applied on top of the net credited amount.
+- **Top-up bonus (optional)**: an organization owner or admin sets a bonus percent to credit end-users _more_ than they pay — e.g. a 50% bonus turns a $10 top-up into $15 of spend power. The extra credits are funded from **your organization's credit balance** at top-up time (capped at your available credits), so it's a promotional lever you can switch on or off anytime. Markup and bonus are independent: the bonus is applied on top of the net credited amount.
 
 ## Set up in the dashboard
 
@@ -327,7 +327,8 @@ The corresponding authenticated endpoints are `POST /v1/wallet/top-up` (`{ amoun
 
 ```ts
 // grant credits directly (e.g. free trial); live grants are funded from your
-// organization's credit balance and fail with 402 when it is too low
+// organization's credit balance, fail with 402 when it is too low, and need a
+// secret key created by an organization owner or admin
 await lg.wallets.credit({ walletId, amount: 5, reason: "Signup bonus" });
 
 const wallet = await lg.wallets.retrieve(walletId);

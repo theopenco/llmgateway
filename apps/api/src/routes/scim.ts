@@ -30,6 +30,7 @@ import {
 	revokeMemberApiKeys,
 } from "@/lib/revoke-member-api-keys.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
+import { mayOrganizationVouchFor } from "@/lib/sso-domain-verification.js";
 import { isEmailOnOrganizationDomains } from "@/lib/sso-domains.js";
 import { recomputeUserRole as applyUserRole } from "@/lib/sso-roles.js";
 import { recomputeUserTeam as applyUserTeam } from "@/lib/sso-teams.js";
@@ -857,7 +858,7 @@ scim.post("/Users", async (c) => {
 				// Only on-domain emails are vouched for by the org; an off-domain
 				// address stays unverified so it can't later be implicitly linked to
 				// the real owner's social sign-in.
-				emailVerified: onDomain,
+				emailVerified: onDomain && mayOrganizationVouchFor(email),
 			})
 			.returning({
 				id: tables.user.id,
@@ -913,7 +914,7 @@ scim.post("/Users", async (c) => {
 	// domains — otherwise the IdP could claim invites (including owner invites)
 	// sent to any address. Independent of `active`, since invites are to other
 	// orgs and don't depend on this org's membership state.
-	if (isNewUser && onDomain) {
+	if (isNewUser && onDomain && mayOrganizationVouchFor(email)) {
 		await acceptPendingInvitesForUser(user);
 	}
 

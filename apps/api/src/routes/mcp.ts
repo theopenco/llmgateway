@@ -13,6 +13,7 @@ import {
 	mcpUsageSchema,
 	mcpUsageBreakdownSchema,
 } from "@llmgateway/shared";
+import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 import {
 	getClientIpFromRequest,
@@ -66,12 +67,18 @@ mcp.use("*", async (c, next) => {
 		}),
 		db.query.user.findFirst({
 			where: { id: key.createdBy },
-			columns: { id: true, name: true },
+			columns: { id: true, name: true, status: true, blockReason: true },
 		}),
 	]);
 	if (!member || !user) {
 		throw new HTTPException(403, {
 			message: "Organization membership required.",
+		});
+	}
+	// The key acts for its creator, who may not act while deactivated.
+	if (user.status === "deactivated") {
+		throw new HTTPException(403, {
+			message: accountBlockMessage(user.blockReason),
 		});
 	}
 	const clientIp = getClientIpFromRequest(c);
@@ -98,7 +105,7 @@ mcp.use("*", async (c, next) => {
 
 	const period = getApiKeyCurrentPeriodState(key);
 	c.set("mcpAccount", {
-		user,
+		user: { id: user.id, name: user.name },
 		organization: {
 			id: organization.id,
 			name: organization.name,

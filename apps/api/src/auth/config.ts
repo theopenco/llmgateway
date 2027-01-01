@@ -11,7 +11,11 @@ import { APIError, createAuthMiddleware, getOAuthState } from "better-auth/api";
 import { bearer, deviceAuthorization } from "better-auth/plugins";
 import { Redis } from "ioredis";
 
-import { CONFIRMATION_NOTICE, confirmAddress } from "@/auth/confirm-address.js";
+import {
+	CONFIRMATION_NOTICE,
+	confirmAddress,
+	removeDeviceCodes,
+} from "@/auth/confirm-address.js";
 import { createAuthDatabase } from "@/auth/database.js";
 import {
 	MAX_PASSWORD_LENGTH,
@@ -58,8 +62,14 @@ import {
 	asksForNewsletter,
 	sendRequestedNewsletter,
 } from "@/lib/signup-newsletter.js";
-import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
-import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
+import {
+	findVerifiedSsoProviderIdForDomain,
+	mayOrganizationVouchFor,
+} from "@/lib/sso-domain-verification.js";
+import {
+	isDomainOnSsoDomains,
+	isSsoAssertedEmailTrusted,
+} from "@/lib/sso-domains.js";
 import {
 	acceptOrganizationInvites,
 	acceptPendingInvitesForUser,
@@ -87,7 +97,7 @@ import {
 } from "@/utils/sso-domain.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { db, eq, lt, tables } from "@llmgateway/db";
+import { and, db, eq, lt, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import {
@@ -150,7 +160,12 @@ export async function isSSOEnforcedForEmail(
 	}
 
 	const domain = email?.trim().toLowerCase().split("@")[1];
-	if (!domain) {
+	if (!domain || !email) {
+		return false;
+	}
+	// No connection may serve an admin-allowlisted address without DNS proof,
+	// so none may require SSO for it either.
+	if (!mayOrganizationVouchFor(email)) {
 		return false;
 	}
 	// Only a connection that proved it owns the domain may lock its users out of
@@ -159,13 +174,10 @@ export async function isSSOEnforcedForEmail(
 		where: { enforced: { eq: true }, domainVerified: { eq: true } },
 		columns: { domain: true, organizationId: true },
 	});
+	// Match subdomains too: the connection routes, links and vouches for them.
 	const matching = providers.filter(
 		(provider) =>
-			provider.organizationId &&
-			provider.domain
-				.split(",")
-				.map((d) => d.trim().toLowerCase())
-				.includes(domain),
+			provider.organizationId && isDomainOnSsoDomains(domain, provider.domain),
 	);
 	if (!matching.length) {
 		return false;
@@ -1139,7 +1151,8 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 							connection?.organizationId &&
 							loginEmail &&
 							loginEmail !== user.email &&
-							isSsoAssertedEmailTrusted(connection, loginEmail)
+							isSsoAssertedEmailTrusted(connection, loginEmail) &&
+							mayOrganizationVouchFor(loginEmail)
 						) {
 							await acceptOrganizationInvites(connection.organizationId, {
 								id: user.id,
@@ -1743,6 +1756,16 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
+					// Signing out everywhere also ends the device codes those sessions approved.
+					if (
+						(ctx.path === "/revoke-sessions" ||
+							ctx.path === "/revoke-other-sessions") &&
+						ctx.context.session &&
+						!(ctx.context.returned instanceof APIError)
+					) {
+						await removeDeviceCodes(db, ctx.context.session.user.id);
+					}
+
 					// Create default org/project for first-time sessions (email signup or first social sign-in)
 					const newSession = ctx.context.newSession;
 					if (!newSession?.user) {
@@ -1889,6 +1912,37 @@ The LLM Gateway Team`.trim();
 						logger.warn(
 							"SSO login asserted an email outside the connection's verified domains",
 							{ userId, providerId: ssoProvider.providerId },
+						);
+					}
+
+					// Neither verify nor sign in to an admin-allowlisted account through
+					// a connection whose domains need no DNS proof. Undo the link too.
+					if (ssoProvider && !mayOrganizationVouchFor(newSession.user.email)) {
+						const { providerId } = ssoProvider;
+						await db.transaction(async (tx) => {
+							await tx
+								.delete(tables.session)
+								.where(eq(tables.session.id, newSession.session.id));
+							await tx
+								.delete(tables.account)
+								.where(
+									and(
+										eq(tables.account.userId, userId),
+										eq(tables.account.providerId, providerId),
+									),
+								);
+						});
+						logger.warn("Refused SSO sign-in to an admin-allowlisted address", {
+							userId,
+							providerId,
+						});
+						return new Response(
+							JSON.stringify({
+								error: "sso_admin_address",
+								message:
+									"This account cannot sign in through an organization's SSO connection",
+							}),
+							{ status: 403, headers: { "Content-Type": "application/json" } },
 						);
 					}
 
