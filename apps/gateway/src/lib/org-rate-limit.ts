@@ -48,6 +48,8 @@ import {
 	checkAndAddSlidingWindow,
 } from "./rate-limit-windows.js";
 
+import type { Context } from "hono";
+
 /**
  * Per-organization, per-path rate limiting for the gateway.
  *
@@ -89,8 +91,18 @@ export function getWindowSeconds(): number {
 	return getRateLimitEnvNumber("GATEWAY_RATE_LIMIT_WINDOW_SECONDS", 60);
 }
 
-/** The refusal of an IP-restricted key, answered before the org bucket. */
-export const IP_RESTRICTION_DENIED = "Access denied by an IP restriction";
+// Request contexts passed to their handler without counting against the
+// org's buckets, so their rejection logs can be sampled. Keyed by context:
+// body limits replace `c.req.raw`.
+const uncountedRequests = new WeakSet<Context>();
+
+export function markUncountedRequest(c: Context): void {
+	uncountedRequests.add(c);
+}
+
+export function isUncountedRequest(c: Context): boolean {
+	return uncountedRequests.has(c);
+}
 
 type CachedApiKey = NonNullable<Awaited<ReturnType<typeof findApiKeyByToken>>>;
 type CachedProject = Awaited<ReturnType<typeof findProjectById>>;
@@ -144,9 +156,9 @@ export async function resolveOrganizationIdForToken(
 }
 
 /**
- * Whether the key's IAM IP rules refuse this client. Handlers refuse it with a
- * 403 anyway; checked before the org bucket so a leaked, IP-restricted key
- * cannot spend the organization's budget.
+ * Whether the key's IAM IP rules refuse this client. Handlers refuse it (or
+ * list no models) anyway; checked before the org bucket so a leaked,
+ * IP-restricted key cannot spend the organization's budget.
  */
 export async function isClientIpDeniedForToken(
 	token: string,

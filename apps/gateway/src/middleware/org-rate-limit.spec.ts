@@ -29,7 +29,7 @@ vi.mock("@/lib/org-rate-limit.js", () => ({
 	checkEndCustomerRateLimit: vi.fn(),
 	findEndCustomerIdForToken: vi.fn(async () => undefined),
 	isClientIpDeniedForToken: vi.fn(async () => false),
-	IP_RESTRICTION_DENIED: "Access denied by an IP restriction",
+	markUncountedRequest: vi.fn(),
 	acquireOrgInflightSlot: vi.fn(),
 	getOrgInflightLimit: vi.fn(),
 	getOrgMediaInflightLimit: vi.fn(),

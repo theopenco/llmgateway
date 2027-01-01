@@ -29,9 +29,9 @@ import {
 	getPlanClass,
 	getWindowSeconds,
 	INFLIGHT_LIMITED_KEYS,
-	IP_RESTRICTION_DENIED,
 	isClientIpDeniedForToken,
 	isOrgRateLimitEnabled,
+	markUncountedRequest,
 	resolveOrganizationIdForToken,
 	resolvePathRateLimit,
 	type PlanClass,
@@ -45,42 +45,30 @@ import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import type { ServerTypes } from "@/vars.js";
 import type { Context, Next } from "hono";
 
-function errorResponse(
-	c: Context<ServerTypes>,
-	status: 403 | 429,
-	message: string,
-	headers?: Record<string, string>,
-) {
-	if (c.req.path.startsWith("/v1/messages")) {
-		return c.json(
-			buildAnthropicErrorBody({ message, status }),
-			status,
-			headers,
-		);
-	}
-	return c.json(buildOpenAIErrorBody({ message, status }), status, headers);
-}
-
 function rateLimited(
 	c: Context<ServerTypes>,
 	limit: number,
 	retryAfterSeconds: number | undefined,
 ) {
 	const retryAfter = retryAfterSeconds ?? 60;
-	return errorResponse(
-		c,
-		429,
-		`Rate limit exceeded for ${c.req.path}. Please retry after ${retryAfter} seconds.`,
-		{
-			"Retry-After": String(retryAfter),
-			...getRateLimitHeaders({
-				limit,
-				remaining: 0,
-				reset: retryAfter,
-				window: getWindowSeconds(),
-			}),
-		},
-	);
+	const message = `Rate limit exceeded for ${c.req.path}. Please retry after ${retryAfter} seconds.`;
+	const headers: Record<string, string> = {
+		"Retry-After": String(retryAfter),
+		...getRateLimitHeaders({
+			limit,
+			remaining: 0,
+			reset: retryAfter,
+			window: getWindowSeconds(),
+		}),
+	};
+	if (c.req.path.startsWith("/v1/messages")) {
+		return c.json(
+			buildAnthropicErrorBody({ message, status: 429 }),
+			429,
+			headers,
+		);
+	}
+	return c.json(buildOpenAIErrorBody({ message, status: 429 }), 429, headers);
 }
 
 /**
@@ -143,8 +131,8 @@ export async function orgRateLimitMiddleware(
 		return await next();
 	}
 
-	// Handlers refuse it with the same 403; refusing here keeps a leaked,
-	// IP-restricted key from spending the organization's buckets.
+	// The handler refuses it; not counting it keeps a leaked, IP-restricted key
+	// from spending the organization's buckets.
 	if (
 		await isClientIpDeniedForToken(
 			token,
@@ -152,7 +140,8 @@ export async function orgRateLimitMiddleware(
 			getClientIpFromRequest(c),
 		)
 	) {
-		return errorResponse(c, 403, IP_RESTRICTION_DENIED);
+		markUncountedRequest(c);
+		return await next();
 	}
 
 	// Use the cached-only lookup: the enterprise check needs `plan`, not fresh

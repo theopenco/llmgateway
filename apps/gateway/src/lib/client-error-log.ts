@@ -10,7 +10,7 @@ import { parseApiToken } from "@/lib/extract-api-token.js";
 import { insertLog } from "@/lib/logs.js";
 import {
 	countsAgainstOrgLimits,
-	IP_RESTRICTION_DENIED,
+	isUncountedRequest,
 } from "@/lib/org-rate-limit.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
@@ -90,6 +90,8 @@ interface ClientErrorRequest {
 	customHeaders: Record<string, string>;
 	userAgent: string | undefined;
 	clientSafetyParams?: ReturnType<typeof getClientSafetyIdentifierParams>;
+	/** Passed on without counting against the org's buckets. */
+	uncounted?: boolean;
 }
 
 async function resolveLogContext(
@@ -170,7 +172,7 @@ async function writeClientErrorLog(
 ): Promise<void> {
 	const statusCode = options.statusCode ?? 400;
 	const bypassesOrgLimits =
-		options.message === IP_RESTRICTION_DENIED ||
+		request.uncounted === true ||
 		!countsAgainstOrgLimits(logContext.apiKey, logContext.project);
 	if (
 		(statusCode === 429 || bypassesOrgLimits) &&
@@ -299,6 +301,7 @@ export async function logGatewayClientError(
 				source: c.req.header("x-source") ?? undefined,
 				customHeaders: extractCustomHeaders(c),
 				userAgent: c.req.header("user-agent"),
+				uncounted: isUncountedRequest(c),
 			},
 			options,
 		);
