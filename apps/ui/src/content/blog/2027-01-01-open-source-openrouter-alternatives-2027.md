@@ -40,7 +40,9 @@ Two license boundaries matter if you plan to ship changes. LiteLLM's license car
 
 ## What has to survive a restart?
 
-**Bifrost** is a good starting point on one machine. Its [default SQLite setup](https://docs.getbifrost.ai/deployment-guides/runtime-contract) needs a writable volume at `/app/data` so a container replacement keeps the configuration and logs. A second replica can't share that SQLite file. Plan external storage before adding one.
+With **Bifrost**, [run only one open-source instance](https://docs.getbifrost.ai/deployment-guides/runtime-contract) if you store configuration in SQLite or PostgreSQL. With the default SQLite setup, mount a writable volume at `/app/data` to keep configuration and logs when you replace the container.
+
+For multiple open-source replicas, use file-only configuration. Give each replica the same immutable `config.json` and secrets. Restart every replica after a change. To synchronize live budget counters and virtual keys across replicas, use [Enterprise Cluster Mode](https://docs.getbifrost.ai/deployment-guides/helm/cluster). A shared database alone won’t propagate those changes.
 
 **LiteLLM** makes sense when several apps need different model permissions and budgets. Its [virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) require PostgreSQL. Include the database in your restore rehearsal: a proxy that responds to an administrator but rejects every application key hasn't recovered.
 

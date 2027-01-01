@@ -77,10 +77,12 @@ For new Grok Build subscribers, [The X Subscription](https://docs.grok.com/x-sub
 
 **OpenCode** lets you change providers without changing terminal tools. For example, [connect it to LLM Gateway](https://docs.llmgateway.io/guides/opencode) with a DevPass key. Choose an eligible coding model and the gateway picks the upstream provider. DevPass supplies model access, not autocomplete.
 
-[DevPass Lite](https://devpass.llmgateway.io/pricing) costs $29 for $58 of monthly model usage at provider rates. With no carryover, the [usage limits](https://docs.llmgateway.io/learn/model-categories) work out to:
+[DevPass Lite](https://devpass.llmgateway.io/pricing) costs $29 for $58 of monthly model usage at provider rates. For a fresh $58 allowance before any carryover, the [usage limits](https://docs.llmgateway.io/learn/model-categories) work out to:
 
 - **$4.64 per 24-hour window** across all eligible models (8% of $58).
 - **$5.80 per seven-day window** for premium models (10% of $58).
+
+At renewal, up to $29 of unused Lite credits can carry over. Both limits use the new cycle’s allowance, including those credits.
 
 A premium call covered by the plan counts against both limits. You can hit the daily limit with most of the month’s allowance left. [Pay-as-you-go overflow](https://docs.llmgateway.io/learn/payg-overflow) is off by default. Turning it on lets excess usage draw from a separate credit balance.
 
