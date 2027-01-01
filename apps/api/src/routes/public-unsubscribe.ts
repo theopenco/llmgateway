@@ -16,6 +16,7 @@ import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 import {
 	emailCategories,
 	getEmailCategoryLabel,
+	isLegacyUnsubscribeToken,
 	normalizeEmail,
 	verifyUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
@@ -50,6 +51,7 @@ const statusSchema = z.object({
 	category: z.enum(emailCategories),
 	categoryLabel: z.string(),
 	unsubscribed: z.boolean(),
+	resubscribable: z.boolean(),
 });
 
 const errorSchema = z.object({ message: z.string() });
@@ -111,6 +113,7 @@ publicUnsubscribe.openapi(oneClickRoute, async (c) => {
 			category: parsed.category,
 			categoryLabel: getEmailCategoryLabel(parsed.category),
 			unsubscribed: true,
+			resubscribable: !isLegacyUnsubscribeToken(token),
 		},
 		200,
 	);
@@ -174,6 +177,7 @@ publicUnsubscribe.openapi(statusRoute, async (c) => {
 			category: parsed.category,
 			categoryLabel: getEmailCategoryLabel(parsed.category),
 			unsubscribed: await isEmailSuppressed(parsed.email, parsed.category),
+			resubscribable: !isLegacyUnsubscribeToken(token),
 		},
 		200,
 	);
@@ -229,6 +233,7 @@ publicUnsubscribe.openapi(resubscribeRoute, async (c) => {
 			category: parsed.category,
 			categoryLabel: getEmailCategoryLabel(parsed.category),
 			unsubscribed: false,
+			resubscribable: true,
 		},
 		200,
 	);

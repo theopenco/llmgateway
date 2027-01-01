@@ -64,7 +64,8 @@ function UnsubscribeCard() {
 		return <Skeleton className="h-64 w-full max-w-md" />;
 	}
 
-	const { email, categoryLabel, unsubscribed } = statusQuery.data;
+	const { email, categoryLabel, unsubscribed, resubscribable } =
+		statusQuery.data;
 	const pending = unsubscribe.isPending || resubscribe.isPending;
 
 	return (
@@ -80,7 +81,12 @@ function UnsubscribeCard() {
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="space-y-4">
-				{unsubscribed ? (
+				{unsubscribed && !resubscribable ? (
+					<p className="text-muted-foreground text-sm">
+						This older link cannot resubscribe. Manage which emails you receive
+						from your organization preferences instead.
+					</p>
+				) : unsubscribed ? (
 					<Button
 						variant="outline"
 						className="w-full"

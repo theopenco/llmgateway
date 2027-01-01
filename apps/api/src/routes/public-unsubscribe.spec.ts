@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { deleteAll } from "@/testing.js";
@@ -8,7 +8,10 @@ import { deleteAll } from "@/testing.js";
 import { redisClient } from "@llmgateway/cache";
 import { db, tables } from "@llmgateway/db";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
-import { signUnsubscribeToken } from "@llmgateway/shared/email-unsubscribe";
+import {
+	LEGACY_UNSUBSCRIBE_UNTIL,
+	signUnsubscribeToken,
+} from "@llmgateway/shared/email-unsubscribe";
 
 const EMAIL = "recipient@example.com";
 
@@ -66,6 +69,7 @@ describe("public unsubscribe", () => {
 		expect(await res.json()).toMatchObject({
 			category: "credit_alerts",
 			unsubscribed: false,
+			resubscribable: true,
 		});
 	});
 
@@ -104,18 +108,31 @@ describe("public unsubscribe", () => {
 			.digest("base64url");
 		const legacy = encodeURIComponent(`v1.${payload}.${signature}`);
 
-		const res = await app.request(`/public/unsubscribe?token=${legacy}`, {
-			method: "POST",
-		});
-		expect(res.status).toBe(200);
-		expect(await rows()).toHaveLength(1);
+		vi.setSystemTime(LEGACY_UNSUBSCRIBE_UNTIL - 60_000);
+		try {
+			const res = await app.request(`/public/unsubscribe?token=${legacy}`, {
+				method: "POST",
+			});
+			expect(res.status).toBe(200);
+			expect(await rows()).toHaveLength(1);
 
-		const again = await app.request(
-			`/public/unsubscribe/resubscribe?token=${legacy}`,
-			{ method: "POST" },
-		);
-		expect(again.status).toBe(400);
-		expect(await rows()).toHaveLength(1);
+			const status = await app.request(
+				`/public/unsubscribe/status?token=${legacy}`,
+			);
+			expect(await status.json()).toMatchObject({
+				unsubscribed: true,
+				resubscribable: false,
+			});
+
+			const again = await app.request(
+				`/public/unsubscribe/resubscribe?token=${legacy}`,
+				{ method: "POST" },
+			);
+			expect(again.status).toBe(400);
+			expect(await rows()).toHaveLength(1);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	test("rejects an invalid token without writing a row", async () => {

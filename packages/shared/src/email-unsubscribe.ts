@@ -104,6 +104,11 @@ export function signUnsubscribeToken(input: {
 const LEGACY_TOKEN_VERSION = "v1";
 export const LEGACY_UNSUBSCRIBE_UNTIL = Date.UTC(2027, 2, 15);
 
+/** Whether a link is a v1 link, which can no longer resubscribe. */
+export function isLegacyUnsubscribeToken(token: string): boolean {
+	return token.startsWith(`${LEGACY_TOKEN_VERSION}.`);
+}
+
 function legacySign(payload: string, secret: string): string {
 	return createHmac("sha256", secret).update(payload).digest("base64url");
 }
