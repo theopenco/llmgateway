@@ -213,7 +213,8 @@ request fits TypeSafe's body limit; TypeSafe rejects images under 280 or over
 (262k tokens). TypeSafe treats image input as experimental.
 
 `microsoft-decision-1.1` takes PNG and JPEG images between 280 and 1568 pixels
-per side, up to 8 per question.
+per side. Microsoft documents up to 8 images; more may work but are not
+guaranteed. The gateway accepts up to 16 per request.
 
 Perplexity's `guardian-1-decider` takes PNG, JPEG and WebP images, up to 8 per
 request. Perplexity accepts only inline images, so the gateway downloads image
