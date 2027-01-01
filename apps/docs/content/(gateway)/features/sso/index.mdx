@@ -97,7 +97,7 @@ Any other SAML 2.0 IdP follows the same flow; pick the matching **Identity provi
 
 ## Enforcing SSO (optional, do this last)
 
-Each connection has a **Require SSO** toggle. When on, anyone whose email domain matches the connection can _only_ sign in via SSO — password, social, and passkey sign-in are all rejected for that domain.
+Each connection has a **Require SSO** toggle. When on, anyone whose email domain matches the connection, or is a subdomain of one of its domains, can _only_ sign in via SSO — password, social, and passkey sign-in are all rejected for that domain.
 
 <Callout type="warn">
 	Only turn on **Require SSO** after you've confirmed SSO login works

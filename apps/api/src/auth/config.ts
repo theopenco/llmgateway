@@ -59,7 +59,10 @@ import {
 	sendRequestedNewsletter,
 } from "@/lib/signup-newsletter.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
-import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
+import {
+	isDomainOnSsoDomains,
+	isSsoAssertedEmailTrusted,
+} from "@/lib/sso-domains.js";
 import {
 	acceptOrganizationInvites,
 	acceptPendingInvitesForUser,
@@ -159,13 +162,10 @@ export async function isSSOEnforcedForEmail(
 		where: { enforced: { eq: true }, domainVerified: { eq: true } },
 		columns: { domain: true, organizationId: true },
 	});
+	// Match subdomains too: the connection routes, links and vouches for them.
 	const matching = providers.filter(
 		(provider) =>
-			provider.organizationId &&
-			provider.domain
-				.split(",")
-				.map((d) => d.trim().toLowerCase())
-				.includes(domain),
+			provider.organizationId && isDomainOnSsoDomains(domain, provider.domain),
 	);
 	if (!matching.length) {
 		return false;
