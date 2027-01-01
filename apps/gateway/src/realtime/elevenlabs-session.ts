@@ -15,6 +15,7 @@ import {
 } from "./billing.js";
 import { findRealtimeTranscriptionMapping } from "./catalog.js";
 import { discardUpstream } from "./connect-upstream.js";
+import { unsentText } from "./elevenlabs-deltas.js";
 import {
 	buildElevenLabsUpstreamQuery,
 	DEFAULT_ELEVENLABS_SESSION_CONFIG,
@@ -1051,8 +1052,8 @@ export class ElevenLabsRealtimeProxySession {
 
 	/**
 	 * ElevenLabs sends the whole segment text so far and may revise it; OpenAI
-	 * clients append deltas, so only extensions of the text already delivered
-	 * are forwarded, and the completed transcript settles any revision.
+	 * clients append deltas, so only new words are forwarded, and the completed
+	 * transcript settles any revision.
 	 */
 	private handlePartial(text: unknown): void {
 		if (typeof text !== "string" || text === "") {
@@ -1080,17 +1081,15 @@ export class ElevenLabsRealtimeProxySession {
 			}
 		}
 		this.currentPartial = text;
-		if (
-			text.length > this.deliveredPartial.length &&
-			text.startsWith(this.deliveredPartial)
-		) {
+		const delta = unsentText(this.deliveredPartial, text);
+		if (delta !== "") {
 			this.sendEvent({
 				type: "conversation.item.input_audio_transcription.delta",
 				item_id: this.currentItemId,
 				content_index: 0,
-				delta: text.slice(this.deliveredPartial.length),
+				delta,
 			});
-			this.deliveredPartial = text;
+			this.deliveredPartial += delta;
 		}
 	}
 

@@ -282,7 +282,7 @@ describe("ElevenLabsRealtimeProxySession", () => {
 			config: {},
 		});
 		upstreamSends({ message_type: "partial_transcript", text: "Hello," });
-		// A revision of delivered text is not forwarded.
+		// The dropped comma is not taken back, and not sent again when it returns.
 		upstreamSends({ message_type: "partial_transcript", text: "Hello world." });
 		upstreamSends({
 			message_type: "partial_transcript",
@@ -326,6 +326,111 @@ describe("ElevenLabsRealtimeProxySession", () => {
 			new Decimal("0.22").times(1.5).dividedBy(3600).toString(),
 		);
 		session.shutdown(1000, "test");
+	});
+
+	describe("revised partials", () => {
+		const HELLO = [
+			"Hello,",
+			"Hello world.",
+			"Hello world. How are",
+			"Hello world. How are you doing today?",
+		];
+
+		async function play(partials: string[], manual: boolean) {
+			const test = createSession();
+			if (manual) {
+				test.update({ turn_detection: null });
+			}
+			test.append(SECOND);
+			await flush();
+			const deltas: unknown[] = [];
+			for (const text of partials) {
+				const before = test.events().length;
+				test.upstreamSends({ message_type: "partial_transcript", text });
+				await flush();
+				deltas.push(
+					test
+						.events()
+						.slice(before)
+						.find((event) => event.type.endsWith(".delta"))?.delta ?? "",
+				);
+			}
+			if (manual) {
+				test.clientSends({ type: "input_audio_buffer.commit" });
+				await flush();
+			}
+			test.upstreamSends({
+				message_type: "committed_transcript",
+				text: "The final text.",
+			});
+			await flush();
+			test.session.shutdown(1000, "test");
+			return { events: test.events(), deltas };
+		}
+
+		it.each([
+			["server VAD", false],
+			["manual", true],
+		])(
+			"keeps sending new words in a %s turn and settles it once",
+			async (_name, manual) => {
+				const { events, deltas } = await play(HELLO, manual);
+				expect(deltas).toEqual([
+					"Hello,",
+					" world.",
+					" How are",
+					" you doing today?",
+				]);
+				const spoken = events.filter((event) => "content_index" in event);
+				expect(spoken).toHaveLength(5);
+				expect(spoken.at(-1)).toMatchObject({
+					type: "conversation.item.input_audio_transcription.completed",
+					transcript: "The final text.",
+					usage: { type: "duration", seconds: 1 },
+				});
+				expect(new Set(spoken.map((event) => event.item_id)).size).toBe(1);
+				expect(new Set(events.map((event) => event.event_id)).size).toBe(
+					events.length,
+				);
+				expect(billedSeconds()).toEqual([1]);
+			},
+		);
+
+		it.each([
+			["after a commit", "committed_transcript"],
+			["after a clear", "input_audio_buffer.clear"],
+			["after the upstream closes", "close"],
+		])("starts afresh %s", async (_name, end) => {
+			const test = createSession();
+			for (let turn = 0; turn < 2; turn++) {
+				test.append(SECOND);
+				await flush();
+				for (const text of HELLO.slice(0, 2)) {
+					test.upstreamSends({ message_type: "partial_transcript", text });
+				}
+				await flush();
+				if (end === "close") {
+					test.upstream().emit("close", 1000, Buffer.from(""));
+				} else if (end === "committed_transcript") {
+					test.upstreamSends({ message_type: end, text: "Hello world." });
+				} else {
+					test.clientSends({ type: end });
+				}
+				await flush();
+			}
+			const spoken = test.events().filter((event) => "content_index" in event);
+			const turn = [
+				"Hello,",
+				" world.",
+				...(end === "input_audio_buffer.clear" ? [] : ["Hello world."]),
+			];
+			expect(spoken.map((event) => event.delta ?? event.transcript)).toEqual([
+				...turn,
+				...turn,
+			]);
+			expect(new Set(spoken.map((event) => event.item_id)).size).toBe(2);
+			test.session.shutdown(1000, "test");
+		});
 	});
 
 	it("skips a silent upstream commit", async () => {

@@ -819,8 +819,8 @@ priv fn text_of(message: gateway.value.Value, key: str) -> Option<str> {
     if gateway.value.text_at(message, key) is .Some(found) { .Some(found.to_owned()) } else { .None }
 }
 
-/// ElevenLabs sends the whole text so far and may change it. Clients of OpenAI add what they get to what they have, so only a
-/// longer text goes on, and the finished one settles the rest.
+/// ElevenLabs sends the whole text so far and may change it. Clients of OpenAI add what they get to what they have, so only new
+/// words go on, and the finished text settles the rest.
 priv fn heard(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, text: str) {
     if s.item.is_none() {
         // Late words of audio that is committed already. Its transcript follows.
@@ -837,14 +837,14 @@ priv fn heard(mut s: Session, about: gateway.realtime.About, mut turn: gateway.r
         }
     }
     s.partial = text.clone()
-    if text.len() <= s.delivered.len() || !text.starts_with(s.delivered) { return }
-    let more: view str = text[s.delivered.len()..]
+    let more = gateway.realtime_scribe_deltas.unsent(s.delivered, text)
+    if more.is_empty() { return }
     let out = event(mut s, turn, "conversation.item.input_audio_transcription.delta")
     push_text(mut out, "item_id", s.item ?? "")
     out.push_str(",\"content_index\":0")
     push_text(mut out, "delta", more)
     send(mut s, mut turn, out)
-    s.delivered = text.clone()
+    s.delivered.push(more)
 }
 
 /// The commit a finished text belongs to: the client's oldest, or one the provider made itself. None when nothing was said.
