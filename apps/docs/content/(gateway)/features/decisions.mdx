@@ -28,12 +28,14 @@ as a `/v1/decisions` request.
 
 ## Models
 
-`microsoft-decision-1.1` and its predecessor `microsoft-decision-1` are served by
-Azure and work with LLMGateway credits. To use your own Azure key instead, deploy
-Microsoft-Decision-1.1 or Microsoft-Decision-1 in Microsoft Foundry with the
-deployment name `Decision-1.1` or `Decision-1`, then add the Azure key and
+`microsoft-decision-1.1` is served by Azure and works with LLMGateway credits.
+To use your own Azure key instead, deploy Microsoft-Decision-1.1 in Microsoft
+Foundry with the deployment name `Decision-1.1`, then add the Azure key and
 resource in LLMGateway. The gateway calls the resource's Foundry host
 (`https://<resource>.services.ai.azure.com`).
+
+Microsoft retires the predecessor, `microsoft-decision-1`, on February 4, 2027;
+switch to `microsoft-decision-1.1` before then.
 
 `gpt-6-luna-decisions` is also served by Azure. With your own Azure key, deploy
 `gpt-6-luna` under the deployment name `gpt-6-luna` in a region where Azure
@@ -203,7 +205,7 @@ on models that accept them:
 }
 ```
 
-Text-only models such as `microsoft-decision-1` reject image parts with a 400.
+Text-only models such as `nemotron-3.5-decision-8b` reject image parts with a 400.
 TypeSafe's Jev models take PNG and JPEG images only. The gateway accepts up to
 16 images and 22.5 MB of image data per request, 16 MB per image, so the
 request fits TypeSafe's body limit; TypeSafe rejects images under 280 or over
