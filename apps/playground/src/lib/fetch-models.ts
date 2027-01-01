@@ -3,6 +3,7 @@ import { cache } from "react";
 import { expandVirtualModels, getVirtualAliasName } from "@llmgateway/models";
 import {
 	fetchModelsResponseFromApi,
+	fetchProvidersFromApi,
 	pickKeys,
 } from "@llmgateway/shared/components";
 
@@ -240,23 +241,8 @@ export const fetchModels = cache(async (): Promise<ApiModel[]> => {
 	return await modelsInFlight;
 });
 
-export const fetchProviders = cache(async (): Promise<ApiProvider[]> => {
-	try {
-		// Small payload, so Next's data cache can hold it; 60s matches the
-		// shared fetchProvidersFromApi helper.
-		const response = await fetch(`${API_URL}/internal/providers`, {
-			next: { revalidate: 60 },
-		});
-		if (!response.ok) {
-			console.error("Failed to fetch providers:", response.statusText);
-			return [];
-		}
-		const data = await response.json();
-		return ((data.providers ?? []) as ApiProvider[]).map((provider) =>
-			pickKeys(provider, API_PROVIDER_KEYS),
-		);
-	} catch (error) {
-		console.error("Error fetching providers:", error);
-		return [];
-	}
-});
+export const fetchProviders = cache(async (): Promise<ApiProvider[]> =>
+	(await fetchProvidersFromApi(API_URL)).map((provider) =>
+		pickKeys<ApiProvider>(provider, API_PROVIDER_KEYS),
+	),
+);
