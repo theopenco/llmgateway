@@ -1280,6 +1280,30 @@ describe("decisions", () => {
 		);
 	});
 
+	test.each([
+		["microsoft-decision-1", "microsoft-decision-1.1"],
+		["azure/microsoft-decision-1", "azure/microsoft-decision-1.1"],
+	])("/v1/decisions retires %s for %s", async (model, replacement) => {
+		await seedApiKey("decisions-retired");
+		await seedProviderKey("decisions-retired", "azure");
+		const body = { model, input: "hello", questions: [QUESTIONS[1]] };
+		const retiredAt = new Date("2027-02-04");
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			vi.setSystemTime(retiredAt.getTime() - 1);
+			expect((await postDecision("decisions-retired", body)).status).toBe(200);
+
+			vi.setSystemTime(retiredAt);
+			const res = await postDecision("decisions-retired", body);
+			expect(res.status).toBe(410);
+			expect((await res.json()).error.message).toContain(
+				`Use "${replacement}" instead`,
+			);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	test("/v1/decisions rejects a chat model", async () => {
 		await seedApiKey("decisions-chat-model");
 
