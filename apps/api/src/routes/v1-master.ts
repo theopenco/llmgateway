@@ -202,12 +202,20 @@ async function signIn(c: Context): Promise<AuthenticatedMasterKey> {
 			organizationId: { eq: row.organizationId },
 		},
 		columns: { role: true },
+		with: { user: { columns: { status: true, blockReason: true } } },
 	});
 
 	if (!issuer || (issuer.role !== "owner" && issuer.role !== "admin")) {
 		throw new HTTPException(403, {
 			message:
 				"Master key issuer is no longer an owner or admin of this organization",
+		});
+	}
+
+	// The key acts for its issuer, who may not act while deactivated.
+	if (issuer.user?.status === "deactivated") {
+		throw new HTTPException(403, {
+			message: accountBlockMessage(issuer.user.blockReason),
 		});
 	}
 

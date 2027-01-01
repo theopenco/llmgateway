@@ -77,7 +77,7 @@ Add the records at your DNS provider, wait for them to propagate (usually a few 
 
 A [Google Workspace auto-join](/features/sso/google#prove-you-own-the-domain) domain needs the same proof: a TXT record with your organization's token, or the domain verified on one of your connections.
 
-Self-hosted installs trust their own organization admins and skip this step unless `SSO_REQUIRE_DOMAIN_VERIFICATION=true` is set.
+Self-hosted installs trust their own organization admins and skip this step unless `SSO_REQUIRE_DOMAIN_VERIFICATION=true` is set. Without it, SSO and SCIM never sign in to or verify an address on an admin allowlist (`ADMIN_FULL_ACCESS_EMAILS`, `ADMIN_SUPPORT_EMAILS`, `ADMIN_VIEWER_EMAILS`), and **Require SSO** does not apply to those addresses; set it if staff sign in through SSO.
 
 ## Provider guides
 
@@ -97,7 +97,7 @@ Any other SAML 2.0 IdP follows the same flow; pick the matching **Identity provi
 
 ## Enforcing SSO (optional, do this last)
 
-Each connection has a **Require SSO** toggle. When on, anyone whose email domain matches the connection can _only_ sign in via SSO — password, social, and passkey sign-in are all rejected for that domain.
+Each connection has a **Require SSO** toggle. When on, anyone whose email domain matches the connection, or is a subdomain of one of its domains, can _only_ sign in via SSO — password, social, and passkey sign-in are all rejected for that domain.
 
 <Callout type="warn">
 	Only turn on **Require SSO** after you've confirmed SSO login works

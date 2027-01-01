@@ -271,6 +271,7 @@ describe("MCP account analytics", () => {
 			userId: null,
 		});
 		expect(account.creditsBalanceUsd).toBe(100);
+		expect(Object.keys(raw.user).sort()).toEqual(["id", "name"]);
 		expect(JSON.stringify(raw)).not.toMatch(
 			/tokenHash|tokenPrefix|billingEmail|owner@example/,
 		);
@@ -438,6 +439,22 @@ describe("MCP account analytics", () => {
 			.set({ status: "deleted" })
 			.where(eq(tables.organization.id, "mcp-org"));
 		expect((await request("account")).status).toBe(403);
+	});
+
+	test("rejects a key whose creator was deactivated", async () => {
+		await db
+			.update(tables.user)
+			.set({
+				status: "deactivated",
+				blockReason: "Sharing or reselling of account access",
+			})
+			.where(eq(tables.user.id, "mcp-owner"));
+		const response = await request("account");
+		expect(response.status).toBe(403);
+		expect(await response.json()).toMatchObject({
+			message:
+				"Your account has been blocked. Reason: Sharing or reselling of account access",
+		});
 	});
 
 	test("rejects customer credentials instead of borrowing the creator's permissions", async () => {
