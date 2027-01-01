@@ -25,4 +25,28 @@ export const microsoftModels = [
 			},
 		],
 	},
+	{
+		id: "microsoft-decision-1.1",
+		name: "Microsoft-Decision-1.1",
+		description:
+			"Microsoft's small decision model for classification, routing, ranking, grading and binary decisions, and the successor to Microsoft-Decision-1. Reads text, JSON or images and returns typed predicate, choice and score answers with probabilities instead of generated text. Served via the /v1/decisions endpoint.",
+		family: "microsoft",
+		output: ["decision"],
+		releasedAt: new Date("2026-11-17"),
+		providers: [
+			{
+				providerId: "azure",
+				// Deployment name, like Decision-1 above; the portal default is longer.
+				externalId: "Decision-1.1",
+				inputPrice: "0.042e-6",
+				outputPrice: "0",
+				contextSize: 32768,
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				decisions: true,
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];
