@@ -1,3 +1,5 @@
+import { createHmac } from "node:crypto";
+
 import { beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
@@ -5,6 +7,7 @@ import { deleteAll } from "@/testing.js";
 
 import { redisClient } from "@llmgateway/cache";
 import { db, tables } from "@llmgateway/db";
+import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 import { signUnsubscribeToken } from "@llmgateway/shared/email-unsubscribe";
 
 const EMAIL = "recipient@example.com";
@@ -90,6 +93,29 @@ describe("public unsubscribe", () => {
 		expect(res.status).toBe(200);
 		expect(await res.json()).toMatchObject({ unsubscribed: false });
 		expect(await rows()).toHaveLength(0);
+	});
+
+	test("a v1 link still unsubscribes but cannot resubscribe", async () => {
+		const payload = Buffer.from(
+			JSON.stringify({ e: EMAIL, c: "marketing" }),
+		).toString("base64url");
+		const signature = createHmac("sha256", getApiKeyHashSecret())
+			.update(payload)
+			.digest("base64url");
+		const legacy = encodeURIComponent(`v1.${payload}.${signature}`);
+
+		const res = await app.request(`/public/unsubscribe?token=${legacy}`, {
+			method: "POST",
+		});
+		expect(res.status).toBe(200);
+		expect(await rows()).toHaveLength(1);
+
+		const again = await app.request(
+			`/public/unsubscribe/resubscribe?token=${legacy}`,
+			{ method: "POST" },
+		);
+		expect(again.status).toBe(400);
+		expect(await rows()).toHaveLength(1);
 	});
 
 	test("rejects an invalid token without writing a row", async () => {

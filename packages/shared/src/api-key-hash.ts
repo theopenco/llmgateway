@@ -80,6 +80,23 @@ export function getSecretKeyId(secret: string): string {
 	).toString("hex");
 }
 
+/**
+ * A MAC key for one kind of signed token, derived from a keyring secret. Sign
+ * with it, never with a keyring secret directly, so that no other use of the
+ * secret produces a valid signature.
+ */
+export function getSigningKey(secret: string, purpose: string): Buffer {
+	return Buffer.from(
+		hkdfSync(
+			"sha256",
+			Buffer.from(secret, "utf8"),
+			Buffer.alloc(0),
+			Buffer.from(`signing-key:${purpose}`, "utf8"),
+			32,
+		),
+	);
+}
+
 export function getApiKeyFingerprint(token: string): string {
 	return getApiKeyFingerprintWithSecret(token, getApiKeyHashSecret());
 }

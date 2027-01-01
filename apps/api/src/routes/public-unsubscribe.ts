@@ -81,7 +81,7 @@ const oneClickRoute = createRoute({
 
 publicUnsubscribe.openapi(oneClickRoute, async (c) => {
 	const { token } = c.req.valid("query");
-	const parsed = verifyUnsubscribeToken(token);
+	const parsed = verifyUnsubscribeToken(token, { acceptLegacy: true });
 	if (!parsed) {
 		return c.json({ message: "Invalid or expired unsubscribe link." }, 400);
 	}
@@ -135,7 +135,7 @@ const landingRoute = createRoute({
 
 publicUnsubscribe.openapi(landingRoute, async (c) => {
 	const { token } = c.req.valid("query");
-	if (!verifyUnsubscribeToken(token)) {
+	if (!verifyUnsubscribeToken(token, { acceptLegacy: true })) {
 		return c.json({ message: "Invalid or expired unsubscribe link." }, 400);
 	}
 
@@ -163,7 +163,7 @@ const statusRoute = createRoute({
 
 publicUnsubscribe.openapi(statusRoute, async (c) => {
 	const { token } = c.req.valid("query");
-	const parsed = verifyUnsubscribeToken(token);
+	const parsed = verifyUnsubscribeToken(token, { acceptLegacy: true });
 	if (!parsed) {
 		return c.json({ message: "Invalid or expired unsubscribe link." }, 400);
 	}
