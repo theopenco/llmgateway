@@ -1287,7 +1287,7 @@ describe("decisions", () => {
 		await seedApiKey("decisions-retired");
 		await seedProviderKey("decisions-retired", "azure");
 		const body = { model, input: "hello", questions: [QUESTIONS[1]] };
-		const retiredAt = new Date("2027-02-04");
+		const retiredAt = new Date("2027-02-05");
 		vi.useFakeTimers({ toFake: ["Date"] });
 		try {
 			vi.setSystemTime(retiredAt.getTime() - 1);
