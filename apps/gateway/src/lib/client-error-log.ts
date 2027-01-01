@@ -10,6 +10,7 @@ import { parseApiToken } from "@/lib/extract-api-token.js";
 import { insertLog } from "@/lib/logs.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
+import { isUsableApiKeyRecord } from "@/mcp/oauth.js";
 
 import { redisClient } from "@llmgateway/cache";
 import { shortid } from "@llmgateway/db";
@@ -20,9 +21,10 @@ import type { ApiOrigin, LogErrorCategory } from "@llmgateway/db";
 import type { Context } from "hono";
 
 /**
- * Rate-limited (429) rejections are logged for at most this many requests per
- * API key per window. A client flooding past its limit would otherwise write a
- * log row, and a billing pass, for every rejected request.
+ * Rate-limited (429) rejections, and rejections of keys the org limiter does
+ * not count, are logged for at most this many requests per API key per window.
+ * A flooding client would otherwise write a log row, and a billing pass, for
+ * every rejected request.
  */
 export const RATE_LIMIT_LOG_SAMPLE_SIZE = 10;
 const RATE_LIMIT_LOG_WINDOW_SECONDS = 60;
@@ -95,7 +97,9 @@ async function resolveLogContext(
 	}
 
 	const apiKey = await findApiKeyByToken(token);
-	if (!apiKey) {
+	// A deleted key, e.g. one revoked with its creator's membership, no longer
+	// writes into its former project.
+	if (!apiKey || apiKey.status === "deleted") {
 		return null;
 	}
 
@@ -163,7 +167,7 @@ async function writeClientErrorLog(
 ): Promise<void> {
 	const statusCode = options.statusCode ?? 400;
 	if (
-		statusCode === 429 &&
+		(statusCode === 429 || !isUsableApiKeyRecord(logContext.apiKey)) &&
 		!(await withinRateLimitLogSample(logContext.apiKey.id))
 	) {
 		return;
