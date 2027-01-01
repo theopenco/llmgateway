@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Resolver } from "node:dns/promises";
 
 import { normalizeSsoDomains } from "@/lib/sso-domains.js";
+import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
 import { db } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -17,6 +18,15 @@ export function isSsoDomainVerificationRequired(): boolean {
 		process.env.HOSTED === "true" ||
 		process.env.SSO_REQUIRE_DOMAIN_VERIFICATION === "true"
 	);
+}
+
+/**
+ * Whether an org's SSO connection or SCIM token may verify or sign in to this
+ * address. Without DNS proof it may not vouch for an admin-allowlisted one: a
+ * verified one grants the admin panel, and an operator confirms those.
+ */
+export function mayOrganizationVouchFor(email: string): boolean {
+	return isSsoDomainVerificationRequired() || !isAdminAllowlistedEmail(email);
 }
 
 export const SSO_VERIFICATION_RECORD_PREFIX = "_llmgateway-sso";

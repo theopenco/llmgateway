@@ -77,7 +77,7 @@ Add the records at your DNS provider, wait for them to propagate (usually a few 
 
 A [Google Workspace auto-join](/features/sso/google#prove-you-own-the-domain) domain needs the same proof: a TXT record with your organization's token, or the domain verified on one of your connections.
 
-Self-hosted installs trust their own organization admins and skip this step unless `SSO_REQUIRE_DOMAIN_VERIFICATION=true` is set.
+Self-hosted installs trust their own organization admins and skip this step unless `SSO_REQUIRE_DOMAIN_VERIFICATION=true` is set. Without it, SSO and SCIM never sign in to or verify an address on an admin allowlist (`ADMIN_FULL_ACCESS_EMAILS`, `ADMIN_SUPPORT_EMAILS`, `ADMIN_VIEWER_EMAILS`), and **Require SSO** does not apply to those addresses; set it if staff sign in through SSO.
 
 ## Provider guides
 
