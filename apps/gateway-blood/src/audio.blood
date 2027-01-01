@@ -27,6 +27,8 @@ pub struct Facts {
     pub text_prompt: bool = false,
     /// How to speak travels beside the text and is not read out.
     pub style_metadata: bool = false,
+    /// DashScope takes how to speak beside the text.
+    pub instruction: bool = false,
     pub languages: Option<Vec<str>> = .None,
     pub voices: Vec<Voice> = [],
     /// Where transcriptions are asked for when nothing else is configured.
@@ -53,6 +55,7 @@ pub fn parse(node: std.json.DocNode) -> Facts fails { gateway.catalogue.Invalid 
         music: gateway.catalogue.flag(node, "music")?,
         text_prompt: gateway.catalogue.flag(node, "textPrompt")?,
         style_metadata: gateway.catalogue.flag(node, "styleMetadata")?,
+        instruction: node.get("instruction").is_some(),
         languages: if node.get("languages").is_some() { .Some(gateway.catalogue.texts(node, "languages")?) } else { .None },
         voices,
         transcription_url: gateway.catalogue.optional_text(node, "transcriptionUrl")?,

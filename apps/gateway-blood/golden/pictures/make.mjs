@@ -200,6 +200,43 @@ export async function makeBroken(each, [width, height] = [120, 90]) {
 	}
 }
 
+/** Formats that Blood's decoder reads and the gateway does not hash, all without compression. */
+export async function makeUnhashed(each, [width, height] = [16, 12]) {
+	const rgba = scene(1, width, height);
+	const bgra = Buffer.alloc(rgba.length);
+	for (let i = 0; i < rgba.length; i += 4) {
+		bgra.set([rgba[i + 2], rgba[i + 1], rgba[i], 255], i);
+	}
+	const tga = Buffer.alloc(18);
+	tga[2] = 2;
+	tga.writeUInt16LE(width, 12);
+	tga.writeUInt16LE(height, 14);
+	tga.set([32, 0x28], 16);
+	const footer = Buffer.from("\0\0\0\0\0\0\0\0TRUEVISION-XFILE.\0");
+	await each("tga", Buffer.concat([tga, bgra, footer]));
+	await each(
+		"tiff",
+		await sharp(rgba, { raw: { width, height, channels: 4 } })
+			.removeAlpha()
+			.tiff({ compression: "none" })
+			.toBuffer(),
+	);
+	const bmp = Buffer.alloc(70);
+	bmp.write("BM");
+	bmp.writeUInt32LE(bmp.length + bgra.length, 2);
+	bmp.writeUInt32LE(bmp.length, 10);
+	bmp.writeUInt32LE(40, 14);
+	bmp.writeInt32LE(width, 18);
+	bmp.writeInt32LE(height, 22);
+	bmp.writeUInt16LE(1, 26);
+	bmp.writeUInt16LE(32, 28);
+	bmp.writeUInt32LE(6, 30);
+	for (const [i, mask] of [0xff0000, 0xff00, 0xff, 0xff000000].entries()) {
+		bmp.writeUInt32LE(mask, 54 + 4 * i);
+	}
+	await each("bmp-alpha", Buffer.concat([bmp, bgra]));
+}
+
 /** Calls `each(name, bytes)` for every kind in every size, `rounds` times with other scenes. */
 export async function make(
 	each,

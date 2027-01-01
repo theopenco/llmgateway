@@ -103,15 +103,22 @@ describe("e2e transcriptions", getConcurrentTestOptions(), () => {
 			expect(typeof json.duration).toBe("number");
 			expect(json.duration).toBeGreaterThan(0);
 			if (provider.providerId === "alibaba") {
-				// Qwen-Audio-ASR bills DashScope's reported token usage.
 				const log = await waitForLogByRequestId(requestId);
-				const promptTokens = Number(log.promptTokens);
-				const completionTokens = Number(log.completionTokens);
-				expect(promptTokens).toBeGreaterThan(0);
-				expect(completionTokens).toBeGreaterThan(0);
-				const inputCost = promptTokens * Number(provider.inputPrice);
-				const outputCost = completionTokens * Number(provider.outputPrice);
-				expect(Number(log.cost)).toBeCloseTo(inputCost + outputCost, 12);
+				if (provider.inputAudioHourPrice) {
+					expect(Number(log.cost)).toBeCloseTo(
+						(json.duration / 3600) * Number(provider.inputAudioHourPrice),
+						10,
+					);
+				} else {
+					// DashScope's reported token usage.
+					const promptTokens = Number(log.promptTokens);
+					const completionTokens = Number(log.completionTokens);
+					expect(promptTokens).toBeGreaterThan(0);
+					expect(completionTokens).toBeGreaterThan(0);
+					const inputCost = promptTokens * Number(provider.inputPrice);
+					const outputCost = completionTokens * Number(provider.outputPrice);
+					expect(Number(log.cost)).toBeCloseTo(inputCost + outputCost, 12);
+				}
 				if (params.some(([key]) => key === "diarize")) {
 					expect(json.words.length).toBeGreaterThan(0);
 					expect(typeof json.words[0].speaker).toBe("number");

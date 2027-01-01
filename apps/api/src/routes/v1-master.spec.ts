@@ -157,6 +157,24 @@ describe("v1/master cache invalidation", () => {
 		expect(res.status).toBe(200);
 	});
 
+	test("rejects keys whose issuer account was deactivated", async () => {
+		await db
+			.update(tables.user)
+			.set({
+				status: "deactivated",
+				blockReason: "Sharing or reselling of account access",
+			})
+			.where(eq(tables.user.id, "test-user-id"));
+		const response = await app.request("/v1/master/keys", {
+			headers: authHeaders(),
+		});
+		expect(response.status).toBe(403);
+		expect(await response.json()).toMatchObject({
+			message:
+				"Your account has been blocked. Reason: Sharing or reselling of account access",
+		});
+	});
+
 	test.each(["removed", "demoted"] as const)(
 		"rejects keys whose issuer was %s from the organization",
 		async (change) => {

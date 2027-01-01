@@ -8,6 +8,13 @@ const { logger } = await load("packages/logger/dist/index.js");
 for (const level of ["debug", "info", "warn", "error"]) {
 	logger[level] = () => {};
 }
+/** The counts in the warning that Alibaba drew more or fewer pictures than it says. */
+let warned = null;
+logger.warn = (_, fields) => {
+	if (fields?.deliveredImages !== undefined) {
+		warned = `${fields.reportedImages} ${fields.deliveredImages}`;
+	}
+};
 const tool = async (name) => await load(`apps/gateway/dist/chat/tools/${name}`);
 const { parseProviderResponse } = await tool("parse-provider-response.js");
 const { transformResponseToOpenai } = await tool(
@@ -93,6 +100,32 @@ const ANSWERS = {
 		dash([{ image: "https://a.example/q.png" }], "length", {
 			output_image_type: "x2k",
 		}),
+		// Qwen puts every picture into one choice, Wan has a choice for each.
+		dash(
+			[1, 2, 3].map((n) => ({ image: `https://a.example/${n}.png` })),
+			"stop",
+		),
+		{
+			output: {
+				choices: [
+					{ finish_reason: "failed", message: { content: [{ text: "no" }] } },
+					...[1, 2].map((n) => ({
+						finish_reason: "stop",
+						message: { content: [{ image: `https://a.example/${n}.png` }] },
+					})),
+					{ finish_reason: "failed", message: {} },
+				],
+			},
+			request_id: "r-2",
+		},
+		...[{ output_image_count: 1 }, { image_count: 1 }, { image_count: 2 }].map(
+			(usage) => dash([{ image: "https://a.example/q.png" }], "stop", usage),
+		),
+		dash([{ image: "https://a.example/q.png" }], "stop", {
+			output_image_count: 2,
+			image_count: 1,
+		}),
+		dash([{ text: "no" }], "stop", { output_image_count: 1 }),
 		dash([{ text: "only " }, { text: "words" }], "stop"),
 		dash([], "stop"),
 		dash("text", "stop"),
@@ -120,6 +153,7 @@ const ANSWERS = {
 };
 
 const read = (provider, json, edit) => {
+	warned = null;
 	const content = edit ? [{ type: "image_url", image_url: url(0) }] : "a";
 	const parsed = parseProviderResponse(provider, "m", json, [
 		{ role: "user", content },
@@ -151,6 +185,7 @@ const read = (provider, json, edit) => {
 		],
 		author: parsed.svgAuthorUsage,
 		served,
+		warned,
 		written: choices
 			? JSON.stringify({
 					...{ id, object, created, model: null, choices },

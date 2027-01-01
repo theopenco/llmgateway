@@ -72,6 +72,9 @@ const STAFF_HIDDEN_ROUTES: RegExp[] = [
 	/^\/sdk$/,
 	/^\/provider-credentials\/spend$/,
 	/^\/airside\/payouts(\/.*)?$/,
+	/^\/airside\/billing-details(\/.*)?$/,
+	// The change log carries landing fees, our margin.
+	/^\/airside\/companies\/[^/]+\/api-activity$/,
 	// Revenue, plus prospect contact details and internal notes.
 	/^\/growth(\/.*)?$/,
 ];

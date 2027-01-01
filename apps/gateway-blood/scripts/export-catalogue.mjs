@@ -154,6 +154,7 @@ const KNOWN_DRAWING = new Set([
 	...KNOWN_MAPPING,
 	...["perImagePrice", "perImagePriceByPixels"],
 	...["perInputImagePrice", "freeInputImages", "cachedImageInputPrice"],
+	"imagePixelLimits",
 ]);
 /** What only sessions look at. */
 const KNOWN_LIVE = new Set([

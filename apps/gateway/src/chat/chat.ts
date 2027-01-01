@@ -26,6 +26,7 @@ import {
 import {
 	hasInternalClientCacheMarkers,
 	isInternalApiOrigin,
+	mostDeliveredImages,
 	resolveChatApiOrigin,
 } from "@/lib/api-origin.js";
 import {
@@ -3146,9 +3147,9 @@ chat.openapi(completions, async (c) => {
 		requestedModel === "gemini-3.1-flash-lite-image" ||
 		requestedModel === "gemini-nano-banana-2.1" ||
 		requestedModel === "gemini-nano-banana-3";
-	// Models priced per reference image (Seedream 5.5) are matched on the routed
-	// model, so auto routing bills them too. They only forward the last user
-	// message's images upstream.
+	// Models priced per reference image are matched on the routed model, so auto
+	// routing bills them too. They only forward the last user message's images
+	// upstream.
 	const inputImageCountFor = (billedModel: string): number =>
 		countsAllInputImages
 			? countInputImages(messages)
@@ -18226,8 +18227,21 @@ chat.openapi(completions, async (c) => {
 	// Generated images are screened like inputs before they are returned. A
 	// blocked or unscreenable image is withheld; the generation is still billed.
 	let generatedImagesWithheld = false;
-	// Billing counts what the provider generated, withheld or not.
-	const generatedImageCount = convertedImages?.length ?? 0;
+	// Billing counts what the provider generated, withheld or not, but no image
+	// that the images endpoints drop because it was not asked for.
+	const returnedImageCount = convertedImages?.length ?? 0;
+	const generatedImageCount = Math.min(
+		returnedImageCount,
+		mostDeliveredImages(c),
+	);
+	if (generatedImageCount < returnedImageCount) {
+		logger.warn("Provider returned more images than requested", {
+			usedProvider,
+			usedModel: usedInternalModel,
+			returnedImages: returnedImageCount,
+			deliveredImages: generatedImageCount,
+		});
+	}
 	if (convertedImages && convertedImages.length > 0) {
 		recordImageHashes({
 			messages: [{ role: "assistant", content: convertedImages }],

@@ -526,6 +526,7 @@ export async function POST(req: Request) {
 						? { images: fileParts.map((fp) => fp.url), text: prompt }
 						: prompt,
 				n: image_config?.n ?? 1,
+				maxImagesPerCall: getModelImageConfig(selectedModel).maxImagesPerCall,
 				...(image_config?.image_size
 					? { size: image_config.image_size as `${number}x${number}` }
 					: {}),

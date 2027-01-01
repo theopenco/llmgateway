@@ -7,6 +7,8 @@ import { CostByModelChart } from "@/components/cost-by-model-chart";
 import { useUsageMode } from "@/components/usage-mode-selector";
 import { useHistoryClient } from "@/lib/history-client";
 
+import { useModelView } from "@llmgateway/shared/model-view-client";
+
 import type { GlobalStatsModelView } from "@/lib/types";
 
 const VALID_MODEL_VIEWS: GlobalStatsModelView[] = [
@@ -15,10 +17,13 @@ const VALID_MODEL_VIEWS: GlobalStatsModelView[] = [
 	"provider",
 ];
 
-function parseModelView(value: string | null): GlobalStatsModelView {
+function parseModelView(
+	value: string | null,
+	preferred: GlobalStatsModelView,
+): GlobalStatsModelView {
 	return VALID_MODEL_VIEWS.includes(value as GlobalStatsModelView)
 		? (value as GlobalStatsModelView)
-		: "mapping";
+		: preferred;
 }
 
 export function DashboardCostByModel({
@@ -31,17 +36,21 @@ export function DashboardCostByModel({
 	const router = useRouter();
 	const pathname = usePathname();
 	const searchParams = useSearchParams();
-	const modelView = parseModelView(searchParams.get("modelView"));
+	const { view, setView } = useModelView();
+	const modelView = parseModelView(searchParams.get("modelView"), view);
 	const history = useHistoryClient();
 	const usageMode = useUsageMode();
 
 	const setModelView = useCallback(
 		(value: GlobalStatsModelView) => {
+			if (value !== "provider") {
+				setView(value);
+			}
 			const params = new URLSearchParams(searchParams.toString());
 			params.set("modelView", value);
 			router.replace(`${pathname}?${params.toString()}`, { scroll: false });
 		},
-		[router, pathname, searchParams],
+		[router, pathname, searchParams, setView],
 	);
 
 	const fetchDataRange = useCallback(

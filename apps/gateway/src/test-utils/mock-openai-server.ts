@@ -1,6 +1,10 @@
+import { readFileSync } from "node:fs";
+
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+
+import { readFixtureImageDataUrl } from "./image-fixture.js";
 
 import type { Context } from "hono";
 
@@ -2432,10 +2436,48 @@ export function getLastDashScopeTranscriptionRequest() {
 	return lastDashScopeTranscriptionRequest;
 }
 
+const dashScopeImageRequests: Record<string, any>[] = [];
+
+/** The image requests since the last call. */
+export function takeDashScopeImageRequests() {
+	return dashScopeImageRequests.splice(0);
+}
+
 mockOpenAIServer.post(
 	"/api/v1/services/aigc/multimodal-generation/generation",
 	async (c) => {
 		const body = await c.req.json();
+		// An image model: replay the recorded answer named in the prompt, with
+		// inline pictures. After ":fail" the first image failed and is not counted,
+		// after ":lost" it is missing but counted.
+		const prompt: string = body.input?.messages?.[0]?.content?.at(-1)?.text;
+		const batch = /MOCK_IMAGE_BATCH:([\w.-]+)(:fail|:lost)?/.exec(prompt ?? "");
+		if (batch) {
+			dashScopeImageRequests.push(body);
+			const answer = JSON.parse(
+				readFileSync(
+					new URL(
+						"../test-fixtures/dashscope-batch-images.json",
+						import.meta.url,
+					),
+					"utf8",
+				),
+			)[batch[1]];
+			if (batch[2]) {
+				answer.output.choices[0].message.content.shift();
+			}
+			if (batch[2] === ":fail") {
+				answer.usage[
+					"image_count" in answer.usage ? "image_count" : "output_image_count"
+				] -= 1;
+			}
+			for (const choice of answer.output.choices) {
+				for (const item of choice.message.content) {
+					item.image = readFixtureImageDataUrl();
+				}
+			}
+			return c.json(answer);
+		}
 		lastDashScopeTranscriptionRequest = {
 			authorization: c.req.header("Authorization"),
 			body,
@@ -2468,6 +2510,14 @@ mockOpenAIServer.post(
 				},
 			],
 		};
+		if (body.model === "qwen-audio-4-asr") {
+			return c.json({
+				sentence,
+				text: "Hello world. ",
+				usage: { duration: 2, input_tokens: 0, output_tokens: 0 },
+				request_id: "mock-dashscope-asr-request-id",
+			});
+		}
 		return c.json({
 			output: {
 				sentence,

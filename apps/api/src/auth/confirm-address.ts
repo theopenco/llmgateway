@@ -17,6 +17,19 @@ export interface ConfirmingSignIn {
 }
 
 /**
+ * Removes the account's device codes. An approved one mints a session, so they
+ * go wherever sessions are revoked.
+ */
+export async function removeDeviceCodes(
+	database: AuthDatabase,
+	userId: string,
+): Promise<void> {
+	await database
+		.delete(tables.deviceCode)
+		.where(eq(tables.deviceCode.userId, userId));
+}
+
+/**
  * Removes what was added to an account before its address was first confirmed:
  * passkeys, device codes, linked logins and sessions. The password stays. Call
  * it in the transaction that confirms the address and holds the user's lock.
@@ -26,9 +39,9 @@ export async function removeEarlierSignIns(
 	userId: string,
 	confirming?: ConfirmingSignIn,
 ): Promise<void> {
-	const { account, deviceCode, passkey, session } = tables;
+	const { account, passkey, session } = tables;
 	await database.delete(passkey).where(eq(passkey.userId, userId));
-	await database.delete(deviceCode).where(eq(deviceCode.userId, userId));
+	await removeDeviceCodes(database, userId);
 	const confirmingLogin =
 		confirming &&
 		and(

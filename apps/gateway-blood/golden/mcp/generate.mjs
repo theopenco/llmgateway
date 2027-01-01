@@ -424,7 +424,7 @@ for (const [tool, inputs] of Object.entries({
 	"generate-image": [
 		{},
 		{ prompt: 5 },
-		{ prompt: "x", n: 5 },
+		{ prompt: "x", n: 11 },
 		{ prompt: "x", n: 0, size: 5 },
 	],
 	"generate-nano-banana": [

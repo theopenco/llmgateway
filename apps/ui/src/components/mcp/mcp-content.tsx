@@ -290,7 +290,7 @@ Generate images from text prompts.
 - \`prompt\` (string, required): Image description
 - \`model\` (string, optional): Default "qwen-image-3.0"
 - \`size\` (string, optional): Default "1024x1024"
-- \`n\` (number, optional): 1-4 images, default 1
+- \`n\` (number, optional): Number of images, default 1; the limit depends on the model
 
 **Example:**
 \`\`\`json

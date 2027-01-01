@@ -2027,10 +2027,52 @@ function exceedsWanEditPixelLimit(imageSize: string): boolean {
 	if (imageSize.toUpperCase() === "4K") {
 		return true;
 	}
-	const match = /^(\d+)[x*](\d+)$/.exec(imageSize);
+	const match = /^(\d+)[x*](\d+)$/i.exec(imageSize);
 	return (
 		match !== null && Number(match[1]) * Number(match[2]) > WAN_EDIT_MAX_PIXELS
 	);
+}
+
+/** Why Alibaba cannot draw this, from the limits the mapping declares. */
+function alibabaImageRefusal(
+	model: string,
+	mapping: ProviderModelMapping | undefined,
+	config: { image_size?: string; n?: number; output_format?: string },
+	inputImageCount: number,
+	forcesAlpha: boolean,
+): string | undefined {
+	const { maxImagesPerRequest, maxInputImages, imagePixelLimits } =
+		mapping ?? {};
+	const { image_size: size, n, output_format: format } = config;
+	if (n !== undefined && (!Number.isInteger(n) || n < 1)) {
+		return `${model} takes a whole number of images from 1; n=${n} is not supported`;
+	}
+	if (n && maxImagesPerRequest !== undefined && n > maxImagesPerRequest) {
+		return `${model} generates at most ${maxImagesPerRequest} images per request; n=${n} is not supported`;
+	}
+	if (maxInputImages !== undefined && inputImageCount > maxInputImages) {
+		return `${model} accepts at most ${maxInputImages} input images`;
+	}
+	if (forcesAlpha && format && format !== "png") {
+		return `${model} returns transparent images as PNG; output_format "${format}" is not supported with background "transparent"`;
+	}
+	if (!imagePixelLimits || !size || size === "auto") {
+		return undefined;
+	}
+	const pixels = /^(\d+)[x*](\d+)$/i.exec(size);
+	if (!pixels) {
+		return `Unsupported image_size "${size}". ${model} takes WIDTHxHEIGHT`;
+	}
+	const { minPixels, maxPixels, maxAspectRatio } = imagePixelLimits;
+	const width = Number(pixels[1]);
+	const height = Number(pixels[2]);
+	if (width * height < minPixels || width * height > maxPixels) {
+		return `Unsupported image_size "${size}". ${model} takes ${minPixels} to ${maxPixels} pixels in total`;
+	}
+	if (Math.max(width, height) > Math.min(width, height) * maxAspectRatio) {
+		return `Unsupported image_size "${size}". ${model} takes aspect ratios from 1:${maxAspectRatio} to ${maxAspectRatio}:1`;
+	}
+	return undefined;
 }
 
 function extractLastUserPromptAndImages(messages: BaseMessage[]): {
@@ -2819,7 +2861,28 @@ export async function prepareRequestBody(
 		for (const url of imageUrls) {
 			alibabaContent.push({ image: url });
 		}
-		alibabaContent.push({ text: prompt });
+		// force_rgba only adds the alpha channel; the prompt has to say what is
+		// transparent. Image edits already carry the hint.
+		const forcesAlpha =
+			providerMappingForOptions?.supportsTransparentBackground === true &&
+			image_config?.background === "transparent";
+		const refusal = alibabaImageRefusal(
+			usedInternalModel,
+			providerMappingForOptions,
+			image_config ?? {},
+			imageUrls.length,
+			forcesAlpha,
+		);
+		if (refusal) {
+			throw new RequestError(refusal);
+		}
+		const transparencyHint = "Background: transparent.";
+		alibabaContent.push({
+			text:
+				forcesAlpha && !prompt.includes(transparencyHint)
+					? `${prompt}\n\n${transparencyHint}`
+					: prompt,
+		});
 
 		// Alibaba DashScope multimodal generation format
 		const alibabaImageRequest: any = {
@@ -2836,6 +2899,7 @@ export async function prepareRequestBody(
 				watermark: false,
 				...(image_config?.n && { n: image_config.n }),
 				...(image_config?.seed !== undefined && { seed: image_config.seed }),
+				...(forcesAlpha && { force_rgba: true }),
 			},
 		};
 
@@ -2851,10 +2915,10 @@ export async function prepareRequestBody(
 			);
 		}
 
-		// Map image_size to Alibaba format (uses * instead of x)
-		if (image_config?.image_size) {
+		// Alibaba wants WIDTH*HEIGHT and picks a size itself when none is sent.
+		if (image_config?.image_size && image_config.image_size !== "auto") {
 			alibabaImageRequest.parameters.size = image_config.image_size.replace(
-				"x",
+				/x/i,
 				"*",
 			);
 		}
@@ -4952,16 +5016,27 @@ export async function prepareRequestBody(
 				requestBody.output_config.effort = effort;
 			}
 
-			if (response_format) {
+			if (
+				response_format?.type === "json_schema" &&
+				response_format.json_schema
+			) {
+				const { schema: requested, strict } = response_format.json_schema;
 				if (
-					response_format.type === "json_schema" &&
-					response_format.json_schema
+					awsBedrockMessages &&
+					strict === false &&
+					hasSchemaDictionary(requested)
 				) {
+					// Keep non-strict dictionaries as user-level guidance, not system instructions.
+					requestBody.messages = [
+						...anthropicMessages,
+						{
+							role: "user",
+							content: `Respond with only JSON matching this schema, without Markdown fences:\n${JSON.stringify(requested)}`,
+						},
+					];
+				} else {
 					const schema = {
-						...describeRefusedKeywords(
-							response_format.json_schema.schema,
-							anthropicRefusesKeyword,
-						),
+						...describeRefusedKeywords(requested, anthropicRefusesKeyword),
 						additionalProperties: false,
 					} as Record<string, unknown>;
 					// Keep the effort set above: output_config holds both effort and format.
@@ -4972,10 +5047,6 @@ export async function prepareRequestBody(
 							schema,
 						},
 					};
-				} else if (response_format.type === "json_object") {
-					// For json_object, we cannot use structured outputs directly
-					// as Anthropic requires a specific schema. Instead, we skip output_config
-					// and rely on system prompt instructions for JSON output.
 				}
 			}
 
@@ -6494,6 +6565,36 @@ function mapSubschemas(schema: any, map: (subschema: any) => any): any {
 		}
 	}
 	return result;
+}
+
+// Bedrock cannot constrain arbitrary dictionary keys. Closing these objects
+// would silently turn a dictionary into an empty object.
+function hasSchemaDictionary(schema: unknown): boolean {
+	if (Array.isArray(schema)) {
+		return schema.some(hasSchemaDictionary);
+	}
+	if (!schema || typeof schema !== "object") {
+		return false;
+	}
+	const node = schema as Record<string, unknown>;
+	if (
+		node.additionalProperties === true ||
+		(node.additionalProperties !== null &&
+			typeof node.additionalProperties === "object")
+	) {
+		return true;
+	}
+	return (
+		JSON_SCHEMA_SUBSCHEMA_KEYS.some((key) => hasSchemaDictionary(node[key])) ||
+		JSON_SCHEMA_SUBSCHEMA_MAP_KEYS.some((key) => {
+			const members = node[key];
+			return (
+				members &&
+				typeof members === "object" &&
+				Object.values(members).some(hasSchemaDictionary)
+			);
+		})
+	);
 }
 
 // Claude's structured outputs answer 400 to numeric constraints and to array

@@ -173,7 +173,7 @@ export default function LoungeProductPage() {
 							slug="decision-studio"
 							alt="Lounge Decision Studio answering typed questions with probabilities"
 							title="Decision Studio"
-							description="Decision models answer yes/no, pick-one, and rating questions about any text or image with calibrated probabilities — compare GPT-6 Luna, Microsoft-Decision-1, and Jev on the same input."
+							description="Decision models answer yes/no, pick-one, and rating questions about any text or image with calibrated probabilities — compare GPT-6 Luna, Microsoft-Decision-1.1, and Jev on the same input."
 						/>
 					</section>
 

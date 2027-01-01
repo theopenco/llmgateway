@@ -63,6 +63,21 @@ const MUSE_IMAGE_2_SIZES = [
 	"1440x2560",
 ] as const;
 
+// Qwen Image 3.5 takes any WxH from 1:8 to 8:1 with at least 512x512 pixels;
+// these presets cover 1K and 2K at common aspect ratios.
+const QWEN_IMAGE_35_SIZES = [
+	"1024x1024",
+	"1536x1024",
+	"1024x1536",
+	"1664x928",
+	"928x1664",
+	"2048x2048",
+	"2368x1728",
+	"1728x2368",
+	"2688x1536",
+	"1536x2688",
+] as const;
+
 // fal bills these models by megapixel, so the catalogue prices each preset
 // and the gateway rejects any other size.
 export const FAL_IMAGE_SIZES = [
@@ -132,6 +147,9 @@ const FLUX_31_IMAGE_ASPECT_RATIOS: AspectRatio[] = [
 	"21:9",
 ];
 
+// Images offered for a model whose requests are split into one per image.
+const SPLIT_IMAGE_COUNT = 4;
+
 export function getModelImageConfig(model: string) {
 	const lower = model.toLowerCase();
 
@@ -140,6 +158,7 @@ export function getModelImageConfig(model: string) {
 	const isMuseImage = lower.includes("muse-image");
 	const isMuseImage2 = lower.includes("muse-image-2");
 	const isHyImage = lower.includes("hy-image");
+	const isQwenImage35 = lower.includes("qwen-image-3.5");
 	const isWanImagePro = lower.includes("wan-2-7-image-pro");
 	const isWanImage = lower.includes("wan-2-7-image");
 	const isFalImage = isFalImageModel(lower);
@@ -186,33 +205,35 @@ export function getModelImageConfig(model: string) {
 						? (["1024x1024", "1024x1536", "1536x1024"] as const)
 						: isHyImage
 							? HY_IMAGE_SIZES
-							: isWanImagePro
-								? (["1K", "2K", "4K"] as const)
-								: isWanImage
-									? (["1K", "2K"] as const)
-									: usesPixelDimensions
-										? ([
-												"1024x1024",
-												"720x1280",
-												"1280x720",
-												"1024x1536",
-												"1536x1024",
-												"2048x1024",
-												"1024x2048",
-											] as const)
-										: isGrokImagine20
-											? (["1K", "2K"] as const)
-											: isSeedreamPro || isSeedreamFlash || isSeedream55
-												? (["1K", "1.5K", "2K"] as const)
-												: isSeedream
-													? (["2K", "4K"] as const)
-													: isGemini31FlashLiteImage || isGemini25FlashImage
-														? (["1K"] as const)
-														: isGemini31FlashImage
-															? (["0.5K", "1K", "2K", "4K"] as const)
-															: isNanoBanana3
-																? (["1K", "2K", "4K", "8K"] as const)
-																: (["1K", "2K", "4K"] as const);
+							: isQwenImage35
+								? QWEN_IMAGE_35_SIZES
+								: isWanImagePro
+									? (["1K", "2K", "4K"] as const)
+									: isWanImage
+										? (["1K", "2K"] as const)
+										: usesPixelDimensions
+											? ([
+													"1024x1024",
+													"720x1280",
+													"1280x720",
+													"1024x1536",
+													"1536x1024",
+													"2048x1024",
+													"1024x2048",
+												] as const)
+											: isGrokImagine20
+												? (["1K", "2K"] as const)
+												: isSeedreamPro || isSeedreamFlash || isSeedream55
+													? (["1K", "1.5K", "2K"] as const)
+													: isSeedream
+														? (["2K", "4K"] as const)
+														: isGemini31FlashLiteImage || isGemini25FlashImage
+															? (["1K"] as const)
+															: isGemini31FlashImage
+																? (["0.5K", "1K", "2K", "4K"] as const)
+																: isNanoBanana3
+																	? (["1K", "2K", "4K", "8K"] as const)
+																	: (["1K", "2K", "4K"] as const);
 
 	const defaultSize = usesPixelDimensions
 		? "1024x1024"
@@ -247,7 +268,22 @@ export function getModelImageConfig(model: string) {
 		: undefined;
 
 	const maxInputImages =
-		catalogueMaxInputImages(model) ?? getMaxInputImages(lower);
+		catalogueLimit(model, "maxInputImages") ?? getMaxInputImages(lower);
+
+	// Images one request can ask for. The studio and chat send one request per
+	// image unless `batchesImages`, so a smaller limit does not cap the count.
+	const maxImagesPerRequest = catalogueLimit(model, "maxImagesPerRequest");
+	const maxImageCount = Math.max(
+		SPLIT_IMAGE_COUNT,
+		maxImagesPerRequest ?? SPLIT_IMAGE_COUNT,
+	);
+
+	// One request for the whole batch bills each reference image once.
+	const batchesImages = isQwenImage35;
+
+	// An attached picture is always one to edit, never one to ask about, so the
+	// chosen size and count apply.
+	const attachmentsAreEdits = isQwenImage35;
 
 	// Whether the caller can choose SVG over a raster image.
 	const supportsSvgOutput =
@@ -277,9 +313,107 @@ export function getModelImageConfig(model: string) {
 		availableModerations,
 		defaultModeration,
 		maxInputImages,
+		maxImageCount,
+		maxImagesPerCall: batchesImages ? maxImagesPerRequest : undefined,
+		attachmentsAreEdits,
 		supportedAspectRatios,
 		supportsSvgOutput,
 		svgOnly,
+	};
+}
+
+const TIER_PIXELS: Record<string, number> = {
+	"0.5K": 512 ** 2,
+	"1K": 1024 ** 2,
+	"1.5K": 1536 ** 2,
+	"2K": 2048 ** 2,
+	"4K": 4096 ** 2,
+	"8K": 8192 ** 2,
+};
+
+const COMMON_ASPECT_RATIOS: AspectRatio[] = [
+	"1:1",
+	"16:9",
+	"9:16",
+	"4:3",
+	"3:4",
+	"3:2",
+	"2:3",
+	"5:4",
+	"4:5",
+	"21:9",
+];
+
+function parseSides(text: string, sign: string): [number, number] | undefined {
+	const [width, height] = text.toLowerCase().split(sign).map(Number);
+	return width > 0 && height > 0 ? [width, height] : undefined;
+}
+
+function nearest<T>(options: readonly T[], distance: (option: T) => number): T {
+	return options.reduce((best, option) =>
+		distance(option) < distance(best) ? option : best,
+	);
+}
+
+/**
+ * The size settings of one model in the terms of another, for models compared
+ * with one choice: the same shape first, then the nearest amount of pixels.
+ */
+export function imageSizeForModel(
+	model: string,
+	size: string,
+	aspectRatio: AspectRatio = "auto",
+): { image_size?: string; aspect_ratio?: AspectRatio } {
+	const config = getModelImageConfig(model);
+	const availableSizes: readonly string[] = config.availableSizes;
+	const ratio = aspectRatio === "auto" ? {} : { aspect_ratio: aspectRatio };
+	if (size === "auto") {
+		return config.usesPixelDimensions ? {} : ratio;
+	}
+	const sides = parseSides(size, "x");
+	if (config.usesPixelDimensions) {
+		if (availableSizes.includes(size)) {
+			return { image_size: size };
+		}
+		const [width, height] = sides ?? parseSides(aspectRatio, ":") ?? [1, 1];
+		const shape = Math.log(width / height);
+		const area = Math.log(
+			sides ? width * height : (TIER_PIXELS[size] ?? TIER_PIXELS["1K"]),
+		);
+		return {
+			image_size: nearest(
+				availableSizes.filter((option) => option !== "auto"),
+				(option) => {
+					const [w, h] = parseSides(option, "x") ?? [1, 1];
+					// The shape weighs ten times as much as the area.
+					const shapeGap = 10 * Math.abs(Math.log(w / h) - shape);
+					return shapeGap + Math.abs(Math.log(w * h) - area);
+				},
+			),
+		};
+	}
+	const pixels = sides ? sides[0] * sides[1] : TIER_PIXELS[size];
+	const tier =
+		availableSizes.includes(size) || pixels === undefined
+			? size
+			: nearest(availableSizes, (option) =>
+					Math.abs(Math.log((TIER_PIXELS[option] ?? 1) / pixels)),
+				);
+	if (!sides) {
+		return { ...ratio, image_size: tier };
+	}
+	const shape = Math.log(sides[0] / sides[1]);
+	return {
+		aspect_ratio: nearest(
+			COMMON_ASPECT_RATIOS.filter(
+				(option) => config.supportedAspectRatios?.includes(option) ?? true,
+			),
+			(option) => {
+				const [w, h] = parseSides(option, ":") ?? [1, 1];
+				return Math.abs(Math.log(w / h) - shape);
+			},
+		),
+		image_size: tier,
 	};
 }
 
@@ -310,9 +444,12 @@ function everyMappingDeclares(
 }
 
 // The catalogue's limit, lowest across the mappings a request can route to.
-function catalogueMaxInputImages(model: string): number | undefined {
+function catalogueLimit(
+	model: string,
+	limit: "maxInputImages" | "maxImagesPerRequest",
+): number | undefined {
 	const limits = activeImageMappings(model)
-		.map((p) => p.maxInputImages)
+		.map((p) => p[limit])
 		.filter((limit): limit is number => limit !== undefined);
 	return limits.length > 0 ? Math.min(...limits) : undefined;
 }

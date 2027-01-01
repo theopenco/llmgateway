@@ -3,7 +3,7 @@ import { Decimal } from "decimal.js";
 import type { ProviderModelMapping } from "@llmgateway/models";
 
 /**
- * Cumulative GPT-Live session usage from `session.usage.updated` or
+ * Cumulative Live session usage from `session.usage.updated` or
  * `session.closed`: billable seconds in total, split into active and paused
  * (standby) time.
  */
@@ -16,42 +16,64 @@ export interface LiveUsage {
 export type NormalizeLiveUsageResult =
 	{ ok: true; usage: LiveUsage } | { ok: false; reason: string };
 
-function readSeconds(value: unknown): number | null | undefined {
+function readSeconds(
+	value: unknown,
+	allowFractions: boolean,
+): number | null | undefined {
 	if (value === undefined || value === null) {
 		return undefined;
 	}
-	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+	if (
+		typeof value !== "number" ||
+		!Number.isFinite(value) ||
+		(!allowFractions && !Number.isInteger(value)) ||
+		value < 0
+	) {
 		return null;
 	}
-	return value;
+	return toMilliseconds(value);
 }
+
+/** Seconds without the noise of floating point arithmetic. */
+function toMilliseconds(seconds: number): number {
+	return Math.round(seconds * 1000) / 1000;
+}
+
+/** Fractional totals and their split are each rounded by the provider. */
+const BREAKDOWN_TOLERANCE_SECONDS = 0.01;
 
 /**
  * Strictly normalize a Live usage block. `seconds` is required; the active
  * and paused breakdown is optional, and when only part of it is reported the
  * rest of the total is attributed to the other side. A breakdown that does
- * not add up to the total fails rather than being billed.
+ * not add up to the total fails rather than being billed. Alibaba reports
+ * fractional seconds (`allowFractions`), OpenAI whole ones.
  */
-export function normalizeLiveUsage(raw: unknown): NormalizeLiveUsageResult {
+export function normalizeLiveUsage(
+	raw: unknown,
+	allowFractions = false,
+): NormalizeLiveUsageResult {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 		return { ok: false, reason: "missing usage object" };
 	}
 	const usage = raw as Record<string, unknown>;
-	const seconds = readSeconds(usage.seconds);
-	const active = readSeconds(usage.active_seconds);
-	const paused = readSeconds(usage.paused_seconds);
+	const seconds = readSeconds(usage.seconds, allowFractions);
+	const active = readSeconds(usage.active_seconds, allowFractions);
+	const paused = readSeconds(usage.paused_seconds, allowFractions);
 	if (seconds === undefined) {
 		return { ok: false, reason: "missing seconds" };
 	}
 	if (seconds === null || active === null || paused === null) {
 		return { ok: false, reason: "malformed seconds" };
 	}
-	const pausedSeconds = paused ?? (active === undefined ? 0 : seconds - active);
-	const activeSeconds = active ?? seconds - pausedSeconds;
+	const pausedSeconds =
+		paused ?? (active === undefined ? 0 : toMilliseconds(seconds - active));
+	const activeSeconds = active ?? toMilliseconds(seconds - pausedSeconds);
 	if (
 		pausedSeconds < 0 ||
 		activeSeconds < 0 ||
-		activeSeconds + pausedSeconds !== seconds
+		Math.abs(activeSeconds + pausedSeconds - seconds) >
+			BREAKDOWN_TOLERANCE_SECONDS
 	) {
 		return { ok: false, reason: "usage breakdown does not match seconds" };
 	}
@@ -90,12 +112,15 @@ export function liveUsageIncrement(
 	usage: LiveUsage,
 	billed: LiveUsage,
 ): LiveUsageIncrement {
-	const total = Math.max(0, usage.seconds - billed.seconds);
+	const total = toMilliseconds(Math.max(0, usage.seconds - billed.seconds));
 	const pausedSeconds = Math.min(
 		total,
-		Math.max(0, usage.pausedSeconds - billed.pausedSeconds),
+		toMilliseconds(Math.max(0, usage.pausedSeconds - billed.pausedSeconds)),
 	);
-	return { activeSeconds: total - pausedSeconds, pausedSeconds };
+	return {
+		activeSeconds: toMilliseconds(total - pausedSeconds),
+		pausedSeconds,
+	};
 }
 
 export type PriceLiveUsageResult =

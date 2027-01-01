@@ -140,7 +140,7 @@ priv fn take_cell(mut entry: Entry, column: str, cell: std.json.DocNode) {
 
 /// Whether anything about it has a price (`isZeroCostModel`).
 pub fn Entry.charges(e: Entry) -> bool {
-    let p = e.prices
+    let p = e.prices.clone()
     for price in [p.input, p.output, p.cached_input, p.cache_read, p.cache_write, p.cache_write_1h, p.request, p.web_search, p.image_input, p.audio_input] {
         if price is .Some(text) && (std.num.parse_f64(text) ?? 0.0) > 0.0 { return true }
     }

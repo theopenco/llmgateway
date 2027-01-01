@@ -1,6 +1,6 @@
-import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { AirsideError } from "@/lib/airside-errors.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 
 import {
@@ -306,16 +306,20 @@ export async function resolveVerificationCredential(
 				),
 			};
 		}
-		throw new HTTPException(400, {
-			message: "The carrier provider key is unavailable for this deployment.",
-		});
+		throw new AirsideError(
+			"provider_credential_missing",
+			"We hold no working credential for your API. Check it in the console first.",
+			"The carrier provider key is unavailable for this deployment.",
+		);
 	}
 	// A catalogue claim's admin-set base URL only takes over once the static
 	// provider is gone; until then it serves, and verifies, on managed keys.
 	if (claim && effectiveClaimKind(claim) === "custom") {
-		throw new HTTPException(400, {
-			message: "Add a provider API key before running verification.",
-		});
+		throw new AirsideError(
+			"provider_credential_missing",
+			"We hold no working credential for your API. Check it in the console first.",
+			"Add a provider API key before running verification.",
+		);
 	}
 	const managedKeys = await db.query.providerKey.findMany({
 		where: {
@@ -353,9 +357,11 @@ export async function resolveVerificationCredential(
 			),
 		};
 	}
-	throw new HTTPException(400, {
-		message: "Configure a provider credential before running verification.",
-	});
+	throw new AirsideError(
+		"provider_credential_missing",
+		"We hold no working credential for your API. Check it in the console first.",
+		"Configure a provider credential before running verification.",
+	);
 }
 
 /**
@@ -496,9 +502,11 @@ export async function assertVerificationCredentialCurrent(
 	target: ProviderModelVerificationTarget,
 ): Promise<void> {
 	if (target.gatewayExecutionVersion !== 1) {
-		throw new HTTPException(409, {
-			message: "Run verification through the gateway before using this proof.",
-		});
+		throw new AirsideError(
+			"preflight_required",
+			"This preflight no longer counts. Run a new one.",
+			"Run verification through the gateway before using this proof.",
+		);
 	}
 	const current = await resolveVerificationCredential(
 		target,
@@ -508,9 +516,10 @@ export async function assertVerificationCredentialCurrent(
 		current.providerKeyId !== target.providerKeyId ||
 		current.credentialFingerprint !== target.credentialFingerprint
 	) {
-		throw new HTTPException(409, {
-			message:
-				"The provider credential changed after verification. Run verification again.",
-		});
+		throw new AirsideError(
+			"preflight_required",
+			"The credential for your API changed after the preflight. Run a new one.",
+			"The provider credential changed after verification. Run verification again.",
+		);
 	}
 }

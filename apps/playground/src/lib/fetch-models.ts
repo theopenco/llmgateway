@@ -74,6 +74,7 @@ export interface ApiModelProviderMapping {
 	supportsVideoWithoutAudio: boolean | null;
 	perSecondPrice: Record<string, string> | null;
 	perImagePrice: Record<string, string> | null;
+	perImagePriceByPixels: { upToPixels: number; price: string }[] | null;
 	serviceTiers?: string[] | null;
 	deprecatedAt: string | null;
 	deactivatedAt: string | null;
@@ -163,6 +164,7 @@ const API_MAPPING_KEYS = {
 	supportsVideoWithoutAudio: true,
 	perSecondPrice: true,
 	perImagePrice: true,
+	perImagePriceByPixels: true,
 	serviceTiers: true,
 	deprecatedAt: true,
 	deactivatedAt: true,

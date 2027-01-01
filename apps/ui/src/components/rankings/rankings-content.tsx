@@ -1,6 +1,5 @@
 "use client";
 
-import { format } from "date-fns";
 import {
 	ArrowRight,
 	ChevronDown,
@@ -30,12 +29,29 @@ import {
 	ChartTooltipContent,
 	type ChartConfig,
 } from "@/lib/components/chart";
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from "@/lib/components/select";
 import { useApi } from "@/lib/fetch-client";
 import { formatCompact } from "@/lib/provider-stats";
 import { cn } from "@/lib/utils";
 
-import { getProviderIcon } from "@llmgateway/shared/components";
+import {
+	getModelFamilyIcon,
+	getProviderIcon,
+} from "@llmgateway/shared/components";
 import { formatNumber } from "@llmgateway/shared/number-format";
+import {
+	rankingBucket,
+	rankingCoverageNotice,
+	rankingWindowLabels,
+	rankingWindows,
+	type RankingWindow,
+} from "@llmgateway/shared/ranking-period";
 
 import type { paths } from "@/lib/api/v1";
 
@@ -74,17 +90,31 @@ interface RankingsContentProps {
 	initialStats: RankingsStats | null;
 	initialStatsFetchedAt: number;
 	modelMeta: Record<string, RankingsModelMeta>;
-	providerNames: Record<string, string>;
+	familyMeta: Record<string, { name: string; hasProviderPage: boolean }>;
 	topApps: RankingsAppStat[];
 }
 
-type StatsWindow = "24h" | "7d" | "30d";
-
-const WINDOW_OPTIONS: Array<{ value: StatsWindow; label: string }> = [
-	{ value: "24h", label: "24 hours" },
-	{ value: "7d", label: "7 days" },
-	{ value: "30d", label: "30 days" },
-];
+const QUICK_WINDOWS = rankingWindows.slice(0, 3);
+const EXTRA_WINDOWS = rankingWindows.slice(3);
+const AXIS_TIME = new Intl.DateTimeFormat("en-GB", {
+	hour: "2-digit",
+	minute: "2-digit",
+	timeZone: "UTC",
+});
+const AXIS_DAY = new Intl.DateTimeFormat("en-US", {
+	month: "short",
+	day: "numeric",
+	timeZone: "UTC",
+});
+const AXIS_MONTH = new Intl.DateTimeFormat("en-US", {
+	month: "short",
+	timeZone: "UTC",
+});
+const TOOLTIP_MONTH = new Intl.DateTimeFormat("en-US", {
+	month: "long",
+	year: "numeric",
+	timeZone: "UTC",
+});
 
 // Validated categorical palette (adjacent-pair CVD-safe in both modes,
 // brand-anchored sky/violet with muted supports); the slot order is the
@@ -105,9 +135,15 @@ const SERIES_PALETTE: Array<{ light: string; dark: string }> = [
 const CHART_SERIES_LIMIT = SERIES_PALETTE.length;
 
 const LEADERBOARD_PREVIEW_COUNT = 20;
-const PROVIDER_SHARE_COUNT = 12;
+const FAMILY_SHARE_COUNT = 12;
 
-function TrendBadge({ trendPercent }: { trendPercent: number | null }) {
+function TrendBadge({
+	trendPercent,
+	comparison,
+}: {
+	trendPercent: number | null;
+	comparison: string;
+}) {
 	if (trendPercent === null) {
 		return (
 			<Badge variant="outline" className="text-xs text-muted-foreground">
@@ -125,7 +161,7 @@ function TrendBadge({ trendPercent }: { trendPercent: number | null }) {
 					? "border-green-500/40 text-green-600 dark:text-green-400"
 					: "border-red-500/40 text-red-600 dark:text-red-400",
 			)}
-			title="Change in token volume vs the previous window"
+			title={`Change in token volume compared with ${comparison}`}
 		>
 			{isUp ? (
 				<TrendingUp className="h-3 w-3" />
@@ -218,17 +254,17 @@ export function RankingsContent({
 	initialStats,
 	initialStatsFetchedAt,
 	modelMeta,
-	providerNames,
+	familyMeta,
 	topApps,
 }: RankingsContentProps) {
 	const api = useApi();
-	const [statsWindow, setStatsWindow] = useState<StatsWindow>("7d");
+	const [statsWindow, setStatsWindow] = useState<RankingWindow>("7d");
 	const [showAllModels, setShowAllModels] = useState(false);
 	const [weightsFilter, setWeightsFilter] = useState<WeightsFilter>("all");
 	const [hoveredModelId, setHoveredModelId] = useState<string | null>(null);
 	const [focusedModelId, setFocusedModelId] = useState<string | null>(null);
 
-	const { data, isLoading } = api.useQuery(
+	const { data, isLoading, isError, isFetching, refetch } = api.useQuery(
 		"get",
 		"/public/models/stats",
 		{ params: { query: { window: statsWindow } } },
@@ -242,7 +278,16 @@ export function RankingsContent({
 	);
 
 	const models = useMemo(() => data?.models ?? [], [data]);
-	const providers = useMemo(() => data?.providers ?? [], [data]);
+	const families = data?.families ?? [];
+	const coverage = data?.coverage;
+	const coverageNotice = coverage ? rankingCoverageNotice(coverage) : null;
+	const bucket = rankingBucket(statsWindow);
+	const comparison =
+		statsWindow === "this-year"
+			? "the same dates last year"
+			: statsWindow === "last-year"
+				? "the year before"
+				: "the previous period of the same length";
 	const series = useMemo(
 		() => (data?.series ?? []).slice(0, CHART_SERIES_LIMIT),
 		[data],
@@ -323,8 +368,8 @@ export function RankingsContent({
 	}, [series, chartKeyByModelId]);
 
 	// Hourly buckets in the 7d window are too dense for per-bucket ticks, so
-	// the axis marks the first bucket of each local calendar day — robust to
-	// data gaps and DST days without a midnight bucket.
+	// the axis marks the first bucket of each UTC calendar day, so
+	// days without a midnight bucket are still labeled.
 	const dayTicks = useMemo(() => {
 		if (statsWindow !== "7d") {
 			return undefined;
@@ -333,7 +378,7 @@ export function RankingsContent({
 		const ticks: string[] = [];
 		for (const row of chartData) {
 			const ts = String(row.timestamp);
-			const day = format(new Date(ts), "yyyy-MM-dd");
+			const day = ts.slice(0, 10);
 			if (!seenDays.has(day)) {
 				seenDays.add(day);
 				ticks.push(ts);
@@ -355,17 +400,14 @@ export function RankingsContent({
 		? rankedModels
 		: rankedModels.slice(0, LEADERBOARD_PREVIEW_COUNT);
 	const leaderTokens = rankedModels[0]?.totalTokens ?? 0;
-	const providerTotalTokens = providers.reduce(
-		(sum, p) => sum + p.totalTokens,
-		0,
-	);
-	const topProviders = providers.slice(0, PROVIDER_SHARE_COUNT);
-	const otherProviderTokens = providers
-		.slice(PROVIDER_SHARE_COUNT)
-		.reduce((sum, p) => sum + p.totalTokens, 0);
+	const familyTotalTokens = data?.totals.totalTokens ?? 0;
+	const topFamilies = families.slice(0, FAMILY_SHARE_COUNT);
+	const otherFamilyTokens = families
+		.slice(FAMILY_SHARE_COUNT)
+		.reduce((sum, family) => sum + family.totalTokens, 0);
 	const topAppLeaderTokens = topApps[0]?.totalTokens ?? 0;
 
-	const selectStatsWindow = (window: StatsWindow) => {
+	const selectStatsWindow = (window: RankingWindow) => {
 		setHoveredModelId(null);
 		setFocusedModelId(null);
 		setStatsWindow(window);
@@ -375,48 +417,117 @@ export function RankingsContent({
 	};
 
 	const tickFormatter = (value: string) =>
-		statsWindow === "24h"
-			? format(new Date(value), "HH:mm")
-			: format(new Date(value), "MMM d");
+		(statsWindow === "24h"
+			? AXIS_TIME
+			: bucket === "month"
+				? AXIS_MONTH
+				: AXIS_DAY
+		).format(new Date(value));
+	const extraSelected = EXTRA_WINDOWS.includes(statsWindow);
+
+	const periodControls = (
+		<div className="flex flex-wrap items-center justify-between gap-4">
+			<div
+				className="inline-flex max-w-full items-center rounded-lg border border-border p-1"
+				role="group"
+				aria-label="Ranking period"
+			>
+				{QUICK_WINDOWS.map((window) => (
+					<button
+						key={window}
+						type="button"
+						aria-pressed={statsWindow === window}
+						onClick={() => selectStatsWindow(window)}
+						className={cn(
+							"min-h-10 whitespace-nowrap rounded-md px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring sm:px-3",
+							statsWindow === window
+								? "bg-foreground font-medium text-background"
+								: "text-muted-foreground hover:text-foreground",
+						)}
+					>
+						{rankingWindowLabels[window]}
+					</button>
+				))}
+				<Select
+					value={extraSelected ? statsWindow : ""}
+					onValueChange={(value) => {
+						const window = EXTRA_WINDOWS.find((option) => option === value);
+						if (window) {
+							selectStatsWindow(window);
+						}
+					}}
+				>
+					<SelectTrigger
+						aria-label="More ranking periods"
+						className={cn(
+							"ml-1 h-10 w-27 border-none pr-2 shadow-none",
+							extraSelected
+								? "bg-foreground font-medium text-background dark:bg-foreground dark:text-background dark:hover:bg-foreground [&_svg:not([class*='text-'])]:text-current [&_svg]:opacity-100"
+								: "text-muted-foreground hover:text-foreground",
+						)}
+					>
+						<SelectValue placeholder="More" />
+					</SelectTrigger>
+					<SelectContent align="end">
+						{EXTRA_WINDOWS.map((window) => (
+							<SelectItem key={window} value={window}>
+								{rankingWindowLabels[window]}
+							</SelectItem>
+						))}
+					</SelectContent>
+				</Select>
+			</div>
+			<div className="flex items-center gap-2 text-xs text-muted-foreground">
+				<span className="relative flex h-2 w-2">
+					<span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-500 opacity-60" />
+					<span className="relative inline-flex h-2 w-2 rounded-full bg-green-500" />
+				</span>
+				Gateway traffic · completed UTC hours
+			</div>
+		</div>
+	);
+
+	if (isError && !data) {
+		return (
+			<div className="space-y-8">
+				{periodControls}
+				<div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-muted/40 p-4">
+					<p role="alert" className="text-sm text-muted-foreground">
+						Rankings could not be loaded for this period.
+					</p>
+					<Button
+						type="button"
+						variant="outline"
+						disabled={isFetching}
+						onClick={() => void refetch()}
+					>
+						{isFetching ? "Retrying…" : "Retry"}
+					</Button>
+				</div>
+			</div>
+		);
+	}
 
 	return (
 		// data-chart mirrors the ChartContainer id so the series color variables
 		// emitted by ChartStyle also reach the legend chips and leaderboard bars
 		// outside the chart itself.
 		<div className="space-y-8" data-chart="chart-rankings">
-			{/* Window selector + freshness note */}
-			<div className="flex flex-wrap items-center justify-between gap-4">
+			{periodControls}
+
+			{(coverageNotice ||
+				(data && !coverage?.comparisonAvailable && models.length > 0)) && (
 				<div
-					className="inline-flex items-center rounded-lg border border-border p-1"
-					role="tablist"
-					aria-label="Stats window"
+					className="rounded-lg border bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
+					role="status"
 				>
-					{WINDOW_OPTIONS.map((option) => (
-						<button
-							key={option.value}
-							type="button"
-							role="tab"
-							aria-selected={statsWindow === option.value}
-							onClick={() => selectStatsWindow(option.value)}
-							className={cn(
-								"rounded-md px-3 py-1.5 text-sm transition-colors",
-								statsWindow === option.value
-									? "bg-foreground text-background font-medium"
-									: "text-muted-foreground hover:text-foreground",
-							)}
-						>
-							{option.label}
-						</button>
-					))}
+					{coverageNotice}
+					{coverageNotice && " "}
+					{!coverage?.comparisonAvailable &&
+						models.length > 0 &&
+						"Change is unavailable without comparable history."}
 				</div>
-				<div className="flex items-center gap-2 text-xs text-muted-foreground">
-					<span className="relative flex h-2 w-2">
-						<span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-500 opacity-60" />
-						<span className="relative inline-flex h-2 w-2 rounded-full bg-green-500" />
-					</span>
-					Live gateway traffic, updated every few minutes
-				</div>
-			</div>
+			)}
 
 			{/* Totals */}
 			<div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -519,12 +630,11 @@ export function RankingsContent({
 													return (
 														<div className="flex w-full items-center justify-between gap-6">
 															<span>
-																{format(
-																	new Date(ts),
-																	statsWindow === "30d"
-																		? "MMM d"
-																		: "MMM d, HH:mm",
-																)}
+																{bucket === "month"
+																	? TOOLTIP_MONTH.format(new Date(ts))
+																	: AXIS_DAY.format(new Date(ts))}
+																{bucket === "hour" &&
+																	`, ${AXIS_TIME.format(new Date(ts))} UTC`}
 															</span>
 															<span className="font-mono font-normal tabular-nums text-muted-foreground">
 																{formatCompact(total)} total
@@ -637,10 +747,12 @@ export function RankingsContent({
 				<Card className="lg:col-span-2">
 					<CardHeader className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
 						<div className="space-y-1.5">
-							<CardTitle>Model leaderboard</CardTitle>
+							<CardTitle role="heading" aria-level={2}>
+								Model leaderboard
+							</CardTitle>
 							<CardDescription>
-								Every public model ranked by real token volume, with change vs
-								the previous window.
+								Every ranked model by token volume. Change compares with{" "}
+								{comparison}.
 							</CardDescription>
 						</div>
 						<div className="shrink-0">
@@ -749,7 +861,12 @@ export function RankingsContent({
 														{formatCompact(model.totalTokens)}
 													</span>
 													<span className="hidden w-20 shrink-0 justify-end sm:flex">
-														<TrendBadge trendPercent={model.trendPercent} />
+														{coverage?.comparisonAvailable && (
+															<TrendBadge
+																trendPercent={model.trendPercent}
+																comparison={comparison}
+															/>
+														)}
 													</span>
 												</Link>
 											</li>
@@ -782,12 +899,14 @@ export function RankingsContent({
 				</Card>
 
 				<div className="space-y-6">
-					{/* Provider market share */}
+					{/* Family market share */}
 					<Card>
 						<CardHeader>
-							<CardTitle>Provider market share</CardTitle>
+							<CardTitle role="heading" aria-level={2}>
+								Family market share
+							</CardTitle>
 							<CardDescription>
-								Share of token volume routed to each provider.
+								Token share by model family across all ranked models.
 							</CardDescription>
 						</CardHeader>
 						<CardContent>
@@ -800,52 +919,68 @@ export function RankingsContent({
 										/>
 									))}
 								</div>
-							) : topProviders.length === 0 ? (
+							) : topFamilies.length === 0 ? (
 								<p className="py-8 text-center text-sm text-muted-foreground">
 									Not enough traffic in this window yet.
 								</p>
 							) : (
 								<ul className="space-y-4">
-									{topProviders.map((provider) => {
+									{topFamilies.map((family) => {
 										const share =
-											providerTotalTokens > 0
-												? (provider.totalTokens / providerTotalTokens) * 100
-												: 0;
-										return (
-											<li key={provider.providerId}>
-												<Link
-													href={`/providers/${encodeURIComponent(provider.providerId)}`}
-													className="group block"
-												>
-													<span className="flex items-center justify-between gap-2 text-sm">
-														<span className="flex min-w-0 items-center gap-2">
-															<ProviderIconBadge
-																providerId={provider.providerId}
-																className="h-4 w-4 shrink-0"
-															/>
-															<span className="truncate group-hover:underline group-hover:underline-offset-4">
-																{providerNames[provider.providerId] ??
-																	provider.providerId}
-															</span>
-														</span>
-														<span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-															{share.toFixed(1)}%
-														</span>
-													</span>
-													<span className="mt-1.5 block h-1.5 overflow-hidden rounded-full bg-muted">
-														<span
-															className="block h-full rounded-full bg-foreground/70 transition-[width]"
-															style={{ width: `${Math.max(share, 1)}%` }}
+											(family.totalTokens / familyTotalTokens) * 100;
+										const meta = familyMeta[family.family];
+										const FamilyIcon = getModelFamilyIcon(family.family);
+										const content = (
+											<>
+												<span className="flex items-center justify-between gap-2 text-sm">
+													<span className="flex min-w-0 items-center gap-2">
+														<FamilyIcon
+															aria-hidden
+															className="size-4 shrink-0"
 														/>
+														<span className="truncate group-hover:underline group-hover:underline-offset-4">
+															{meta?.name ?? family.family}
+														</span>
 													</span>
-												</Link>
+													<span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+														{share.toFixed(1)}%
+													</span>
+												</span>
+												<span className="mt-1.5 block h-1.5 overflow-hidden rounded-full bg-muted">
+													<span
+														className="block h-full rounded-full bg-foreground/70 transition-[width]"
+														style={{ width: `${share}%` }}
+													/>
+												</span>
+											</>
+										);
+										return (
+											<li key={family.family}>
+												{meta?.hasProviderPage ? (
+													<Link
+														href={`/providers/${encodeURIComponent(family.family)}`}
+														className="group block"
+													>
+														{content}
+													</Link>
+												) : (
+													content
+												)}
 											</li>
 										);
 									})}
-									{otherProviderTokens > 0 && (
-										<li className="text-xs text-muted-foreground">
-											+ {formatCompact(otherProviderTokens)} tokens across{" "}
-											{providers.length - PROVIDER_SHARE_COUNT} more providers
+									{otherFamilyTokens > 0 && (
+										<li className="flex justify-between gap-2 text-xs text-muted-foreground">
+											<span>
+												Other families ({families.length - FAMILY_SHARE_COUNT})
+											</span>
+											<span className="font-mono tabular-nums">
+												{(
+													(otherFamilyTokens / familyTotalTokens) *
+													100
+												).toFixed(1)}
+												%
+											</span>
 										</li>
 									)}
 								</ul>

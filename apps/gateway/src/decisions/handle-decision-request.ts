@@ -10,6 +10,10 @@ import {
 	resolveAirsideProviderBaseUrl,
 } from "@/chat/tools/resolve-airside-model.js";
 import {
+	deactivatedModelError,
+	deactivatedProviderPinError,
+} from "@/chat/tools/resolve-model-info.js";
+import {
 	getCredentialSetting,
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
@@ -214,6 +218,7 @@ function staticDecisionCandidates(
  * Resolves a requested decision model across the static catalogue and
  * approved Airside decision listings. A listing owns its pair: a paused or
  * delisted one keeps the static mapping of the same pair out of service too.
+ * Throws a 410 when only a deactivated static mapping would match.
  */
 export async function resolveDecisionMapping(
 	modelId: string,
@@ -260,10 +265,13 @@ export async function resolveDecisionMapping(
 				airside: true,
 			};
 		});
-	const candidates = [
-		...staticDecisionCandidates(modelKey, airsideOwnedPairs),
-		...airsideCandidates,
-	];
+	const isLive = ({ mapping }: { mapping: ProviderModelMapping }) =>
+		!mapping.deactivatedAt || mapping.deactivatedAt > now;
+	const staticCandidates = staticDecisionCandidates(
+		modelKey,
+		airsideOwnedPairs,
+	);
+	const candidates = [...staticCandidates.filter(isLive), ...airsideCandidates];
 	// EU mode: an EU-resident deployment wins over an earlier non-EU one. Each
 	// regional deployment is judged by its own region, so a listing whose only
 	// EU deployment is a regional row still resolves. With none, the caller's
@@ -280,7 +288,26 @@ export async function resolveDecisionMapping(
 			return euPick;
 		}
 	}
-	return pickDecisionMatch(candidates, requestedProvider, supportsProvider);
+	const pick = pickDecisionMatch(
+		candidates,
+		requestedProvider,
+		supportsProvider,
+	);
+	if (pick.match) {
+		return pick;
+	}
+	const retired = pickDecisionMatch(
+		staticCandidates.filter((candidate) => !isLive(candidate)),
+		requestedProvider,
+		supportsProvider,
+	);
+	if (retired.match) {
+		const { modelDefId } = retired.match;
+		throw requestedProvider && candidates.length > 0
+			? deactivatedProviderPinError(requestedProvider, modelDefId, true)
+			: deactivatedModelError(modelId, modelDefId, requestedProvider);
+	}
+	return { match: null, unsupported: pick.unsupported || retired.unsupported };
 }
 
 /**

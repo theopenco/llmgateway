@@ -76,6 +76,11 @@
 			"import": "./dist/airside-billing.js",
 			"default": "./dist/airside-billing.js"
 		},
+		"./airside-billing-details": {
+			"types": "./dist/airside-billing-details.d.ts",
+			"import": "./dist/airside-billing-details.js",
+			"default": "./dist/airside-billing-details.js"
+		},
 		"./airside-fares": {
 			"types": "./dist/airside-fares.d.ts",
 			"import": "./dist/airside-fares.js",
@@ -284,6 +289,11 @@
 			"import": "./dist/routing-defaults.js",
 			"default": "./dist/routing-defaults.js"
 		},
+		"./rate-limit-headers": {
+			"types": "./dist/rate-limit-headers.d.ts",
+			"import": "./dist/rate-limit-headers.js",
+			"default": "./dist/rate-limit-headers.js"
+		},
 		"./smart-routing": {
 			"types": "./dist/smart-routing.d.ts",
 			"import": "./dist/smart-routing.js",
@@ -459,6 +469,11 @@
 			"import": "./dist/working-days.js",
 			"default": "./dist/working-days.js"
 		},
+		"./ranking-period": {
+			"types": "./dist/ranking-period.d.ts",
+			"import": "./dist/ranking-period.js",
+			"default": "./dist/ranking-period.js"
+		},
 		"./number-format": {
 			"types": "./dist/number-format.d.ts",
 			"import": "./dist/number-format.js",
@@ -483,6 +498,16 @@
 			"types": "./dist/components/usage-timeseries.d.ts",
 			"import": "./dist/components/usage-timeseries.js",
 			"default": "./dist/components/usage-timeseries.js"
+		},
+		"./model-view": {
+			"types": "./dist/model-view.d.ts",
+			"import": "./dist/model-view.js",
+			"default": "./dist/model-view.js"
+		},
+		"./model-view-client": {
+			"types": "./dist/components/model-view.d.ts",
+			"import": "./dist/components/model-view.js",
+			"default": "./dist/components/model-view.js"
 		},
 		"./provider-cache-settings": {
 			"types": "./dist/provider-cache-settings.d.ts",

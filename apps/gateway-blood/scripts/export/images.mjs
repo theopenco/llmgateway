@@ -120,14 +120,24 @@ export async function describe(model, mapping) {
 		resolutions: byTier ? resolutions : undefined,
 		ratios: byTier ? mapping.supportedAspectRatios : undefined,
 		sizes: api === "fal" && !byTier ? FAL_IMAGE_SIZES : undefined,
-		mostInputs: api === "meta" ? mapping.maxInputImages : undefined,
+		mostInputs:
+			api === "meta" || api === "alibaba" ? mapping.maxInputImages : undefined,
+		mostDrawn: api === "alibaba" ? mapping.maxImagesPerRequest : undefined,
+		leastPixels: mapping.imagePixelLimits?.minPixels,
+		mostPixels: mapping.imagePixelLimits?.maxPixels,
+		stretch: mapping.imagePixelLimits?.maxAspectRatio,
 		capsEdits:
 			(api === "alibaba" &&
-				(await refuses(model, mapping, 1, { image_size: "4K" }))[0]) ||
+				(await refuses(model, mapping, 1, { image_size: "2049x2048" }))[0]) ||
 			undefined,
 		takesOptions:
 			((api === "bytedance" || (api === "fal" && !byTier)) &&
 				optional?.seed === 7) ||
+			undefined,
+		forcesAlpha:
+			(api === "alibaba" &&
+				(await refuses(model, mapping, 0, { background: "transparent" }))[1]
+					?.parameters?.force_rgba) ||
 			undefined,
 	};
 }

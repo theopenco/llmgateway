@@ -29,6 +29,7 @@ import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageModeToDaily } from "@/lib/usage-mode";
 
+import { ModelViewSelector } from "@llmgateway/shared/model-view-client";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { Route } from "next";
@@ -200,6 +201,7 @@ export function ApiKeyStatsClient({
 							buildUrl={buildUrl}
 							path={`api-keys/${keyId}`}
 						/>
+						<ModelViewSelector />
 					</div>
 				</div>
 
@@ -229,7 +231,7 @@ export function ApiKeyStatsClient({
 				<CostByModelCard
 					activity={activity}
 					loading={isLoading}
-					description="Top 20 models for this API key"
+					description="Top 20 for this API key"
 				/>
 			</div>
 		</div>

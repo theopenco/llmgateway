@@ -2,12 +2,14 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { recordAuditUpload } from "@/lib/airside-approval-records.js";
 import {
 	type AdminAuditReport,
 	adminAuditReportsByClaim,
 	adminAuditReportSchema,
 	auditReportKindSchema,
 	auditReportResponse,
+	auditUploadColumns,
 	missingAuditReports,
 } from "@/lib/airside-audit-reports.js";
 import {
@@ -29,7 +31,7 @@ import {
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
-import { and, db, eq, tables } from "@llmgateway/db";
+import { and, db, desc, eq, inArray, sql, tables } from "@llmgateway/db";
 import { providers as catalogueProviders } from "@llmgateway/models";
 
 import type { ServerTypes } from "@/vars.js";
@@ -138,6 +140,19 @@ function serializeCertification(
 	};
 }
 
+function certificationOrder(cert: typeof tables.providerCertification) {
+	return [
+		desc(sql`${cert.status} = 'active'`),
+		desc(cert.createdAt),
+		desc(cert.id),
+	];
+}
+
+const candidateRelations = {
+	providerCompany: true,
+	certifications: { orderBy: certificationOrder },
+} as const;
+
 async function serializeCandidate(
 	claim: ClaimRow & {
 		providerCompany: { id: string; name: string } | null;
@@ -147,10 +162,7 @@ async function serializeCandidate(
 	auditReports: AdminAuditReport[],
 ) {
 	const profile = effectiveCarrierProfile(claim);
-	const sorted = [...claim.certifications].sort(
-		(a, b) => b.issuedAt.getTime() - a.issuedAt.getTime(),
-	);
-	const active = sorted.find((row) => row.status === "active");
+	const active = claim.certifications.find((row) => row.status === "active");
 	return {
 		claimId: claim.id,
 		providerId: claim.providerId,
@@ -169,7 +181,7 @@ async function serializeCandidate(
 		certification: active
 			? serializeCertification(active, claim, emails)
 			: null,
-		history: sorted
+		history: claim.certifications
 			.filter((row) => row !== active)
 			.map((row) => serializeCertification(row, claim, emails)),
 	};
@@ -178,7 +190,7 @@ async function serializeCandidate(
 async function loadCandidate(claimId: string) {
 	const claim = await db.query.providerClaim.findFirst({
 		where: { id: { eq: claimId } },
-		with: { providerCompany: true, certifications: true },
+		with: candidateRelations,
 	});
 	if (!claim) {
 		throw new HTTPException(404, { message: "Claim not found" });
@@ -213,7 +225,7 @@ const listCertifications = createRoute({
 adminAirsideCertification.openapi(listCertifications, async (c) => {
 	const claims = await db.query.providerClaim.findMany({
 		where: { status: { eq: "active" } },
-		with: { providerCompany: true, certifications: true },
+		with: candidateRelations,
 		orderBy: { createdAt: "asc" },
 	});
 	const [emails, reports] = await Promise.all([
@@ -291,6 +303,9 @@ const certifyClaim = createRoute({
 						// The audit reports the reviewer had on screen. Issuing fails if
 						// others are on file, so a page that shows none sends none.
 						auditReportIds: z.array(z.string()).default([]),
+						previousCertificateId: z.string().nullable().default(null),
+						previousCertificateStatus:
+							adminCertificationSchema.shape.status.default("active"),
 					}),
 				},
 			},
@@ -316,9 +331,9 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 		reviewNote,
 		attested: reviewed,
 		auditReportIds,
+		previousCertificateId,
+		previousCertificateStatus,
 	} = c.req.valid("json");
-	const issuedAt = new Date();
-	const certificateNumber = newCertificateNumber(issuedAt);
 	await db.transaction(async (tx) => {
 		// Lock the claim so a concurrent carrier profile edit either lands
 		// before this check (and is rejected as unreviewed) or waits for it.
@@ -348,8 +363,31 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 				message: `The carrier changed its ${describeAttestedKeys(changed)} since you opened the review. Reload and review the new values.`,
 			});
 		}
+		// A renewal must name the certificate seen by the reviewer. After commit,
+		// sending the same review again cannot replace the certificate it issued.
+		const cert = tables.providerCertification;
+		const [previous] = await tx
+			.select({ id: cert.id, status: cert.status })
+			.from(cert)
+			.where(eq(cert.providerClaimId, claim.id))
+			.orderBy(...certificationOrder(cert))
+			.limit(1)
+			.for("update");
+		if (
+			(previous?.id ?? null) !== previousCertificateId ||
+			(previous && previous.status !== previousCertificateStatus)
+		) {
+			throw new HTTPException(409, {
+				message:
+					"The certificate changed. Reload and check the latest certificate before issuing another.",
+			});
+		}
 		const reports = await tx
-			.select({ id: tables.providerAuditReport.id })
+			.select({
+				...auditUploadColumns,
+				predatesCertificate: sql<boolean>`EXISTS (SELECT 1 FROM provider_certification prior
+					WHERE prior.provider_claim_id = ${claim.id} AND prior.issued_at >= provider_audit_report.created_at)`,
+			})
 			.from(tables.providerAuditReport)
 			.where(eq(tables.providerAuditReport.providerClaimId, claim.id));
 		if (
@@ -361,6 +399,8 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 					"The carrier changed its audit reports since you opened the review. Reload and review them again.",
 			});
 		}
+		const issuedAt = new Date();
+		const certificateNumber = newCertificateNumber(issuedAt);
 		await tx
 			.update(tables.providerCertification)
 			.set({
@@ -375,6 +415,30 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 					eq(tables.providerCertification.status, "active"),
 				),
 			);
+		// Link each upload to its first certificate only, even if a renewal reuses the report.
+		if (reports.length) {
+			for (const report of reports) {
+				// Only infer eligibility for legacy reports. A recorded upload can have waited on the lock.
+				if (!report.predatesCertificate) {
+					await recordAuditUpload(tx, claim, report);
+				}
+			}
+			const history = tables.providerApprovalHistory;
+			await tx
+				.update(history)
+				.set({
+					newValue: sql`${history.newValue} || jsonb_build_object('certificate', ${certificateNumber}::text)`,
+				})
+				.where(
+					and(
+						eq(history.providerCompanyId, claim.providerCompanyId),
+						eq(history.providerId, claim.providerId),
+						eq(history.type, "audit_report"),
+						inArray(history.subjectId, auditReportIds),
+						sql`${history.newValue}->>'certificate' IS NULL`,
+					),
+				);
+		}
 		await tx.insert(tables.providerCertification).values({
 			providerClaimId: claim.id,
 			providerId: claim.providerId,

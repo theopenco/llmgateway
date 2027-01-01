@@ -69,7 +69,7 @@ priv fn call(mut d: gateway.desk.Desk, item: std.json.DocNode) -> std.bytes.Byte
 
 priv struct Broken { what: str }
 
-pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, Broken } {
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, gateway.config.Startup, Broken } {
     let args: Vec<str> = provide { std.sys.Host } { std.os.args() }
     provide { gateway.desk.Host, std.os.Libc, std.tasks.PoolTasks, gateway.desk.Shelter.Direct } {
         if args.len() < 2 { fail Broken { what: "too few arguments" } }
@@ -93,8 +93,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, Broken } {
         std.sync.Shared.with(shared) { w =>
             scope {
                 let naming = fork { gateway.desk.occupy(shared, .Names) }
-                if gateway.desk.Desk.open(w, 0) is .Some(desk) {
-                    let d = desk
+                if gateway.desk.Desk.open(w, 0) is .Some(d) {
                     let calls = doc.root()
                     let each = calls.elems()
                     while each.next(calls) is .Some(item) { said.push_bytes(call(mut d, item)) }

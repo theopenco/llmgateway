@@ -14,8 +14,9 @@ import { deleteSessionCookie } from "better-auth/cookies";
 import { confirmAddress } from "@/auth/confirm-address.js";
 import { forwardHeaders, withUserTransaction } from "@/auth/password-reset.js";
 
-import { db } from "@llmgateway/db";
+import { and, db, eq, ne, sql, tables } from "@llmgateway/db";
 
+import type { AuthDatabase } from "@/auth/database.js";
 import type { passkey } from "@better-auth/passkey";
 import type {
 	AuthContext,
@@ -134,26 +135,31 @@ async function runWithUserLock<T>(
 	userId: string | undefined,
 	endpoint: (
 		context: AuthContext,
+		database: AuthDatabase,
 	) => Promise<{ headers: Headers; response: T }>,
 ): Promise<T> {
-	const outcome = await withUserTransaction(userId, ctx.context, async () => {
-		const context: AuthContext = {
-			...ctx.context,
-			adapter: {
-				...ctx.context.adapter,
-				...(await getCurrentAdapter(ctx.context.adapter)),
-			},
-			setNewSession: (session) => ctx.context.setNewSession(session),
-		};
-		try {
-			return await endpoint(context);
-		} catch (error) {
-			if (isAPIError(error)) {
-				return { error };
+	const outcome = await withUserTransaction(
+		userId,
+		ctx.context,
+		async (database) => {
+			const context: AuthContext = {
+				...ctx.context,
+				adapter: {
+					...ctx.context.adapter,
+					...(await getCurrentAdapter(ctx.context.adapter)),
+				},
+				setNewSession: (session) => ctx.context.setNewSession(session),
+			};
+			try {
+				return await endpoint(context, database);
+			} catch (error) {
+				if (isAPIError(error)) {
+					return { error };
+				}
+				throw error;
 			}
-			throw error;
-		}
-	});
+		},
+	);
 	if ("error" in outcome) {
 		throw outcome.error;
 	}
@@ -290,7 +296,10 @@ export function serializedSocialSignIn(): BetterAuthPlugin {
 	};
 }
 
-/** Adds a passkey only while the session that asked for it exists. */
+/**
+ * Adds a passkey only while the session that asked for it exists, and only if
+ * no other account has its credential ID: a credential belongs to one account.
+ */
 export function serializedPasskey(
 	plugin: ReturnType<typeof passkey>,
 ): ReturnType<typeof passkey> {
@@ -306,8 +315,58 @@ export function serializedPasskey(
 					await runWithUserLock(
 						ctx,
 						ctx.context.session?.user.id,
-						async (context) =>
-							await verifyPasskeyRegistration({ ...ctx, context, ...native }),
+						async (context, database) => {
+							const userId = ctx.context.session?.user.id;
+							const own = async () =>
+								userId
+									? await database
+											.select({
+												id: tables.passkey.id,
+												credentialID: tables.passkey.credentialID,
+											})
+											.from(tables.passkey)
+											.where(eq(tables.passkey.userId, userId))
+									: [];
+							const before = new Set((await own()).map(({ id }) => id));
+							const result = await verifyPasskeyRegistration({
+								...ctx,
+								context,
+								...native,
+							});
+							if (!userId) {
+								return result;
+							}
+							for (const added of await own()) {
+								if (before.has(added.id)) {
+									continue;
+								}
+								// Serializes registrations of one credential across accounts.
+								await database.execute(
+									sql`select pg_advisory_xact_lock(hashtext(${`passkey-credential:${added.credentialID}`}))`,
+								);
+								const [taken] = await database
+									.select({ id: tables.passkey.id })
+									.from(tables.passkey)
+									.where(
+										and(
+											eq(tables.passkey.credentialID, added.credentialID),
+											ne(tables.passkey.userId, userId),
+										),
+									)
+									.limit(1);
+								if (taken) {
+									// An auth error still commits, so undo the insert first.
+									await database
+										.delete(tables.passkey)
+										.where(eq(tables.passkey.id, added.id));
+									throw new APIError("BAD_REQUEST", {
+										code: "PASSKEY_ALREADY_REGISTERED",
+										message: "This passkey is already registered",
+									});
+								}
+							}
+							return result;
+						},
 					),
 			),
 		},

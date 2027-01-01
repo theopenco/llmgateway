@@ -8,6 +8,10 @@ import {
 import { getEffectiveRetentionLevel } from "@/lib/compliance.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { insertLog } from "@/lib/logs.js";
+import {
+	countsAgainstOrgLimits,
+	isUncountedRequest,
+} from "@/lib/org-rate-limit.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 
@@ -20,9 +24,10 @@ import type { ApiOrigin, LogErrorCategory } from "@llmgateway/db";
 import type { Context } from "hono";
 
 /**
- * Rate-limited (429) rejections are logged for at most this many requests per
- * API key per window. A client flooding past its limit would otherwise write a
- * log row, and a billing pass, for every rejected request.
+ * Rate-limited (429) rejections, and rejections the org limiter does not
+ * count, are logged for at most this many requests per API key per window.
+ * A flooding client would otherwise write a log row, and a billing pass, for
+ * every rejected request.
  */
 export const RATE_LIMIT_LOG_SAMPLE_SIZE = 10;
 const RATE_LIMIT_LOG_WINDOW_SECONDS = 60;
@@ -85,6 +90,8 @@ interface ClientErrorRequest {
 	customHeaders: Record<string, string>;
 	userAgent: string | undefined;
 	clientSafetyParams?: ReturnType<typeof getClientSafetyIdentifierParams>;
+	/** Passed on without counting against the org's buckets. */
+	uncounted?: boolean;
 }
 
 async function resolveLogContext(
@@ -95,7 +102,9 @@ async function resolveLogContext(
 	}
 
 	const apiKey = await findApiKeyByToken(token);
-	if (!apiKey) {
+	// A deleted key, e.g. one revoked with its creator's membership, no longer
+	// writes into its former project.
+	if (!apiKey || apiKey.status === "deleted") {
 		return null;
 	}
 
@@ -162,8 +171,11 @@ async function writeClientErrorLog(
 	options: ClientErrorLogOptions,
 ): Promise<void> {
 	const statusCode = options.statusCode ?? 400;
+	const bypassesOrgLimits =
+		request.uncounted === true ||
+		!countsAgainstOrgLimits(logContext.apiKey, logContext.project);
 	if (
-		statusCode === 429 &&
+		(statusCode === 429 || bypassesOrgLimits) &&
 		!(await withinRateLimitLogSample(logContext.apiKey.id))
 	) {
 		return;
@@ -289,6 +301,7 @@ export async function logGatewayClientError(
 				source: c.req.header("x-source") ?? undefined,
 				customHeaders: extractCustomHeaders(c),
 				userAgent: c.req.header("user-agent"),
+				uncounted: isUncountedRequest(c),
 			},
 			options,
 		);

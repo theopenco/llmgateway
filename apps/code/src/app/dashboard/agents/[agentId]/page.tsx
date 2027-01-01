@@ -1,8 +1,15 @@
 import { Loader2, LogOut } from "lucide-react";
+import { cookies } from "next/headers";
 import Link from "next/link";
 import { Suspense } from "react";
 
 import { ProductSwitcher } from "@/components/ProductSwitcher";
+
+import {
+	MODEL_VIEW_COOKIE_NAME,
+	parseModelView,
+} from "@llmgateway/shared/model-view";
+import { ModelViewProvider } from "@llmgateway/shared/model-view-client";
 
 import AgentDetailClient from "./AgentDetailClient";
 
@@ -18,6 +25,7 @@ export default async function AgentDetailPage({
 	params: Promise<{ agentId: string }>;
 }) {
 	const { agentId } = await params;
+	const cookieStore = await cookies();
 
 	return (
 		<div className="min-h-screen bg-background">
@@ -41,7 +49,13 @@ export default async function AgentDetailPage({
 						</div>
 					}
 				>
-					<AgentDetailClient agentId={agentId} />
+					<ModelViewProvider
+						initialView={parseModelView(
+							cookieStore.get(MODEL_VIEW_COOKIE_NAME)?.value,
+						)}
+					>
+						<AgentDetailClient agentId={agentId} />
+					</ModelViewProvider>
 				</Suspense>
 			</main>
 		</div>

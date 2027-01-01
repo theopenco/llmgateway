@@ -3,18 +3,19 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import {
 	getApiKeyHashSecret,
 	getApiKeyHashSecrets,
+	getSigningKey,
 } from "@llmgateway/shared/api-key-hash";
 
-const TOKEN_VERSION = "v1";
+const TOKEN_VERSION = "v2";
 
 function sign(domain: string, payload: string, secret: string): string {
-	return createHmac("sha256", secret)
-		.update(`${domain}:${payload}`)
+	return createHmac("sha256", getSigningKey(secret, `link-token:${domain}`))
+		.update(payload)
 		.digest("base64url");
 }
 
 /**
- * A `v1.<payload>.<hmac>` link token carrying `data` until `expiresAt` (ms).
+ * A `v2.<payload>.<hmac>` link token carrying `data` until `expiresAt` (ms).
  * `domain` separates token kinds, so one kind never verifies as another.
  */
 export function signLinkToken(

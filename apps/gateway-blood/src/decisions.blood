@@ -139,9 +139,10 @@ priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move entry:
     let is_system_one = entry.asked is .SystemOne(_, _)
 
     let carriers = carriers_of(mut d, requested)?
-    let search = gateway.decisions_find.find(d.catalogue, requested, carriers, d.cfg.is_eu, { candidate => !is_system_one || gateway.systemone_request.is_served(candidate) })
+    let search = gateway.decisions_find.find(d.catalogue, requested, carriers, gateway.desk.now_ms(d), d.cfg.is_eu, { candidate => !is_system_one || gateway.systemone_request.is_served(candidate) })
     let found = match move search {
         .Found(one) => one,
+        .Retired(why) => fail why,
         other => {
             gateway.desk.send_json(mut d, mut c, 400, gateway.decisions_request.no_such_model(requested, other is .Unsupported, is_system_one))
             return .None

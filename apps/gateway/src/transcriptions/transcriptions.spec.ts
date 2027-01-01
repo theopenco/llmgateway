@@ -663,6 +663,27 @@ describe("transcriptions", () => {
 		expect(Number(log?.cost)).toBeCloseTo(inputCost + outputCost, 12);
 	});
 
+	test("/v1/audio/transcriptions bills Qwen-Audio-4-ASR by duration", async () => {
+		await seedKeys("real-token-qwen4-asr", "token-id-qwen4-asr");
+		await seedAlibabaKey("token-id-qwen4-asr");
+
+		const res = await app.request("/v1/audio/transcriptions", {
+			method: "POST",
+			headers: { Authorization: "Bearer real-token-qwen4-asr" },
+			body: buildForm("qwen-audio-4-asr"),
+		});
+
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.text).toBe("Hello world.");
+		expect(json.usage).toMatchObject({ type: "duration", seconds: 2 });
+		const [log] = await waitForLogs(1);
+		expect(log.estimatedCost).toBe(false);
+		expect(log.promptTokens).toBeNull();
+		// $0.00003 per second.
+		expect(Number(log.cost)).toBeCloseTo(2 * 0.00003, 12);
+	});
+
 	test("/v1/audio/transcriptions rejects filler_words for Qwen-Audio-ASR", async () => {
 		await seedKeys("real-token-qwen-asr-fw", "token-id-qwen-asr-fw");
 		await seedAlibabaKey("token-id-qwen-asr-fw");

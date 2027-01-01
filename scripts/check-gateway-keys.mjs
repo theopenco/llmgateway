@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Finds LLM Gateway API keys and master keys in the repository. General secret
- * scanners do not know their format.
+ * Finds LLM Gateway API keys, master keys and Airside API keys in the repository.
+ * General secret scanners do not know their format.
  *
  *   node scripts/check-gateway-keys.mjs                  every tracked file
  *   node scripts/check-gateway-keys.mjs --push <remote>  the commits that remote
@@ -15,7 +15,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
-const KEY = /(llmgtwy_|llmgmk_)([0-9A-Za-z]{40})(?![0-9A-Za-z])/g;
+const KEY = /(llmgtwy_|llmgmk_|llmgair_)([0-9A-Za-z]{40})(?![0-9A-Za-z])/g;
 
 /** A placeholder such as 40 times "x". A random key has far more characters. */
 const MIN_DISTINCT_CHARACTERS = 10;
@@ -45,7 +45,7 @@ async function runGit(args, onLine, allowedCodes = [0]) {
 async function checkTrackedFiles() {
 	const found = [];
 	await runGit(
-		["grep", "-a", "-n", "-E", "(llmgtwy|llmgmk)_[0-9A-Za-z]{40}"],
+		["grep", "-a", "-n", "-E", "(llmgtwy|llmgmk|llmgair)_[0-9A-Za-z]{40}"],
 		(line) => {
 			const [file, lineNumber] = line.split(":", 2);
 			for (const prefix of findKeyPrefixes(line)) {

@@ -28,6 +28,7 @@
 		"@llmgateway/shared": "workspace:*",
 		"@radix-ui/react-presence": "1.1.5",
 		"ai": "7.0.96",
+		"api": "workspace:*",
 		"babel-plugin-react-compiler": "1.0.0",
 		"class-variance-authority": "^0.7.1",
 		"flexsearch": "^0.8.212",
@@ -59,7 +60,7 @@
 		"@types/react-dom": "^19.3.0",
 		"playwright": "1.61.1",
 		"postcss": "^8.5.26",
-		"rimraf": "6.1.3",
+		"rimraf": "6.1.6",
 		"tailwindcss": "^4.2.0"
 	}
 }

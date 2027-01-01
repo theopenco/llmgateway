@@ -5,7 +5,10 @@ import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useEffect } from "react";
 
-import { currencyFormatter } from "@/components/analytics/chart-helpers";
+import {
+	currencyFormatter,
+	topModelByCost,
+} from "@/components/analytics/chart-helpers";
 import { CostByModelCard } from "@/components/analytics/cost-by-model-card";
 import { CostByModelOverTimeCard } from "@/components/analytics/cost-by-model-over-time-card";
 import { EnterpriseFeatureCard } from "@/components/contact-sales";
@@ -37,6 +40,10 @@ import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode, pickCost, pickRequests } from "@/lib/usage-mode";
 
+import {
+	ModelViewSelector,
+	useModelView,
+} from "@llmgateway/shared/model-view-client";
 import { formatNumber } from "@llmgateway/shared/number-format";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
@@ -139,14 +146,8 @@ export function MemberDetailClient() {
 		),
 	}));
 
-	// Only the costliest model is displayed, so track the max instead of sorting.
-	let topModel: { key: string; cost: number } | undefined;
-	for (const entry of data?.topModels ?? []) {
-		const row = applyUsageMode(entry, usageMode);
-		if (!topModel || row.cost > topModel.cost) {
-			topModel = row;
-		}
-	}
+	const { view: modelView } = useModelView();
+	const topModel = topModelByCost(activity, modelView);
 	const topProviders = (data?.topProviders ?? [])
 		.map((p) => applyUsageMode(p, usageMode))
 		.sort((a, b) => b.cost - a.cost);
@@ -177,7 +178,7 @@ export function MemberDetailClient() {
 	const mostUsed = [
 		{
 			label: "Most used model",
-			value: topModel?.key ?? "—",
+			value: topModel?.model ?? "—",
 			icon: Sparkles,
 		},
 		{
@@ -225,6 +226,7 @@ export function MemberDetailClient() {
 					{showUsage && (
 						<div className="flex flex-wrap items-center gap-2">
 							<UsageModeSelector />
+							<ModelViewSelector />
 							<DateRangePicker
 								buildUrl={buildOrgUrl}
 								path={`org/team/${userId}`}

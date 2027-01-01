@@ -16,7 +16,7 @@ const contentModifiedPath = resolve("lib/content-modified.json");
 const contentModified: Record<string, string> = existsSync(contentModifiedPath)
 	? JSON.parse(readFileSync(contentModifiedPath, "utf8"))
 	: {};
-const apiReferenceKey = "(gateway)/(api)";
+const apiReferenceKeys = ["(gateway)/(api)", "(airside)/(api)"];
 
 export const { docs, meta } = defineDocs({
 	dir: "content",
@@ -34,11 +34,12 @@ export const { docs, meta } = defineDocs({
 const lastModifiedPlugin = lastModified({
 	versionControl: async (filePath) => {
 		const key = relative(resolve("content"), filePath).replaceAll("\\", "/");
+		const reference = apiReferenceKeys.find((prefix) =>
+			key.startsWith(`${prefix}/`),
+		);
 		const lastModified =
 			contentModified[key] ??
-			(key.startsWith(`${apiReferenceKey}/`)
-				? contentModified[apiReferenceKey]
-				: undefined);
+			(reference ? contentModified[reference] : undefined);
 		return lastModified ? new Date(lastModified) : undefined;
 	},
 });

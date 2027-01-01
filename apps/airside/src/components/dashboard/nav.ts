@@ -4,6 +4,7 @@ import {
 	BookOpen,
 	ClipboardList,
 	Gauge,
+	KeyRound,
 	Palette,
 	Plane,
 	Settings,
@@ -40,6 +41,11 @@ export function getNavGroups(uiUrl: string): NavGroup[] {
 				{ href: "/dashboard/fleet", label: "Fleet", icon: Plane },
 				{ href: "/dashboard/traffic", label: "Traffic", icon: Activity },
 				{
+					href: "/dashboard/rankings",
+					label: "Open-weight rankings",
+					icon: Trophy,
+				},
+				{
 					href: "/dashboard/incidents",
 					label: "Incidents",
 					icon: TriangleAlert,
@@ -59,6 +65,7 @@ export function getNavGroups(uiUrl: string): NavGroup[] {
 			items: [
 				{ href: "/dashboard/brand", label: "Brand & profile", icon: Palette },
 				{ href: "/dashboard/crew", label: "Crew", icon: Users },
+				{ href: "/dashboard/api-keys", label: "API keys", icon: KeyRound },
 				{ href: "/dashboard/settings", label: "Settings", icon: Settings },
 			],
 		},

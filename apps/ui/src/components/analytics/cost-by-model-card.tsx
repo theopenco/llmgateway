@@ -2,29 +2,33 @@
 
 import { useMemo } from "react";
 
+import { useModelView } from "@llmgateway/shared/model-view-client";
+
 import { type ActivityRow, toModelDimensionRows } from "./chart-helpers";
 import { DimensionUsageCard } from "./dimension-usage-card";
 
 interface CostByModelCardProps {
 	activity: ActivityRow[];
 	loading?: boolean;
-	title?: string;
 	description?: string;
 }
 
 export function CostByModelCard({
 	activity,
 	loading = false,
-	title = "Cost by Model",
-	description = "Top 20 models for the selected period",
+	description = "Top 20 for the selected period",
 }: CostByModelCardProps) {
-	const rows = useMemo(() => toModelDimensionRows(activity), [activity]);
+	const { view } = useModelView();
+	const rows = useMemo(
+		() => toModelDimensionRows(activity, view),
+		[activity, view],
+	);
 
 	return (
 		<DimensionUsageCard
 			rows={rows}
 			loading={loading}
-			title={title}
+			title={view === "mapping" ? "Cost by Model Mapping" : "Cost by Model"}
 			description={description}
 		/>
 	);

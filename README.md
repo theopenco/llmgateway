@@ -111,15 +111,69 @@ For production, use [Docker Compose or Kubernetes](https://docs.llmgateway.io/se
 
 ## Develop locally
 
-You need Node.js, pnpm and Docker.
+Install Docker with Compose and the Node.js and pnpm versions in [`.tool-versions`](.tool-versions). On WSL2, enable Docker Desktop’s WSL integration. With Colima, make sure the checkout is mounted so PostgreSQL can read [the initialization script](packages/db/init/init.sql).
+
+> **Use a fresh local stack.** `pnpm run setup` runs `docker compose down -v`, which deletes the Compose project’s PostgreSQL and Redis data. If you already have local data, use the [isolated stack instructions](.agents/skills/local-stack/SKILL.md) instead.
+
+From the repository root, in a shell without database or Redis overrides:
 
 ```bash
-cp .env.example .env       # local configuration
-pnpm i && pnpm run setup   # install, start Postgres and Redis, create and seed the database
-pnpm dev                   # start every app and service
+pnpm install
+cp -n .env.example .env
 ```
 
-On WSL2, enable Docker Desktop's WSL integration first.
+In your local `.env`, replace the database URL and clear both Redis passwords to match [Compose](docker-compose.yml). Comment out the two settings shown below so the seed script and gateway use the same development key configuration and tests use the default multiplier of 2. Leave the [self-hosting template](.env.example) unchanged.
+
+```dotenv
+DATABASE_URL=postgres://postgres:pw@localhost:5432/db
+REDIS_PASSWORD=
+STORAGE_REDIS_PASSWORD=
+# GATEWAY_API_KEY_HASH_SECRET=...
+# DEV_PLAN_CREDITS_MULTIPLIER=3
+```
+
+Use these defaults only for local development. Self-hosted deployments must set their own secret.
+
+```bash
+unset GATEWAY_API_KEY_HASH_SECRET DEV_PLAN_CREDITS_MULTIPLIER
+pnpm run setup  # first run only: build, reset services, apply schemas and seed the dev database
+pnpm dev
+```
+
+Once the gateway is ready, check it from another terminal. All three requests should return HTTP 200. The last checks the disposable seed key without calling a model.
+
+```bash
+curl -fsS http://localhost:4001/
+curl -fsS -o /dev/null -w '%{http_code}\n' http://localhost:4001/v1/models
+curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}\n' -H 'Authorization: Bearer test-token' http://127.0.0.1:4001/v1/key
+```
+
+For later sessions, run `docker compose up -d`, `pnpm wait-for-services` and `pnpm dev` instead of resetting the data.
+
+### Local services
+
+Compose starts the three required data services. `pnpm dev` starts the web apps, gateway, API, worker and package watchers. The optional apps have separate start instructions.
+
+| Service                                                         | Purpose                                          | Local address or port                  |
+| --------------------------------------------------------------- | ------------------------------------------------ | -------------------------------------- |
+| Dashboard                                                       | Manage projects, keys and usage                  | http://localhost:3002                  |
+| Lounge                                                          | Chat and create media                            | http://localhost:3003                  |
+| DevPass                                                         | Manage coding subscriptions                      | http://localhost:3004                  |
+| Docs                                                            | Browse guides and API reference                  | http://localhost:3005                  |
+| Admin (enterprise)                                              | Manage accounts and operations                   | http://localhost:3006                  |
+| Airside                                                         | Manage provider listings and pricing             | http://localhost:3007                  |
+| Gateway                                                         | Route model requests                             | http://localhost:4001                  |
+| Realtime                                                        | WebSocket sessions on the gateway                | `ws://localhost:4001/v1/realtime`      |
+| API                                                             | Handle sign-in and dashboard requests            | http://localhost:4002                  |
+| Gateway metrics                                                 | Expose Prometheus metrics                        | http://localhost:9090/metrics          |
+| Worker                                                          | Process logs, billing and background jobs        | No HTTP listener by default            |
+| PostgreSQL (required)                                           | Store app data (`db`) and test data (`test`)     | `localhost:5432` (PostgreSQL)          |
+| Redis (required)                                                | Cache data and queue work                        | `localhost:6379` (Redis)               |
+| Storage Redis (required)                                        | Persist Responses API state and cached responses | `localhost:6479` (Redis)               |
+| [Lounge for iOS](apps/mobile/README.md) (optional)              | Bundle the native client with Metro              | `localhost:8081` (Metro, not a web UI) |
+| [Blood gateway](apps/gateway-blood/README.md#run-it) (optional) | Run the experimental gateway separately          | `localhost:4011` (example HTTP port)   |
+
+See [Contributing](CONTRIBUTING.md) for tests and the pull request workflow.
 
 ## Repository map
 
