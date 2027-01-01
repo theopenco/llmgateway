@@ -70,3 +70,47 @@ for (const width of [390, 1440]) {
 		expect(navigations).toEqual([]);
 	});
 }
+
+for (const view of ["table", "grid"]) {
+	test(`All scrolls through every paginated ${view} result`, async ({
+		page,
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await page.goto(`/models?view=${view}&q=gpt&sortField=name`);
+		const pagination = page.getByRole("navigation", { name: "Pagination" });
+		const next = pagination.getByRole("button", { name: "Next", exact: true });
+		const selector =
+			view === "table" ? "td:first-child a" : '[data-slot="card"] code';
+		const entries = page.locator(selector);
+		const expected: string[] = [];
+		for (let n = 1; ; n++) {
+			await expect(pagination).toContainText(`Page ${n} of `);
+			expected.push(
+				...(await entries.evaluateAll((nodes) =>
+					nodes.map((node) => node.getAttribute("href") ?? node.textContent),
+				)),
+			);
+			if (await next.isDisabled()) {
+				break;
+			}
+			await next.click();
+		}
+
+		await page.getByRole("button", { name: "All", exact: true }).click();
+		await expect(pagination).toBeHidden();
+		if (view === "grid") {
+			await page.setViewportSize({ width: 390, height: 900 });
+		}
+		expect(await entries.count()).toBeLessThan(expected.length);
+		for (const [index, id] of expected.entries()) {
+			const entry = page.locator(`[data-index="${index}"]`).locator(selector);
+			if (view === "table") {
+				await expect(entry).toHaveAttribute("href", id);
+			} else {
+				await expect(entry).toHaveText(id);
+			}
+			await entry.scrollIntoViewIfNeeded();
+			await expect(entry).toBeInViewport();
+		}
+	});
+}
