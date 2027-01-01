@@ -1120,7 +1120,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Models",
-				us: `${decisionModels} decision models: GPT-6 Luna Decisions, Microsoft-Decision-1, TypeSafe Jev`,
+				us: `${decisionModels} decision models: GPT-6 Luna Decisions, Microsoft-Decision-1.1, TypeSafe Jev`,
 				them: "Thousands of open models",
 			},
 			{
@@ -1162,7 +1162,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				heading: "Cost",
-				us: "Decision models bill only the input: your text plus every question. Jev 1.14 and Microsoft-Decision-1 cost $0.042 per 1M input tokens; GPT-6 Luna Decisions $0.10 up to 272K tokens.",
+				us: "Decision models bill only the input: your text plus every question. Jev 1.14 and Microsoft-Decision-1.1 cost $0.042 per 1M input tokens; GPT-6 Luna Decisions $0.10 up to 272K tokens.",
 				them: "Open models are free to download. Hosted endpoints bill by the hour whether or not they're busy, from $0.033 on CPU and $0.50 on an NVIDIA T4.",
 				bottomLine:
 					"Per-token for spiky workloads; an always-on endpoint for steady, very high volume.",
@@ -1216,8 +1216,8 @@ export const studioComparisons: Comparison[] = [
 					themLabel: "Billed per endpoint hour",
 				},
 				{
-					model: "Microsoft-Decision-1",
-					us: perMillion("microsoft-decision-1", perInputToken),
+					model: "Microsoft-Decision-1.1",
+					us: perMillion("microsoft-decision-1.1", perInputToken),
 					them: null,
 					themLabel: "Billed per endpoint hour",
 				},

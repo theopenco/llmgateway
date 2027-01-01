@@ -8,6 +8,7 @@ import { accountBlockMessage } from "@llmgateway/shared/account-block";
 
 import { activity } from "./activity.js";
 import { adminAbuseReports } from "./admin-abuse-reports.js";
+import { adminAirsideApi } from "./admin-airside-api.js";
 import { adminAirsideCertification } from "./admin-airside-certification.js";
 import { adminAirsidePayouts } from "./admin-airside-payouts.js";
 import { adminAirside } from "./admin-airside.js";
@@ -39,6 +40,8 @@ import { adminSdkAccess } from "./admin-sdk-access.js";
 import { adminSdk } from "./admin-sdk.js";
 import { adminUserLimits } from "./admin-user-limits.js";
 import admin from "./admin.js";
+import { airsideApiKeys } from "./airside-api-keys.js";
+import { airsideRankings } from "./airside-rankings.js";
 import { airside } from "./airside.js";
 import { analytics } from "./analytics.js";
 import { assistant } from "./assistant.js";
@@ -165,6 +168,7 @@ routes.route("/admin", adminLimitHits);
 routes.route("/admin", adminLoad);
 routes.route("/admin", adminBenchmarks);
 routes.route("/admin", adminAirside);
+routes.route("/admin", adminAirsideApi);
 routes.route("/admin", adminAirsideCertification);
 routes.route("/admin", adminAirsidePayouts);
 routes.route("/admin", adminModelVerifications);
@@ -178,6 +182,8 @@ routes.route("/admin", adminBloodGateway);
 routes.route("/admin", adminUserLimits);
 
 routes.route("/airside", airside);
+routes.route("/airside", airsideApiKeys);
+routes.route("/airside", airsideRankings);
 
 routes.route("/analytics", analytics);
 

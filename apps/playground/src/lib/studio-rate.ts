@@ -26,6 +26,12 @@ export function estimateImageCost(
 		(dimensions &&
 			Math.max(Number(dimensions[1]), Number(dimensions[2])) > 1536);
 	const resolution = large ? "2k" : "1k";
+	const areaRate = dimensions
+		? mapping.perImagePriceByPixels?.find(
+				({ upToPixels }) =>
+					Number(dimensions[1]) * Number(dimensions[2]) <= upToPixels,
+			)?.price
+		: undefined;
 	const requested = quality?.trim().toLowerCase();
 	const level =
 		requested === "low" || requested === "high" ? requested : "medium";
@@ -33,6 +39,7 @@ export function estimateImageCost(
 		(mapping.providerId === "xai"
 			? rates?.[`${level}/${resolution}`]
 			: undefined) ??
+		areaRate ??
 		rates?.[size] ??
 		rates?.[size.toUpperCase()] ??
 		rates?.default;
@@ -87,12 +94,13 @@ export function formatImageCost(cost: number): string {
 export function studioRate(
 	models: ApiModel[],
 	selected: string[],
-	size?: string,
+	sizeOf?: string | ((selection: string) => string),
 	count = 1,
 	quality?: string,
 ) {
 	let total = new Decimal(0);
 	for (const selection of selected) {
+		const size = typeof sizeOf === "function" ? sizeOf(selection) : sizeOf;
 		const [provider, id] = selection.includes("/")
 			? selection.split("/")
 			: [undefined, selection];

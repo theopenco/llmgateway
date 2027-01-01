@@ -1011,6 +1011,8 @@ priv fn complete(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
                 gateway.drawing.take_reply(mut r, mut c, f, move answer)
                 return
             }
+            // Google's pictures come as they are, with nothing left to fetch.
+            gateway.drawing.tell_surplus(mut r, c, answer.images)
             let drawn: Vec<str> = if answer.images > 0 && answer.logged_images is .Some(lines) { lines.split("\n") } else { [] }
             c.attempt.reply = .Some(move answer)
             gateway.media.look_at_drawn(mut r, mut c, f, move drawn)

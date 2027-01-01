@@ -1,6 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-import { getApiKeyHashSecret, getApiKeyHashSecrets } from "./api-key-hash.js";
+import {
+	getApiKeyHashSecret,
+	getApiKeyHashSecrets,
+	getSigningKey,
+} from "./api-key-hash.js";
 
 /**
  * Categories that also appear in the in-app notification feed. Delivery for
@@ -34,7 +38,7 @@ export type EmailOnlyCategory = Exclude<EmailCategory, NotificationCategory>;
 
 export type EmailFooterKind = "transactional" | EmailCategory;
 
-const TOKEN_VERSION = "v1";
+const TOKEN_VERSION = "v2";
 
 const CATEGORY_LABELS: Record<EmailCategory, string> = {
 	budget: "API key budget warnings",
@@ -76,7 +80,9 @@ export function getEmailCategoryLabel(category: EmailCategory): string {
 }
 
 function sign(payload: string, secret: string): string {
-	return createHmac("sha256", secret).update(payload).digest("base64url");
+	return createHmac("sha256", getSigningKey(secret, "email-unsubscribe"))
+		.update(payload)
+		.digest("base64url");
 }
 
 export function signUnsubscribeToken(input: {
@@ -93,12 +99,28 @@ export function signUnsubscribeToken(input: {
 	return `${TOKEN_VERSION}.${payload}.${sign(payload, getApiKeyHashSecret())}`;
 }
 
+// v1 links were signed with the keyring secret itself. Mail sent before v2 keeps
+// unsubscribing (and showing its state) until this date; resubscribing needs v2.
+const LEGACY_TOKEN_VERSION = "v1";
+export const LEGACY_UNSUBSCRIBE_UNTIL = Date.UTC(2027, 2, 15);
+
+/** Whether a link is a v1 link, which can no longer resubscribe. */
+export function isLegacyUnsubscribeToken(token: string): boolean {
+	return token.startsWith(`${LEGACY_TOKEN_VERSION}.`);
+}
+
+function legacySign(payload: string, secret: string): string {
+	return createHmac("sha256", secret).update(payload).digest("base64url");
+}
+
 /**
  * Verifies against every keyring entry so rotating GATEWAY_API_KEY_HASH_SECRET
  * does not break unsubscribe links already sitting in people's inboxes.
+ * `acceptLegacy` also takes a v1 link until {@link LEGACY_UNSUBSCRIBE_UNTIL}.
  */
 export function verifyUnsubscribeToken(
 	token: string,
+	{ acceptLegacy = false }: { acceptLegacy?: boolean } = {},
 ): { email: string; category: EmailCategory } | null {
 	const segments = token.split(".");
 	if (segments.length !== 3) {
@@ -106,13 +128,19 @@ export function verifyUnsubscribeToken(
 	}
 
 	const [version, payload, signature] = segments;
-	if (version !== TOKEN_VERSION || !payload || !signature) {
+	const legacy =
+		acceptLegacy &&
+		version === LEGACY_TOKEN_VERSION &&
+		Date.now() < LEGACY_UNSUBSCRIBE_UNTIL;
+	if ((version !== TOKEN_VERSION && !legacy) || !payload || !signature) {
 		return null;
 	}
 
 	const provided = Buffer.from(signature);
 	const matches = getApiKeyHashSecrets().some((secret) => {
-		const expected = Buffer.from(sign(payload, secret));
+		const expected = Buffer.from(
+			legacy ? legacySign(payload, secret) : sign(payload, secret),
+		);
 		return (
 			provided.length === expected.length && timingSafeEqual(provided, expected)
 		);

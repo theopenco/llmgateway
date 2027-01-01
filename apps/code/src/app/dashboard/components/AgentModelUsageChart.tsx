@@ -28,6 +28,11 @@ import {
 	useDisplayTimeZone,
 } from "@llmgateway/shared";
 import { splitCost } from "@llmgateway/shared/cost-breakdown";
+import { modelViewKey } from "@llmgateway/shared/model-view";
+import {
+	ModelViewSelector,
+	useModelView,
+} from "@llmgateway/shared/model-view-client";
 import {
 	formatCompactNumber,
 	formatNumber,
@@ -235,6 +240,7 @@ export function AgentModelUsageChart({ projectId }: AgentModelUsageChartProps) {
 	const [metric, setMetric] = useState<Metric>("cost");
 	const api = useApi();
 	const { timeZone: displayTimeZone } = useDisplayTimeZone();
+	const { view: modelView } = useModelView();
 
 	const { data, isLoading, isFetching } = api.useQuery(
 		"get",
@@ -267,12 +273,11 @@ export function AgentModelUsageChart({ projectId }: AgentModelUsageChartProps) {
 				{ requests: number; cost: number; tokens: number }
 			> = {};
 			for (const m of row.modelBreakdown as ModelUsage[]) {
-				const id = m.id || "unknown";
-				perModel[id] = {
-					requests: Number(m.requestCount),
-					cost: Number(m.cost),
-					tokens: Number(m.totalTokens),
-				};
+				const id = modelViewKey(m.id, m.provider, modelView);
+				const sum = (perModel[id] ??= { requests: 0, cost: 0, tokens: 0 });
+				sum.requests += Number(m.requestCount);
+				sum.cost += Number(m.cost);
+				sum.tokens += Number(m.totalTokens);
 				modelCostTotals.set(
 					id,
 					(modelCostTotals.get(id) ?? 0) + Number(m.cost),
@@ -305,7 +310,7 @@ export function AgentModelUsageChart({ projectId }: AgentModelUsageChartProps) {
 			.sort((a, b) => b[1] - a[1])
 			.map(([id]) => id);
 		return { rows: built, models: sortedModels };
-	}, [data, hourly]);
+	}, [data, hourly, modelView]);
 
 	const chartData: ChartRow[] = useMemo(
 		() =>
@@ -368,7 +373,7 @@ export function AgentModelUsageChart({ projectId }: AgentModelUsageChartProps) {
 						) : null}
 					</div>
 					<p className="mt-0.5 text-xs text-muted-foreground">
-						Stacked model{" "}
+						Stacked {modelView === "mapping" ? "model mapping" : "model"}{" "}
 						{metric === "cost"
 							? "cost"
 							: metric === "tokens"
@@ -378,6 +383,7 @@ export function AgentModelUsageChart({ projectId }: AgentModelUsageChartProps) {
 					</p>
 				</div>
 				<div className="flex flex-wrap items-center gap-2">
+					<ModelViewSelector />
 					<div className="inline-flex items-center rounded-md border bg-muted p-0.5">
 						{TIME_RANGES.map((r) => (
 							<button

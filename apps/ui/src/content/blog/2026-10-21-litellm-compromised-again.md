@@ -145,6 +145,6 @@ Model mapping, config migration and SDK examples for Python, TypeScript and cURL
 
 - **[Try LLM Gateway free](https://llmgateway.io/signup)** and create an API key in under a minute
 - **[Migrate from LiteLLM](/migration/litellm)**: step-by-step guide with model mapping
-- **[8 Best LiteLLM Alternatives in 2026](/blog/litellm-alternatives)**: how the options compare
+- **[8 best LiteLLM alternatives](/blog/litellm-alternatives)**: how the options compare
 
 Credit to Ilyas Makari and the [Aikido Security](https://www.aikido.dev/blog/litellm-compromised-infostealer-rat) team for the original analysis and indicators of compromise.

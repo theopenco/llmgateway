@@ -534,7 +534,7 @@ export async function recordLiveUsage(
 		duplicateMessage: "Duplicate live usage event ignored",
 		row: {
 			requestId: `${input.sessionId}:live:${input.usage.seconds}`,
-			duration: billedSeconds * 1000,
+			duration: Math.round(billedSeconds * 1000),
 			requestedModel: input.requestedModel,
 			requestedProvider: preflight.match.mapping.providerId,
 			usedModel: `${preflight.match.mapping.providerId}/${preflight.match.modelId}`,

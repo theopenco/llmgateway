@@ -7,7 +7,10 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { apiAuth, isSSOEnforcedForEmail, redisClient } from "@/auth/config.js";
-import { removeEarlierSignIns } from "@/auth/confirm-address.js";
+import {
+	removeDeviceCodes,
+	removeEarlierSignIns,
+} from "@/auth/confirm-address.js";
 import { getSignInProtection } from "@/auth/sign-in-protection-settings.js";
 import {
 	getReservedSignupDomains,
@@ -455,6 +458,7 @@ export async function confirmEmailChange(
 			await tx
 				.delete(tables.session)
 				.where(eq(tables.session.userId, change.userId));
+			await removeDeviceCodes(tx, change.userId);
 			await tx
 				.delete(tables.verification)
 				.where(

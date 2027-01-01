@@ -9,9 +9,12 @@ const repositoryRoot = resolve(docsRoot, "../..");
 const contentPath = "apps/docs/content";
 const contentRoot = join(repositoryRoot, contentPath);
 const manifestPath = join(docsRoot, "lib/content-modified.json");
-// Generated API reference pages are untracked; they share this key, dated by
-// the gateway source they are generated from.
-const apiReferenceKey = "(gateway)/(api)";
+// Generated API reference pages are untracked; each reference shares a key,
+// dated by the source it is generated from.
+const apiReferences = [
+	{ key: "(gateway)/(api)", source: "apps/gateway/src" },
+	{ key: "(airside)/(api)", source: "apps/api/src/routes/v1-airside.ts" },
+];
 
 function git(...args) {
 	return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
@@ -77,15 +80,11 @@ async function updateContentModified() {
 			manifest[key] = new Date(lastModified).toISOString();
 		}
 	}
-	const apiReferenceDate = git(
-		"log",
-		"-1",
-		"--format=%cI",
-		"--",
-		"apps/gateway/src",
-	);
-	if (apiReferenceDate) {
-		manifest[apiReferenceKey] = new Date(apiReferenceDate).toISOString();
+	for (const { key, source } of apiReferences) {
+		const date = git("log", "-1", "--format=%cI", "--", source);
+		if (date) {
+			manifest[key] = new Date(date).toISOString();
+		}
 	}
 	await writeFile(manifestPath, `${JSON.stringify(manifest, null, "\t")}\n`);
 	console.log(

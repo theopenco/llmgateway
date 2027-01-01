@@ -17,6 +17,14 @@ pub enum Api {
     Responses
 }
 
+/// What a size in pixels has to keep to (`imagePixelLimits`).
+@derive(Copy, Eq)
+pub struct Area {
+    pub least: u64,
+    pub most: u64,
+    pub stretch: u64,
+}
+
 /// What is special about a mapping, found out by `scripts/export/images.mjs`.
 @derive(Eq)
 pub struct Traits {
@@ -28,12 +36,18 @@ pub struct Traits {
     pub ratios: Vec<str> = [],
     /// The sizes fal has prices for.
     pub sizes: Vec<str> = [],
-    /// How many pictures Meta takes at most.
+    /// How many pictures Meta and Alibaba take at most.
     pub most_inputs: Option<u64> = .None,
+    /// How many Alibaba draws at most.
+    pub most_drawn: Option<u64> = .None,
+    /// The pixels Alibaba draws at least and at most, and how much longer one side may be.
+    pub area: Option<Area> = .None,
     /// Edits are limited to 2048x2048 pixels.
     pub caps_edits: bool = false,
     /// The body can name a background, a format and a seed (ByteDance), or a count, a format and a seed (fal).
     pub takes_options: bool = false,
+    /// Alibaba draws an alpha channel when it is told to, and the prompt has to say what is transparent.
+    pub forces_alpha: bool = false,
 }
 
 /// `image_config`, with `None` for what was not sent.
@@ -105,6 +119,9 @@ pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.
         "responses" => .Responses,
         _ => fail gateway.catalogue.Invalid { field: "images.api" },
     }
+    let area: Option<Area> = if gateway.catalogue.optional_count(node, "leastPixels")? is .Some(least) {
+        .Some(Area { least, most: gateway.catalogue.optional_count(node, "mostPixels")? ?? 0, stretch: gateway.catalogue.optional_count(node, "stretch")? ?? 1 })
+    } else { .None }
     Traits {
         api
         streams: gateway.completion.is_truthy(node.get("streams"))
@@ -112,8 +129,11 @@ pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.
         ratios: texts(node, "ratios")
         sizes: texts(node, "sizes")
         most_inputs: gateway.catalogue.optional_count(node, "mostInputs")?
+        most_drawn: gateway.catalogue.optional_count(node, "mostDrawn")?
+        area
         caps_edits: is_on(node, "capsEdits")
         takes_options: is_on(node, "takesOptions")
+        forces_alpha: is_on(node, "forcesAlpha")
     }
 }
 
@@ -269,6 +289,7 @@ pub fn refusal(traits: Traits, ask: Ask, terms: Terms) -> Option<str> {
             if pictures_in(ask) > most { .Some("${terms.model_id} accepts at most $most input images") } else { .None }
         },
         .Alibaba => {
+            if alibaba_refusal(traits, ask, terms.model_id) is .Some(why) { return .Some(why) }
             if !traits.caps_edits || pictures_in(ask) == 0 { return .None }
             let .Some(size) = told(config.size) else { return .None }
             if !is_past_2k(size) { return .None }
@@ -279,9 +300,36 @@ pub fn refusal(traits: Traits, ask: Ask, terms: Terms) -> Option<str> {
     }
 }
 
+/// `alibabaImageRefusal`.
+priv fn alibaba_refusal(traits: Traits, ask: Ask, model_id: str) -> Option<str> {
+    let config = ask.config
+    if config.count is .Some(count) && (count < 1.0 || count != count.floor()) {
+        return .Some("$model_id takes a whole number of images from 1; n=${number_text(count)} is not supported")
+    }
+    if traits.most_drawn is .Some(most) && counted(config.count) is .Some(count) && count > most.to_f64() {
+        return .Some("$model_id generates at most $most images per request; n=${number_text(count)} is not supported")
+    }
+    if traits.most_inputs is .Some(most) && pictures_in(ask) > most { return .Some("$model_id accepts at most $most input images") }
+    if forces_alpha(traits, config) && told(config.format) is .Some(format) && format != "png" {
+        return .Some("$model_id returns transparent images as PNG; output_format \"$format\" is not supported with background \"transparent\"")
+    }
+    let .Some(area) = traits.area else { return .None }
+    let .Some(size) = told(config.size) else { return .None }
+    if size == "auto" { return .None }
+    let .Some((width, height)) = pixels(size, false, true) else { return .Some("Unsupported image_size \"$size\". $model_id takes WIDTHxHEIGHT") }
+    if width * height < area.least.to_f64() || width * height > area.most.to_f64() {
+        return .Some("Unsupported image_size \"$size\". $model_id takes ${area.least} to ${area.most} pixels in total")
+    }
+    let (long, short) = if width > height { (width, height) } else { (height, width) }
+    if long > short * area.stretch.to_f64() { return .Some("Unsupported image_size \"$size\". $model_id takes aspect ratios from 1:${area.stretch} to ${area.stretch}:1") }
+    .None
+}
+
+priv fn forces_alpha(traits: Traits, config: Config) -> bool { traits.forces_alpha && (config.background ?? "") == "transparent" }
+
 priv fn is_past_2k(size: str) -> bool {
     if std.text.upper(size) == "4K" { return true }
-    let .Some((width, height)) = pixels(size, false, false) else { return false }
+    let .Some((width, height)) = pixels(size, false, true) else { return false }
     width * height > 2048.0 * 2048.0
 }
 
@@ -458,7 +506,7 @@ pub fn push_json(mut out: std.bytes.Bytes, traits: Traits, ask: Ask, terms: Term
             raster_format(mut w, config)
             if terms.safety_identifier is .Some(id) { put(mut w, "safety_identifier", id) }
         },
-        .Alibaba => alibaba(mut w, ask),
+        .Alibaba => alibaba(mut w, traits, ask),
         .ByteDance => bytedance(mut w, traits, ask),
         .Tencent => tencent(mut w, ask),
         .Fal => fal(mut w, traits, ask),
@@ -548,8 +596,11 @@ priv fn minimax(mut w: Writer, ask: Ask) {
     put_number(mut w, "output_compression", config.compression)
 }
 
-priv fn alibaba(mut w: Writer, ask: Ask) {
+priv fn alibaba(mut w: Writer, traits: Traits, ask: Ask) {
     let config = ask.config
+    let is_clear = forces_alpha(traits, config)
+    let prompt = prompt_of(ask)
+    if is_clear && !prompt.contains("Background: transparent.") { prompt.push("\n\nBackground: transparent.") }
     open(mut w, "input", "{\"messages\":[{\"role\":\"user\",\"content\":[")
     for part in ask.parts {
         if part is .Picture(url) {
@@ -559,13 +610,14 @@ priv fn alibaba(mut w: Writer, ask: Ask) {
         }
     }
     w.out.push_str("{\"text\":")
-    gateway.js.push_str(mut w.out, prompt_of(ask))
+    gateway.js.push_str(mut w.out, prompt)
     w.out.push_str("}]}]}")
     open(mut w, "parameters", "{\"watermark\":false")
     put_number(mut w, "n", counted(config.count))
     put_number(mut w, "seed", config.seed)
-    if told(config.size) is .Some(size) {
-        let at = std.bytes.find_byte(size, 0, size.len(), 'x')
+    if is_clear { w.out.push_str(",\"force_rgba\":true") }
+    if told(config.size) is .Some(size) && size != "auto" {
+        let at = std.num.min(std.bytes.find_byte(size, 0, size.len(), 'x'), std.bytes.find_byte(size, 0, size.len(), 'X'))
         if at < size.len() { put(mut w, "size", "${size[..at]}*${size[(at + 1)..]}") } else { put(mut w, "size", size) }
     }
     w.out.push_byte('}')

@@ -420,7 +420,7 @@ priv fn answer(s: Stage, about: str, value: std.json.DocNode) -> gateway.realtim
 }
 
 /// Plays one recording. Says where the session did something else.
-priv fn play<K: gateway.realtime.Kind>(record: std.json.DocNode, texts: std.json.DocNode, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) -> Option<str> fails { Broken } {
+priv fn play<K: gateway.realtime.Kind + std.Storable>(record: std.json.DocNode, texts: std.json.DocNode, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) -> Option<str> fails { Broken } {
     let kind = named(record, "kind")?.as_str() ?? ""
     let given = named(record, "options")?
     // Sessions of OpenAI have many settings, which are written down once.
@@ -539,7 +539,7 @@ priv fn line(entry: std.json.DocNode, texts: std.json.DocNode) -> str fails { Br
 }
 
 /// Plays a file. `GOLDEN` names another folder than testdata, for longer recordings.
-priv fn play_all<K: gateway.realtime.Kind>(kind: str, least: u64, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) -> str needs { std.sys.Fs, std.sys.Env } fails { Broken, std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn play_all<K: gateway.realtime.Kind + std.Storable>(kind: str, least: u64, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) -> str needs { std.sys.Fs, std.sys.Env } fails { Broken, std.sys.IoError, std.Malformed, std.json.Bad } {
     let folder = std.sys.Env.var("GOLDEN") ?? "testdata"
     let doc = std.json.Doc.parse(std.sys.Fs.read_text("$folder/voices-$kind.json")?)?
     let texts = named(doc.root(), "texts")?

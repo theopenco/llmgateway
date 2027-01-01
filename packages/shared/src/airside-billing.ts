@@ -19,7 +19,7 @@ export const AIRSIDE_BILLING_MODE_DESCRIPTIONS: Record<
 	postpaid:
 		"LLM Gateway holds an account on the carrier's platform set to post-paid. The carrier invoices on the 1st for the previous month and LLM Gateway pays once a month.",
 	payout:
-		"The carrier supplies the API key and invoices LLM Gateway on the 1st for the previous month. LLM Gateway pays out by USD wire, weekly or monthly.",
+		"The carrier supplies the API key and invoices LLM Gateway on the 1st for the previous month. LLM Gateway pays out in USD by ACH or wire, weekly or monthly.",
 };
 
 /**

@@ -524,7 +524,10 @@ describe("model verification worker", () => {
 		expect(stored?.status).toBe("failed");
 		expect(stored?.credentialCiphertext).toBeNull();
 		expect(JSON.stringify(stored)).not.toContain("single-use-provider-key");
-		expect(stored?.checks[0]).toMatchObject({ status: "failed" });
+		const feedback =
+			"Verification stopped because of an error on our side. Run it again.";
+		expect(stored?.summary).toBe(feedback);
+		expect(stored?.checks[0]).toMatchObject({ status: "failed", feedback });
 	});
 
 	it("runs an admin job without a carrier from the managed credential", async () => {
@@ -701,6 +704,59 @@ describe("model verification worker", () => {
 			where: { id: { eq: verificationId } },
 		});
 		expect(run?.demotedCapabilities).toBeNull();
+	});
+
+	it("keeps an initial filing snapshot in step with verification of its draft", async () => {
+		const { draftModelId } = await seedActiveListing();
+		const [draft] = await db
+			.update(tables.providerDraftModel)
+			.set({
+				status: "draft",
+				reasoning: true,
+				reasoningEfforts: ["medium", "high"],
+			})
+			.where(eq(tables.providerDraftModel.id, draftModelId))
+			.returning();
+		await db.insert(tables.providerPriceFiling).values({
+			draftModelId,
+			providerCompanyId: draft.providerCompanyId,
+			kind: "initial",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+			metadata: {
+				supportedToolChoices: null,
+				requiresBase64Images: false,
+				reasoningEfforts: ["medium", "high"],
+			},
+		});
+		await processNextModelVerification(async () => ({
+			passed: true,
+			checks: [
+				{
+					id: "vision",
+					label: "Vision input",
+					status: "passed",
+					probes: [
+						{ label: INLINE_IMAGE_PROBE, status: "passed" },
+						{ label: IMAGE_URL_PROBE, status: "failed" },
+					],
+				},
+			],
+			summary: "Vision verified",
+			unsupportedToolChoices: ["required"],
+			unsupportedReasoningEfforts: ["high"],
+		}));
+		expect(
+			await db.query.providerPriceFiling.findFirst({
+				where: { draftModelId: { eq: draftModelId }, kind: { eq: "initial" } },
+			}),
+		).toMatchObject({
+			metadata: {
+				supportedToolChoices: ["auto", "none", "function"],
+				requiresBase64Images: true,
+				reasoningEfforts: ["medium"],
+			},
+		});
 	});
 
 	it("narrows tool_choice support without dropping tool calls", async () => {
@@ -1155,6 +1211,7 @@ it.each([401, 402, 404])(
 				Response.json({ error: "operator rejection" }, { status }),
 			),
 		);
+		let breaks = false;
 		const runner = async (options: RunModelVerificationOptions) => {
 			await expect(
 				options.fetchImplementation!(
@@ -1162,6 +1219,9 @@ it.each([401, 402, 404])(
 					{ method: "POST", body: JSON.stringify({ messages: [] }) },
 				),
 			).rejects.toThrow("Airside gateway inference is unavailable");
+			if (breaks) {
+				throw new Error("The runner broke afterwards");
+			}
 			return {
 				passed: false,
 				summary: "Failed",
@@ -1186,6 +1246,7 @@ it.each([401, 402, 404])(
 				.set({ attempts: 2 })
 				.where(eq(tables.providerModelVerification.id, verificationId));
 			await resetModelVerificationGatewayPause();
+			breaks = true;
 			await processNextModelVerification(runner);
 			const job = (await db.query.providerModelVerification.findFirst({
 				where: { id: { eq: verificationId } },

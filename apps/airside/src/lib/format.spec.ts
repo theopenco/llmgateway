@@ -4,6 +4,7 @@ import {
 	perMillionToPerToken,
 	perTokenToPerMillion,
 	formatPerMillion,
+	formatRegionalPrices,
 } from "./format";
 
 describe("formatPerMillion", () => {
@@ -78,3 +79,25 @@ it.each(["1.234567890123456789012345", "1.234567890123456789012345e-13"])(
 		expect(perTokenToPerMillion(perMillionToPerToken(price))).toBe(price);
 	},
 );
+
+it("formats each region in dollars per million tokens and leaves the request fee in dollars", () => {
+	expect(
+		formatRegionalPrices([
+			{
+				region: "au",
+				inputPrice: "3e-6",
+				outputPrice: "6e-6",
+				cachedInputPrice: "2e-7",
+				requestPrice: "0.01",
+			},
+			{ region: "eu", inputPrice: "1e-6", outputPrice: "2e-6" },
+		]),
+	).toEqual([
+		{
+			region: "au",
+			details:
+				"input $3/M · output $6/M · cached input $0.2/M · $0.01 per request",
+		},
+		{ region: "eu", details: "input $1/M · output $2/M" },
+	]);
+});

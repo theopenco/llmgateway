@@ -20,6 +20,7 @@ import {
 import { approveHighRiskUser } from "@/lib/account-risk.js";
 import {
 	modelBreakdownKey,
+	topMappingByCost,
 	modelBreakdownSql,
 } from "@/lib/admin-model-breakdown.js";
 import {
@@ -30,6 +31,7 @@ import {
 	loadRefundOriginals,
 	sumRefundsByTransaction,
 } from "@/lib/admin-refund.js";
+import { latestApprovalChange } from "@/lib/airside-approval-records.js";
 import {
 	type AdminAuditReport,
 	adminAuditReportsByClaim,
@@ -2188,6 +2190,9 @@ const globalStatsBreakdownItemSchema = globalStatsMetricsSchema
 	.extend({
 		key: z.string(),
 		label: z.string(),
+		// Canonical model behind a mapping row. Only the stored provider tells a
+		// custom model id with a colon from a region suffix.
+		canonicalKey: z.string().optional(),
 	})
 	.openapi({});
 
@@ -2503,16 +2508,17 @@ admin.openapi(getGlobalStats, async (c) => {
 	const breakdownColumn = byKeyGroup
 		? keyStats.providerKeyId
 		: groupBy === "model"
-			? modelView === "canonical"
-				? sql<string>`split_part(substring(${modelTable.usedModel} from position('/' in ${modelTable.usedModel}) + 1), ':', 1)`
-				: modelView === "provider"
-					? sql<string>`COALESCE(NULLIF(${modelTable.usedProvider}, ''), 'unknown')`
-					: modelTable.usedModel
+			? modelBreakdownSql(modelTable, modelView)
 			: groupBy === "mode"
 				? sourceTable.usedMode
 				: groupBy === "kind"
 					? sourceTable.orgKind
 					: sourceStats.source;
+
+	const canonicalKey =
+		groupBy === "model" && modelView === "mapping"
+			? sql<string | null>`min(${modelBreakdownSql(modelTable, "canonical")})`
+			: sql<string | null>`null`;
 
 	const compositionSums = {
 		requestCount: metricSums.requestCount,
@@ -2532,7 +2538,7 @@ admin.openapi(getGlobalStats, async (c) => {
 			.where(scopeFilter)
 			.groupBy(timestamp),
 		db
-			.select({ dimension: breakdownColumn, ...breakdownSums })
+			.select({ dimension: breakdownColumn, canonicalKey, ...breakdownSums })
 			.from(breakdownTable)
 			.where(breakdownFilter)
 			.groupBy(breakdownColumn),
@@ -2602,11 +2608,13 @@ admin.openapi(getGlobalStats, async (c) => {
 		}
 	}
 
-	const breakdown = breakdownRows.map((row) => ({
-		...toBreakdownMetrics(row),
-		key: row.dimension ?? "unknown",
-		label: globalStatsDimensionLabel(groupBy, row.dimension ?? "unknown"),
-	}));
+	const breakdown: z.infer<typeof globalStatsBreakdownItemSchema>[] =
+		breakdownRows.map((row) => ({
+			...toBreakdownMetrics(row),
+			key: row.dimension ?? "unknown",
+			label: globalStatsDimensionLabel(groupBy, row.dimension ?? "unknown"),
+			canonicalKey: row.canonicalKey ?? undefined,
+		}));
 	const timeseriesBreakdown = timeseriesBreakdownRows.map((row) => ({
 		date: row.date,
 		key: row.dimension ?? "unknown",
@@ -3635,13 +3643,11 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 			discountSavings = Number(totals.discountSavings) || 0;
 		}
 
-		for (const row of modelRows) {
-			const rowCost = Number(row.totalCost) || 0;
-			if (rowCost > mostUsedModelCost) {
-				mostUsedModelCost = rowCost;
-				mostUsedModel = row.usedModel;
-				mostUsedProvider = row.usedProvider;
-			}
+		const top = topMappingByCost(modelRows);
+		if (top) {
+			mostUsedModel = top.model;
+			mostUsedProvider = top.provider;
+			mostUsedModelCost = top.cost;
 		}
 	}
 
@@ -4435,13 +4441,11 @@ admin.openapi(getProjectMetrics, async (c) => {
 		discountSavings = Number(totals.discountSavings) || 0;
 	}
 
-	for (const row of modelRows) {
-		const rowCost = Number(row.totalCost) || 0;
-		if (rowCost > mostUsedModelCost) {
-			mostUsedModelCost = rowCost;
-			mostUsedModel = row.usedModel;
-			mostUsedProvider = row.usedProvider;
-		}
+	const top = topMappingByCost(modelRows);
+	if (top) {
+		mostUsedModel = top.model;
+		mostUsedProvider = top.provider;
+		mostUsedModelCost = top.cost;
 	}
 
 	return c.json({
@@ -12268,6 +12272,12 @@ const providerDetailSchema = z.object({
 				listingInviteCode: z.string().nullable(),
 				billingMode: z.enum(AIRSIDE_BILLING_MODES),
 				autoApproveFares: z.boolean(),
+				// Extends it to changes filed with an Airside API key.
+				autoApproveApiFares: z.boolean(),
+				// Who of us last changed either of the two.
+				approvalChange: z
+					.object({ email: z.string().nullable(), changedAt: z.string() })
+					.nullable(),
 				domains: z.array(
 					z.object({
 						domain: z.string(),
@@ -12431,6 +12441,7 @@ admin.openapi(getProviderDetail, async (c) => {
 
 					billingMode: tables.providerClaim.billingMode,
 					autoApproveFares: tables.providerClaim.autoApproveFares,
+					autoApproveApiFares: tables.providerClaim.autoApproveApiFares,
 					createdAt: tables.providerClaim.createdAt,
 					reviewedAt: tables.providerClaim.reviewedAt,
 				},
@@ -12484,6 +12495,7 @@ admin.openapi(getProviderDetail, async (c) => {
 		carrierModels,
 		carrierMembers,
 		carrierReports,
+		approvalChange,
 	] = carrier
 		? await Promise.all([
 				db.query.providerCompanyDomain.findMany({
@@ -12515,8 +12527,9 @@ admin.openapi(getProviderDetail, async (c) => {
 					orderBy: { createdAt: "asc" },
 				}),
 				adminAuditReportsByClaim([carrier.claim.id]),
+				latestApprovalChange(carrier.companyId, carrier.claim.id),
 			])
-		: [[], [], [], [], [], new Map<string, AdminAuditReport[]>()];
+		: [[], [], [], [], [], new Map<string, AdminAuditReport[]>(), null];
 	const fareFields = (row: {
 		discountPercent: string;
 		marginPercent: string;
@@ -12686,6 +12699,8 @@ admin.openapi(getProviderDetail, async (c) => {
 						listingInviteCode: carrier.listingInviteCode,
 						billingMode: carrier.claim.billingMode,
 						autoApproveFares: carrier.claim.autoApproveFares,
+						autoApproveApiFares: carrier.claim.autoApproveApiFares,
+						approvalChange,
 						domains: carrierDomains.map((d) => ({
 							domain: d.domain,
 							verificationMethod: d.verificationMethod,

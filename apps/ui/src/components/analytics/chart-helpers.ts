@@ -1,5 +1,6 @@
+import { modelViewKey, type ModelView } from "@llmgateway/shared/model-view";
+
 export type ChartMetric = "cost" | "requestCount" | "totalTokens";
-export type ModelView = "mapping" | "canonical";
 
 export interface ModelBreakdownEntry {
 	id: string;
@@ -81,34 +82,48 @@ export const currencyFormatter = new Intl.NumberFormat("en-US", {
 	maximumFractionDigits: 4,
 });
 
-/**
- * Mirrors the gateway's canonical model id extraction: drop the provider prefix
- * (everything before the first "/") and any version/tag suffix (after ":").
- */
-export function extractCanonicalModelId(usedModel: string): string {
-	const slashIdx = usedModel.indexOf("/");
-	const withoutProvider =
-		slashIdx === -1 ? usedModel : usedModel.slice(slashIdx + 1);
-	const colonIdx = withoutProvider.indexOf(":");
-	return colonIdx === -1 ? withoutProvider : withoutProvider.slice(0, colonIdx);
-}
-
-/**
- * Builds the display key for a model breakdown entry. The "mapping" view shows
- * the provider-specific model (e.g. "azure/gpt-image-2"); the "canonical" view
- * collapses providers/tags into the base model id.
- */
+/** Display key of a model breakdown entry in the given view. */
 export function modelKey(
 	entry: Pick<ModelBreakdownEntry, "id" | "provider">,
 	view: ModelView,
 ): string {
-	if (view === "canonical") {
-		return extractCanonicalModelId(entry.id);
+	return modelViewKey(entry.id, entry.provider, view);
+}
+
+/**
+ * The costliest model of the range with the providers that served it, priciest
+ * first. Summed over every row, so no top-N cut can hide it.
+ */
+export function topModelByCost(
+	activity: ActivityRow[],
+	view: ModelView,
+): { model: string; providers: string[]; cost: number } | undefined {
+	const byModel = new Map<
+		string,
+		{ cost: number; providers: Map<string, number> }
+	>();
+	for (const row of activity) {
+		for (const entry of row.modelBreakdown) {
+			const key = modelKey(entry, view);
+			const agg = byModel.get(key) ?? { cost: 0, providers: new Map() };
+			agg.cost += entry.cost;
+			agg.providers.set(
+				entry.provider,
+				(agg.providers.get(entry.provider) ?? 0) + entry.cost,
+			);
+			byModel.set(key, agg);
+		}
 	}
-	if (entry.id.includes("/") || !entry.provider) {
-		return entry.id;
-	}
-	return `${entry.provider}/${entry.id}`;
+	const [top] = [...byModel].sort((x, y) => y[1].cost - x[1].cost);
+	return (
+		top && {
+			model: top[0],
+			cost: top[1].cost,
+			providers: [...top[1].providers]
+				.sort((x, y) => y[1] - x[1])
+				.map(([provider]) => provider),
+		}
+	);
 }
 
 export interface ModelTimePoint {
@@ -364,7 +379,7 @@ interface ProjectActivityRow {
 export function toDimensionRows(
 	activity: ProjectActivityRow[],
 	groupBy: "model" | "apiKey" | "user",
-	view: ModelView = "mapping",
+	view: ModelView = "canonical",
 ): DimensionRow[] {
 	if (groupBy === "model") {
 		return toModelDimensionRows(activity, view);
@@ -396,7 +411,7 @@ export function toDimensionRows(
  */
 export function toModelDimensionRows(
 	activity: ActivityRow[],
-	view: ModelView = "mapping",
+	view: ModelView = "canonical",
 ): DimensionRow[] {
 	return activity.map((row) => ({
 		date: row.date,

@@ -89,7 +89,7 @@ test("a submission only mails the visitor a confirmation link", async () => {
 	expect(mail.to).toBe(inquiry.email);
 	const row = await loadSubmission();
 	expect(row?.spamFilterStatus).toBe("unconfirmed");
-	expect(mail.html).toContain("/enterprise/confirm?token=v1.");
+	expect(mail.html).toContain("/enterprise/confirm?token=v2.");
 	expect(mail.html).toContain("김민준 &lt;i&gt;Renée&lt;/i&gt;");
 });
 

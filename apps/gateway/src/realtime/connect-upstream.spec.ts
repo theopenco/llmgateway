@@ -2,9 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as credentialHelpers from "@/chat/tools/resolve-platform-credential.js";
 
-import { resolveUpstreamTarget } from "./connect-upstream.js";
+import {
+	alibabaKeyServesLive,
+	resolveUpstreamTarget,
+} from "./connect-upstream.js";
 
 import type { RealtimePreflightResult } from "./preflight.js";
+import type { ProviderKeyOptions } from "@llmgateway/db";
 
 function buildPreflight(
 	providerId: string,
@@ -144,6 +148,41 @@ describe("resolveUpstreamTarget", () => {
 			Authorization: "Bearer upstream-secret",
 			"OpenAI-Safety-Identifier": "safety-hash",
 		});
+	});
+
+	it("connects Qwen-Audio-Live to the credential's Singapore workspace", () => {
+		const preflight = {
+			...buildPreflight("alibaba", "qwen-audio-4-live"),
+			sessionType: "live",
+		};
+		const resolve = (credential: Record<string, unknown>) =>
+			resolveUpstreamTarget({
+				...preflight,
+				...credential,
+			} as unknown as RealtimePreflightResult);
+		const expected = {
+			url: "wss://ws-abc.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-4-live",
+			headers: { Authorization: "Bearer upstream-secret" },
+		};
+		expect(
+			resolve({ managedKey: { config: { workspaceId: "ws-abc" } } }),
+		).toEqual(expected);
+		expect(
+			resolve({ providerKey: { options: { alibaba_workspace_id: "ws-abc" } } }),
+		).toEqual(expected);
+		expect(() => resolve({ providerKey: { options: {} } })).toThrow(
+			/workspace ID/,
+		);
+	});
+
+	it.each<[ProviderKeyOptions | null, boolean]>([
+		[{ alibaba_workspace_id: "ws-abc" }, true],
+		[{ alibaba_region: "singapore", alibaba_workspace_id: "ws-abc" }, true],
+		[{ alibaba_region: "eu-frankfurt", alibaba_workspace_id: "ws-abc" }, false],
+		[{ alibaba_workspace_id: "ws/../x" }, false],
+		[null, false],
+	])("picks an own Alibaba key with %j for Live: %s", (options, serves) => {
+		expect(alibabaKeyServesLive({ options })).toBe(serves);
 	});
 
 	it("connects transcription sessions with intent=transcription and no model", () => {

@@ -36,6 +36,7 @@ pub struct Found {
 
 pub enum Search {
     Found(Found),
+    Retired(gateway.auth.Refusal),
     /// There is such a model, but the endpoint does not serve its provider.
     Unsupported,
     Nothing,
@@ -208,7 +209,7 @@ priv fn static_facts(catalogue: gateway.catalogue.Catalogue, id: str, provider: 
 // The catalogue
 
 /// `staticDecisionCandidates`: every deployment of the model that carriers have not taken over.
-priv fn listed_here(catalogue: gateway.catalogue.Catalogue, name: str, taken: Vec<(str, str)>) -> Vec<Candidate> {
+priv fn listed_here(catalogue: gateway.catalogue.Catalogue, name: str, taken: Vec<(str, str)>, now_ms: i64, mut retired: Vec<Candidate>) -> Vec<Candidate> {
     let found: Vec<Candidate> = []
     for i in 0..catalogue.models.len() {
         let model: view gateway.types.Model = catalogue.models[i]
@@ -217,6 +218,10 @@ priv fn listed_here(catalogue: gateway.catalogue.Catalogue, name: str, taken: Ve
             let mapping: view gateway.types.Mapping = model.providers[root]
             let .Some(facts) = mapping.decides else { continue }
             if taken.any({ pair => pair.0 == model.id && pair.1 == mapping.provider_id }) { continue }
+            if mapping.deactivated_at_ms is .Some(end) && now_ms >= end {
+                retired.push(Candidate { provider: mapping.provider_id.clone(), model: model.id.clone(), facts: facts.clone(), is_free: model.free })
+                continue
+            }
             let places: Vec<Place> = []
             for at in root + 1..std.num.min(root + 1 + mapping.regions, model.providers.len()) {
                 if model.providers[at].location is .Some(location) && model.providers[at].decides is .Some(own) {
@@ -238,9 +243,10 @@ priv fn listed_here(catalogue: gateway.catalogue.Catalogue, name: str, taken: Ve
 
 /// What answers `requested`. `is_served` says whether the endpoint serves a provider in its format. In the EU a deployment that
 /// computes there goes before others, and without one the caller refuses what is found.
-pub fn find(catalogue: gateway.catalogue.Catalogue, requested: str, carriers: Owned, is_eu: bool, is_served: Candidate -> bool) -> Search {
+pub fn find(catalogue: gateway.catalogue.Catalogue, requested: str, carriers: Owned, now_ms: i64, is_eu: bool, is_served: Candidate -> bool) -> Search {
     let (provider, name) = split(requested)
-    let all = listed_here(catalogue, name, carriers.pairs)
+    let retired: Vec<Candidate> = []
+    let all = listed_here(catalogue, name, carriers.pairs, now_ms, mut retired)
     all.append_cloned(carriers.candidates)
     if is_eu {
         let resident: Vec<Candidate> = []
@@ -250,7 +256,20 @@ pub fn find(catalogue: gateway.catalogue.Catalogue, requested: str, carriers: Ow
         let first = pick(resident, provider, is_served)
         if first is .Found(_) { return first }
     }
-    pick(all, provider, is_served)
+    let live = pick(all, provider, is_served)
+    if live is .Found(_) { return live }
+    // Only a supported catalogue match can turn a miss into a 410.
+    let past = pick(retired, provider, is_served)
+    if past is .Found(one) {
+        let id = one.candidate.model.clone()
+        if provider is .Some(pin) && !all.is_empty() {
+            return .Retired(gateway.names.no_longer_served(catalogue, id, pin, true))
+        }
+        if catalogue.model(id) is .Some(model) {
+            return .Retired(gateway.auth.Refusal { status: 410, message: gateway.names.retired_as(catalogue, requested, model, provider) })
+        }
+    }
+    if past is .Unsupported { .Unsupported } else { live }
 }
 
 priv fn is_resident(catalogue: gateway.catalogue.Catalogue, candidate: Candidate) -> bool {

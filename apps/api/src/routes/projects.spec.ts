@@ -1,10 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { projectBudgetUnchanged } from "@/lib/project-budget.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { cdb, db, eq, isCachingEnabled, tables } from "@llmgateway/db";
+import { cdb, db, eq, isCachingEnabled, sql, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 describe("projects route", () => {
@@ -648,6 +648,70 @@ describe("projects route", () => {
 				usageLimit: null,
 				periodUsageLimit: null,
 			});
+		});
+
+		test("only organization owners and admins can fund the top-up bonus", async () => {
+			await db
+				.update(tables.project)
+				.set({ paymentsSdkEnabled: true })
+				.where(eq(tables.project.id, "test-project-id"));
+			expect((await patch({ endUserTopUpBonusPercent: 50 })).status).toBe(200);
+			const [membership] = await db
+				.update(tables.userOrganization)
+				.set({ role: "project_admin" })
+				.where(eq(tables.userOrganization.organizationId, "test-org-id"))
+				.returning();
+			await db.insert(tables.userProject).values({
+				userOrganizationId: membership.id,
+				projectId: "test-project-id",
+			});
+
+			expect((await patch({ endUserTopUpBonusPercent: 60 })).status).toBe(403);
+			// Resending the current value or lowering it stays allowed.
+			expect((await patch({ endUserTopUpBonusPercent: 50 })).status).toBe(200);
+			expect((await patch({ endUserTopUpBonusPercent: 20 })).status).toBe(200);
+			expect((await patch({ endUserTopUpBonusPercent: 30 })).status).toBe(403);
+			expect((await patch({ endUserTopUpBonusPercent: 0 })).status).toBe(200);
+		});
+
+		test("a stale project-admin request cannot restore a lowered top-up bonus", async () => {
+			await db
+				.update(tables.project)
+				.set({ paymentsSdkEnabled: true, endUserTopUpBonusPercent: "50" })
+				.where(eq(tables.project.id, "test-project-id"));
+			const [membership] = await db
+				.update(tables.userOrganization)
+				.set({ role: "project_admin" })
+				.where(eq(tables.userOrganization.organizationId, "test-org-id"))
+				.returning();
+			await db.insert(tables.userProject).values({
+				userOrganizationId: membership.id,
+				projectId: "test-project-id",
+			});
+
+			// An owner disables the bonus between the request's read and its write.
+			const response = await db.transaction(async (tx) => {
+				await tx
+					.update(tables.project)
+					.set({ endUserTopUpBonusPercent: "0" })
+					.where(eq(tables.project.id, "test-project-id"));
+				const stale = patch({ endUserTopUpBonusPercent: 50 });
+				await vi.waitFor(
+					async () => {
+						const { rows } = await db.execute<{ count: number }>(
+							sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query ilike 'update "project"%'`,
+						);
+						expect(rows[0]?.count).toBe(1);
+					},
+					{ timeout: 5000, interval: 10 },
+				);
+				return { stale };
+			});
+			expect((await response.stale).status).toBe(409);
+			const project = await db.query.project.findFirst({
+				where: { id: "test-project-id" },
+			});
+			expect(Number(project?.endUserTopUpBonusPercent)).toBe(0);
 		});
 
 		test("a null recurring limit clears its period too", async () => {

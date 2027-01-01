@@ -14,6 +14,9 @@ export const GATEWAY_API_KEY_PREFIX_DEV = "llmgdev_";
 export const MASTER_KEY_PREFIX_PROD = "llmgmk_";
 export const MASTER_KEY_PREFIX_DEV = "llmgmkdev_";
 
+export const AIRSIDE_API_KEY_PREFIX_PROD = "llmgair_";
+export const AIRSIDE_API_KEY_PREFIX_DEV = "llmgairdev_";
+
 /**
  * Returns the gateway secret keyring, newest first.
  *
@@ -22,13 +25,14 @@ export const MASTER_KEY_PREFIX_DEV = "llmgmkdev_";
  * provider-key or flagged-payload encryption uses it. Older entries exist only
  * so ciphertexts written under a previous secret stay decryptable during a
  * rotation (rotate by prepending the new secret, keep the old one until all
- * provider-key ciphertexts are re-encrypted, every API key, master key and
- * SCIM token hashed with it is rolled, and every flagged payload it encrypted
- * has expired — up to a year after an NCMEC report — then drop it).
+ * provider-key and Airside bank account ciphertexts are re-encrypted, every API
+ * key, master key, Airside API key and SCIM token hashed with it is rolled, and
+ * every flagged payload it encrypted has expired — up to a year after an NCMEC
+ * report — then drop it).
  *
- * Gateway API-key, master-key, and SCIM authentication check every keyring
- * entry. Only log.usedApiKeyHash uses the current secret alone; historical log
- * fingerprints are not used for authentication.
+ * Gateway API-key, master-key, Airside API-key and SCIM authentication check
+ * every keyring entry. Only log.usedApiKeyHash uses the current secret alone;
+ * historical log fingerprints are not used for authentication.
  *
  * The keyring also hashes the mailboxes and directory ids of removed members
  * (getMailboxHashes, getExternalIdHashes). These hashes cannot be renewed: once
@@ -76,6 +80,23 @@ export function getSecretKeyId(secret: string): string {
 	).toString("hex");
 }
 
+/**
+ * A MAC key for one kind of signed token, derived from a keyring secret. Sign
+ * with it, never with a keyring secret directly, so that no other use of the
+ * secret produces a valid signature.
+ */
+export function getSigningKey(secret: string, purpose: string): Buffer {
+	return Buffer.from(
+		hkdfSync(
+			"sha256",
+			Buffer.from(secret, "utf8"),
+			Buffer.alloc(0),
+			Buffer.from(`signing-key:${purpose}`, "utf8"),
+			32,
+		),
+	);
+}
+
 export function getApiKeyFingerprint(token: string): string {
 	return getApiKeyFingerprintWithSecret(token, getApiKeyHashSecret());
 }
@@ -113,6 +134,12 @@ export function getMasterKeyPrefix(): string {
 	return process.env.NODE_ENV === "development"
 		? MASTER_KEY_PREFIX_DEV
 		: MASTER_KEY_PREFIX_PROD;
+}
+
+export function getAirsideApiKeyPrefix(): string {
+	return process.env.NODE_ENV === "development"
+		? AIRSIDE_API_KEY_PREFIX_DEV
+		: AIRSIDE_API_KEY_PREFIX_PROD;
 }
 
 export function getGatewayApiKeyPrefix(): string {

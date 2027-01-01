@@ -232,6 +232,28 @@ describe("scim audit logging", () => {
 		}
 	});
 
+	test("POST /Users leaves an admin-allowlisted address unverified without DNS proof", async () => {
+		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "staff@example.com");
+		try {
+			const created = await app.request("/scim/v2/Users", {
+				method: "POST",
+				headers: scimHeaders(),
+				body: JSON.stringify({
+					userName: "staff@example.com",
+					emails: [{ value: "staff@example.com", primary: true }],
+					active: true,
+				}),
+			});
+			expect(created.status).toBe(201);
+			const user = await db.query.user.findFirst({
+				where: { email: { eq: "staff@example.com" } },
+			});
+			expect(user?.emailVerified).toBe(false);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	test("POST /Users creates the user without an account row", async () => {
 		const created = await app.request("/scim/v2/Users", {
 			method: "POST",

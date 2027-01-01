@@ -38,17 +38,21 @@ import {
 	ChartTooltipContent,
 } from "@/lib/components/chart";
 
+import { getModelFamily } from "@llmgateway/models";
 import { formatBucketLabel } from "@llmgateway/shared";
 import {
+	getModelFamilyIcon,
 	getProviderIcon,
 	SearchableSelect,
 } from "@llmgateway/shared/components";
+import { useModelView } from "@llmgateway/shared/model-view-client";
 import {
 	formatCompactNumber,
 	formatNumber,
 } from "@llmgateway/shared/number-format";
 
 import type { DailyActivity } from "@/types/activity";
+import type { ModelView } from "@llmgateway/shared/model-view";
 
 const config = {
 	input: { label: "Input", color: "hsl(221 83% 53%)" },
@@ -74,8 +78,11 @@ function formatCost(value: number): string {
 
 const ALL_MODELS = "__all__";
 
-function ModelProviderIcon({ model }: { model: string }) {
-	const Icon = getProviderIcon(model.split("/")[0] ?? "");
+function ModelIcon({ model, view }: { model: string; view: ModelView }) {
+	const Icon =
+		view === "mapping"
+			? getProviderIcon(model.split("/")[0] ?? "")
+			: getModelFamilyIcon(getModelFamily(model) ?? "");
 	return <Icon className="h-4 w-4 shrink-0" />;
 }
 
@@ -91,6 +98,7 @@ export function TokenUsageCard({
 	loading: boolean;
 }) {
 	const { style } = useChartStyle();
+	const { view } = useModelView();
 	const [requestedModel, setRequestedModel] = useState(ALL_MODELS);
 
 	// Only populated when the page asks /activity for the model breakdown, so the
@@ -99,14 +107,14 @@ export function TokenUsageCard({
 		const totals = new Map<string, number>();
 		for (const day of activity) {
 			for (const entry of day.modelBreakdown) {
-				const key = modelKey(entry, "mapping");
+				const key = modelKey(entry, view);
 				totals.set(key, (totals.get(key) ?? 0) + entry.totalTokens);
 			}
 		}
 		return Array.from(totals.entries())
 			.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
 			.map(([key]) => key);
-	}, [activity]);
+	}, [activity, view]);
 
 	// A model drops out of the range whenever the dates move, so the selection
 	// falls back to all traffic instead of charting an empty series.
@@ -118,7 +126,7 @@ export function TokenUsageCard({
 		date: day.date,
 		...(selectedModel === ALL_MODELS
 			? tokenBreakdown(day)
-			: modelTokenBreakdown(day, selectedModel)),
+			: modelTokenBreakdown(day, selectedModel, view)),
 	}));
 	const totals = data.reduce(addTokenUsage, EMPTY_TOKEN_USAGE);
 	const tokenCost = SERIES.reduce((sum, key) => sum + totals[COST_KEY[key]], 0);
@@ -145,7 +153,7 @@ export function TokenUsageCard({
 									...models.map((model) => ({
 										value: model,
 										label: model,
-										icon: <ModelProviderIcon model={model} />,
+										icon: <ModelIcon model={model} view={view} />,
 									})),
 								]}
 								searchPlaceholder="Search models..."

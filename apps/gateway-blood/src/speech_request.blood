@@ -233,6 +233,7 @@ pub fn body(p: Plan, ask: Ask, facts: gateway.audio.Facts, model: str) -> gatewa
             } else {
                 [text("text", ask.input), text("voice", p.voice), text("format", p.format), gateway.value.named("sample_rate", .Number(24_000.0))]
             }
+            if facts.instruction && !how.is_empty() { input.push(text("instruction", how)) }
             .Object([text("model", model), gateway.value.named("input", .Object(move input))])
         },
         .Music => {

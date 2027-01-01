@@ -516,6 +516,47 @@ events, and stored sessions (`store: true`) are rejected, because they run
 backend models the session cannot meter. Live sessions authenticate with an
 API key header; realtime client secrets do not apply.
 
+## Qwen-Audio-Live Sessions
+
+Alibaba's Qwen-Audio-Live models use the same
+**`/v1/live/sessions`** endpoint with
+[Alibaba's own events](https://help.aliyun.com/zh/model-studio/qwen-audio-live-client-events).
+Send `session.update` as the first event and wait for `session.updated` before
+streaming audio: 16 kHz mono PCM16 in, 24 kHz mono PCM16 out.
+
+```ts
+const ws = new WebSocket(
+	"wss://api.llmgateway.io/v1/live/sessions?model=qwen-audio-4-live",
+	{ headers: { Authorization: `Bearer ${process.env.LLM_GATEWAY_API_KEY}` } },
+);
+
+ws.on("open", () => {
+	ws.send(
+		JSON.stringify({
+			type: "session.update",
+			event_id: "evt_1",
+			session: {
+				voice: "zhixia",
+				instructions: "Help the caller plan a restaurant reservation.",
+				delegation: { type: "none" },
+			},
+		}),
+	);
+});
+```
+
+Sessions are billed and re-checked like GPT-Live sessions, from the first
+`session.update` on. To pay the lower standby rate while nobody speaks, set
+`idle_timeout_s` and `wake_policy` in the first `session.update`.
+
+`delegation.type` can be `none` (the gateway's default) or `client`. Functions in
+`session.tools` work with both: return results with `session.item.create`.
+Responses delegation, `response.*` events, and the WebRTC and AOQ transports are
+rejected, because the session cannot meter them.
+
+With your own Alibaba [provider key](/learn/provider-keys), sessions need a key
+for the Singapore region with its workspace ID set.
+
 ## Billing and Session Gating
 
 Realtime sessions bill your organization's pay-as-you-go credits, or your own

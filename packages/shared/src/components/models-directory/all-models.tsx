@@ -1094,14 +1094,20 @@ function VirtualTableBodies<T>({
 	colSpan: number;
 	renderItem: (item: T) => React.ReactNode;
 }) {
+	"use no memo";
+
 	const [anchorRef, scrollMargin] =
 		useDocumentOffset<HTMLTableSectionElement>();
+	const getItemKey = useCallback(
+		(index: number) => getKey(items[index]),
+		[getKey, items],
+	);
 	const virtualizer = useWindowVirtualizer({
 		count: items.length,
 		estimateSize: () => 57,
 		overscan: 12,
 		scrollMargin,
-		getItemKey: (index) => getKey(items[index]),
+		getItemKey,
 	});
 	const virtualItems = virtualizer.getVirtualItems();
 	const first = virtualItems[0];
@@ -1181,6 +1187,8 @@ function VirtualGrid<T>({
 	getKey: (item: T) => string;
 	renderItem: (item: T) => React.ReactNode;
 }) {
+	"use no memo";
+
 	const columns = useGridColumns();
 	const [containerRef, scrollMargin] = useDocumentOffset<HTMLDivElement>();
 	const rowCount = Math.ceil(items.length / columns);

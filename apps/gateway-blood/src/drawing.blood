@@ -425,6 +425,11 @@ pub fn give_up(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
 
 /// Takes the answer, and goes for the pictures it only points to.
 pub fn take_answer(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move answer: gateway.image_answer.Answer) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
+    if answer.reported is .Some(reported) && reported != answer.pictures.len().to_f64() {
+        let route = r.routes[c.attempt.route]
+        let line = gateway.journal.warn("Delivered images differ from the reported count").text("usedProvider", route.provider_id).text("usedModel", route.model.id)
+        gateway.chat_journal.tell(mut r, c, line.number("reportedImages", reported).count("deliveredImages", answer.pictures.len()))
+    }
     c.drawing.served_size = answer.served_size.clone()
     c.drawing.author = answer.svg_author.clone()
     c.drawing.pictures = answer.pictures.clone()
@@ -490,6 +495,7 @@ pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, mov
 /// All pictures are there. The answer is billed and logged like any other.
 priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let pictures = std.mem.take(mut c.drawing.pictures)
+    tell_surplus(mut r, c, pictures.len())
     let lines: str = ""
     for url in pictures {
         if !url.starts_with("data:") { continue }
@@ -574,11 +580,25 @@ priv fn without_date(name: str) -> str {
     name[..(name.len() - 11)].clone()
 }
 
+/// How many of the pictures in an answer are billed: not those that the endpoints for pictures drop because nobody asked for them.
+pub fn delivered(returned: u64, inner: Option<gateway.desk.Inner>) -> u64 {
+    if inner is .Some(caller) && caller.most_images is .Some(most) && returned > most { most } else { returned }
+}
+
+/// Says that an answer has pictures nobody asked for.
+pub fn tell_surplus(mut r: gateway.server.Reactor, c: gateway.chat.Chat, returned: u64) {
+    let kept = delivered(returned, c.inner)
+    if kept == returned { return }
+    let route = r.routes[c.attempt.route]
+    let line = gateway.journal.warn("Provider returned more images than requested").text("usedProvider", route.provider_id).text("usedModel", route.model.id)
+    gateway.chat_journal.tell(mut r, c, line.count("returnedImages", returned).count("deliveredImages", kept))
+}
+
 /// What the pictures of a request are billed by. `None` for a model that is billed by tokens alone. `is_early` holds for
 /// one whose client left before there was an answer.
 pub fn drawn_of(r: gateway.server.Reactor, c: gateway.chat.Chat, is_early: bool, blocked: bool) -> Option<gateway.costs.Drawing> {
     let .Some(prices) = r.routes[c.attempt.route].mapping.image_prices.clone() else { return .None }
-    let pictures: u64 = if c.attempt.reply is .Some(reply) { reply.images } else { 0 }
+    let pictures: u64 = if c.attempt.reply is .Some(reply) { delivered(reply.images, c.inner) } else { 0 }
     let drawn = gateway.costs.Drawn { pictures, sent_in: sent_in(prices, c.request), content_filtered: blocked }
     .Some(gateway.costs.Drawing { prices, drawn, size: if is_early { .None } else { size_of(c) }, quality: if is_early { .None } else { setting(c.request, "image_quality") }, author: authored(r, c) })
 }

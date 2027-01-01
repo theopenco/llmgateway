@@ -7,6 +7,10 @@ import Link from "next/link";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import {
+	AirsideBillingDetailsCell,
+	useAirsideBillingDetails,
+} from "@/components/airside-billing-details";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -129,6 +133,8 @@ export function AirsidePayoutsClient() {
 		},
 		{ enabled: canReadFinancials(role) },
 	);
+
+	const billing = useAirsideBillingDetails();
 
 	const invalidate = () => {
 		void queryClient.invalidateQueries({
@@ -296,6 +302,10 @@ export function AirsidePayoutsClient() {
 											<span className="text-muted-foreground block text-xs">
 												{statement.company.name}
 											</span>
+											<AirsideBillingDetailsCell
+												companyId={statement.company.id}
+												billing={billing}
+											/>
 										</TableCell>
 										<TableCell className="text-right font-mono">
 											{statement.requestCount.toLocaleString("en-US")}
@@ -517,7 +527,7 @@ export function AirsidePayoutsClient() {
 						<DialogTitle>Mark as paid</DialogTitle>
 						<DialogDescription>
 							{paying
-								? `Record the ${usd(paying.payoutAmount)} payout to ${paying.providerName} for ${period(paying)}. Send the wire first; this only tracks it.`
+								? `Record the ${usd(paying.payoutAmount)} payout to ${paying.providerName} for ${period(paying)}. Send the payment first; this only tracks it.`
 								: null}
 						</DialogDescription>
 					</DialogHeader>

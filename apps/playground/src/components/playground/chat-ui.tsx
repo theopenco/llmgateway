@@ -279,8 +279,8 @@ interface ChatUIProps {
 	setImageQuality: (value: string) => void;
 	imageModeration: string;
 	setImageModeration: (value: string) => void;
-	imageCount: 1 | 2 | 3 | 4;
-	setImageCount: (value: 1 | 2 | 3 | 4) => void;
+	imageCount: number;
+	setImageCount: (value: number) => void;
 	supportsWebSearch: boolean;
 	webSearchEnabled: boolean;
 	setWebSearchEnabled: (value: boolean) => void;
@@ -1453,6 +1453,7 @@ export const ChatUI = ({
 		isGptImage,
 		usesPixelDimensions,
 		availableSizes,
+		maxImageCount,
 		supportsQuality,
 		svgOnly,
 		availableQualities: qualityOptions,
@@ -2635,18 +2636,17 @@ export const ChatUI = ({
 							{supportsImageGen && !svgOnly && (
 								<Select
 									value={String(imageCount)}
-									onValueChange={(val) =>
-										setImageCount(Number(val) as 1 | 2 | 3 | 4)
-									}
+									onValueChange={(val) => setImageCount(Number(val))}
 								>
 									<SelectTrigger size="sm" className="min-w-[90px]">
 										<SelectValue placeholder="Count" />
 									</SelectTrigger>
 									<SelectContent>
-										<SelectItem value="1">1 image</SelectItem>
-										<SelectItem value="2">2 images</SelectItem>
-										<SelectItem value="3">3 images</SelectItem>
-										<SelectItem value="4">4 images</SelectItem>
+										{Array.from({ length: maxImageCount }, (_, index) => (
+											<SelectItem key={index} value={String(index + 1)}>
+												{index === 0 ? "1 image" : `${index + 1} images`}
+											</SelectItem>
+										))}
 									</SelectContent>
 								</Select>
 							)}

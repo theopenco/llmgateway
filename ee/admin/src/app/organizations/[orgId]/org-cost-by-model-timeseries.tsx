@@ -8,6 +8,7 @@ import { useApi } from "@/lib/fetch-client";
 import { parseTokenWindow, TOKEN_WINDOW_DAYS } from "@/lib/token-window";
 import { parseUsageBreakdown } from "@/lib/usage-breakdown";
 
+import { useModelView } from "@llmgateway/shared/model-view-client";
 import {
 	OrganizationUsageTimeseries,
 	useUsageTimeseriesControls,
@@ -22,7 +23,12 @@ import type {
 export function OrgCostByModelTimeseries({ orgId }: { orgId: string }) {
 	const params = useSearchParams();
 	const window = parseTokenWindow(params.get("window"));
-	const { groupBy, modelView } = parseUsageBreakdown(params, "organization");
+	const { view } = useModelView();
+	const { groupBy, modelView } = parseUsageBreakdown(
+		params,
+		"organization",
+		view,
+	);
 	return (
 		<OrgUsageTimeseries
 			key={modelView}

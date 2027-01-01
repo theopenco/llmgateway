@@ -1,6 +1,23 @@
 /// Holds gateway.mcp against testdata/mcp.json: what the compiled handler of `/mcp` answered, and what its tools asked others for.
 namespace gateway.mcp_tests
 
+priv fn drawing_of(model: str, count: f64) -> gateway.mcp.Ask {
+    gateway.mcp.Ask {
+        id: .Null
+        tool: .Image
+        input: .Object([gateway.value.named("model", .Text(model.clone())), gateway.value.named("n", .Number(count))])
+    }
+}
+
+test "a tool draws as many pictures as the model does at once" {
+    let mapping = gateway.images_catalogue.Mapping { provider: "alibaba", most: .Some(6.0) }
+    let images = gateway.images_catalogue.Images { models: [gateway.images_catalogue.Model { id: "drawer", mappings: [mapping] }] }
+    assert gateway.mcp.too_many(drawing_of("drawer", 6.0), images, 0).is_none()
+    assert gateway.mcp.too_many(drawing_of("unknown", 9.0), images, 0).is_none()
+    std.test.assert_eq("seven", gateway.mcp.too_many(drawing_of("alibaba/drawer", 7.0), images, 0) ?? "",
+        "Requested parameters are not supported for alibaba/drawer. alibaba: n 7 is unsupported (at most 6 per request).")
+}
+
 priv struct Missing { what: str }
 
 priv fn part(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Missing } {

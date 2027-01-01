@@ -330,7 +330,8 @@ describe("admin — credits vs BYOK mode split", () => {
 		expect(body.totalCreditsCost).toBeCloseTo(10, 3);
 		expect(body.totalApiKeysCost).toBeCloseTo(40, 3);
 
-		const gpt4 = body.models.find((m) => m.model === "gpt-4");
+		// The mapping view names the provider behind a bare model id.
+		const gpt4 = body.models.find((m) => m.model === "openai/gpt-4");
 		expect(gpt4).toBeDefined();
 		expect(gpt4!.creditsCost).toBeCloseTo(10, 3);
 		expect(gpt4!.apiKeysCost).toBeCloseTo(40, 3);

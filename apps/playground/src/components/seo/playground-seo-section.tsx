@@ -95,7 +95,7 @@ const variants: Record<SeoVariant, VariantContent> = {
 		intro:
 			"Run decision models on your own text or images. Ask yes/no, pick-one, and rating questions, and get back probabilities you can threshold on instead of prose you have to parse.",
 		bullets: [
-			"Build predicate, choice, and score questions in the browser and run them on gpt-6-luna-decisions, Microsoft-Decision-1, and more.",
+			"Build predicate, choice, and score questions in the browser and run them on gpt-6-luna-decisions, Microsoft-Decision-1.1, and more.",
 			"Compare up to three decision models on the same input and see how their probabilities differ.",
 			"Copy any text run as a /v1/decisions request and reproduce it with the LLM Gateway API; image runs get placeholders for the attached images.",
 		],

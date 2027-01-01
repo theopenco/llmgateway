@@ -175,6 +175,36 @@ describe("failing credential alerts", () => {
 		expect(String(init.body).includes("fca-token-")).toBe(false);
 	});
 
+	it("alerts on no credential excluded from error alerts until it is included again", async () => {
+		await saveSetting(true);
+		await seedKey({
+			id: "fca-client",
+			requestCount: 20,
+			upstreamErrorCount: 20,
+		});
+		const exclude = async (excludeFromErrorAlerts: boolean) =>
+			await db
+				.update(tables.providerKey)
+				.set({ excludeFromErrorAlerts })
+				.where(eq(tables.providerKey.id, "fca-dead"));
+		const alerted = (call: number) => {
+			const [, init] = fetchMock.mock.calls[call] as unknown as [
+				string,
+				RequestInit,
+			];
+			return JSON.parse(String(init.body)).embeds[0].fields.map(
+				(field: { name: string }) => field.name,
+			);
+		};
+		await exclude(true);
+		await checkFailingCredentialAlerts();
+		expect(alerted(0)).toEqual(["openai · note fca-client"]);
+		// Its cooldown was not spent, so including it again alerts at once.
+		await exclude(false);
+		await checkFailingCredentialAlerts();
+		expect(alerted(1)).toEqual(["openai · note fca-dead"]);
+	});
+
 	it("links to the list with dedicated credentials shown", async () => {
 		const payload = buildFailingCredentialsPayload(
 			await findFailingCredentials(),

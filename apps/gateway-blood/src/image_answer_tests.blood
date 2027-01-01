@@ -69,6 +69,9 @@ priv fn check(name: str, got: gateway.image_answer.Answer, want: std.json.DocNod
     let counts = "[${number(u.prompt_tokens)},${number(u.completion_tokens)},${number(u.total_tokens)},${number(u.cached_tokens)},${number(u.image_input_tokens)},${number(u.image_output_tokens)}]"
     std.test.assert_eq("$name: counts", counts, std.bytes.to_str(part(want, "counts")?.raw_bytes()) ?? "")
     std.test.assert_eq("$name: size", got.served_size ?? "null", text(want, "served"))
+    let drawn = got.pictures.len().to_f64()
+    let warned = if got.reported is .Some(count) && count != drawn { "${shown(count)} ${shown(drawn)}" } else { "null" }
+    std.test.assert_eq("$name: warned", warned, text(want, "warned"))
     let author = "null"
     if got.svg_author is .Some(found) {
         let model = if found.model is .Some(id) { "\"$id\"" } else { "null" }

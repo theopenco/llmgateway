@@ -8,6 +8,8 @@ import { useHistoryClient } from "@/lib/history-client";
 import { parseTokenWindow } from "@/lib/token-window";
 import { parseUsageBreakdown } from "@/lib/usage-breakdown";
 
+import { useModelView } from "@llmgateway/shared/model-view-client";
+
 import type { OrganizationCostGroupBy, TokenWindow } from "@/lib/types";
 
 const breakdownNouns: Record<
@@ -23,9 +25,11 @@ const breakdownNouns: Record<
 export function OrgCostByModel({ orgId }: { orgId: string }) {
 	const searchParams = useSearchParams();
 	const window = parseTokenWindow(searchParams.get("window"));
+	const { view } = useModelView();
 	const { groupBy, modelView } = parseUsageBreakdown(
 		searchParams,
 		"organization",
+		view,
 	);
 	const noun =
 		groupBy === "model" && modelView === "provider"

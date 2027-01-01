@@ -16,6 +16,7 @@ import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 import {
 	emailCategories,
 	getEmailCategoryLabel,
+	isLegacyUnsubscribeToken,
 	normalizeEmail,
 	verifyUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
@@ -50,6 +51,7 @@ const statusSchema = z.object({
 	category: z.enum(emailCategories),
 	categoryLabel: z.string(),
 	unsubscribed: z.boolean(),
+	resubscribable: z.boolean(),
 });
 
 const errorSchema = z.object({ message: z.string() });
@@ -81,7 +83,7 @@ const oneClickRoute = createRoute({
 
 publicUnsubscribe.openapi(oneClickRoute, async (c) => {
 	const { token } = c.req.valid("query");
-	const parsed = verifyUnsubscribeToken(token);
+	const parsed = verifyUnsubscribeToken(token, { acceptLegacy: true });
 	if (!parsed) {
 		return c.json({ message: "Invalid or expired unsubscribe link." }, 400);
 	}
@@ -111,6 +113,7 @@ publicUnsubscribe.openapi(oneClickRoute, async (c) => {
 			category: parsed.category,
 			categoryLabel: getEmailCategoryLabel(parsed.category),
 			unsubscribed: true,
+			resubscribable: !isLegacyUnsubscribeToken(token),
 		},
 		200,
 	);
@@ -135,7 +138,7 @@ const landingRoute = createRoute({
 
 publicUnsubscribe.openapi(landingRoute, async (c) => {
 	const { token } = c.req.valid("query");
-	if (!verifyUnsubscribeToken(token)) {
+	if (!verifyUnsubscribeToken(token, { acceptLegacy: true })) {
 		return c.json({ message: "Invalid or expired unsubscribe link." }, 400);
 	}
 
@@ -163,7 +166,7 @@ const statusRoute = createRoute({
 
 publicUnsubscribe.openapi(statusRoute, async (c) => {
 	const { token } = c.req.valid("query");
-	const parsed = verifyUnsubscribeToken(token);
+	const parsed = verifyUnsubscribeToken(token, { acceptLegacy: true });
 	if (!parsed) {
 		return c.json({ message: "Invalid or expired unsubscribe link." }, 400);
 	}
@@ -174,6 +177,7 @@ publicUnsubscribe.openapi(statusRoute, async (c) => {
 			category: parsed.category,
 			categoryLabel: getEmailCategoryLabel(parsed.category),
 			unsubscribed: await isEmailSuppressed(parsed.email, parsed.category),
+			resubscribable: !isLegacyUnsubscribeToken(token),
 		},
 		200,
 	);
@@ -229,6 +233,7 @@ publicUnsubscribe.openapi(resubscribeRoute, async (c) => {
 			category: parsed.category,
 			categoryLabel: getEmailCategoryLabel(parsed.category),
 			unsubscribed: false,
+			resubscribable: true,
 		},
 		200,
 	);

@@ -37,6 +37,23 @@ test "so does PNG with 16 bits and a profile" {
     provide { std.sys.Host } { assert wrong_in("testdata/pngs-wide.json")? == "" }
 }
 
+test "formats only the decoder knows have no hash" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.new()
+        doc.parse_into(std.sys.Fs.read_text("testdata/pictures-unhashed.json")?)?
+        let names: Vec<str> = []
+        let each = doc.root().elems()
+        while each.next(doc.root()) is .Some(case) {
+            let bytes = gateway.picture.decode_base64(text(case, "bytes"))
+            let picture = image.decode(bytes, image.Caps { max_pixels: 1_000, max_chunks: 100 })?
+            assert picture.w == 16 && picture.h == 12
+            assert (try gateway.pixels.hash(bytes)).is_err()
+            names.push(text(case, "name"))
+        }
+        assert std.text.join(names, " ") == "tga tiff bmp-alpha"
+    }
+}
+
 test "a picture too small or too plain says so" {
     let flat = gateway.pdq.of_luma(Vec.filled<f32>(64 * 64, 7.0), 64, 64)
     assert flat.quality == 0

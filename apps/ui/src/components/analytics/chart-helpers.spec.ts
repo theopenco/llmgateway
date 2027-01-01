@@ -9,6 +9,7 @@ import {
 	STORAGE_LABEL,
 	toDimensionRows,
 	toModelDimensionRows,
+	topModelByCost,
 	UNATTRIBUTED_KEY,
 	aggregateByDimension,
 } from "./chart-helpers.js";
@@ -90,6 +91,7 @@ describe("toDimensionRows", () => {
 				}),
 			],
 			"model",
+			"mapping",
 		);
 
 		expect(rows[0].breakdown).toHaveLength(1);
@@ -390,6 +392,56 @@ describe("model charts", () => {
 		activity[0].modelBreakdown[1].requestCount = 100;
 		const series = buildModelTimeseries(activity, "mapping", 1, "requestCount");
 		expect(series.models).toEqual(["openai/model-1", OTHER_LABEL]);
+	});
+
+	// Split across providers, "shared" loses to "solo" on every single mapping
+	// but is the costliest model.
+	const split = [modelDay([4, 3, 2])];
+	Object.assign(split[0].modelBreakdown[0], { id: "openai/solo" });
+	Object.assign(split[0].modelBreakdown[1], { id: "openai/shared" });
+	Object.assign(split[0].modelBreakdown[2], {
+		id: "azure/shared:eu",
+		provider: "azure",
+	});
+
+	test("merge mappings before cutting to the top N", () => {
+		expect(buildModelTimeseries(split, "canonical", 1).models).toEqual([
+			"shared",
+			OTHER_LABEL,
+		]);
+		expect(buildModelTimeseries(split, "mapping", 1).models).toEqual([
+			"openai/solo",
+			OTHER_LABEL,
+		]);
+		const canonical = aggregateByDimension(toModelDimensionRows(split));
+		const mapping = aggregateByDimension(
+			toModelDimensionRows(split, "mapping"),
+		);
+		expect(canonical.items).toHaveLength(2);
+		expect(mapping.items).toHaveLength(3);
+		expect(canonical.items[0]).toMatchObject({
+			key: "shared",
+			cost: 5,
+			requestCount: 2,
+			totalTokens: 20,
+		});
+		for (const total of [
+			"totalCost",
+			"totalRequests",
+			"totalTokens",
+		] as const) {
+			expect(canonical[total]).toBe(mapping[total]);
+		}
+	});
+
+	test("find the top model with its providers, priciest first", () => {
+		expect(topModelByCost(split, "canonical")).toEqual({
+			model: "shared",
+			cost: 5,
+			providers: ["openai", "azure"],
+		});
+		expect(topModelByCost(split, "mapping")?.model).toBe("openai/solo");
+		expect(topModelByCost([], "canonical")).toBeUndefined();
 	});
 
 	test("collapse models past the top N into Other", () => {

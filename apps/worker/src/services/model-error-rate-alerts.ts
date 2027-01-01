@@ -24,6 +24,12 @@ import {
 } from "@llmgateway/shared";
 import { formatAlertWindow } from "@llmgateway/shared/provider-issue-alerts";
 
+import {
+	readMutedCredentials,
+	withoutMutedCredentials,
+} from "./muted-credentials.js";
+
+import type { MutedCredential, MutedCredentials } from "./muted-credentials.js";
 import type {
 	DiscordWebhookPayload,
 	ModelErrorRateAlertRule,
@@ -106,6 +112,7 @@ export function buildAlertPayload(
 	rule: ModelErrorRateAlertRule,
 	hits: MappingErrorRateHit[],
 	adminUrl: string | undefined,
+	exclusionsCurrent = true,
 ): DiscordWebhookPayload {
 	const listed = hits.slice(0, MAX_LISTED_MAPPINGS);
 	const lines = [
@@ -113,6 +120,11 @@ export function buildAlertPayload(
 	];
 	if (hits.length > listed.length) {
 		lines.push(`+${hits.length - listed.length} more not listed.`);
+	}
+	if (!exclusionsCurrent) {
+		lines.push(
+			"Which credentials are excluded from alerts could not be read, so this may count one that is.",
+		);
 	}
 	return {
 		embeds: [
@@ -162,6 +174,16 @@ const COUNT_FIELDS: readonly CountField[] = [
 ];
 
 /**
+ * On a minute boundary, so the bucket holding the window's first requests is
+ * included rather than dropped.
+ */
+function alertWindowStart(windowMinutes: number, now: Date): Date {
+	const windowMs = windowMinutes * MINUTE_MS;
+	const start = now.getTime() - windowMs;
+	return new Date(start - (start % MINUTE_MS));
+}
+
+/**
  * Credit-traffic error counts over the last `windowMinutes`, per active
  * mapping, or per provider and model when `rollUpRegions` is set. Each
  * request is counted once, in either history layout.
@@ -182,11 +204,7 @@ export async function queryMappingErrorCounts(
 			eq(mapping.status, "active"),
 			or(isNull(mapping.deactivatedAt), gt(mapping.deactivatedAt, now)),
 		);
-	// Start on a minute boundary so the bucket holding the window's first
-	// requests is included rather than dropped.
-	const windowMs = windowMinutes * MINUTE_MS;
-	const start = now.getTime() - windowMs;
-	const windowStart = new Date(start - (start % MINUTE_MS));
+	const windowStart = alertWindowStart(windowMinutes, now);
 	const countSums = (only?: SQL) => {
 		const sums = {} as Record<CountField, SQL<string>>;
 		for (const field of COUNT_FIELDS) {
@@ -306,13 +324,53 @@ export function cooldownKey(ruleId: string, mappingId: string): string {
 	return `model_error_rate_alert:${ruleId}:${mappingId}`;
 }
 
+// Time one check may spend on counting without excluded credentials, all rules
+// together.
+const MUTED_COUNT_BUDGET_MS = 20_000;
+
+/** What is left of that time, and the rules it is still for. */
+interface CountBudget {
+	leftMs: number;
+	rulesLeft: number;
+}
+
+/**
+ * The admin alerts' counts: without the requests of the `muted` credentials.
+ * Carriers and customers still hear about those. A rule gets an equal share of
+ * the time left and passes on what it does not use, so a slow one cannot take
+ * the share of those after it.
+ */
+export async function queryAdminAlertCounts(
+	windowMinutes: number,
+	muted: MutedCredential[],
+	budget: CountBudget,
+): Promise<MappingErrorCounts[]> {
+	const shareMs = budget.leftMs / budget.rulesLeft;
+	budget.rulesLeft--;
+	const now = new Date();
+	const rows = await queryMappingErrorCounts(windowMinutes, { now });
+	const startedAt = Date.now();
+	try {
+		return await withoutMutedCredentials(
+			rows,
+			alertWindowStart(windowMinutes, now),
+			startedAt + shareMs,
+			muted,
+		);
+	} finally {
+		budget.leftMs -= Date.now() - startedAt;
+	}
+}
+
 async function alertRule(
 	rule: ModelErrorRateAlertRule,
 	webhookUrl: string,
+	muted: MutedCredentials,
+	budget: CountBudget,
 ): Promise<void> {
 	const hits = findMappingsOverThreshold(
 		rule,
-		await queryMappingErrorCounts(rule.windowMinutes),
+		await queryAdminAlertCounts(rule.windowMinutes, muted.credentials, budget),
 	);
 	if (hits.length === 0) {
 		return;
@@ -338,7 +396,7 @@ async function alertRule(
 	try {
 		await postDiscordWebhook(
 			webhookUrl,
-			buildAlertPayload(rule, fresh, process.env.ADMIN_URL),
+			buildAlertPayload(rule, fresh, process.env.ADMIN_URL, muted.current),
 			{ timeoutMs: DISCORD_TIMEOUT_MS },
 		);
 	} catch (error) {
@@ -355,7 +413,9 @@ async function alertRule(
 }
 
 /** Evaluates every enabled rule and posts new breaches to Discord. */
-export async function checkModelErrorRateAlerts(): Promise<void> {
+export async function checkModelErrorRateAlerts(
+	countBudgetMs = MUTED_COUNT_BUDGET_MS,
+): Promise<void> {
 	const setting = await db.query.systemSetting.findFirst({
 		where: { id: MODEL_ERROR_RATE_ALERTS_SETTING_ID },
 	});
@@ -371,12 +431,15 @@ export async function checkModelErrorRateAlerts(): Promise<void> {
 	}
 
 	const settings = parseModelErrorRateAlertsSettings(setting.value);
-	for (const rule of settings.rules) {
-		if (!rule.enabled) {
-			continue;
-		}
+	const rules = settings.rules.filter((rule) => rule.enabled);
+	if (rules.length === 0) {
+		return;
+	}
+	const muted = await readMutedCredentials();
+	const budget = { leftMs: countBudgetMs, rulesLeft: rules.length };
+	for (const rule of rules) {
 		try {
-			await alertRule(rule, webhookUrl);
+			await alertRule(rule, webhookUrl, muted, budget);
 		} catch (error) {
 			logger.error(
 				`Model error-rate alert rule ${rule.id} failed`,

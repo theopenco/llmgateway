@@ -95,20 +95,22 @@ export function ModelCard({ model, latestReleasedAt }: ModelCardProps) {
 			</CardHeader>
 			<CardContent className="px-4">
 				<ModelFact model={model} />
-				<Button
-					asChild
-					variant="ghost"
-					size="sm"
-					className="mt-2 h-auto px-0 text-primary hover:bg-transparent hover:text-primary hover:underline"
-				>
-					<Link
-						href={`/models/${encodeURIComponent(model.id)}`}
-						className="inline-flex items-center gap-1 text-xs font-medium"
+				{model.hasPage ? (
+					<Button
+						asChild
+						variant="ghost"
+						size="sm"
+						className="mt-2 h-auto px-0 text-primary hover:bg-transparent hover:text-primary hover:underline"
 					>
-						Pricing, providers &amp; uptime
-						<ArrowUpRight className="h-3 w-3" />
-					</Link>
-				</Button>
+						<Link
+							href={`/models/${encodeURIComponent(model.id)}`}
+							className="inline-flex items-center gap-1 text-xs font-medium"
+						>
+							Pricing, providers &amp; uptime
+							<ArrowUpRight className="h-3 w-3" />
+						</Link>
+					</Button>
+				) : null}
 			</CardContent>
 		</Card>
 	);

@@ -196,7 +196,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
         // What a scan withholds is billed as if the client had it.
         content_filtered: !tells && if c.media.withheld is .Some(was_filtered) { was_filtered } else if c.attempt.verdict is .Some(verdict) { verdict.unified == "content_filter" } else { false },
         searches: searches_in(c, r.routes[route].mapping.search, early, tells),
-        images: if early { 0 } else if streamed { c.attempt.stream.google.images } else if c.attempt.reply is .Some(reply) { reply.images } else { 0 },
+        images: if early { 0 } else if streamed { c.attempt.stream.google.images } else if c.attempt.reply is .Some(reply) { gateway.drawing.delivered(reply.images, c.inner) } else { 0 },
         sent_images: sent_images(r, c),
     }
     if tells && c.attempt.stream.is_blocked {

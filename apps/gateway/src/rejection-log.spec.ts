@@ -169,6 +169,41 @@ describe("gateway rejection logs", () => {
 		expect(log.messages).toEqual(body.messages);
 	});
 
+	test("does not log a deleted key", async () => {
+		await db
+			.update(tables.apiKey)
+			.set({ status: "deleted" })
+			.where(eq(tables.apiKey.id, "token-id"));
+		const response = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+		});
+		expect(response.status).toBe(401);
+		await processLogQueue();
+		expect(await db.query.log.findMany()).toEqual([]);
+	});
+
+	test("samples repeated rejections of an inactive key", async () => {
+		await db
+			.update(tables.apiKey)
+			.set({ status: "inactive" })
+			.where(eq(tables.apiKey.id, "token-id"));
+		const attempts = RATE_LIMIT_LOG_SAMPLE_SIZE + 5;
+		for (let i = 0; i < attempts; i++) {
+			const response = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers,
+				body: JSON.stringify(body),
+			});
+			expect(response.status).toBe(401);
+		}
+		const logs = await waitForLogs(RATE_LIMIT_LOG_SAMPLE_SIZE);
+		await processLogQueue();
+		expect(await db.query.log.findMany()).toHaveLength(logs.length);
+		expect(logs).toHaveLength(RATE_LIMIT_LOG_SAMPLE_SIZE);
+	});
+
 	test("does not log an unrecognized key", async () => {
 		const response = await app.request("/v1/chat/completions", {
 			method: "POST",

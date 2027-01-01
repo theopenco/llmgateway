@@ -1,0 +1,247 @@
+---
+title: Airside API
+description: Manage your models, prices, landing fees and filings on LLM Gateway from your own code, and read your traffic, incidents and payouts.
+icon: Code
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+
+The Airside API does what your team does in the [Airside console](https://airside.llmgateway.io): add and change models, pause them, file prices and landing fees, and read filings, the approval history, traffic, incidents and payout statements. [Automatic approval](#prices-and-landing-fees) in the console does not by itself cover API filings.
+
+## Quick start
+
+An owner of your company creates a key in Airside under **API keys** and copies it once.
+
+```bash
+export AIRSIDE_API_KEY="llmgair_..."
+
+curl "https://internal.llmgateway.io/v1/airside/models?status=active" \
+  -H "Authorization: Bearer $AIRSIDE_API_KEY"
+```
+
+The base URL is `https://internal.llmgateway.io/v1/airside`. Every page under **API reference** shows a curl example that works once you set its variables:
+
+| Variable           | Where it comes from                                           |
+| ------------------ | ------------------------------------------------------------- |
+| `$AIRSIDE_API_KEY` | The key you created                                           |
+| `$PROVIDER_ID`     | `id` in [`/providers`](/airside_providers_list)               |
+| `$LISTING_ID`      | `id` in [`/models`](/airside_models_list)                     |
+| `$PREFLIGHT_ID`    | `preflight.id` when you [run one](/airside_preflights_create) |
+| `$FILING_ID`       | `id` in [`/filings`](/airside_filings_list)                   |
+| `$PAYOUT_ID`       | `id` in [`/payouts`](/airside_payouts_list)                   |
+
+## Keys
+
+Send the key as `Authorization: Bearer <key>`. It belongs to one company, so no request takes a company ID.
+
+| Access             | Allows                                                |
+| ------------------ | ----------------------------------------------------- |
+| **Read**           | Every `GET`                                           |
+| **Read and write** | Every `GET`, and every request that changes something |
+
+- Only owners of the company create, see and revoke keys. A company can have up to 10 keys. Blocked keys count toward the limit. Expired and revoked keys do not.
+- We store a hash of the key and show the key once. If you lose it, revoke it before creating a replacement.
+- A key can expire after a time you pick, or never.
+- A key works only while its creator is an active company owner with a verified email.
+- The company must have an approved provider.
+- Revoking a key cannot be undone. What it filed stays.
+
+<Callout type="warning">
+	Keep keys on your server. A key with write access can take your models out of
+	service.
+</Callout>
+
+## Endpoints
+
+| Endpoint                                                                                  | Access         | What it does                                   |
+| ----------------------------------------------------------------------------------------- | -------------- | ---------------------------------------------- |
+| [`GET /key`](/airside_key_retrieve)                                                       | read           | Check a key                                    |
+| [`GET /providers`](/airside_providers_list)                                               | read           | Your providers and their public profile        |
+| [`GET /providers/{providerId}`](/airside_providers_retrieve)                              | read           | One provider                                   |
+| [`GET /models`](/airside_models_list)                                                     | read           | Your listings with status, metadata and prices |
+| [`GET /models/{id}`](/airside_models_retrieve)                                            | read           | One listing                                    |
+| [`POST /preflights`](/airside_preflights_create)                                          | read and write | Test a new model                               |
+| [`GET /preflights/{id}`](/airside_preflights_retrieve)                                    | read           | The result of a test                           |
+| [`POST /models`](/airside_models_create)                                                  | read and write | Submit a model with its launch prices          |
+| [`PATCH /models/{id}`](/airside_models_update)                                            | read and write | Change metadata, capabilities or caps          |
+| [`PUT /models/{id}/image-limit`](/airside_models_image_limit_update)                      | read and write | Images per request                             |
+| [`GET /models/{id}/preflights`](/airside_models_preflights_list)                          | read           | Past tests of a listing                        |
+| [`POST /models/{id}/preflights`](/airside_models_preflights_create)                       | read and write | Test a listing or a planned change             |
+| [`POST /models/{id}/pause`](/airside_models_pause)                                        | read and write | Out of service, at once                        |
+| [`POST /models/{id}/resume`](/airside_models_resume)                                      | read and write | Back in service, at once                       |
+| [`DELETE /models/{id}`](/airside_models_delete)                                           | read and write | Remove a draft or delist a model               |
+| [`POST /models/{id}/relist`](/airside_models_relist_create)                               | read and write | Ask to return a delisted model                 |
+| [`DELETE /models/{id}/relist`](/airside_models_relist_delete)                             | read and write | Take that request back                         |
+| [`POST /models/{id}/price-filings`](/airside_models_price_filings_create)                 | read and write | File new prices                                |
+| [`DELETE /models/{id}/regions/{region}`](/airside_models_regions_delete)                  | read and write | Stop offering a region                         |
+| [`GET /landing-fees`](/airside_landing_fees_list)                                         | read           | Live landing fees and discounts                |
+| [`POST /providers/{providerId}/landing-fee-filings`](/airside_landing_fee_filings_create) | read and write | File a landing fee or discount                 |
+| [`GET /filings`](/airside_filings_list)                                                   | read           | Every filing with its status                   |
+| [`GET /filings/{id}`](/airside_filings_retrieve)                                          | read           | One filing                                     |
+| [`GET /approval-history`](/airside_approval_history_list)                                 | read           | Every request and decision, with who and when  |
+| [`GET /stats`](/airside_stats_retrieve)                                                   | read           | Traffic per model and day                      |
+| [`GET /incidents`](/airside_incidents_list)                                               | read           | Failing models                                 |
+| [`GET /incidents/errors`](/airside_incidents_errors_list)                                 | read           | The errors behind them                         |
+| [`GET /payouts`](/airside_payouts_list)                                                   | read           | Payout statements                              |
+| [`GET /payouts/{id}`](/airside_payouts_retrieve)                                          | read           | One statement                                  |
+| [`GET /payouts/{id}/report`](/airside_payouts_report)                                     | read           | The traffic behind it, as CSV                  |
+
+## What needs approval
+
+| Change                                      | Takes effect                                       |
+| ------------------------------------------- | -------------------------------------------------- |
+| New model                                   | When we approve its first filing                   |
+| Prices, landing fee, traffic discount       | After review or automatic approval for API filings |
+| Metadata or capabilities of an active model | When we approve the filing                         |
+| Metadata of a draft                         | At once                                            |
+| Relist                                      | When we approve the request                        |
+| Pause, resume, delist, drop a region        | At once                                            |
+| Image limit                                 | Once its test passes                               |
+
+### Prices and landing fees
+
+We review launch prices for new models. For price updates, landing fees and traffic discounts filed through the API or MCP, review is the default. Updates apply immediately only if LLM Gateway has enabled both [automatic fare approval](/features/airside#automatic-fare-approval) for the provider and automatic approval for its API filings.
+
+The answer always says what happened, in `status` and `statusReason`:
+
+| `status`               | `statusReason`       | Meaning                                         |
+| ---------------------- | -------------------- | ----------------------------------------------- |
+| `pending`              | `review_required`    | It waits for our approval; the live value stays |
+| `approved`             | `automatic_approval` | It applied at once                              |
+| `approved`, `rejected` | `reviewed`           | We decided it; `reviewNote` may say why         |
+| `withdrawn`            | `withdrawn`          | Your company took it back or replaced it        |
+
+Check [`GET /providers`](/airside_providers_list): `autoApprovesPrices` covers the console. `autoApprovesApiPrices` is true only when both settings are on.
+
+### Where a change under review shows
+
+A model or price change under review shows as `pendingFiling` on the model. A landing fee under review shows in [`/landing-fees`](/airside_landing_fees_list). Both are in [`/filings`](/airside_filings_list), with our note once decided. A relist request sets `relistRequestedAt` on the model instead. A model can have one filing under review at a time.
+
+### Filings and approval history
+
+- [`/filings`](/airside_filings_list) lists what was filed for your models, prices and landing fees. A new change to model details under review withdraws that filing and files another with a new `id`. The old `id` still works and shows `withdrawn`. A price or landing fee under review must be decided first; filing another returns `409`.
+- [`/approval-history`](/airside_approval_history_list) is the record on the console's **Filings** page: every request and decision, also on branding, relisting, certification and your provider itself. It names who asked, the API key they used, who decided, the old and new values, and both notes. For a model, price or landing fee, `filingId` is its `id` in `/filings`; the record's own `id` is only for the history.
+- `closed` in the history means a request was decided, but the outcome was not recorded. `recordedSince` says when full recording started for your company.
+
+## Add a model
+
+1. [Run a preflight](/airside_preflights_create) with the capabilities and prices you plan to list. It sends real requests to your API.
+2. Poll [`GET /preflights/{id}`](/airside_preflights_retrieve) until `status` is `passed`.
+3. [Submit the model](/airside_models_create) with the preflight's `id` and exactly the same capabilities. If you file a cached input price, the preflight needs one too. The model starts as a `draft` and becomes `active` when we approve it.
+
+## Conventions
+
+- **Times** are ISO 8601 in UTC, such as `2026-12-30T09:15:00.000Z`.
+- **Money** is a decimal string in USD, never a number. Fields that end in `PerMillion` are per 1 million tokens (`"0.5"` is $0.50), `perRequest` is per request, and fields that end in `Amount` are totals.
+- **Time windows**: `window` counts back from now, such as `24h` or `7d`, and the answer repeats it. `from` and `to` are fixed times.
+- **Landing fee and discount** are fractions: `0.2` is 20%.
+- **Two IDs**: `id` is the listing and goes into the path. `modelId` is the public model ID that developers send.
+- **Request ID**: every answer has an `X-Request-Id` header. Send it to us when you ask about a request.
+
+### Pages
+
+`/models`, `/models/{id}/preflights`, `/filings`, `/approval-history` and `/payouts` come in pages. They take `limit` (1 to 100, default 50) and `cursor`; the other lists come whole. Pass `pagination.nextCursor` as `cursor` until `hasMore` is `false`.
+
+```json
+{
+	"filings": [],
+	"pagination": { "nextCursor": null, "hasMore": false, "limit": 50 }
+}
+```
+
+### Safe retries
+
+Send an `Idempotency-Key` header with a `POST` or `PATCH`, for example a UUID. Repeat the same method, path and exact request body with the same API key and header value. For 24 hours, a saved success returns the original answer with `Idempotency-Replayed: true`, without filing twice. Reusing a reserved value with a different request returns `422`. Only successful answers are kept, so you can retry a failed request with the same value.
+
+If we cannot save the answer, the `Idempotency-Key` stays reserved for 24 hours. If `409 idempotency_in_progress` lasts more than two minutes, check the listing or filing. Use a new `Idempotency-Key` only if you confirm the change did not go through.
+
+The same `PATCH` on a live model does nothing while the first one is under review.
+
+## Errors
+
+Every error has the same shape:
+
+```json
+{
+	"error": true,
+	"status": 404,
+	"code": "not_found",
+	"message": "Model not found",
+	"requestId": "req_x1Y2z3"
+}
+```
+
+Branch on `code`: it is stable. `message` says the same in words, and its wording may change. We may add codes, so treat an unknown one by its status.
+
+| Status | `code`                        | Meaning                                                                      |
+| ------ | ----------------------------- | ---------------------------------------------------------------------------- |
+| 400    | `invalid_request`             | A field is missing or wrong; `message` names it                              |
+| 400    | `no_change`                   | The landing fee and traffic discount are unchanged                           |
+| 400    | `provider_credential_missing` | We hold no working credential for your API                                   |
+| 401    | `invalid_api_key`             | The key is missing, wrong or revoked                                         |
+| 401    | `api_key_expired`             | The key has expired                                                          |
+| 403    | `read_only_key`               | The key can only read                                                        |
+| 403    | `key_creator_not_owner`       | The creator is no longer an active owner with a verified email               |
+| 403    | `no_active_provider`          | The company has no approved provider                                         |
+| 403    | `provider_not_active`         | Your company does not run this provider at the moment                        |
+| 403    | `permission_denied`           | The change is not allowed                                                    |
+| 404    | `not_found`                   | Your company has no such resource                                            |
+| 409    | `conflict`                    | Something changed while your request ran; read it again and retry            |
+| 409    | `filing_pending`              | A filing for the same model or fee is under review; wait for the decision    |
+| 409    | `preflight_required`          | Run a preflight with these capabilities and let it pass first                |
+| 409    | `preflight_running`           | A preflight of this model is still running                                   |
+| 409    | `preflight_mismatch`          | The preflight tested other capabilities than you submit                      |
+| 409    | `preflight_used`              | The preflight was already used to submit a model                             |
+| 409    | `model_exists`                | The provider already lists a model with this ID                              |
+| 409    | `model_in_catalogue`          | Our catalogue already has the model; import it in the console                |
+| 409    | `model_kind_mismatch`         | The ID belongs to a chat model and you list a decision model, or the reverse |
+| 409    | `model_not_allowed`           | The model ID is an alias                                                     |
+| 409    | `model_not_active`            | Only an active model takes this change                                       |
+| 409    | `model_delisted`              | The model is delisted; request a relist first                                |
+| 409    | `model_not_delisted`          | Only a delisted model can be relisted                                        |
+| 409    | `already_paused`              | The model is paused already                                                  |
+| 409    | `not_paused`                  | The model is not paused                                                      |
+| 409    | `relist_pending`              | A relist request is under review                                             |
+| 409    | `no_relist_request`           | There is no relist request to withdraw                                       |
+| 409    | `no_approved_prices`          | The model has no approved prices yet                                         |
+| 409    | `limit_set_by_catalogue`      | Our catalogue sets this limit                                                |
+| 409    | `idempotency_in_progress`     | The first request with this value still runs, or its answer was lost         |
+| 413    | `request_too_large`           | The body is larger than 1 MiB                                                |
+| 422    | `idempotency_key_reused`      | The `Idempotency-Key` belongs to a different request                         |
+| 429    | `rate_limit_exceeded`         | Too many requests; wait for `Retry-After` seconds                            |
+| 500    | `internal_error`              | Our fault; retry later                                                       |
+| 503    | `temporarily_unavailable`     | We cannot check or do this now; retry shortly                                |
+
+## Incident errors
+
+[`/incidents/errors`](/airside_incidents_errors_list) returns the status, our classification, counts and times, but not the error text your API sent: it can hold customer content, and you find it in your own logs.
+
+## Limits
+
+| Limit                                             | Value                              | Counted per |
+| ------------------------------------------------- | ---------------------------------- | ----------- |
+| Reads                                             | 120 per minute                     | Key         |
+| Writes                                            | 30 per minute                      | Key         |
+| [Incident errors](/airside_incidents_errors_list) | 10 per minute                      | Company     |
+| Preflights                                        | 100 per day                        | Company     |
+| Image limit tests                                 | 5 per day for a model, 20 in total | Company     |
+| Unknown, revoked or expired keys                  | 60 per minute                      | IP address  |
+
+Answers carry `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` (seconds). After a `429`, wait for `Retry-After` seconds. If we cannot count requests for a moment, writes and incident errors return `503` and other reads go on.
+
+An IP address (or IPv6 /64) that sends too many wrong keys gets `429` instead of `401` for them until the minute is over. Valid keys from the same address keep working.
+
+## Not in the API
+
+These stay in the console, so a leaked key cannot reach them:
+
+- Billing and bank details, and the wire reference of a payout
+- Crew and invites
+- API keys themselves
+- Your upstream provider key, not even masked
+- Account settings
+- Your public profile, certifications, audit reports, logo and icon (profiles are readable)
+- Claims, domains and the listing fee
+- Importing catalogue models, and open-weight rankings
+
+Billing mode, certification, automatic approval and routing weights are set by LLM Gateway.

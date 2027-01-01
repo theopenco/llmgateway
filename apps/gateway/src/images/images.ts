@@ -135,7 +135,7 @@ const imageGenerationsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure), Seedream 5.5 and Gemini Nano Banana 3. `transparent` requires `png` output (or `webp` on GPT Image). QuiverAI Arrow receives it as a prompt hint. Ignored by other models.",
+				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure), Seedream 5.5, Gemini Nano Banana 3 and Qwen Image 3.5. `transparent` requires `png` output (or `webp` on GPT Image). QuiverAI Arrow receives it as a prompt hint. Ignored by other models.",
 			example: "transparent",
 		}),
 		output_format: z
@@ -366,6 +366,7 @@ function sizeToAspectRatio(size: string): string | undefined {
 function buildImagePrompt(
 	request: ImageGenerationsRequest,
 	backgroundInPrompt: boolean,
+	countInPrompt: boolean,
 ): string {
 	let prompt = `Generate an image based on the following description: ${request.prompt}`;
 
@@ -387,7 +388,7 @@ function buildImagePrompt(
 		prompt += `\n\nBackground: ${request.background}.`;
 	}
 
-	if (request.n && request.n > 1) {
+	if (countInPrompt && request.n && request.n > 1) {
 		prompt += `\n\nGenerate ${request.n} different variations of this image.`;
 	}
 
@@ -531,7 +532,10 @@ async function extractImagesFromChatResponse(
 	return imageObjects;
 }
 
-function forwardHeaders(c: Context): Record<string, string> {
+function forwardHeaders(
+	c: Context,
+	mostImages: number,
+): Record<string, string> {
 	const noFallbackHeader =
 		c.req.raw.headers.get("x-no-fallback") ??
 		c.req.raw.headers.get("X-No-Fallback");
@@ -546,7 +550,7 @@ function forwardHeaders(c: Context): Record<string, string> {
 		"x-debug": c.req.header("x-debug") ?? "",
 		...(noFallbackHeader !== null ? { "x-no-fallback": noFallbackHeader } : {}),
 		"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
-		...internalApiOriginHeaders("images"),
+		...internalApiOriginHeaders("images", { mostImages }),
 		...internalPrincipalHeaders(c.req.raw.headers),
 		...forwardedCustomHeaders(c.req.raw.headers),
 	};
@@ -1027,6 +1031,7 @@ function assertImageModel(model: string): void {
 async function forwardToChatCompletions(
 	c: Context,
 	chatRequest: Record<string, unknown>,
+	mostImages: number,
 	retainPayloadLogs: boolean,
 ): Promise<any> {
 	// The chat handler hands its result over in-process instead of
@@ -1037,7 +1042,7 @@ async function forwardToChatCompletions(
 	try {
 		response = await app.request("/v1/chat/completions", {
 			method: "POST",
-			headers: { ...forwardHeaders(c), ...slot.headers },
+			headers: { ...forwardHeaders(c, mostImages), ...slot.headers },
 			body: JSON.stringify(chatRequest),
 		});
 	} finally {
@@ -1202,6 +1207,7 @@ images.openapi(generations, async (c): Promise<any> => {
 	const chatPrompt = buildImagePrompt(
 		request,
 		everyMappingDeclares(model, "svgOnly"),
+		countGoesInPrompt(model),
 	);
 	const aspectRatio =
 		request.aspect_ratio ??
@@ -1273,6 +1279,7 @@ images.openapi(generations, async (c): Promise<any> => {
 	const chatResponse = await forwardToChatCompletions(
 		c,
 		chatRequest,
+		request.n,
 		retainPayloadLogs,
 	);
 
@@ -1336,7 +1343,7 @@ const imageEditsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Seedream 5.5 applies it natively; `transparent` requires `png`. Gemini Nano Banana 3 applies it natively: `transparent` returns a PNG, `auto` a PNG or JPEG. Other providers only receive it as a prompt hint.",
+				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Seedream 5.5 applies it natively; `transparent` requires `png`. Gemini Nano Banana 3 applies it natively: `transparent` returns a PNG, `auto` a PNG or JPEG. Qwen Image 3.5 returns an RGBA PNG for `transparent`. Other providers only receive it as a prompt hint.",
 			example: "transparent",
 		}),
 		input_fidelity: z.enum(["high", "low"]).optional().openapi({
@@ -1524,6 +1531,16 @@ function isMetaImagesApiMapping(mapping: ProviderModelMapping): boolean {
 	);
 }
 
+function activeMappings(model: string): ProviderModelMapping[] {
+	const { providerId, modelId } = parseImageModelRef(model);
+	const now = new Date();
+	return providerMappings(modelId).filter(
+		(p) =>
+			(!providerId || p.providerId === providerId) &&
+			(!p.deactivatedAt || p.deactivatedAt > now),
+	);
+}
+
 // Whether every active mapping the request can route to handles the output
 // encoding (format and compression) outside the prompt. Such a model would
 // otherwise read the hint as part of the image description.
@@ -1531,13 +1548,7 @@ function routesOnlyToOutputEncodingFields(model: string): boolean {
 	if (routesOnlyToNativeOutputOptionProviders(model)) {
 		return true;
 	}
-	const { providerId, modelId } = parseImageModelRef(model);
-	const now = new Date();
-	const mappings = providerMappings(modelId).filter(
-		(p) =>
-			(!providerId || p.providerId === providerId) &&
-			(!p.deactivatedAt || p.deactivatedAt > now),
-	);
+	const mappings = activeMappings(model);
 	return (
 		mappings.length > 0 &&
 		mappings.every(
@@ -1548,10 +1559,21 @@ function routesOnlyToOutputEncodingFields(model: string): boolean {
 	);
 }
 
+// Mappings that declare `maxImagesPerRequest` are sent `n` as a field. A prompt
+// that also asks for `n` variations makes each image a collage of them.
+function countGoesInPrompt(model: string): boolean {
+	const mappings = activeMappings(model);
+	return (
+		mappings.length === 0 ||
+		mappings.some((p) => p.maxImagesPerRequest === undefined)
+	);
+}
+
 function buildEditPrompt(
 	request: ImageEditsRequest,
 	nativeOutputOptions: boolean,
 	outputEncodingFields: boolean,
+	countInPrompt: boolean,
 ): string {
 	let prompt = `Edit the provided image(s) based on the following description: ${request.prompt}`;
 
@@ -1579,7 +1601,7 @@ function buildEditPrompt(
 		prompt += `\n\nOutput compression: ${request.output_compression}.`;
 	}
 
-	if (request.n && request.n > 1) {
+	if (countInPrompt && request.n && request.n > 1) {
 		prompt += `\n\nGenerate ${request.n} different variations of this edit.`;
 	}
 
@@ -1843,6 +1865,7 @@ async function processImageEdit(
 		request,
 		routesOnlyToNativeOutputOptionProviders(model),
 		routesOnlyToOutputEncodingFields(model),
+		countGoesInPrompt(model),
 	);
 	contentParts.push({
 		type: "text",
@@ -1924,6 +1947,7 @@ async function processImageEdit(
 	const chatResponse = await forwardToChatCompletions(
 		c,
 		chatRequest,
+		request.n ?? 1,
 		retainPayloadLogs,
 	);
 

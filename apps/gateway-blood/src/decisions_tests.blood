@@ -71,7 +71,7 @@ priv fn check(candidate: gateway.decisions_find.Candidate, requested: str, sees:
     gateway.svc_account.raise(gateway.decisions_request.unfit(candidate.facts, requested, sees, draws))?
 }
 
-priv fn run(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value, is_system_one: bool) -> Outcome fails { gateway.auth.Refusal, gateway.zod.Broken, std.json.Bad } {
+priv fn run(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value, is_system_one: bool, now_ms: i64) -> Outcome fails { gateway.auth.Refusal, gateway.zod.Broken, std.json.Bad } {
     let raw = gateway.value.parse(std.bytes.of_str(unfolded(gateway.value.text_at(case, "body") ?? "")))?
     let requested: str = ""
     let asked: Asked = if is_system_one {
@@ -94,9 +94,10 @@ priv fn run(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value, i
             },
         }
     }
-    let search = gateway.decisions_find.find(catalogue, requested, gateway.decisions_find.Owned {}, false, { candidate => !is_system_one || gateway.systemone_request.is_served(candidate) })
+    let search = gateway.decisions_find.find(catalogue, requested, gateway.decisions_find.Owned {}, now_ms, false, { candidate => !is_system_one || gateway.systemone_request.is_served(candidate) })
     let found = match search {
         .Found(match_) => match_.clone(),
+        .Retired(why) => return refused(why.status, why.message),
         .Unsupported => return Outcome { answer: answered(400, gateway.decisions_request.no_such_model(requested, true, is_system_one)) },
         .Nothing => return Outcome { answer: answered(400, gateway.decisions_request.no_such_model(requested, false, is_system_one)) },
     }
@@ -173,7 +174,8 @@ priv fn near(text: [u8], at: u64) -> str { std.text.from_utf8_lossy(text[(at - s
 
 /// Runs one case and says what differs.
 priv fn complaint(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value, is_system_one: bool) -> Option<str> {
-    let got = run(catalogue, case, is_system_one) catch {
+    // Replay the recorded deployments while Decision-1 was still available.
+    let got = run(catalogue, case, is_system_one, DECISION_END_MS - 1) catch {
         gateway.zod.Broken { .. } => return .Some("the schema is broken"),
         std.json.Bad { .. } => return .Some("no JSON"),
         gateway.auth.Refusal { status, message, .. } => refused(status, message),
@@ -193,6 +195,32 @@ priv fn complaint(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Va
         if mine != want { return .Some(apart(name, mine, want)) }
     }
     .None
+}
+
+// 2027-02-05T00:00:00Z, after the entire deprecation day.
+priv const DECISION_END_MS: i64 = 1_801_785_600_000
+
+test "decisions stop before preparing an upstream request at the catalogue cutoff" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        let _ = gateway.route.Table.take(mut catalogue)
+        for prefix in ["", "azure/"] {
+            let id = "${prefix}microsoft-decision-1"
+            for model in [id.clone(), "${id}.1"] {
+                let body = "{\"model\":\"$model\",\"input\":\"Hi\",\"questions\":[{\"type\":\"predicate\",\"instructions\":\"?\"}]}"
+                let case = gateway.value.Value.Object([gateway.value.named("body", .Text(body)), gateway.value.named("reply", .List([.Number(200.0), .Text("{}")]))])
+                let before = run(catalogue, case, false, DECISION_END_MS - 1)?
+                assert before.asked != "null"
+                let at = run(catalogue, case, false, DECISION_END_MS)?
+                if model == id {
+                    assert at.asked == "null"
+                    assert at.answer == refused(410, "Model $id has been deactivated and is no longer available. Use \"${id}.1\" instead.").answer
+                } else {
+                    assert at.asked == before.asked
+                }
+            }
+        }
+    }
 }
 
 test "requests for decisions are refused, asked, answered and logged as TypeScript does" {

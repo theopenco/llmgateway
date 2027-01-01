@@ -40,8 +40,10 @@ describe("sendTransactionalEmail", () => {
 		"admin@example",
 		"admin@invalid",
 		"admin@service.test",
+		"admin@example.com".replace(".", "。"),
+		"admin@example.com".replace("example.com", "Sub.EXAMPLE。COM."),
 		"admin@localhost",
-	])("skips reserved production address %s", async (to) => {
+	])("skips reserved production domains (case %#)", async (to) => {
 		await expect(
 			sendTransactionalEmail({
 				to,
@@ -65,6 +67,14 @@ describe("sendTransactionalEmail", () => {
 		).resolves.toBe(true);
 
 		expect(resendSendMock).toHaveBeenCalledOnce();
+	});
+
+	test("leaves a non-reserved recipient unchanged", async () => {
+		const to = ["member", "Bücher.DE."].join("@");
+		await sendTransactionalEmail({ to, subject: "Verify", text: "Link" });
+		expect(resendSendMock).toHaveBeenCalledWith(
+			expect.objectContaining({ to: [to] }),
+		);
 	});
 
 	test("does not send outside production", async () => {

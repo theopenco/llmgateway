@@ -14,6 +14,7 @@ import {
 	hashApiKeyForStorage,
 	hashTokenForStorage,
 } from "@llmgateway/shared/api-key-hash";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { AuthenticatedPlatformKey } from "@/lib/platform-secret-auth.js";
 import type { ServerTypes } from "@/vars.js";
@@ -438,6 +439,23 @@ platformSessions.openapi(creditWallet, async (c) => {
 	const { amount, reason } = c.req.valid("json");
 
 	const wallet = await loadWalletForPlatform(id, platformKey);
+
+	// A live grant spends organization credits outside the project budget, so
+	// it needs the authority Connect payouts need: an org owner or admin key.
+	if (wallet.mode === "live") {
+		const membership = await db.query.userOrganization.findFirst({
+			where: {
+				userId: { eq: platformKey.createdBy },
+				organizationId: { eq: platformKey.organizationId },
+			},
+		});
+		if (!isOrganizationAdmin(membership?.role)) {
+			throw new HTTPException(403, {
+				message:
+					"Live credit grants require a secret key created by an organization owner or admin.",
+			});
+		}
+	}
 
 	// Balance bump + ledger row must commit together.
 	const updated = await db.transaction(async (tx) => {

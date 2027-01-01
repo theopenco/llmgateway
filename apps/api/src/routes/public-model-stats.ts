@@ -2,276 +2,214 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 
 import { cachedPublicResponse } from "@/lib/public-response-cache.js";
+import {
+	rankingBounds,
+	rankingCacheKey,
+	rankingCoverage,
+	rankingCoverageSchema,
+	rankingModelHistoryFilter,
+	rankingModels,
+	rankingModelTotals,
+	rankingRefreshMs,
+	rankingWindowSchema,
+	settledRankingTime,
+} from "@/lib/ranking-history.js";
 import { createRoute } from "@/utils/create-route.js";
 
+import { and, db, inArray, modelHistoryHourly, sql } from "@llmgateway/db";
 import {
-	and,
-	db,
-	countMappingHistoryOnce,
-	gt,
-	gte,
-	inArray,
-	lt,
-	modelHistoryHourly,
-	modelProviderMappingHistoryHourly,
-	sql,
-} from "@llmgateway/db";
-import {
-	models as modelDefinitions,
-	providers as providerDefinitions,
-} from "@llmgateway/models";
+	rankingBucket,
+	type RankingWindow,
+} from "@llmgateway/shared/ranking-period";
 
 import type { ServerTypes } from "@/vars.js";
 
 export const publicModelStats = new OpenAPIHono<ServerTypes>();
 
-const modelStatRowSchema = z.object({
-	modelId: z.string(),
-	totalTokens: z.number(),
-	totalRequests: z.number(),
-	// Percent change of totalTokens vs the previous window of equal length.
-	// Null when the model had no traffic in the previous window (new entry).
-	trendPercent: z.number().nullable(),
-});
-
-const providerStatRowSchema = z.object({
-	providerId: z.string(),
-	totalTokens: z.number(),
-	totalRequests: z.number(),
-});
-
-const seriesPointSchema = z.object({
-	timestamp: z.string(),
-	totalTokens: z.number(),
-});
-
-const modelSeriesSchema = z.object({
-	modelId: z.string(),
-	points: z.array(seriesPointSchema),
-});
-
 const listRoute = createRoute({
 	method: "get",
 	path: "/",
-	request: {
-		query: z.object({
-			window: z.enum(["24h", "7d", "30d"]).default("7d").optional(),
-		}),
-	},
+	request: { query: z.object({ window: rankingWindowSchema.default("7d") }) },
 	responses: {
 		200: {
 			content: {
 				"application/json": {
 					schema: z.object({
-						window: z.string(),
+						window: rankingWindowSchema,
+						coverage: rankingCoverageSchema.extend({
+							comparisonAvailable: z.boolean(),
+						}),
 						totals: z.object({
 							totalTokens: z.number(),
 							totalRequests: z.number(),
 						}),
-						models: z.array(modelStatRowSchema),
-						providers: z.array(providerStatRowSchema),
-						series: z.array(modelSeriesSchema),
+						models: z.array(
+							z.object({
+								modelId: z.string(),
+								totalTokens: z.number(),
+								totalRequests: z.number(),
+								trendPercent: z.number().nullable(),
+							}),
+						),
+						families: z.array(
+							z.object({ family: z.string(), totalTokens: z.number() }),
+						),
+						series: z.array(
+							z.object({
+								modelId: z.string(),
+								points: z.array(
+									z.object({ timestamp: z.string(), totalTokens: z.number() }),
+								),
+							}),
+						),
 					}),
 				},
 			},
 			description:
-				"Aggregated public model usage stats over the requested window: per-model token/request totals with trend vs the previous window, per-provider totals, and a time series for the top models.",
+				"Public model rankings by token volume, family market share, and a time series for the top models.",
 		},
 	},
 });
 
-// Rankings tolerate minutes of staleness, so the whole response is computed by
-// one caller at most every 5 minutes per window and served from cache.
-const STATS_REFRESH_MS = 5 * 60 * 1000;
-
-// The time-series chart only plots the highest-volume models; everything else
-// still appears in the ranked list.
 const SERIES_MODEL_LIMIT = 10;
 
-function windowToStartDate(window: string, now: Date): Date {
-	const startDate = new Date(now);
-	switch (window) {
-		case "24h":
-			startDate.setUTCHours(now.getUTCHours() - 24);
-			break;
-		case "30d":
-			startDate.setUTCDate(now.getUTCDate() - 30);
-			break;
-		case "7d":
-		default:
-			startDate.setUTCDate(now.getUTCDate() - 7);
-			break;
-	}
-	return startDate;
-}
-
 publicModelStats.openapi(listRoute, async (c) => {
-	const { window = "7d" } = c.req.valid("query");
+	const { window } = c.req.valid("query");
+	const now = new Date();
+	const settledAt = settledRankingTime(now);
 	return c.json(
 		await cachedPublicResponse(
-			`models-stats:${window}`,
-			{ refreshAfterMs: STATS_REFRESH_MS },
-			async () => await loadModelStats(window),
+			rankingCacheKey("models-stats:v5", window, settledAt),
+			{ refreshAfterMs: rankingRefreshMs(window, settledAt, now) },
+			() => loadModelStats(window, settledAt),
 		),
 	);
 });
 
-async function loadModelStats(window: string) {
-	// Public rankings only need hourly resolution. The hourly tables are refreshed
-	// every minute, including the current hour, and avoid scanning the much larger
-	// minute tables for the 24h window.
-	const endDate = new Date();
-	endDate.setUTCMinutes(0, 0, 0);
-	const mh = modelHistoryHourly;
-	const mhTs = mh.hourTimestamp;
-	const mph = modelProviderMappingHistoryHourly;
-	const mphTs = mph.hourTimestamp;
-	const startDate = windowToStartDate(window, endDate);
-	const prevStartDate = windowToStartDate(window, startDate);
-
-	const currentRows = await db
-		.select({
-			modelId: mh.modelId,
-			totalTokens: sql<string>`COALESCE(SUM(${mh.totalTokens}), 0)`,
-			totalRequests: sql<string>`COALESCE(SUM(${mh.logsCount}), 0)`,
-		})
-		.from(mh)
-		// `logs_count > 0` changes no sum: it is what lets the planner use the
-		// partial covering index that skips the idle models' zero rows.
-		.where(and(gte(mhTs, startDate), lt(mhTs, endDate), gt(mh.logsCount, 0)))
-		.groupBy(mh.modelId);
-
-	const previousRows = await db
-		.select({
-			modelId: mh.modelId,
-			totalTokens: sql<string>`COALESCE(SUM(${mh.totalTokens}), 0)`,
-		})
-		.from(mh)
-		.where(
-			and(gte(mhTs, prevStartDate), lt(mhTs, startDate), gt(mh.logsCount, 0)),
-		)
-		.groupBy(mh.modelId);
-
-	const providerRows = await db
-		.select({
-			providerId: mph.providerId,
-			totalTokens: sql<string>`COALESCE(SUM(${mph.totalTokens}), 0)`,
-			totalRequests: sql<string>`COALESCE(SUM(${mph.logsCount}), 0)`,
-		})
-		.from(mph)
-		// Summed per provider, so each request must be counted once.
-		.where(
-			and(
-				gte(mphTs, startDate),
-				lt(mphTs, endDate),
-				gt(mph.logsCount, 0),
-				countMappingHistoryOnce(mph, mphTs),
-			),
-		)
-		.groupBy(mph.providerId);
-
-	// Only catalogue models are public; traffic recorded for anything else
-	// (e.g. custom org models) must not leak into a public ranking. Gateway
-	// pseudo-models like "auto" and "custom" are routing surfaces rather than
-	// real models, so they are excluded too.
-	const knownModelIds = new Set<string>(
-		modelDefinitions.filter((m) => m.family !== "llmgateway").map((m) => m.id),
+async function loadModelStats(window: RankingWindow, settledAt: Date) {
+	const { start, end, previousStart, previousEnd } = rankingBounds(
+		window,
+		settledAt,
 	);
-	const knownProviderIds = new Set<string>(
-		providerDefinitions
-			.filter((p) => p.name !== "LLM Gateway")
-			.map((p) => p.id),
+	const [currentRows, coverage] = await Promise.all([
+		rankingModelTotals(start, end),
+		rankingCoverage(start, end),
+	]);
+	const previousCoverage =
+		!coverage.partial && previousEnd > previousStart
+			? await rankingCoverage(
+					previousStart,
+					previousEnd,
+					modelHistoryHourly,
+					coverage.startsAt ? new Date(coverage.startsAt) : null,
+				)
+			: null;
+	const canCompare = previousCoverage?.partial === false;
+	const previousRows = canCompare
+		? await rankingModelTotals(previousStart, previousEnd)
+		: [];
+	const previousByModel = new Map(
+		previousRows
+			.filter(
+				(row) => rankingModels.has(row.modelId) && Number(row.totalTokens) > 0,
+			)
+			.map((row) => [row.modelId, Number(row.totalTokens)]),
 	);
-
-	const previousByModel = new Map<string, number>();
-	for (const row of previousRows) {
-		previousByModel.set(row.modelId, Number(row.totalTokens) || 0);
-	}
-
+	const comparisonAvailable = canCompare && previousByModel.size > 0;
 	const models = currentRows
-		.filter((row) => knownModelIds.has(row.modelId))
-		.map((row) => {
-			const totalTokens = Number(row.totalTokens) || 0;
-			const previousTokens = previousByModel.get(row.modelId) ?? 0;
-			return {
-				modelId: row.modelId,
-				totalTokens,
-				totalRequests: Number(row.totalRequests) || 0,
-				trendPercent:
-					previousTokens > 0
+		.flatMap((row) => {
+			const totalTokens = Number(row.totalTokens);
+			const family = rankingModels.get(row.modelId)?.family;
+			if (totalTokens <= 0 || !family) {
+				return [];
+			}
+			const previousTokens = previousByModel.get(row.modelId);
+			return [
+				{
+					family,
+					modelId: row.modelId,
+					totalTokens,
+					totalRequests: Number(row.totalRequests),
+					trendPercent: previousTokens
 						? ((totalTokens - previousTokens) / previousTokens) * 100
 						: null,
-			};
+				},
+			];
 		})
-		.filter((row) => row.totalTokens > 0)
-		.sort((a, b) => b.totalTokens - a.totalTokens);
+		.sort(
+			(a, b) =>
+				b.totalTokens - a.totalTokens || a.modelId.localeCompare(b.modelId),
+		);
 
-	const providers = providerRows
-		.filter((row) => knownProviderIds.has(row.providerId))
-		.map((row) => ({
-			providerId: row.providerId,
-			totalTokens: Number(row.totalTokens) || 0,
-			totalRequests: Number(row.totalRequests) || 0,
-		}))
-		.filter((row) => row.totalTokens > 0)
-		.sort((a, b) => b.totalTokens - a.totalTokens);
+	const tokensByFamily = new Map<string, number>();
+	const totals = { totalTokens: 0, totalRequests: 0 };
+	for (const model of models) {
+		tokensByFamily.set(
+			model.family,
+			(tokensByFamily.get(model.family) ?? 0) + model.totalTokens,
+		);
+		totals.totalTokens += model.totalTokens;
+		totals.totalRequests += model.totalRequests;
+	}
+	const families = Array.from(tokensByFamily, ([family, totalTokens]) => ({
+		family,
+		totalTokens,
+	})).sort((a, b) => b.totalTokens - a.totalTokens);
 
-	const totals = {
-		totalTokens: models.reduce((sum, m) => sum + m.totalTokens, 0),
-		totalRequests: models.reduce((sum, m) => sum + m.totalRequests, 0),
-	};
-
-	// Chart series for the top models only, bucketed by hour for the 24h and
-	// 7d windows (24 / 168 dense chart bars) and by day for 30d.
 	const topModelIds = models
 		.slice(0, SERIES_MODEL_LIMIT)
-		.map((row) => row.modelId);
-
-	let series: Array<{
-		modelId: string;
-		points: Array<{ timestamp: string; totalTokens: number }>;
-	}> = [];
-
-	if (topModelIds.length > 0) {
-		const seriesBucket =
-			window === "30d"
-				? sql<Date>`date_trunc('day', ${mhTs})`
-				: sql<Date>`date_trunc('hour', ${mhTs})`;
-		const seriesRows = await db
-			.select({
-				modelId: mh.modelId,
-				bucket: seriesBucket.mapWith(mhTs),
-				totalTokens: sql<string>`COALESCE(SUM(${mh.totalTokens}), 0)`,
-			})
-			.from(mh)
-			.where(
-				and(
-					gte(mhTs, startDate),
-					lt(mhTs, endDate),
-					gt(mh.logsCount, 0),
-					inArray(mh.modelId, topModelIds),
-				),
-			)
-			.groupBy(mh.modelId, seriesBucket)
-			.orderBy(seriesBucket);
-
-		const pointsByModel = new Map<
-			string,
-			Array<{ timestamp: string; totalTokens: number }>
-		>();
-		for (const row of seriesRows) {
-			const points = pointsByModel.get(row.modelId) ?? [];
-			points.push({
-				timestamp: row.bucket.toISOString(),
-				totalTokens: Number(row.totalTokens) || 0,
-			});
-			pointsByModel.set(row.modelId, points);
-		}
-		series = topModelIds.map((modelId) => ({
-			modelId,
-			points: pointsByModel.get(modelId) ?? [],
-		}));
+		.map((model) => model.modelId);
+	const mh = modelHistoryHourly;
+	const bucket =
+		sql<Date>`date_trunc(${rankingBucket(window)}, ${mh.hourTimestamp})`.mapWith(
+			mh.hourTimestamp,
+		);
+	const seriesRows = topModelIds.length
+		? await db
+				.select({
+					modelId: mh.modelId,
+					bucket,
+					totalTokens: sql<string>`SUM(${mh.totalTokens})`,
+				})
+				.from(mh)
+				.where(
+					and(
+						rankingModelHistoryFilter(start, end),
+						inArray(mh.modelId, topModelIds),
+					),
+				)
+				.groupBy(mh.modelId, sql`2`)
+				.orderBy(sql`2`)
+		: [];
+	const pointsByModel = new Map<
+		string,
+		Array<{ timestamp: string; totalTokens: number }>
+	>();
+	for (const row of seriesRows) {
+		const points = pointsByModel.get(row.modelId) ?? [];
+		points.push({
+			timestamp: row.bucket.toISOString(),
+			totalTokens: Number(row.totalTokens),
+		});
+		pointsByModel.set(row.modelId, points);
 	}
-
-	return { window, totals, models, providers, series };
+	const series = topModelIds.map((modelId) => ({
+		modelId,
+		points: pointsByModel.get(modelId) ?? [],
+	}));
+	return {
+		window,
+		coverage: { ...coverage, comparisonAvailable },
+		totals,
+		models: models.map(
+			({ modelId, totalTokens, totalRequests, trendPercent }) => ({
+				modelId,
+				totalTokens,
+				totalRequests,
+				trendPercent,
+			}),
+		),
+		families,
+		series,
+	};
 }

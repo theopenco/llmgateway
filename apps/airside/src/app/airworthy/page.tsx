@@ -641,7 +641,7 @@ export default async function AirworthyPage() {
 						</h2>
 						<p className="text-muted-foreground mt-4 max-w-xl">
 							Not listed yet? Claim your carrier first, then request an
-							inspection from the same team that reviews your fares.
+							inspection from the LLM Gateway team.
 						</p>
 						<div className="mt-8 flex flex-wrap justify-center gap-3">
 							<Button asChild size="lg" className="font-semibold">

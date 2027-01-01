@@ -29,6 +29,10 @@ import {
 } from "@/lib/components/select";
 import { applyUsageModeToDaily, type UsageMode } from "@/lib/usage-mode";
 
+import {
+	ModelViewProvider,
+	ModelViewSelector,
+} from "@llmgateway/shared/model-view-client";
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
 
 import { useDemo } from "./context";
@@ -131,104 +135,109 @@ export function AnalyticsView() {
 	const dimensionNoun = groupBy === "apiKey" ? "API key" : groupBy;
 
 	return (
-		<ChartStyleProvider initialStyle="line">
-			<div className="flex flex-col">
-				<div className="flex-1 space-y-4 p-4 pt-6 md:p-8">
-					<div className="flex flex-col gap-4 @3xl/demo:flex-row @3xl/demo:items-center @3xl/demo:justify-between">
-						<div>
-							<h2 className="text-3xl font-bold tracking-tight">Analytics</h2>
-							<p className="text-muted-foreground">{copy.description}</p>
+		<ModelViewProvider initialView="canonical" persist={false}>
+			<ChartStyleProvider initialStyle="line">
+				<div className="flex flex-col">
+					<div className="flex-1 space-y-4 p-4 pt-6 md:p-8">
+						<div className="flex flex-col gap-4 @3xl/demo:flex-row @3xl/demo:items-center @3xl/demo:justify-between">
+							<div>
+								<h2 className="text-3xl font-bold tracking-tight">Analytics</h2>
+								<p className="text-muted-foreground">{copy.description}</p>
+							</div>
+							<div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+								<Select
+									value={groupBy}
+									onValueChange={(value) => {
+										setGroupBy(value as GroupBy);
+										track("group_by", value);
+									}}
+								>
+									<SelectTrigger size="sm" className="w-full sm:w-[180px]">
+										<SelectValue placeholder="Group by" />
+									</SelectTrigger>
+									<SelectContent>
+										{(Object.keys(COPY) as GroupBy[]).map((key) => (
+											<SelectItem key={key} value={key}>
+												{COPY[key].option}
+											</SelectItem>
+										))}
+									</SelectContent>
+								</Select>
+								<DateRangeControl
+									anchorDay={anchorDay}
+									range={range}
+									onChange={(next, label) => {
+										setRange(next);
+										track("date_range", label);
+									}}
+								/>
+								<UsageModeControl
+									mode={usageMode}
+									onChange={(mode) => {
+										setUsageMode(mode);
+										track("usage_mode", mode);
+									}}
+								/>
+								{groupBy === "model" && <ModelViewSelector />}
+							</div>
 						</div>
-						<div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-							<Select
-								value={groupBy}
-								onValueChange={(value) => {
-									setGroupBy(value as GroupBy);
-									track("group_by", value);
-								}}
-							>
-								<SelectTrigger size="sm" className="w-full sm:w-[180px]">
-									<SelectValue placeholder="Group by" />
-								</SelectTrigger>
-								<SelectContent>
-									{(Object.keys(COPY) as GroupBy[]).map((key) => (
-										<SelectItem key={key} value={key}>
-											{COPY[key].option}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-							<DateRangeControl
-								anchorDay={anchorDay}
-								range={range}
-								onChange={(next, label) => {
-									setRange(next);
-									track("date_range", label);
-								}}
+
+						<div className="grid gap-4 @xl/demo:grid-cols-2 @4xl/demo:grid-cols-3">
+							<MetricCard
+								label="Total cost"
+								value={currencyFormatter.format(
+									totals.cost + totals.storageCost,
+								)}
+								subtitle={
+									totals.storageCost > 0
+										? `Includes ${currencyFormatter.format(totals.storageCost)} data storage`
+										: undefined
+								}
+								accent="green"
+								icon={<Coins className="h-4 w-4" />}
+								trend={activity.map((day) => day.cost + day.dataStorageCost)}
 							/>
-							<UsageModeControl
-								mode={usageMode}
-								onChange={(mode) => {
-									setUsageMode(mode);
-									track("usage_mode", mode);
-								}}
+							<MetricCard
+								label="Requests"
+								value={formatCompactNumber(totals.requestCount)}
+								accent="blue"
+								icon={<Hash className="h-4 w-4" />}
+								trend={activity.map((day) => day.requestCount)}
+							/>
+							<MetricCard
+								label="Tokens"
+								value={formatCompactNumber(totals.totalTokens)}
+								accent="purple"
+								icon={<Layers className="h-4 w-4" />}
+								trend={activity.map((day) => day.totalTokens)}
 							/>
 						</div>
-					</div>
 
-					<div className="grid gap-4 @xl/demo:grid-cols-2 @4xl/demo:grid-cols-3">
-						<MetricCard
-							label="Total cost"
-							value={currencyFormatter.format(totals.cost + totals.storageCost)}
-							subtitle={
-								totals.storageCost > 0
-									? `Includes ${currencyFormatter.format(totals.storageCost)} data storage`
-									: undefined
-							}
-							accent="green"
-							icon={<Coins className="h-4 w-4" />}
-							trend={activity.map((day) => day.cost + day.dataStorageCost)}
-						/>
-						<MetricCard
-							label="Requests"
-							value={formatCompactNumber(totals.requestCount)}
-							accent="blue"
-							icon={<Hash className="h-4 w-4" />}
-							trend={activity.map((day) => day.requestCount)}
-						/>
-						<MetricCard
-							label="Tokens"
-							value={formatCompactNumber(totals.totalTokens)}
-							accent="purple"
-							icon={<Layers className="h-4 w-4" />}
-							trend={activity.map((day) => day.totalTokens)}
+						{groupBy === "model" ? (
+							<CostByModelOverTimeCard activity={activity} />
+						) : (
+							<DimensionUsageOverTimeCard
+								rows={rows}
+								title={copy.overTime}
+								description={`Compare ${dimensionNoun} usage across the selected range`}
+							/>
+						)}
+						<TokenUsageCard activity={rawActivity} loading={false} />
+						{groupBy === "model" ? (
+							<CostByModelCard activity={activity} />
+						) : (
+							<DimensionUsageCard
+								rows={rows}
+								title={copy.ranked}
+								description={`Ranked ${dimensionNoun} totals across the selected range`}
+							/>
+						)}
+						<RoutingSavingsCard
+							data={buildRoutingSavings(activity, project.id, project.name)}
 						/>
 					</div>
-
-					{groupBy === "model" ? (
-						<CostByModelOverTimeCard activity={activity} />
-					) : (
-						<DimensionUsageOverTimeCard
-							rows={rows}
-							title={copy.overTime}
-							description={`Compare ${dimensionNoun} usage across the selected range`}
-						/>
-					)}
-					<TokenUsageCard activity={rawActivity} loading={false} />
-					{groupBy === "model" ? (
-						<CostByModelCard activity={activity} />
-					) : (
-						<DimensionUsageCard
-							rows={rows}
-							title={copy.ranked}
-							description={`Ranked ${dimensionNoun} totals across the selected range`}
-						/>
-					)}
-					<RoutingSavingsCard
-						data={buildRoutingSavings(activity, project.id, project.name)}
-					/>
 				</div>
-			</div>
-		</ChartStyleProvider>
+			</ChartStyleProvider>
+		</ModelViewProvider>
 	);
 }

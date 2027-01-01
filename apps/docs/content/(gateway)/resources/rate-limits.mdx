@@ -46,6 +46,8 @@ The default limits (requests per minute, per organization) are:
 | Batch creation and cancellation                      | `POST /v1/batches`         | 60             |
 | Batches (list, read)                                 | `/v1/batches`              | 600            |
 
+An [end-user session](/features/embeddable-payments) may use at most a quarter of its organization's effective limit on each endpoint, so one end user cannot use up the limit for your other keys and end users. Requests that an API key's [IP rules](/features/api-keys#iam-rules) refuse do not count.
+
 <Callout type="info">
 	**[Enterprise](https://llmgateway.io/enterprise) organizations are exempt**
 	from these per-organization endpoint limits. [Contact

@@ -46,6 +46,7 @@ import {
 } from "@llmgateway/db";
 import { models, type ModelDefinition } from "@llmgateway/models";
 import { deriveStabilityMetrics } from "@llmgateway/shared";
+import { modelViewKey } from "@llmgateway/shared/model-view";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -947,17 +948,6 @@ const modelNameById = new Map<string, string>(
 	(models as ModelDefinition[]).map((m) => [m.id, m.name ?? m.id]),
 );
 
-// Recover the canonical model id (drop provider prefix + version tag) so the
-// same model routed through different providers collapses into one series at
-// the org level.
-function canonicalModelId(usedModel: string): string {
-	const slashIdx = usedModel.indexOf("/");
-	const withoutProvider =
-		slashIdx === -1 ? usedModel : usedModel.slice(slashIdx + 1);
-	const colonIdx = withoutProvider.indexOf(":");
-	return colonIdx === -1 ? withoutProvider : withoutProvider.slice(0, colonIdx);
-}
-
 // Inclusive list of UTC calendar dates between two YYYY-MM-DD strings, used to
 // pad the activity series so charts render a continuous axis even on idle days.
 // Callers must validate the span first (see MAX_ORG_ACTIVITY_RANGE_DAYS).
@@ -992,6 +982,8 @@ const getOrgActivity = createRoute({
 		query: z.object({
 			...dateRangeQuery,
 			groupBy: orgGroupBySchema.optional(),
+			// How groupBy=model and the model filter identify a model.
+			modelView: z.enum(["canonical", "mapping"]).optional(),
 			...organizationTimeseriesQuery,
 			bucket: z.enum(["hour", "day"]).optional(),
 		}),
@@ -1056,6 +1048,7 @@ analytics.openapi(getOrgActivity, async (c) => {
 			endDate,
 			timeZone,
 			groupBy,
+			modelView: query.modelView ?? "canonical",
 			bucket: query.bucket ?? "day",
 			model: query.model,
 			apiKeyId: query.apiKeyId,
@@ -1194,6 +1187,7 @@ analytics.openapi(getOrgActivity, async (c) => {
 					false,
 				).as("date"),
 				usedModel: projectHourlyModelStats.usedModel,
+				usedProvider: projectHourlyModelStats.usedProvider,
 				cost: sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.cost} as double precision)), 0)`.as(
 					"cost",
 				),
@@ -1215,13 +1209,18 @@ analytics.openapi(getOrgActivity, async (c) => {
 					lte(projectHourlyModelStats.hourTimestamp, endDate),
 				),
 			)
-			.groupBy(sql`1, ${projectHourlyModelStats.usedModel}`)
+			.groupBy(
+				sql`1, ${projectHourlyModelStats.usedModel}, ${projectHourlyModelStats.usedProvider}`,
+			)
 			.orderBy(sql`1 ASC`);
 
 		for (const row of rows) {
 			const date = String(row.date).slice(0, 10);
-			const usedModel = row.usedModel || "unknown";
-			const key = canonicalModelId(usedModel);
+			const key = modelViewKey(
+				row.usedModel,
+				row.usedProvider,
+				query.modelView ?? "canonical",
+			);
 			const label = modelNameById.get(key) ?? key;
 			addBreakdown(date, key, label, {
 				cost: Number(row.cost),

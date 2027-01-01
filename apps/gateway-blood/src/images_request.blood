@@ -229,6 +229,14 @@ priv fn unfit(ask: Ask, wanted: gateway.images_catalogue.Wanted, mappings: Vec<g
     .Some("Requested parameters are not supported for $what. $all.")
 }
 
+/// The same for a request that only says how many pictures it wants.
+pub fn too_many(images: gateway.images_catalogue.Images, model: str, count: f64, now_ms: i64) -> Option<str> {
+    let ask = Ask { kind: .Generation, fields: .Object([gateway.value.named("n", .Number(count))]), raw: .Null, model: model.clone() }
+    let wanted = gateway.images_catalogue.wanted(model)
+    let mappings = images.active(wanted, now_ms)
+    unfit(ask, wanted, mappings)
+}
+
 /// `getImageMappingConstraintReasons`.
 priv fn against(ask: Ask, m: gateway.images_catalogue.Mapping) -> Vec<str> {
     let reasons: Vec<str> = []
@@ -438,6 +446,13 @@ pub fn chat_body(ask: Ask, images: gateway.images_catalogue.Images, pictures: Ve
     out
 }
 
+/// `countGoesInPrompt`: a mapping with a limit is sent the count as a field. When the prompt asks for as many variations too, each
+/// picture is a collage of them.
+priv fn tells_count(model: str, images: gateway.images_catalogue.Images, now_ms: i64) -> bool {
+    let mappings = images.active(gateway.images_catalogue.wanted(model), now_ms)
+    mappings.is_empty() || mappings.any({ m => m.most.is_none() })
+}
+
 /// `buildImagePrompt`.
 priv fn prompt(ask: Ask, images: gateway.images_catalogue.Images, now_ms: i64) -> str {
     let text: str = "Generate an image based on the following description: ${ask.prompt()}"
@@ -451,7 +466,7 @@ priv fn prompt(ask: Ask, images: gateway.images_catalogue.Images, now_ms: i64) -
         let mappings = images.active(gateway.images_catalogue.wanted(ask.model), now_ms)
         if !mappings.is_empty() && mappings.all({ m => m.draws_only_svg }) { text.push("\n\nBackground: $background.") }
     }
-    if ask.count() > 1.0 { text.push("\n\nGenerate ${gateway.limits.number_text(ask.count())} different variations of this image.") }
+    if ask.count() > 1.0 && tells_count(ask.model, images, now_ms) { text.push("\n\nGenerate ${gateway.limits.number_text(ask.count())} different variations of this image.") }
     text
 }
 
@@ -469,7 +484,7 @@ priv fn edit_prompt(ask: Ask, images: gateway.images_catalogue.Images, now_ms: i
         if ask.format() is .Some(format) { text.push("\n\nOutput format: $format.") }
         if gateway.value.get(ask.fields, "output_compression") is .Some(.Number(x)) { text.push("\n\nOutput compression: ${gateway.limits.number_text(x)}.") }
     }
-    if ask.count() > 1.0 { text.push("\n\nGenerate ${gateway.limits.number_text(ask.count())} different variations of this edit.") }
+    if ask.count() > 1.0 && tells_count(ask.model, images, now_ms) { text.push("\n\nGenerate ${gateway.limits.number_text(ask.count())} different variations of this edit.") }
     text
 }
 
