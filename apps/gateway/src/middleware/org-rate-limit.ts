@@ -19,7 +19,9 @@ import {
 } from "@/lib/inflight-scope.js";
 import {
 	acquireOrgInflightSlot,
+	checkEndCustomerRateLimit,
 	checkOrgRateLimit,
+	findEndCustomerIdForToken,
 	getMediaInflightClass,
 	getOrganizationLifetimeSpend,
 	getOrgInflightLimit,
@@ -27,6 +29,8 @@ import {
 	getPlanClass,
 	getWindowSeconds,
 	INFLIGHT_LIMITED_KEYS,
+	IP_RESTRICTION_DENIED,
+	isClientIpDeniedForToken,
 	isOrgRateLimitEnabled,
 	resolveOrganizationIdForToken,
 	resolvePathRateLimit,
@@ -36,8 +40,48 @@ import {
 import { getRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import { runWithResponseCleanup } from "@/lib/response-cleanup.js";
 
+import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+
 import type { ServerTypes } from "@/vars.js";
 import type { Context, Next } from "hono";
+
+function errorResponse(
+	c: Context<ServerTypes>,
+	status: 403 | 429,
+	message: string,
+	headers?: Record<string, string>,
+) {
+	if (c.req.path.startsWith("/v1/messages")) {
+		return c.json(
+			buildAnthropicErrorBody({ message, status }),
+			status,
+			headers,
+		);
+	}
+	return c.json(buildOpenAIErrorBody({ message, status }), status, headers);
+}
+
+function rateLimited(
+	c: Context<ServerTypes>,
+	limit: number,
+	retryAfterSeconds: number | undefined,
+) {
+	const retryAfter = retryAfterSeconds ?? 60;
+	return errorResponse(
+		c,
+		429,
+		`Rate limit exceeded for ${c.req.path}. Please retry after ${retryAfter} seconds.`,
+		{
+			"Retry-After": String(retryAfter),
+			...getRateLimitHeaders({
+				limit,
+				remaining: 0,
+				reset: retryAfter,
+				window: getWindowSeconds(),
+			}),
+		},
+	);
+}
 
 /**
  * Per-organization rate and concurrency limiting middleware for the gateway.
@@ -99,6 +143,18 @@ export async function orgRateLimitMiddleware(
 		return await next();
 	}
 
+	// Handlers refuse it with the same 403; refusing here keeps a leaked,
+	// IP-restricted key from spending the organization's buckets.
+	if (
+		await isClientIpDeniedForToken(
+			token,
+			organizationId,
+			getClientIpFromRequest(c),
+		)
+	) {
+		return errorResponse(c, 403, IP_RESTRICTION_DENIED);
+	}
+
 	// Use the cached-only lookup: the enterprise check needs `plan`, not fresh
 	// credits, so this stays a Redis cache hit even for zero-credit orgs (which
 	// findOrganizationById would otherwise refetch from Postgres every request).
@@ -117,45 +173,38 @@ export async function orgRateLimitMiddleware(
 	if (!isEnterprise && !detached) {
 		// Only regular (pay-as-you-go) orgs get a spend-tier boost; dev/chat plans
 		// stay on their flat, tight limit.
+		const getMultiplier = async () => {
+			if (planClass !== "regular") {
+				return 1;
+			}
+			const lifetimeSpend = await getOrganizationLifetimeSpend(organizationId);
+			return getOrgSpendTier(organization, lifetimeSpend).rpmMultiplier;
+		};
+
+		// An end customer spends only a share of the budget first, so one end
+		// user cannot lock out the developer and its other end users.
+		const endCustomerId = await findEndCustomerIdForToken(token);
+		if (endCustomerId) {
+			const perCustomer = await checkEndCustomerRateLimit(
+				endCustomerId,
+				config,
+				planClass,
+				getMultiplier,
+			);
+			if (!perCustomer.allowed) {
+				return rateLimited(c, perCustomer.limit, perCustomer.retryAfter);
+			}
+		}
+
 		const result = await checkOrgRateLimit(
 			organizationId,
 			config,
 			planClass,
-			async () => {
-				if (planClass !== "regular") {
-					return 1;
-				}
-				const lifetimeSpend =
-					await getOrganizationLifetimeSpend(organizationId);
-				return getOrgSpendTier(organization, lifetimeSpend).rpmMultiplier;
-			},
+			getMultiplier,
 		);
 
 		if (!result.allowed) {
-			const retryAfter = result.retryAfter ?? 60;
-			const message = `Rate limit exceeded for ${c.req.path}. Please retry after ${retryAfter} seconds.`;
-			const headers: Record<string, string> = {
-				"Retry-After": String(retryAfter),
-				...getRateLimitHeaders({
-					limit: result.limit,
-					remaining: 0,
-					reset: retryAfter,
-					window: getWindowSeconds(),
-				}),
-			};
-
-			if (c.req.path.startsWith("/v1/messages")) {
-				return c.json(
-					buildAnthropicErrorBody({ message, status: 429 }),
-					429,
-					headers,
-				);
-			}
-			return c.json(
-				buildOpenAIErrorBody({ message, status: 429 }),
-				429,
-				headers,
-			);
+			return rateLimited(c, result.limit, result.retryAfter);
 		}
 
 		// Surface the remaining request budget on successful responses too, so

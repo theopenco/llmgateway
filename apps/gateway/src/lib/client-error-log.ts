@@ -8,9 +8,12 @@ import {
 import { getEffectiveRetentionLevel } from "@/lib/compliance.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { insertLog } from "@/lib/logs.js";
+import {
+	countsAgainstOrgLimits,
+	IP_RESTRICTION_DENIED,
+} from "@/lib/org-rate-limit.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
-import { isUsableApiKeyRecord } from "@/mcp/oauth.js";
 
 import { redisClient } from "@llmgateway/cache";
 import { shortid } from "@llmgateway/db";
@@ -21,8 +24,8 @@ import type { ApiOrigin, LogErrorCategory } from "@llmgateway/db";
 import type { Context } from "hono";
 
 /**
- * Rate-limited (429) rejections, and rejections of keys the org limiter does
- * not count, are logged for at most this many requests per API key per window.
+ * Rate-limited (429) rejections, and rejections the org limiter does not
+ * count, are logged for at most this many requests per API key per window.
  * A flooding client would otherwise write a log row, and a billing pass, for
  * every rejected request.
  */
@@ -166,8 +169,11 @@ async function writeClientErrorLog(
 	options: ClientErrorLogOptions,
 ): Promise<void> {
 	const statusCode = options.statusCode ?? 400;
+	const bypassesOrgLimits =
+		options.message === IP_RESTRICTION_DENIED ||
+		!countsAgainstOrgLimits(logContext.apiKey, logContext.project);
 	if (
-		(statusCode === 429 || !isUsableApiKeyRecord(logContext.apiKey)) &&
+		(statusCode === 429 || bypassesOrgLimits) &&
 		!(await withinRateLimitLogSample(logContext.apiKey.id))
 	) {
 		return;
