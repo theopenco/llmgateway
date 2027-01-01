@@ -11,7 +11,11 @@ import { APIError, createAuthMiddleware, getOAuthState } from "better-auth/api";
 import { bearer, deviceAuthorization } from "better-auth/plugins";
 import { Redis } from "ioredis";
 
-import { CONFIRMATION_NOTICE, confirmAddress } from "@/auth/confirm-address.js";
+import {
+	CONFIRMATION_NOTICE,
+	confirmAddress,
+	removeDeviceCodes,
+} from "@/auth/confirm-address.js";
 import { createAuthDatabase } from "@/auth/database.js";
 import {
 	MAX_PASSWORD_LENGTH,
@@ -1750,6 +1754,16 @@ The LLM Gateway Team`.trim();
 							url.searchParams.set("login_hint", email);
 							ctx.context.returned = { ...returned, url: url.toString() };
 						}
+					}
+
+					// Signing out everywhere also ends the device codes those sessions approved.
+					if (
+						(ctx.path === "/revoke-sessions" ||
+							ctx.path === "/revoke-other-sessions") &&
+						ctx.context.session &&
+						!(ctx.context.returned instanceof APIError)
+					) {
+						await removeDeviceCodes(db, ctx.context.session.user.id);
 					}
 
 					// Create default org/project for first-time sessions (email signup or first social sign-in)
