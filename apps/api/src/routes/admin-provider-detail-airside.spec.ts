@@ -253,6 +253,47 @@ describe("admin provider detail for airside carriers", () => {
 		).toMatchObject({ billingMode: "payout" });
 	});
 
+	test("admins see who last changed the automatic approval", async () => {
+		await db.insert(tables.providerRoutingSettings).values({
+			id: SETTINGS_ID,
+			providerCompanyId: COMPANY_ID,
+			providerId: CARRIER_ID,
+		});
+		const settings = async () =>
+			(
+				await (
+					await app.request(`/admin/providers/${CARRIER_ID}`, {
+						headers: { Cookie: cookie },
+					})
+				).json()
+			).airside.settings;
+		expect(await settings()).toMatchObject({
+			autoApproveFares: false,
+			autoApproveApiFares: false,
+			approvalChange: null,
+		});
+		const res = await app.request(
+			`/admin/airside/claims/${CLAIM_ID}/settings`,
+			{
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					autoApproveFares: true,
+					autoApproveApiFares: true,
+				}),
+			},
+		);
+		expect(res.status).toBe(200);
+		expect(await settings()).toMatchObject({
+			autoApproveFares: true,
+			autoApproveApiFares: true,
+			approvalChange: {
+				email: "admin@example.com",
+				changedAt: expect.any(String),
+			},
+		});
+	});
+
 	test("admins edit carrier settings directly", async () => {
 		const send = (method: string, path: string, body?: unknown) =>
 			app.request(path, {

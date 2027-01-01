@@ -89,6 +89,33 @@ describe("realtime preflight with managed credentials", () => {
 		expect(result.usedMode).toBe("credits");
 	});
 
+	test("Qwen-Audio-Live skips managed credentials without a workspace", async () => {
+		await seedApiKey();
+		await harness.setProjectMode("credits");
+		for (const [id, config] of [
+			["managed-alibaba-bare", null],
+			["managed-alibaba-ws", { workspaceId: "ws-abc" }],
+		] as const) {
+			await cdb.insert(tables.providerKey).values({
+				id,
+				provider: "alibaba",
+				...encryptProviderKeyForStorage("sk-alibaba-" + id, id, null),
+				config,
+				managed: true,
+				organizationId: null,
+			});
+		}
+
+		for (let i = 0; i < 3; i++) {
+			const result = await runRealtimePreflight({
+				token: "real-token",
+				requestedModel: "qwen-audio-4-live",
+				live: true,
+			});
+			expect(result.managedKey?.id).toBe("managed-alibaba-ws");
+		}
+	});
+
 	test("snapshots Airside settings on realtime usage logs", async () => {
 		await seedApiKey();
 		await harness.setProjectMode("credits");

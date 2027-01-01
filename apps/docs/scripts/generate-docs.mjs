@@ -5,12 +5,35 @@ import { createOpenAPI } from "fumadocs-openapi/server";
 import { generateFiles } from "fumadocs-openapi";
 import { rimraf } from "rimraf";
 
-const openapi = createOpenAPI({
-	input: ["./openapi.json"],
-	proxyUrl: "/api/proxy",
-});
+const references = [
+	{ spec: "./openapi.json", out: "./content/(gateway)/(api)" },
+	{ spec: "./airside-openapi.json", out: "./content/(airside)/(api)" },
+];
 
-const out = "./content/(gateway)/(api)";
+/** The public Airside API, cut out of the platform API's document. */
+async function writeAirsideSpec() {
+	const { info, components, ...document } = JSON.parse(
+		await readFile("../api/openapi.json", "utf8"),
+	);
+	const paths = Object.fromEntries(
+		Object.entries(document.paths).filter(([path]) =>
+			path.startsWith("/v1/airside/"),
+		),
+	);
+	const { airsideApiKey } = components.securitySchemes;
+	const spec = {
+		...document,
+		info: {
+			...info,
+			title: "Airside API",
+			description: "What a carrier does in Airside, over HTTP.",
+		},
+		servers: [{ url: "https://internal.llmgateway.io" }],
+		paths,
+		components: { ...components, securitySchemes: { airsideApiKey } },
+	};
+	await writeFile("./airside-openapi.json", JSON.stringify(spec, null, 2));
+}
 
 function describeOperation(spec, path, method) {
 	const operation = spec.paths?.[path]?.[method];
@@ -39,8 +62,8 @@ function describeOperation(spec, path, method) {
 	return fitted;
 }
 
-async function addDescriptionsFromOpenApi() {
-	const spec = JSON.parse(await readFile("./openapi.json", "utf8"));
+async function addDescriptionsFromOpenApi({ spec: specPath, out }) {
+	const spec = JSON.parse(await readFile(specPath, "utf8"));
 	const entries = await readdir(out);
 	for (const entry of entries) {
 		if (!entry.endsWith(".mdx") || entry === "index.mdx") {
@@ -90,21 +113,25 @@ async function addDescriptionsFromOpenApi() {
 }
 
 async function generate() {
-	await rimraf(out, {
-		filter(v) {
-			return !v.endsWith("index.mdx") && !v.endsWith("meta.json");
-		},
-	});
-
 	await cp("../gateway/openapi.json", "./openapi.json");
+	await writeAirsideSpec();
 
-	await generateFiles({
-		input: openapi,
-		output: out,
-		includeDescription: true,
-	});
-
-	await addDescriptionsFromOpenApi();
+	for (const reference of references) {
+		await rimraf(reference.out, {
+			filter(v) {
+				return !v.endsWith("index.mdx") && !v.endsWith("meta.json");
+			},
+		});
+		await generateFiles({
+			input: createOpenAPI({
+				input: [reference.spec],
+				proxyUrl: "/api/proxy",
+			}),
+			output: reference.out,
+			includeDescription: true,
+		});
+		await addDescriptionsFromOpenApi(reference);
+	}
 }
 
 void generate();

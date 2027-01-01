@@ -1612,6 +1612,39 @@ describe("speech", () => {
 		},
 	);
 
+	test("sends instructions to Qwen-Audio-4-TTS as its style", async () => {
+		await seedKeys(
+			"test-token-speech-qwen4",
+			"token-id-speech-qwen4",
+			"alibaba",
+		);
+		const speak = async (body: Record<string, string>) =>
+			await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer test-token-speech-qwen4",
+				},
+				body: JSON.stringify({ input: "Hello", ...body }),
+			});
+
+		const res = await speak({
+			model: "qwen-audio-4-tts",
+			instructions: "calm and slow",
+		});
+		expect(res.status).toBe(200);
+		expect(getLastDashScopeSpeechInput()).toStrictEqual({
+			text: "Hello",
+			voice: "longanlingxin_v4",
+			format: "wav",
+			sample_rate: 24000,
+			instruction: "calm and slow",
+		});
+
+		await speak({ model: "qwen-audio-3.1-tts-plus", instructions: "calm" });
+		expect(getLastDashScopeSpeechInput()).not.toHaveProperty("instruction");
+	});
+
 	test("Qwen TTS Next rejects a preset voice", async () => {
 		await seedKeys(
 			"real-token-speech-qwen-next-voice",

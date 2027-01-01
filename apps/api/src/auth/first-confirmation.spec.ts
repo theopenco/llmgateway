@@ -495,7 +495,41 @@ describe("the first confirmation by the mailed link", () => {
 	});
 });
 
+test("password sign-in does not substitute a different domain spelling", async () => {
+	const stored = address.replace("example.com", "xn--bcher-kva.de");
+	await db
+		.update(tables.user)
+		.set({ email: stored })
+		.where(eq(tables.user.id, userId));
+	expect(await signedInAs(cookies(await signIn(stored)))).toBe(userId);
+	for (const other of [
+		stored + ".",
+		stored.replace("xn--bcher-kva", "bücher"),
+	]) {
+		expect((await signIn(other)).status).toBe(400);
+	}
+});
+
 describe("the first confirmation by a sign-in with Google or GitHub", () => {
+	test.each(["bücher.de", "bücher.de."])(
+		"a linked provider confirms the stored %s spelling",
+		async (domain) => {
+			const email = address.replace("example.com", domain);
+			await db
+				.update(tables.user)
+				.set({ email })
+				.where(eq(tables.user.id, userId));
+			const response = await signInWithGoogle(email, {
+				emailVerified: true,
+				accountId: "google-erin",
+			});
+			expect(await signedInAs(cookies(response))).toBe(userId);
+			expect(await storedUser()).toMatchObject({ email, emailVerified: true });
+			expect(await signInMethods()).toEqual(["credential", "google"]);
+			expect(await signedInAs(earlierCookie)).toBeUndefined();
+		},
+	);
+
 	test.each([
 		[
 			"Google",

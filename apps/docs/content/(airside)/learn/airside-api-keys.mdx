@@ -1,0 +1,85 @@
+---
+title: Airside API keys
+description: Create a key for your own systems or an AI agent, choose its access, and revoke it
+icon: KeyRound
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { ThemedImage } from "@/components/themed-image";
+
+The API keys page in [Airside](/features/airside) is where an owner of your company creates the keys for the [Airside API](/features/airside-api) and the [Airside MCP server](/features/airside-mcp). These keys manage your listing. They do not send requests to models.
+
+<ThemedImage
+	alt="Airside API keys"
+	basePath="/learn/airside-api-keys"
+	width={1440}
+	height={1180}
+/>
+
+## Creating a key
+
+You need to be an owner, and your company needs an approved provider. Other crew members see a note to ask an owner.
+
+1. Open **API keys** and click **New key**. The first time, the button is **Create your first key**.
+2. Give it a **Name** that says which system uses it. One key per system makes it easy to revoke just that one.
+3. Choose the **Access**: **Read** or **Read and write**.
+4. Choose when it **Expires after**: 30 days, 90 days, 1 year or no expiry. 1 year is preselected.
+5. Click **Create key**, copy it and store it in a secret store.
+
+<ThemedImage
+	alt="New API key dialog"
+	basePath="/learn/airside-api-keys-create"
+	width={1440}
+	height={900}
+/>
+
+<Callout type="warning">
+	We show the full key once. We keep a hash and a masked version. If you lose
+	the key, revoke it before creating a replacement.
+</Callout>
+
+Check that it works:
+
+```bash
+curl "https://internal.llmgateway.io/v1/airside/key" \
+  -H "Authorization: Bearer $AIRSIDE_API_KEY"
+```
+
+## Read, or read and write
+
+| Your system                                               | Access             |
+| --------------------------------------------------------- | ------------------ |
+| Reports on traffic and payouts                            | **Read**           |
+| Alerts on incidents                                       | **Read**           |
+| An AI agent that answers questions about your listing     | **Read**           |
+| A job that files prices or landing fees                   | **Read and write** |
+| A job that tests, adds, changes, pauses or removes models | **Read and write** |
+
+A read key sees everything the API shows, payout statements included, but changes nothing. A write request with it gets `403` with the code `read_only_key`. You cannot change the access of a key later, so create another one.
+
+A read and write key can take a model out of service at once. Price updates [wait for review](/learn/airside-fleet#why-is-my-price-pending) unless we enable automatic approval for the provider and extend it to API filings.
+
+## Connecting an AI agent
+
+1. Create a **Read** key for the agent.
+2. Set it as `AIRSIDE_API_KEY` in the environment of your client, not in the chat.
+3. For Claude Code, Codex or Cursor, select the client under **Connect with MCP** and click **Copy setup**. For any other client, follow the [**Other clients** instructions](/features/airside-mcp#connect-a-client).
+4. Ask the agent: "Which of our Airside models had errors in the last 24 hours?"
+
+Use a read and write key only if the agent needs to make changes. For price or fee updates, pauses and delistings, the agent must confirm a preview. Keep your client’s approval prompt on. If the state changes, review a fresh preview before confirming again.
+
+## When a key stops working
+
+| Badge       | Why                                                                              | What to do                                 |
+| ----------- | -------------------------------------------------------------------------------- | ------------------------------------------ |
+| **expired** | It reached its expiry date                                                       | Create a new key                           |
+| **blocked** | Its creator lost ownership, has an unverified email or has a deactivated account | Revoke this key, then create a replacement |
+| **revoked** | An owner revoked it                                                              | Create a new key if you still need one     |
+
+A company can have up to 10 keys that have not expired or been revoked. Blocked keys count toward the limit. If **New key** is disabled at the limit, revoke a key you no longer need first.
+
+Stop retrying a key that returns `401`. After 60 requests with unknown, revoked or expired keys in a minute from one IP address, further attempts get `429` instead. Valid keys from that address still work. See [API limits](/features/airside-api#limits).
+
+## Revoking a key
+
+Click **Revoke** next to the key and confirm. Everything that uses it stops working at once, and you cannot undo it. Changes it already filed stay as they are, and the approval history under **Filings** still names the key.

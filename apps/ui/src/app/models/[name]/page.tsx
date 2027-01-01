@@ -774,7 +774,7 @@ export default async function ModelPage({ params }: PageProps) {
 					<RelatedModels modelDef={modelDef} />
 					<BlogMentionsList
 						kind="model"
-						id={canonicalName}
+						ids={[canonicalName]}
 						name={modelDef.name ?? modelDef.id}
 					/>
 				</section>

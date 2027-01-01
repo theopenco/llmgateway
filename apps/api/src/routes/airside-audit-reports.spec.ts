@@ -191,6 +191,50 @@ describe("audit reports behind carrier certifications", () => {
 		});
 	});
 
+	it("records only the type, time and sender of each upload, even after replacement or removal", async () => {
+		const reports = {
+			soc2_type2: attach(pdf("Private audit"), "confidential.pdf"),
+			iso27001: attach(pdf("Private certificate")),
+		};
+		const first = await saved({
+			soc2: 2,
+			iso27001: true,
+			auditReports: reports,
+		});
+		await saved({ gdpr: true });
+		const next = await saved({
+			auditReports: { iso27001: attach(pdf("New audit")) },
+		});
+		await saved({ soc2: 0, iso27001: false });
+		const response = await get(
+			`/airside/filings?providerCompanyId=${COMPANY_ID}&type=audit_report`,
+		);
+		expect(response.status).toBe(200);
+		const { items } = await response.json();
+		expect(items).toHaveLength(3);
+		for (const report of [
+			...first.auditReports,
+			...next.auditReports.filter((item) => item.kind === "iso27001"),
+		]) {
+			expect(items).toContainEqual(
+				expect.objectContaining({
+					status: "uploaded",
+					requestedBy: "Test User",
+					requestedAt: report.uploadedAt.replace("Z", "000Z"),
+					newValue: { reportType: report.kind },
+					decidedAt: null,
+					decidedBy: null,
+				}),
+			);
+			expect(JSON.stringify(items)).not.toContain(report.id);
+		}
+		const stored = await db.query.providerApprovalHistory.findMany();
+		expect(stored).toHaveLength(3);
+		expect(JSON.stringify([stored, items])).not.toMatch(
+			/\.pdf|Private|fileName|content|JVBER/,
+		);
+	});
+
 	it("needs the report of the type that is stated", async () => {
 		await saved({
 			soc2: 1,
@@ -211,6 +255,7 @@ describe("audit reports behind carrier certifications", () => {
 		expect((await listed()).auditReports).toMatchObject([
 			{ kind: "soc2_type1" },
 		]);
+		expect(await db.$count(tables.providerApprovalHistory)).toBe(1);
 
 		const upgraded = await saved({
 			soc2: 2,
@@ -234,6 +279,22 @@ describe("audit reports behind carrier certifications", () => {
 			profile: { soc2: null, iso27001: null },
 			auditReports: [],
 		});
+	});
+
+	it("attempts the review alert again after a committed upload loses its notification", async () => {
+		const request = {
+			iso27001: true,
+			auditReports: { iso27001: attach(pdf("ISO")) },
+		};
+		const notify = vi.mocked(discordUtils.notifyAirsideFiling);
+		notify.mockRejectedValueOnce(new Error("Interrupted after commit"));
+		expect((await save(request)).status).toBe(500);
+		expect((await listed()).auditReports).toHaveLength(1);
+		await saved(request);
+		expect(notify).toHaveBeenCalledTimes(2);
+		expect(notify).toHaveBeenLastCalledWith(
+			expect.objectContaining({ kind: "audit-report" }),
+		);
 	});
 
 	it("replaces a report without touching the profile", async () => {
@@ -331,15 +392,13 @@ describe("audit reports behind carrier certifications", () => {
 		["could not be opened", Buffer.from("%PDF-1.4 without a document")],
 		["is password protected", buildPdf([["locked"]], LOCKED_PDF_TRAILER)],
 	])("refuses a file a reviewer cannot read: %s", async (reason, content) => {
-		expect(
-			await refusal({
-				iso27001: true,
-				auditReports: { iso27001: attach(content, "iso.pdf") },
-			}),
-		).toMatchObject({
-			status: 400,
-			message: expect.stringContaining(`iso.pdf ${reason}`),
+		const error = await refusal({
+			iso27001: true,
+			auditReports: { iso27001: attach(content, "confidential.pdf") },
 		});
+		expect(error.status).toBe(400);
+		expect(error.message).toContain(`ISO 27001 certificate ${reason}`);
+		expect(error.message).not.toContain("confidential.pdf");
 		expect((await listed()).profile.iso27001).toBeNull();
 	});
 
@@ -461,6 +520,13 @@ describe("audit reports behind carrier certifications", () => {
 			.delete(tables.providerCompanyMember)
 			.where(eq(tables.providerCompanyMember.userId, "test-user-id"));
 		expect((await get(crewPath)).status).toBe(404);
+		expect(
+			(
+				await get(
+					`/airside/filings?providerCompanyId=${COMPANY_ID}&type=audit_report`,
+				)
+			).status,
+		).toBe(404);
 
 		for (const role of ["SUPPORT", "VIEWER"]) {
 			vi.stubEnv(`ADMIN_${role}_EMAILS`, "admin@example.com");

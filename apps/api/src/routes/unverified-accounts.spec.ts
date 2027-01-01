@@ -60,6 +60,7 @@ const email = "unverified@example.com";
  */
 const OUTSIDE_SESSION_GROUP: Record<string, string> = {
 	"/v1/master": "gated: writes act for the master key's issuer",
+	"/v1/airside": "gated: a key works only while its creator is verified",
 	"/v1/connect": "gated: writes act for the platform key's creator",
 	"/v1/webhooks": "gated: writes act for the platform key's creator",
 	"/v1/sessions/refresh": "exempt: the end user's own session token",

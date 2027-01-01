@@ -44,6 +44,7 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { useApi } from "@/lib/fetch-client";
+import { useInvalidateFleet } from "@/lib/use-invalidate-fleet";
 import { cn } from "@/lib/utils";
 
 import {
@@ -301,7 +302,9 @@ function BrandEditor({
 	onSaved: () => void;
 }) {
 	const api = useApi();
-	const invalidate = useInvalidateCompanies();
+	const invalidateCompanies = useInvalidateCompanies();
+	const { filings } = useInvalidateFleet(claim.providerCompanyId);
+	const invalidate = () => Promise.all([invalidateCompanies(), filings()]);
 	const baseline = brandingBaseline(claim);
 	const initialProfile = useMemo(
 		() => profileToDraft(claim.profile),

@@ -49,10 +49,15 @@ priv fn gemini_parts(body: gateway.value.Value) -> Vec<gateway.value.Value> {
     parts
 }
 
+/// What DashScope heard. Qwen-Audio-4-ASR writes it at the top of its answer.
+priv fn dashscope_output(body: gateway.value.Value) -> gateway.value.Value {
+    if gateway.value.get(body, "output") is .Some(output) && output is .Object(_) { output.to_owned() } else { body.clone() }
+}
+
 /// `hasTranscriptOutput`: whether an answer without an error has a transcript.
 pub fn is_answer(provider: str, body: gateway.value.Value) -> bool {
     if provider == "google-ai-studio" { return !gemini_parts(body).is_empty() }
-    if provider == "alibaba" { return if gateway.value.get(body, "output") is .Some(output) { gateway.value.text_at(output, "text").is_some() } else { false } }
+    if provider == "alibaba" { return gateway.value.text_at(dashscope_output(body), "text").is_some() }
     if gateway.value.text_at(body, "text").is_some() { return true }
     if provider != "xai" { return false }
     if gateway.value.get(body, "channels") is .Some(channels) && channels is .List(list) {
@@ -96,6 +101,8 @@ pub fn tokens_of(provider: str, body: gateway.value.Value) -> Option<Tokens> {
     let gemini = provider == "google-ai-studio"
     if !gemini && provider != "alibaba" { return .None }
     let .Some(usage) = gateway.value.get(body, "usage") else { return .None }
+    // Qwen-Audio-4-ASR, which has no `output`, bills the length of the audio.
+    if !gemini && !(gateway.value.get(body, "output") is .Some(.Object(_))) { return .None }
     let input = number(usage, if gemini { "total_input_tokens" } else { "input_tokens" })
     let output = number(usage, if gemini { "total_output_tokens" } else { "output_tokens" })
     if input.is_none() && output.is_none() { return .None }
@@ -171,7 +178,7 @@ pub fn normalized(provider: str, body: gateway.value.Value) -> gateway.value.Val
             return .Object(move fields)
         },
         "alibaba" => {
-            let output: gateway.value.Value = if gateway.value.get(body, "output") is .Some(found) { found.to_owned() } else { .Null }
+            let output = dashscope_output(body)
             for sentence in sentences_of(output) {
                 for entry in records(sentence, "words") {
                     let .Some(said) = text(entry, "text") else { continue }

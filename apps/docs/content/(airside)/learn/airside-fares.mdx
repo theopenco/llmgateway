@@ -53,8 +53,8 @@ An explicit customer or platform discount replaces yours for the traffic it cove
 ## Filing a fare change
 
 1. Move the sliders on the carrier card, or on a model under **Per-model overrides**. A model without fares of its own inherits the carrier's.
-2. Click **File fare change**. The card shows **Fare change awaiting approval** and its sliders lock. Your live fares stay in effect.
-3. Once the LLM Gateway team approves it, the change reaches routing within minutes. **Filings** keeps the history, including any review note.
+2. Click **File fare change**. LLM Gateway sets the approval method for each provider. With [automatic approval](/features/airside#automatic-fare-approval), your change applies immediately. Otherwise the card shows **Fare change awaiting approval**, the sliders lock and your current fares stay in effect.
+3. Approved changes reach routing within minutes. **Filings** shows the decision and any review note.
 
 <ThemedImage
 	alt="A fare change awaiting approval"
@@ -62,7 +62,5 @@ An explicit customer or platform discount replaces yours for the traffic it cove
 	width={1440}
 	height={900}
 />
-
-With [automatic fare approval](/features/airside#automatic-fare-approval), a change applies as soon as you file it.
 
 The landing fee is charged at the rate in effect when each request was served, so a change never alters past traffic. Carriers on the Payout mode see it as **Gateway fee** on their [payout statements](/features/airside#payout-statements).

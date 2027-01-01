@@ -249,7 +249,11 @@ async function buildDashScopeTranscriptionBody(
 		parameters.language_hints = [language];
 	}
 	if (diarize) {
-		parameters.speaker_diarization_enabled = true;
+		parameters[
+			upstreamModel === "qwen-audio-4-asr"
+				? "diarization_enabled"
+				: "speaker_diarization_enabled"
+		] = true;
 	}
 	if (keyterms.length > 0) {
 		parameters.vocabulary = Object.fromEntries(
@@ -406,7 +410,8 @@ export function hasTranscriptOutput(
 		return geminiTranscriptParts(body).length > 0;
 	}
 	if (providerId === "alibaba") {
-		return isRecord(body.output) && typeof body.output.text === "string";
+		const output = isRecord(body.output) ? body.output : body;
+		return typeof output.text === "string";
 	}
 	return (
 		typeof body.text === "string" ||
@@ -578,13 +583,14 @@ function normalizeGeminiTranscription(
 /**
  * Token usage of a DashScope Qwen-Audio-ASR response. Input tokens are almost
  * all audio (hotwords add a few), and the model bills every input token at one
- * rate; null when the response reports no token usage.
+ * rate; null when the response reports no token usage. Qwen-Audio-4-ASR, which
+ * answers without `output`, bills duration: its counts cover context only.
  */
 function extractDashScopeTokenUsage(
 	body: Record<string, unknown>,
 ): TranscriptionTokenUsage | null {
 	const usage = body.usage;
-	if (!isRecord(usage)) {
+	if (!isRecord(usage) || !isRecord(body.output)) {
 		return null;
 	}
 	const inputTokens = finiteNumber(usage.input_tokens);
@@ -602,13 +608,14 @@ function extractDashScopeTokenUsage(
 /**
  * Map a DashScope Qwen-Audio-ASR response onto the gateway's transcription
  * shape. Words come from `output.sentences` (diarization) or the single
- * `output.sentence`, with millisecond offsets converted to seconds;
- * `usage.duration` is the processed audio in whole seconds.
+ * `output.sentence`, both at the top level on Qwen-Audio-4-ASR, with
+ * millisecond offsets converted to seconds; `usage.duration` is the processed
+ * audio in whole seconds.
  */
 function normalizeDashScopeTranscription(
 	body: Record<string, unknown>,
 ): Record<string, unknown> {
-	const output = isRecord(body.output) ? body.output : {};
+	const output = isRecord(body.output) ? body.output : body;
 	const sentences = Array.isArray(output.sentences)
 		? records(output.sentences)
 		: isRecord(output.sentence)

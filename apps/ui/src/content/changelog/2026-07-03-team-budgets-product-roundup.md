@@ -73,7 +73,7 @@ Long streaming responses — extended thinking especially — could sit quiet lo
 ## New Models
 
 - **Claude Sonnet 5** — a 1M-token context window, adaptive reasoning, and 128k output, at introductory pricing of **$2 / $10 per million input/output tokens through August 31** (then $3 / $15). Available via Anthropic, Google Vertex, and AWS Bedrock.
-- **Claude Fable 5 is back** — reactivated on Anthropic and AWS Bedrock (global and US regions) after [June's suspension](https://llmgateway.io/blog/claude-fable-5-access-suspended).
+- **Claude Fable 5 is back** — reactivated on Anthropic and AWS Bedrock (global and US regions) after [June's suspension](/changelog/claude-fable-5-access-suspended).
 - **Gemini 3.1 Flash Lite Image** — Google's smallest image generation and editing model, built for at-scale usage, on AI Studio and Vertex.
 - **Gemma 4 31B on Cerebras** — a new high-speed mapping at $0.99 / $1.49 per million tokens.
 

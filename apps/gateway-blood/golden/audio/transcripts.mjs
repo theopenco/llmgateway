@@ -179,9 +179,24 @@ const FORMS = {
 		words: maybe(() => list(word)),
 	}),
 };
-const answers = Object.entries(FORMS).flatMap(([provider, make]) =>
-	times(95, () => {
-		const text = JSON.stringify(make());
+/** Qwen-Audio-4-ASR has no `output`. */
+const TOP_LEVEL = [
+	{ text: "Hi. ", words: [{ text: "Hi", begin_time: 0, end_time: 500 }] },
+	{ text: " there", speaker_id: 1, words: [{ text: " there" }] },
+].map((sentence, at, sentences) => ({
+	sentence,
+	...(at > 0 ? { sentences } : {}),
+	text: "Hi. there ",
+	usage: { duration: 3, input_tokens: 0, output_tokens: 0 },
+}));
+const answers = [
+	...Object.entries(FORMS).flatMap(([provider, make]) =>
+		times(95, () => [provider, make()]),
+	),
+	...TOP_LEVEL.map((body) => ["alibaba", body]),
+].map(
+	([provider, made]) => {
+		const text = JSON.stringify(made);
 		const body = JSON.parse(text);
 		const tokens = extractTranscriptionTokenUsage(provider, body);
 		return [
@@ -195,7 +210,7 @@ const answers = Object.entries(FORMS).flatMap(([provider, make]) =>
 				tokens.outputTokens,
 			],
 		];
-	}),
+	},
 );
 
 const mimes = [

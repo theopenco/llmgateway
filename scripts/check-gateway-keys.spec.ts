@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { shortid } from "../packages/db/src/schema.js";
 import {
+	AIRSIDE_API_KEY_PREFIX_PROD,
 	GATEWAY_API_KEY_PREFIX_PROD,
 	MASTER_KEY_PREFIX_PROD,
 } from "../packages/shared/src/api-key-hash.js";
@@ -22,6 +23,7 @@ const NO_COMMIT = "0".repeat(40);
 // Made as in apps/api (api-key-roll.ts, master-keys.ts). Never write one down.
 const createApiKey = () => GATEWAY_API_KEY_PREFIX_PROD + shortid(40);
 const createMasterKey = () => MASTER_KEY_PREFIX_PROD + shortid(40);
+const createAirsideKey = () => AIRSIDE_API_KEY_PREFIX_PROD + shortid(40);
 
 let repo: string;
 
@@ -79,6 +81,7 @@ describe("check-gateway-keys", () => {
 	it.each([
 		["an API key", createApiKey],
 		["a master key", createMasterKey],
+		["an Airside API key", createAirsideKey],
 	])("catches %s in a file and in a push, without printing it", (_, create) => {
 		const key = create();
 		const head = commit("config.txt", `first\nKEY="${key}"\n`);

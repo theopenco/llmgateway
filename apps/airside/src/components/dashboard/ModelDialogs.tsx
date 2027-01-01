@@ -2536,8 +2536,9 @@ export function FileFareDialog({
 						File a fare for {model.modelName}
 					</DialogTitle>
 					<DialogDescription>
-						New prices are drafted as a tariff filing and only take effect after
-						regulator approval.
+						We review launch prices. For each provider, we decide whether to
+						review updates or approve them automatically. Check your prices
+						before filing.
 					</DialogDescription>
 				</DialogHeader>
 				<form

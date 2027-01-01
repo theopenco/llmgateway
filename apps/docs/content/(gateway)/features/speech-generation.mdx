@@ -181,6 +181,11 @@ English voices `Emily_v3.1`, `Luna_v3.1`, `Eric_v3.1`, `Luca_v3.1`,
 `Cindy_v3.1`, `Donna_v3.1`, `Andy_v3.1`, `Brian_v3.1`, and `David_v3.1`, and is
 billed per input and output token.
 
+Qwen-Audio-4-TTS has its own voices (default `longanlingxin_v4`), listed on its
+[model page](https://llmgateway.io/models/qwen-audio-4-tts). It follows `instructions` for emotion, tone and delivery, of which Alibaba reads
+the first 100 characters, and is billed per input character. Chinese characters
+count as two. Earlier Qwen-Audio-TTS voices ignore `instructions`.
+
 Qwen-Audio-3.1-TTS Next has no preset voices and rejects `voice`. Describe the
 speaker in `instructions` (for example `"a calm, warm female narrator"`) and
 `input` is read in that voice. Without `instructions`, `input` is sent as the

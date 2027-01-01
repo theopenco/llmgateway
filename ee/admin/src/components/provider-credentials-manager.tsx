@@ -650,6 +650,15 @@ function ManagedCredentialCells({
 							No safety ID
 						</Badge>
 					)}
+					{credential.excludeFromErrorAlerts ? (
+						<Badge
+							variant="outline"
+							className="font-sans text-[11px]"
+							title="Left out of the failing-credential warning and of error-rate alerts."
+						>
+							No error alerts
+						</Badge>
+					) : null}
 				</div>
 			</TableCell>
 			<TableCell className="max-w-[260px] text-sm text-muted-foreground">
@@ -1727,6 +1736,7 @@ export function ProviderCredentialsManager({
 									values.allowedModels.length > 0 ? values.allowedModels : null,
 								modelSyncEnabled: values.modelSyncEnabled,
 								forwardSafetyIdentifier: values.forwardSafetyIdentifier,
+								excludeFromErrorAlerts: values.excludeFromErrorAlerts,
 								...values.rateLimits,
 								skipValidation: values.skipValidation,
 								carrierKey: values.carrierKey,
@@ -1781,6 +1791,7 @@ export function ProviderCredentialsManager({
 								allowedModelsBase: editing.allowedModels,
 								modelSyncEnabled: values.modelSyncEnabled,
 								forwardSafetyIdentifier: values.forwardSafetyIdentifier,
+								excludeFromErrorAlerts: values.excludeFromErrorAlerts,
 								...values.rateLimits,
 								skipValidation: values.skipValidation,
 								dedicatedOrganizationIds: values.dedicatedOrganizations.map(
@@ -1866,6 +1877,8 @@ interface CredentialFormValues {
 	modelSyncEnabled: boolean;
 	/** Send the org's safety identifier upstream on requests this key serves. */
 	forwardSafetyIdentifier: boolean;
+	/** Leave its requests out of failing-key notices and error-rate alerts. */
+	excludeFromErrorAlerts: boolean;
 	rateLimits: ProviderKeyRateLimits;
 	skipValidation: boolean;
 	/** Custom carriers, on create: serve the carrier with this key. */
@@ -2128,6 +2141,9 @@ function CredentialDialog({
 	);
 	const [forwardSafetyIdentifier, setForwardSafetyIdentifier] = useState(
 		credential?.forwardSafetyIdentifier ?? true,
+	);
+	const [excludeFromErrorAlerts, setExcludeFromErrorAlerts] = useState(
+		credential?.excludeFromErrorAlerts ?? false,
 	);
 	const [rateLimits, setRateLimits] = useState(() =>
 		toProviderKeyRateLimitInputs(credential),
@@ -2471,6 +2487,7 @@ function CredentialDialog({
 			allowedModels,
 			modelSyncEnabled,
 			forwardSafetyIdentifier,
+			excludeFromErrorAlerts,
 			rateLimits: parsedRateLimits.limits,
 			skipValidation,
 			carrierKey,
@@ -3128,6 +3145,31 @@ function CredentialDialog({
 								upstream (e.g. OpenAI <code>safety_identifier</code>, Anthropic{" "}
 								<code>metadata.user_id</code>) on requests this credential
 								serves. Turn off to send none.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-start gap-2">
+						<Switch
+							id="exclude-from-error-alerts"
+							checked={excludeFromErrorAlerts}
+							onCheckedChange={setExcludeFromErrorAlerts}
+						/>
+						<div className="flex flex-col gap-1">
+							<Label
+								htmlFor="exclude-from-error-alerts"
+								className="font-normal"
+							>
+								Exclude from error alerts
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Leaves this credential out of the failing-credential warning and
+								its Discord alert, and its requests and errors out of model
+								error-rate alerts. Applies at once to everything still in an
+								alert&apos;s window: turned off again, recent failures count and
+								can alert right away. Logs that name no credential, like
+								rejected video submissions, always count. Metrics, routing and
+								billing do not change.
 							</p>
 						</div>
 					</div>

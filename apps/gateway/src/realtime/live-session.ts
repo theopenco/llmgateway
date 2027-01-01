@@ -85,6 +85,22 @@ const FORWARDED_CLIENT_EVENTS = new Set([
 	"session.close",
 ]);
 
+/** The same for Qwen-Audio-Live, Alibaba's variant of the protocol. */
+const FORWARDED_QWEN_CLIENT_EVENTS = new Set([
+	"session.update",
+	"session.input_audio.append",
+	"session.input_audio.mute",
+	"session.input_audio.unmute",
+	"session.item.create",
+	"session.instruction.append",
+	"session.thinking.append",
+	"session.commentary.append",
+	"session.close",
+]);
+
+/** Values `session.model` takes on Qwen-Audio-Live; the URL names the model. */
+const QWEN_SESSION_MODELS = new Set(["beta", "alpha"]);
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -155,6 +171,47 @@ export function unsupportedLiveSessionConfig(
 	return null;
 }
 
+/**
+ * The same for Qwen-Audio-Live: Responses delegation runs a backend model
+ * billed separately, and other transports carry audio past the gateway.
+ */
+function unsupportedQwenSessionConfig(
+	session: Record<string, unknown>,
+): { code: string; message: string; param: string } | null {
+	const { delegation, transport } = session;
+	if (
+		delegation !== undefined &&
+		!(
+			isPlainObject(delegation) &&
+			(delegation.type === "client" || delegation.type === "none") &&
+			delegation.responses === undefined
+		)
+	) {
+		return {
+			code: "unsupported_delegation",
+			message:
+				"Only client delegation or none is supported through LLM Gateway. Handle delegated tasks in your application.",
+			param: "session.delegation",
+		};
+	}
+	if (
+		transport !== undefined &&
+		!(
+			isPlainObject(transport) &&
+			(transport.type === undefined || transport.type === "websocket") &&
+			transport.aoq === undefined &&
+			transport.sdp === undefined
+		)
+	) {
+		return {
+			code: "unsupported_transport",
+			message: "Only the WebSocket transport is supported through LLM Gateway.",
+			param: "session.transport",
+		};
+	}
+	return null;
+}
+
 export interface LiveProxySessionOptions {
 	clientSocket: WebSocket;
 	upstreamSocket: WebSocket;
@@ -171,13 +228,14 @@ export interface LiveProxySessionOptions {
 }
 
 /**
- * One OpenAI Live (GPT-Live) session: a client WebSocket bridged to
- * `wss://api.openai.com/v1/live/sessions`. The wire protocol passes through
- * unchanged, except that session.start is pinned to the connection's model
- * and to client delegation. Live bills session time, reported as cumulative
- * seconds; each increase is charged before the event carrying it reaches the
- * caller. The account gates re-run after every charge, and the account itself
- * is also rechecked before content is forwarded.
+ * One OpenAI Live (GPT-Live) or Qwen-Audio-Live session: a client WebSocket
+ * bridged to the provider's. The wire protocol passes through unchanged,
+ * except that the first event is pinned to the connection's model and to
+ * client delegation. That event is session.start on OpenAI; Alibaba starts,
+ * and bills, a session with its first session.update. Live bills session time,
+ * reported as cumulative seconds; each increase is charged before the event
+ * carrying it reaches the caller. The account gates re-run after every charge,
+ * and the account itself is also rechecked before content is forwarded.
  */
 export class LiveProxySession {
 	private readonly client: WebSocket;
@@ -190,6 +248,13 @@ export class LiveProxySession {
 	private readonly source: string | null;
 	private readonly userAgent: string | undefined;
 	private readonly onClosed: (session: LiveProxySession) => void;
+	/** Whether the provider speaks Alibaba's variant of the protocol. */
+	private readonly isQwen: boolean;
+	/**
+	 * Sent with each Qwen-Audio-Live update that names no delegation until the
+	 * provider has accepted one, which it does only with a delegation.
+	 */
+	private pendingDelegation: unknown = { type: "none" };
 
 	private bytesIn = 0;
 	private bytesOut = 0;
@@ -200,7 +265,7 @@ export class LiveProxySession {
 	private accountReadAt = Date.now();
 
 	private startSent = false;
-	/** Wall-clock time of session.started; null until the session runs. */
+	/** Wall-clock time the provider bills from; null until the session runs. */
 	private startedAt: number | null = null;
 	private billed: LiveUsage = {
 		seconds: 0,
@@ -246,6 +311,7 @@ export class LiveProxySession {
 		this.source = options.source;
 		this.userAgent = options.userAgent;
 		this.onClosed = options.onClosed;
+		this.isQwen = this.preflight.match.mapping.providerId === "alibaba";
 
 		this.client.on("message", (data, isBinary) => {
 			const text = rawDataText(data);
@@ -425,10 +491,14 @@ export class LiveProxySession {
 		if (!this.startSent && this.closeIsQueued()) {
 			return;
 		}
-		const forwarded =
-			type === "session.start"
-				? this.validSessionStart(event, clientEventId)
-				: this.validSessionEvent(event, clientEventId, text);
+		const starts = this.isQwen
+			? type === "session.update"
+			: type === "session.start";
+		const forwarded = starts
+			? this.isQwen
+				? this.validQwenUpdate(event, clientEventId)
+				: this.validSessionStart(event, clientEventId)
+			: this.validSessionEvent(event, clientEventId, text);
 		if (
 			forwarded === null ||
 			(Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS &&
@@ -441,6 +511,15 @@ export class LiveProxySession {
 			return;
 		}
 		this.startSent = true;
+		if (starts && this.pendingDelegation !== undefined) {
+			const { session } = event;
+			this.pendingDelegation =
+				(isPlainObject(session) ? session.delegation : undefined) ??
+				this.pendingDelegation;
+		}
+		if (this.isQwen && this.upstream.readyState === WebSocket.OPEN) {
+			this.startedAt ??= Date.now();
+		}
 		this.forwardToUpstream(forwarded);
 	}
 
@@ -454,12 +533,15 @@ export class LiveProxySession {
 		if (!this.startSent) {
 			this.sendError(
 				"session_not_started",
-				"Send session.start as the first event.",
+				`Send ${this.isQwen ? "session.update" : "session.start"} as the first event.`,
 				clientEventId,
 			);
 			return null;
 		}
-		if (typeof type !== "string" || !FORWARDED_CLIENT_EVENTS.has(type)) {
+		const forwardable = this.isQwen
+			? FORWARDED_QWEN_CLIENT_EVENTS
+			: FORWARDED_CLIENT_EVENTS;
+		if (typeof type !== "string" || !forwardable.has(type)) {
 			this.sendError(
 				"unsupported_event",
 				`Client event ${typeof type === "string" ? type : "(missing type)"} is not supported through LLM Gateway.`,
@@ -576,6 +658,60 @@ export class LiveProxySession {
 		});
 	}
 
+	/**
+	 * A Qwen-Audio-Live session.update as it goes to the provider, or null once
+	 * it was rejected. The first one starts the session.
+	 */
+	private validQwenUpdate(
+		event: Record<string, unknown>,
+		clientEventId: string | undefined,
+	): string | null {
+		const { session } = event;
+		if (!isPlainObject(session)) {
+			this.sendError(
+				"invalid_session",
+				"session.update requires a session object.",
+				clientEventId,
+				"session",
+			);
+			return null;
+		}
+		const { model, ...config } = session;
+		const variant =
+			typeof model === "string" && QWEN_SESSION_MODELS.has(model)
+				? model
+				: undefined;
+		if (model !== undefined && !variant && !this.isPinnedModel(model)) {
+			this.sendError(
+				"model_mismatch",
+				`session.model must match the connection's model (${this.requestedModel}).`,
+				clientEventId,
+				"session.model",
+			);
+			return null;
+		}
+		const rejection = unsupportedQwenSessionConfig(config);
+		if (rejection) {
+			this.sendError(
+				rejection.code,
+				rejection.message,
+				clientEventId,
+				rejection.param,
+			);
+			return null;
+		}
+		if (this.pendingDelegation !== undefined) {
+			config.delegation ??= this.pendingDelegation;
+		}
+		return JSON.stringify({
+			...event,
+			session: {
+				...config,
+				...(variant && { model: variant }),
+			},
+		});
+	}
+
 	private isPinnedModel(model: unknown): boolean {
 		if (typeof model !== "string") {
 			return false;
@@ -616,8 +752,11 @@ export class LiveProxySession {
 		}
 
 		switch (event.type) {
+			case "session.created":
 			case "session.started": {
-				this.startedAt ??= Date.now();
+				if (!this.isQwen) {
+					this.startedAt ??= Date.now();
+				}
 				const upstreamSessionId = isPlainObject(event.session)
 					? event.session.id
 					: undefined;
@@ -634,9 +773,12 @@ export class LiveProxySession {
 				}
 				break;
 			}
+			case "session.updated":
+				this.pendingDelegation = undefined;
+				break;
 			case "session.usage.updated":
 			case "session.closed": {
-				const normalized = normalizeLiveUsage(event.usage);
+				const normalized = normalizeLiveUsage(event.usage, this.isQwen);
 				if (!normalized.ok) {
 					logger.error(`Unpriceable live usage: ${normalized.reason}`, {
 						sessionId: this.sessionRecordId,

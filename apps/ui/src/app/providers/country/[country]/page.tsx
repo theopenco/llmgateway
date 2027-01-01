@@ -1,4 +1,4 @@
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
@@ -8,10 +8,12 @@ import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import { socialCardImages } from "@/lib/og";
 import {
 	buildProviderDirectory,
+	liveProviderCountries,
 	uploadedMarksByProvider,
 } from "@/lib/providers-catalog";
 
 import { getProviderCountries } from "@llmgateway/models";
+import { COUNTRY_CODES } from "@llmgateway/shared/airside-billing-details";
 
 import type { Metadata } from "next";
 
@@ -19,38 +21,54 @@ interface CountryPageProps {
 	params: Promise<{ country: string }>;
 }
 
-function findCountry(code: string) {
-	return getProviderCountries().find(
-		(country) => country.code.toLowerCase() === code.toLowerCase(),
-	);
+/** Checked before uppercasing, which turns "ß" into "SS" and "uſ" into "US". The list holds the
+ * ISO 3166-1 codes plus XK, which Kosovo uses without an ISO code. */
+function isCountryCode(value: string) {
+	return /^[A-Za-z]{2}$/.test(value) && COUNTRY_CODES.has(value.toUpperCase());
 }
 
-async function loadCountryProviders(code: string) {
+async function loadCountry(param: string) {
+	if (!isCountryCode(param)) {
+		return undefined;
+	}
 	const [apiProviders, apiModels] = await Promise.all([
 		fetchProviders(),
 		fetchModels(),
 	]);
-	return {
-		...buildProviderDirectory(apiProviders, apiModels, code),
-		uploadedLogos: uploadedMarksByProvider(apiProviders),
-	};
+	const code = param.toUpperCase();
+	const country = liveProviderCountries(apiProviders, apiModels).find(
+		(candidate) => candidate.code === code,
+	);
+	return (
+		country && {
+			country,
+			...buildProviderDirectory(apiProviders, apiModels, code),
+			uploadedLogos: uploadedMarksByProvider(apiProviders),
+		}
+	);
 }
 
 export default async function ProviderCountryPage({
 	params,
 }: CountryPageProps) {
 	const { country: countryParam } = await params;
-	const country = findCountry(countryParam);
+	const live = await loadCountry(countryParam);
 
-	if (!country) {
+	if (!live) {
+		// A country's page leaves with its last provider and may come back, so
+		// send visitors to the directory without a permanent redirect.
+		if (isCountryCode(countryParam)) {
+			redirect("/providers");
+		}
 		notFound();
 	}
 
 	const {
+		country,
 		providers: countryProviders,
 		modelCount,
 		uploadedLogos,
-	} = await loadCountryProviders(country.code);
+	} = live;
 
 	const countryUrl = `https://llmgateway.io/providers/country/${country.code.toLowerCase()}`;
 
@@ -117,7 +135,11 @@ export default async function ProviderCountryPage({
 }
 
 export async function generateStaticParams() {
-	return getProviderCountries().map((country) => ({
+	const [apiProviders, apiModels] = await Promise.all([
+		fetchProviders(),
+		fetchModels(),
+	]);
+	return liveProviderCountries(apiProviders, apiModels).map((country) => ({
 		country: country.code.toLowerCase(),
 	}));
 }
@@ -126,18 +148,24 @@ export async function generateMetadata({
 	params,
 }: CountryPageProps): Promise<Metadata> {
 	const { country: countryParam } = await params;
-	const country = findCountry(countryParam);
+	const live = await loadCountry(countryParam);
 
-	if (!country) {
+	if (!live) {
 		return {};
 	}
 
-	const { providers: countryProviders } = await loadCountryProviders(
-		country.code,
-	);
+	const { country, providers: countryProviders } = live;
 	const description = `Browse ${countryProviders.length} AI providers headquartered in ${country.name} — access their models through LLM Gateway's OpenAI-compatible API with automatic fallback, caching, and cost analytics.`;
 	const canonical = `/providers/country/${country.code.toLowerCase()}`;
-	const images = socialCardImages(canonical, `AI providers in ${country.name}`);
+	// Cards are prerendered from the static catalogue only; a country that
+	// arrived with an Airside carrier shares the directory's card.
+	const hasCard = getProviderCountries().some(
+		(candidate) => candidate.code === country.code,
+	);
+	const images = socialCardImages(
+		hasCard ? canonical : "/providers",
+		`AI providers in ${country.name}`,
+	);
 
 	return {
 		title: `AI Providers in ${country.name}`,

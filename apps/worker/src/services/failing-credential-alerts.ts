@@ -45,10 +45,17 @@ export function credentialCooldownKey(providerKeyId: string): string {
 	return `failing_credential_alert:${providerKeyId}`;
 }
 
-/** Active managed credentials failing nearly every request, worst first. */
+/**
+ * Active managed credentials failing nearly every request, worst first, without
+ * those an admin excluded from error alerts.
+ */
 export async function findFailingCredentials(): Promise<FailingCredential[]> {
 	const keys = await db.query.providerKey.findMany({
-		where: { managed: { eq: true }, status: { eq: "active" } },
+		where: {
+			managed: { eq: true },
+			status: { eq: "active" },
+			excludeFromErrorAlerts: { eq: false },
+		},
 		columns: { id: true, provider: true, comment: true },
 	});
 	if (keys.length === 0) {

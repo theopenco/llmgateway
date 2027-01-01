@@ -1,4 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
@@ -27,6 +30,7 @@ import {
 import {
 	signInProtection,
 	signUpHidesExistingAccounts,
+	VerificationEmailSkipped,
 } from "@/auth/sign-in-protection.js";
 import { signInRecorder } from "@/auth/sign-in-recorder.js";
 import {
@@ -69,7 +73,11 @@ import { getOrCreateDefaultOrganization } from "@/utils/default-org.js";
 import { notifyUserSignup } from "@/utils/discord.js";
 import { getBlockedSignupEmailDomains } from "@/utils/email-domain-blocking.js";
 import { validateEmail } from "@/utils/email-validation.js";
-import { EmailTimeoutError, sendTransactionalEmail } from "@/utils/email.js";
+import {
+	EmailTimeoutError,
+	sendTransactionalEmail,
+	isReservedEmailAddress,
+} from "@/utils/email.js";
 import { resolveSignupName } from "@/utils/infer-name.js";
 import { getOrCreatePersonalOrg } from "@/utils/personal-org.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
@@ -88,6 +96,7 @@ import {
 	getIpRateLimitBucket,
 } from "@llmgateway/shared/client-ip";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
+import { RESERVED_EMAIL_ERROR } from "@llmgateway/shared/unverified-accounts";
 
 // True when the request body carries one of `fields` with a value that is
 // present but not a string (absent and null are fine).
@@ -116,6 +125,16 @@ const originUrls =
 	process.env.ORIGIN_URLS ??
 	"http://localhost:3002,http://localhost:3003,http://localhost:3004,http://localhost:4002,http://localhost:3006,http://localhost:3007";
 const isHosted = process.env.HOSTED === "true";
+
+function assertSignupEmail(email: string): void {
+	if (
+		isHosted &&
+		process.env.NODE_ENV === "production" &&
+		isReservedEmailAddress(email)
+	) {
+		throw new APIError("BAD_REQUEST", RESERVED_EMAIL_ERROR);
+	}
+}
 
 // SSO-only enforcement: returns true when the email's domain has an SSO
 // connection marked `enforced`, meaning non-SSO sign-in must be rejected.
@@ -378,26 +397,19 @@ const BACKGROUND_MAIL_TIMEOUT_MS = 10_000;
 async function deliverVerificationEmail(
 	flow: "sign-up" | "sign-in" | "resend",
 	message: { to: string; subject: string; text: string },
-): Promise<"sent" | "failed" | "timed-out"> {
-	let result: "failed" | "timed-out" = "failed";
+): Promise<"sent" | "skipped" | "failed" | "timed-out"> {
 	try {
 		const sent = await sendTransactionalEmail({
 			...message,
+			logAs: { kind: "verification", flow },
 			timeoutMs: BACKGROUND_MAIL_TIMEOUT_MS,
 			strict: true,
 		});
-		// Other environments only log mail and always report it as not sent.
-		if (sent || process.env.NODE_ENV !== "production") {
-			return "sent";
-		}
+		return sent ? "sent" : "skipped";
 	} catch (error) {
-		// `sendTransactionalEmail` logged the reason.
-		if (error instanceof EmailTimeoutError) {
-			result = "timed-out";
-		}
+		logger.error("Verification email not sent", { flow });
+		return error instanceof EmailTimeoutError ? "timed-out" : "failed";
 	}
-	logger.error("Verification email not sent", { flow });
-	return result;
 }
 const DAY_SECONDS = 24 * 60 * 60;
 
@@ -877,6 +889,10 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					message: string,
 					...args: unknown[]
 				) => {
+					if (message.startsWith("Sign-up attempt for existing email:")) {
+						logger.info("[Better Auth] Sign-up attempt for existing email");
+						return;
+					}
 					const text = `[Better Auth] ${message}`;
 					const effectiveLevel =
 						level === "error" &&
@@ -960,6 +976,7 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 							) {
 								return accepted;
 							}
+							assertSignupEmail(user.email);
 							const ipAddress = getClientIpFromHeaders(
 								ctx?.headers ?? ctx?.request?.headers,
 							);
@@ -1306,6 +1323,16 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							);
 							const url = `${apiUrl}/auth/verify-email?token=${token}&callbackURL=${encodeURIComponent(callback)}`;
 
+							if (process.env.NODE_ENV === "development") {
+								const previewPath = join(
+									tmpdir(),
+									"llmgateway-verify-" + randomUUID() + ".txt",
+								);
+								await writeFile(previewPath, url, { flag: "wx", mode: 0o600 });
+								logger.info("Verification email preview (not sent)", {
+									previewPath,
+								});
+							}
 							const path = request ? new URL(request.url).pathname : "";
 							const failed = () =>
 								new APIError("SERVICE_UNAVAILABLE", {
@@ -1333,6 +1360,9 @@ If this wasn't you, someone else knows your password. Reset it now at ${uiUrl}/f
 								});
 								if (result === "timed-out") {
 									throw new EmailTimeoutError("Sign-in mail timed out");
+								}
+								if (result === "skipped") {
+									throw new VerificationEmailSkipped();
 								}
 								if (result === "failed") {
 									throw failed();
@@ -1390,7 +1420,20 @@ The LLM Gateway Team`.trim();
 								runInBackground("verification email", send);
 								return;
 							}
-							if ((await send()) !== "sent") {
+							const result = await send();
+							if (result === "skipped") {
+								throw new APIError(
+									"BAD_REQUEST",
+									process.env.NODE_ENV === "development"
+										? {
+												code: "verification_preview",
+												message:
+													"No email was sent. See the API log for the local verification preview.",
+											}
+										: RESERVED_EMAIL_ERROR,
+								);
+							}
+							if (result !== "sent") {
 								throw failed();
 							}
 						},
@@ -1589,6 +1632,7 @@ The LLM Gateway Team`.trim();
 						const body = ctx.body as
 							{ email?: string; name?: string | null } | undefined;
 						if (body?.email) {
+							assertSignupEmail(body.email);
 							body.name = resolveSignupName(body.name, body.email);
 						}
 					}

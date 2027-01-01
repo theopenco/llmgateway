@@ -192,6 +192,26 @@ const speechCapabilityCases =
 				)
 				.concat(
 					speechModels
+						.filter(({ provider }) => provider.speechInstruction)
+						.flatMap((entry) => [
+							// A few: the whole list at once exceeds Alibaba's rate limit.
+							...["Ethan_v4", "longxiu_v4"].map((voice) => ({
+								...entry,
+								capability: voice,
+								params: { voice, response_format: "wav" },
+							})),
+							{
+								...entry,
+								capability: "instructions",
+								params: {
+									instructions: "Speak cheerfully.",
+									response_format: "wav",
+								},
+							},
+						]),
+				)
+				.concat(
+					speechModels
 						.filter(({ provider }) => provider.speechTextPrompt)
 						.map((entry) => ({
 							...entry,
