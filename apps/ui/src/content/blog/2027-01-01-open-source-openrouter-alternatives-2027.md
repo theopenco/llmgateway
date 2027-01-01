@@ -86,5 +86,5 @@ Use a synthetic document and three test backends. Configure two as approved, one
 ---
 
 - **[Map OpenRouter settings to LLM Gateway](https://docs.llmgateway.io/migrations/openrouter)**
-- **[Run LLM Gateway locally](https://docs.llmgateway.io/self-host/docker)**
+- **[Try hosted LLM Gateway](https://llmgateway.io/signup)**
 - **[Compare hosted gateways and fallback fees](/blog/best-ai-gateways-2027)**

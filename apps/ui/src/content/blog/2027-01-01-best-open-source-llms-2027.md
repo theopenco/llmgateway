@@ -25,6 +25,8 @@ If your offline app has 10 GB to spare for model weights, start with **SmolLM3-3
 
 If you want to understand how a model learned to call tools, the best open-source LLMs let you compare earlier versions side by side. Our pick for that job is **Olmo 3 7B Instruct**.
 
+If the weights won't fit on your machine, check the [live models page](https://llmgateway.io/models) for a hosted option. We build **LLM Gateway** to route API requests to providers. It doesn't load weights on your device.
+
 ## How we picked the best open-source LLMs for 2027
 
 We checked each lab's model card, license and published files on January 1, 2027. We chose releases for specific tasks, independent of which models appear in our API. We didn't run performance benchmarks. For research, we looked for training code and intermediate checkpoints. For deployment, we looked at the size of the weights and the inputs each model can handle.
@@ -76,7 +78,7 @@ Ask for the assigned loading bay. Tell the model to return the bay number or “
 
 A model that returns 4 on the second ticket would send a driver to the wrong door. If your app reads screenshots, repeat the check with the same fields in an image. Start with the smallest release that handles your input and keep it if it passes your real cases within your memory budget.
 
-We build **LLM Gateway** to route API requests. The [live models page](https://llmgateway.io/models) shows which models you can use through a provider. [Self-hosting a gateway](/blog/open-source-openrouter-alternatives-2027) gives you control over routing. You still need a runtime to serve the weights. To compare a hosted option, [price the same workload with and without cache hits](/blog/cheapest-deepseek-v3-2-providers-2027).
+[Self-hosting a gateway](/blog/open-source-openrouter-alternatives-2027) gives you control over routing. You still need a runtime to serve the weights. To compare a hosted option, [price the same workload with and without cache hits](/blog/cheapest-deepseek-v3-2-providers-2027).
 
 ---
 

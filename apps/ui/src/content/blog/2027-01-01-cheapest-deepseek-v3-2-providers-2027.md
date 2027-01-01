@@ -21,9 +21,9 @@ image:
   height: 630
 ---
 
-**DeepInfra** has the lowest uncached total of the three DeepSeek V3.2 providers we compared on January 1, 2027. For 10,000 hypothetical requests, its token charges come to **$6.72**, or **$0.36** less than SiliconFlow.
+Comparing DeepSeek V3.2 providers by input price alone can give you the wrong answer when you reuse a long prompt. We build **LLM Gateway** to route calls to [inference providers](https://llmgateway.io/providers) and show the cached token counts they report.
 
-If you reuse a long prompt, check how many tokens each provider bills as cached. That can change which one costs less.
+**DeepInfra** has the lowest uncached total of the three direct offers we compared on January 1, 2027. For 10,000 hypothetical requests, its token charges come to **$6.72**, or **$0.36** less than SiliconFlow. If SiliconFlow bills enough of the same input at its cached rate, it can take the lead.
 
 ## Check the version before the price
 
@@ -71,7 +71,7 @@ SiliconFlow now costs **$0.16 less**. The 8 million cached tokens count toward t
 2. For each offer, multiply new input, cache reads and billable output in millions by their separate rates. If you don't have cache data yet, start with zero hits.
 3. Add any cache-write charges, request fees and billable retries. Include payment or routing fees before dividing by the number of completed tasks. In the first example, an extra $0.36 on the cheaper route would erase its lead.
 
-We build **LLM Gateway**, which routes requests to [inference providers](https://llmgateway.io/providers). The prices above are for buying directly. For a gateway route, check [who funds a retry](/blog/best-ai-gateways-2027) and confirm the exact model and provider on the [live models page](https://llmgateway.io/models).
+The prices above are for buying directly. For a gateway route, check [who funds a retry](/blog/best-ai-gateways-2027) and confirm the exact model and provider on the [live models page](https://llmgateway.io/models).
 
 We charge a [platform fee](https://llmgateway.io/pricing) when you buy pay-as-you-go credits. [Direct top-ups with a non-US card](https://docs.llmgateway.io/learn/billing) also carry a card fee that hosted Stripe Checkout skips. We charge no platform fee when you bring your own provider keys.
 

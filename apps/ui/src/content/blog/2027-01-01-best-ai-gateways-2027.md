@@ -67,10 +67,17 @@ Vercel [lists zero markup on inference](https://vercel.com/docs/ai-gateway/prici
 
 ## Check the route behind a 200
 
-Take a successful, non-streaming response from LLM Gateway's `/v1/chat/completions` endpoint. Save it locally as `response.json`. This command prints the account type and outcome of each attempt without printing the prompt or answer:
+Send a non-streaming request to LLM Gateway's `/v1/chat/completions` endpoint with [`x-no-cache: true`](https://docs.llmgateway.io/features/caching/gateway-caching) and save the successful response as `response.json`.
+
+If you're checking an earlier response, skip it when `metadata.cached` is `true`. A cache hit can show the original routing attempts even though the replay made no provider call and cost nothing.
+
+This command skips replays and prints the account type and outcome of each attempt without printing the prompt or answer:
 
 ```bash
-jq '[.metadata.routing[] | {credentialSource, succeeded}]' response.json
+jq '
+  select(.metadata.cached != true)
+  | [.metadata.routing[] | {credentialSource, succeeded}]
+' response.json
 ```
 
 Here's an illustrative Hybrid response, reduced to those two fields:

@@ -70,10 +70,12 @@ If your teams count on a Sunday reset, neither replacement matches it as configu
 
 ## Check the route before moving the worker
 
-- **Primary unavailable.** In staging, have a test provider return `503` before output. Use Portkey’s Trace ID to find the original attempt order. Compare it with the new logs. Make both approved targets unavailable and check that a third provider receives nothing.
+Disable response caching on the gateway you’re testing. On LLM Gateway, send [`x-no-cache: true`](https://docs.llmgateway.io/features/caching/gateway-caching) with each test request so a replay can’t hide an outage.
+
+- **Primary unavailable.** Have the primary return `503` before output in staging. Use Portkey’s Trace ID to compare the original attempt order with the new logs. Then have both approved providers return `503`. Confirm that each received an attempt, the request failed and the third provider received nothing.
 - **Provider rate limit.** If the Portkey config includes `429` in `on_status_codes`, run that case separately. LLM Gateway’s [ordered model fallback](https://docs.llmgateway.io/features/routing#ordered-model-fallback) can try another provider of the same model. If the last attempt returns a rate limit, the chain stops instead of starting the next model.
 - **Policy denied.** Request a disallowed model with the worker key. Verify the denial and check that neither provider received the request. Repeat with the app key.
-- **Logging.** Put a unique, harmless phrase in a test prompt. Under a metadata-only policy, check that you can find the request by ID but can’t find that phrase in the stored request or any log export. Change a rule and check the admin audit trail separately.
+- **Logging.** Put a unique, harmless phrase in a test prompt. Under a metadata-only policy, check that you can find the request by ID but can’t find that phrase in the stored request or any log export. Change a rule and check the admin audit trail separately. On LLM Gateway, [audit logs](https://docs.llmgateway.io/features/audit-logs) require Enterprise and are available to organization owners and admins.
 
 Move the app first. Replace its endpoint, key and model ID together. Remove Portkey headers once the new gateway enforces those rules.
 
