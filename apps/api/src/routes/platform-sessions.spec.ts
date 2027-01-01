@@ -441,6 +441,56 @@ describe("platform sessions", () => {
 		await vi.waitFor(() => expect(redis).toHaveBeenCalled());
 	});
 
+	test("live wallet grants reject keys created by a project admin", async () => {
+		await db.insert(tables.user).values({
+			id: "project-admin-user-id",
+			name: "Project Admin",
+			email: "project-admin@example.com",
+			emailVerified: true,
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "project-admin-user-id",
+			organizationId: "test-org-id",
+			role: "project_admin",
+		});
+		await db.insert(tables.apiKey).values({
+			id: "project-admin-live-key-id",
+			...hashApiKeyForStorage("sk_live_project_admin"),
+			projectId: "test-project-id",
+			description: "Live platform secret",
+			keyType: "platform_secret",
+			createdBy: "project-admin-user-id",
+		});
+		await db
+			.update(tables.organization)
+			.set({ credits: "10" })
+			.where(eq(tables.organization.id, "test-org-id"));
+		const session = await app.request("/v1/sessions", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer sk_live_project_admin",
+			},
+			body: JSON.stringify({ customer: "project-admin-customer" }),
+		});
+		expect(session.status).toBe(201);
+		const { walletId } = (await session.json()) as SessionResponse;
+
+		const grant = await app.request(`/v1/wallets/${walletId}/credit`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer sk_live_project_admin",
+			},
+			body: JSON.stringify({ amount: 5 }),
+		});
+		expect(grant.status).toBe(403);
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: "test-org-id" } },
+		});
+		expect(Number(org?.credits)).toBe(10);
+	});
+
 	test("Connect routes reject live keys created by a project admin", async () => {
 		await db.insert(tables.user).values({
 			id: "project-admin-user-id",

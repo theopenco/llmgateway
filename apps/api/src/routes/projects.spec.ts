@@ -650,6 +650,30 @@ describe("projects route", () => {
 			});
 		});
 
+		test("only organization owners and admins can fund the top-up bonus", async () => {
+			await db
+				.update(tables.project)
+				.set({ paymentsSdkEnabled: true })
+				.where(eq(tables.project.id, "test-project-id"));
+			expect((await patch({ endUserTopUpBonusPercent: 50 })).status).toBe(200);
+			const [membership] = await db
+				.update(tables.userOrganization)
+				.set({ role: "project_admin" })
+				.where(eq(tables.userOrganization.organizationId, "test-org-id"))
+				.returning();
+			await db.insert(tables.userProject).values({
+				userOrganizationId: membership.id,
+				projectId: "test-project-id",
+			});
+
+			expect((await patch({ endUserTopUpBonusPercent: 60 })).status).toBe(403);
+			// Resending the current value or lowering it stays allowed.
+			expect((await patch({ endUserTopUpBonusPercent: 50 })).status).toBe(200);
+			expect((await patch({ endUserTopUpBonusPercent: 20 })).status).toBe(200);
+			expect((await patch({ endUserTopUpBonusPercent: 30 })).status).toBe(403);
+			expect((await patch({ endUserTopUpBonusPercent: 0 })).status).toBe(200);
+		});
+
 		test("a null recurring limit clears its period too", async () => {
 			await db
 				.update(tables.project)

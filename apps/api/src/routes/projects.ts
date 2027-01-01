@@ -1,4 +1,5 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -389,6 +390,20 @@ projects.openapi(updateProject, async (c) => {
 		});
 	}
 	const budget = resolveProjectBudgetUpdate(project, budgetInput);
+
+	// The top-up bonus is paid from organization credits outside the budget.
+	if (
+		endUserTopUpBonusPercent !== undefined &&
+		new Decimal(endUserTopUpBonusPercent).gt(
+			project.endUserTopUpBonusPercent,
+		) &&
+		!isOrganizationAdmin(projectUserOrg?.role)
+	) {
+		throw new HTTPException(403, {
+			message:
+				"Only organization owners and admins can fund end-user top-up bonuses",
+		});
+	}
 
 	// The Payments SDK is a preview feature that must be opted into directly in
 	// the database. Until then the dashboard only renders a preview, so reject
