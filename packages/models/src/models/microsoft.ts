@@ -15,6 +15,9 @@ export const microsoftModels = [
 				// Azure calls the decision API with the deployment name, so the
 				// Foundry deployment must use this name (the portal default).
 				externalId: "Decision-1",
+				deprecatedAt: new Date("2027-02-04"),
+				deactivatedAt: new Date("2027-02-04"),
+				replacedBy: "microsoft-decision-1.1",
 				inputPrice: "0.042e-6",
 				outputPrice: "0",
 				contextSize: 32768,

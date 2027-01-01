@@ -28,11 +28,11 @@ as a `/v1/decisions` request.
 
 ## Models
 
-`microsoft-decision-1.1` and its predecessor `microsoft-decision-1` are served by
-Azure and work with LLMGateway credits. To use your own Azure key instead, deploy
-Microsoft-Decision-1.1 or Microsoft-Decision-1 in Microsoft Foundry with the
-deployment name `Decision-1.1` or `Decision-1`, then add the Azure key and
-resource in LLMGateway. The gateway calls the resource's Foundry host
+`microsoft-decision-1.1` is served by Azure and works with LLMGateway credits.
+To use your own Azure key instead, deploy Microsoft-Decision-1.1 in Microsoft
+Foundry with the deployment name `Decision-1.1`, then add the Azure key and
+resource in LLMGateway. Microsoft retires its predecessor, `microsoft-decision-1`,
+on February 4, 2027; switch to `microsoft-decision-1.1` before then. The gateway calls the resource's Foundry host
 (`https://<resource>.services.ai.azure.com`).
 
 `gpt-6-luna-decisions` is also served by Azure. With your own Azure key, deploy

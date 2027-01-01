@@ -495,19 +495,19 @@ describe("decisions", () => {
 		expect(Number(log?.cost)).toBeCloseTo(441 * 0.042e-6, 12);
 	});
 
-	test("/v1/decisions serves Microsoft-Decision-1 via Azure's System One route", async () => {
+	test("/v1/decisions serves Microsoft-Decision-1.1 via Azure's System One route", async () => {
 		await seedApiKey("decisions-azure");
 		await seedProviderKey("decisions-azure", "azure");
 
 		const res = await postDecision("decisions-azure", {
-			model: "azure/microsoft-decision-1",
+			model: "azure/microsoft-decision-1.1",
 			input: "Checkout is down for all EU customers since 09:00.",
 			questions: QUESTIONS,
 		});
 
 		const json = await res.json();
 		expect(res.status, JSON.stringify(json)).toBe(200);
-		expect(json.model).toBe("azure/microsoft-decision-1");
+		expect(json.model).toBe("azure/microsoft-decision-1.1");
 		expect(json.answers).toEqual([
 			expect.objectContaining({
 				type: "choice",
@@ -519,13 +519,15 @@ describe("decisions", () => {
 		]);
 
 		const logs = await waitForLogs(1);
-		const log = logs.find((l) => l.usedModel === "azure/microsoft-decision-1");
+		const log = logs.find(
+			(l) => l.usedModel === "azure/microsoft-decision-1.1",
+		);
 		expect(log?.hasError).toBe(false);
 		expect(log?.apiOrigin).toBe("decisions");
 		// Azure is called with the deployment name, not the model name.
-		expect(log?.usedModelMapping).toBe("Decision-1");
+		expect(log?.usedModelMapping).toBe("Decision-1.1");
 		expect(log?.upstreamRequest).toMatchObject({
-			model: "Decision-1",
+			model: "Decision-1.1",
 			state: "Checkout is down for all EU customers since 09:00.",
 		});
 		expect(Number(log?.cost)).toBeCloseTo(441 * 0.042e-6, 12);
@@ -862,7 +864,7 @@ describe("decisions", () => {
 		["typesafe", "jev-1.13.0"],
 		["deepinfra", "nemotron-3.5-decision-8b"],
 		["perplexity", "guardian-1-decider"],
-		["azure", "microsoft-decision-1"],
+		["azure", "microsoft-decision-1.1"],
 		["google-ai-studio", "gemini-decision-2"],
 	] as const)(
 		"/v1/decisions passes %s's own error body through",
@@ -884,7 +886,7 @@ describe("decisions", () => {
 		["typesafe", "jev-1.13.0"],
 		["deepinfra", "nemotron-3.5-decision-8b"],
 		["perplexity", "guardian-1-decider"],
-		["azure", "microsoft-decision-1"],
+		["azure", "microsoft-decision-1.1"],
 		["google-ai-studio", "gemini-decision-2"],
 		["cloudflare", "clef-2"],
 	] as const)(
@@ -1116,7 +1118,7 @@ describe("decisions", () => {
 		});
 
 		const res = await postDecision("decisions-azure-bad-resource", {
-			model: "azure/microsoft-decision-1",
+			model: "azure/microsoft-decision-1.1",
 			input: "hello",
 			questions: [QUESTIONS[1]],
 		});
@@ -1253,11 +1255,11 @@ describe("decisions", () => {
 	});
 
 	test("/v1/decisions rejects image input for a text-only decision model", async () => {
-		await seedApiKey("decisions-azure-image");
-		await seedProviderKey("decisions-azure-image", "azure");
+		await seedApiKey("decisions-deepinfra-image");
+		await seedProviderKey("decisions-deepinfra-image", "deepinfra");
 
-		const res = await postDecision("decisions-azure-image", {
-			model: "azure/microsoft-decision-1",
+		const res = await postDecision("decisions-deepinfra-image", {
+			model: "deepinfra/nemotron-3.5-decision-8b",
 			input: [
 				{
 					role: "user",
