@@ -241,7 +241,6 @@ describe("responses archive", () => {
 			await resolveItemReferences(
 				[{ type: "item_reference", id: "msg_1" }],
 				PROJECT,
-				{ legacyFallback: false },
 			),
 		).toEqual([]);
 	});
@@ -267,14 +266,12 @@ describe("responses archive", () => {
 		expect(gcs.objects.size).toBe(0);
 	});
 
-	it("reads a legacy response while the bucket is unreachable", async () => {
+	it("reports a bucket outage without reading legacy log rows", async () => {
 		gcs.readGcsObject.mockRejectedValue(new Error("down"));
-		vi.mocked(swrWrap).mockResolvedValueOnce([
-			{ responsesApiData: { input, output, model: "openai/gpt-5.5" } },
-		]);
-		expect((await getStoredResponse("resp_1", PROJECT))?.output).toEqual(
-			output,
+		await expect(getStoredResponse("resp_1", PROJECT)).rejects.toBeInstanceOf(
+			StoredResponsesUnavailableError,
 		);
+		expect(swrWrap).not.toHaveBeenCalled();
 	});
 
 	it("makes items resolvable again after Redis lost its index", async () => {
@@ -473,7 +470,6 @@ describe("responses archive", () => {
 					{ type: "item_reference", id: "msg_1" },
 				],
 				PROJECT,
-				{ legacyFallback: false },
 			),
 		).toEqual(output);
 	});
