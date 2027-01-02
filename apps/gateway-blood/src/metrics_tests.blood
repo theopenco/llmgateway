@@ -14,6 +14,7 @@ priv fn name_of(text: str) -> gateway.metrics.Name fails { Unreadable } {
         "managed_key_selection_degraded_total" => .DegradedSelections,
         "responses_archive_total" => .ResponsesArchive,
         "content_filter_moderation_cache_total" => .ModerationCache,
+        "content_filter_moderation_outcome_total" => .ModerationOutcome,
         "content_filter_checks_skipped_total" => .SkippedChecks,
         "gateway_requests_shed_total" => .Shed,
         "gateway_spend_holds_total" => .Holds,

@@ -122,7 +122,25 @@ add("managed_key_selections_total", {
 });
 add("managed_key_selections_total", { strategy: "rotated", attempt: "retry" });
 add("managed_key_selection_degraded_total");
-add("content_filter_moderation_cache_total", { result: "hit" }, 3);
+add(
+	"content_filter_moderation_cache_total",
+	{ result: "hit", input_type: "text" },
+	3,
+);
+for (const result of ["hit", "miss", "error"]) {
+	add("content_filter_moderation_cache_total", { result, input_type: "image" });
+}
+for (const [outcome, reason] of [
+	["cached", "none"],
+	["screened", "none"],
+	["no_verdict", "rate_limit"],
+]) {
+	add("content_filter_moderation_outcome_total", {
+		input_type: "image",
+		outcome,
+		reason,
+	});
+}
 add("content_filter_checks_skipped_total", {
 	classifier: "x",
 	check: "text",

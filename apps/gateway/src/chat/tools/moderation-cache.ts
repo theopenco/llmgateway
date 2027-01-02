@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, createHash } from "node:crypto";
 
 import { redisClient } from "@llmgateway/cache";
 import { contentFilterModerationCacheTotal } from "@llmgateway/instrumentation/metrics";
@@ -12,6 +12,27 @@ export interface CachedModerationResult {
 	category_scores?: Record<string, number>;
 	category_applied_input_types?: Record<string, string[]>;
 }
+
+/**
+ * Categories `omni-moderation-latest` scores for text and images alike; an
+ * image gets 0 where a category does not apply. Without all of them a verdict
+ * says nothing about the missing ones, so it is never cached or reused.
+ */
+const EXPECTED_SCORE_CATEGORIES = [
+	"harassment",
+	"harassment/threatening",
+	"hate",
+	"hate/threatening",
+	"illicit",
+	"illicit/violent",
+	"self-harm",
+	"self-harm/instructions",
+	"self-harm/intent",
+	"sexual",
+	"sexual/minors",
+	"violence",
+	"violence/graphic",
+];
 
 const KEY_PREFIX = "content-filter-moderation:v1:";
 export const MODERATION_CACHE_TTL_SECONDS = 60 * 60;
@@ -54,10 +75,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parseCachedResult(raw: string): CachedModerationResult | undefined {
 	const parsed: unknown = JSON.parse(raw);
-	if (!isRecord(parsed) || !isRecord(parsed.category_scores)) {
-		return undefined;
-	}
-	return parsed as CachedModerationResult;
+	return isCompleteModerationResult(parsed) ? parsed : undefined;
 }
 
 /** The fields worth caching; drops anything else the response carried. */
@@ -101,10 +119,12 @@ async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
  */
 export async function readModerationCache(
 	keys: string[],
+	isImage = false,
 ): Promise<(CachedModerationResult | undefined)[] | null> {
 	if (keys.length === 0) {
 		return [];
 	}
+	const input_type = isImage ? "image" : "text";
 	try {
 		if (redisClient.status !== "ready") {
 			throw new Error("Moderation cache is not ready");
@@ -134,14 +154,20 @@ export async function readModerationCache(
 			logger.warn("Ignoring unreadable moderation cache entries", { corrupt });
 		}
 		const hits = results.filter((result) => result !== undefined).length;
-		contentFilterModerationCacheTotal.inc({ result: "hit" }, hits);
+		contentFilterModerationCacheTotal.inc({ result: "hit", input_type }, hits);
 		contentFilterModerationCacheTotal.inc(
-			{ result: "miss" },
+			{ result: "miss", input_type },
 			results.length - hits,
 		);
 		return results;
 	} catch (error) {
-		contentFilterModerationCacheTotal.inc({ result: "error" }, keys.length);
+		contentFilterModerationCacheTotal.inc(
+			{ result: "error", input_type },
+			keys.length,
+		);
+		if (isImage) {
+			return null;
+		}
 		logger.warn("Moderation cache unavailable; moderating every chunk", {
 			error,
 		});
@@ -149,10 +175,13 @@ export async function readModerationCache(
 	}
 }
 
-/** Store fresh verdicts without holding up the request. */
+/** Store complete fresh verdicts without holding up the request. */
 export function writeModerationCache(
-	entries: { key: string; result: CachedModerationResult }[],
+	verdicts: { key: string; result: CachedModerationResult }[],
 ): void {
+	const entries = verdicts.filter(({ result }) =>
+		isCompleteModerationResult(result),
+	);
 	if (
 		entries.length === 0 ||
 		redisClient.status !== "ready" ||
@@ -179,4 +208,66 @@ export function writeModerationCache(
 		.catch((error: unknown) => {
 			logger.warn("Failed to write moderation cache", { error });
 		});
+}
+export function imageModerationCacheKey(
+	organizationId: string,
+	model: string,
+	endpoint: string,
+	url: string,
+): string | undefined {
+	const header = /^data:(image\/[a-zA-Z0-9.+-]+);base64,/.exec(url);
+	if (!header) {
+		return undefined;
+	}
+	const encoded = url.slice(header[0].length);
+	const bytes = Buffer.from(encoded, "base64");
+	if (!bytes.length || bytes.toString("base64") !== encoded) {
+		return undefined;
+	}
+	const prefix = "content-filter-image-moderation:v1:";
+	const digest = createHmac("sha256", getApiKeyHashSecret())
+		.update(prefix)
+		.update(
+			JSON.stringify([
+				organizationId,
+				model,
+				endpoint,
+				header[1],
+				createHash("sha256").update(bytes).digest("hex"),
+			]),
+		)
+		.digest("hex");
+	return prefix + digest;
+}
+function isScore(value: unknown): boolean {
+	return typeof value === "number" && value >= 0 && value <= 1;
+}
+/** Whether a verdict has a valid score for every expected category. */
+function isCompleteModerationResult(
+	result: unknown,
+): result is CachedModerationResult {
+	if (
+		!isRecord(result) ||
+		typeof result.flagged !== "boolean" ||
+		!isRecord(result.category_scores)
+	) {
+		return false;
+	}
+	const scores = result.category_scores;
+	return (
+		EXPECTED_SCORE_CATEGORIES.every((name) => isScore(scores[name])) &&
+		Object.values(scores).every(isScore) &&
+		(result.categories === undefined ||
+			(isRecord(result.categories) &&
+				Object.values(result.categories).every(
+					(value) => typeof value === "boolean",
+				))) &&
+		(result.category_applied_input_types === undefined ||
+			(isRecord(result.category_applied_input_types) &&
+				Object.values(result.category_applied_input_types).every(
+					(value) =>
+						Array.isArray(value) &&
+						value.every((kind: unknown) => kind === "text" || kind === "image"),
+				)))
+	);
 }

@@ -126,8 +126,15 @@ export const responsesArchiveTotal = new Counter({
 
 export const contentFilterModerationCacheTotal = new Counter({
 	name: "content_filter_moderation_cache_total",
-	help: "Moderation text chunks by cache result (hit, miss, error)",
-	labelNames: ["result"] as const,
+	help: "Moderation inputs by cache result (hit, miss, error)",
+	labelNames: ["result", "input_type"] as const,
+	registers: [metricsRegistry],
+});
+
+export const contentFilterModerationOutcomeTotal = new Counter({
+	name: "content_filter_moderation_outcome_total",
+	help: "OpenAI content filter outcomes per text batch or image",
+	labelNames: ["input_type", "outcome", "reason"] as const,
 	registers: [metricsRegistry],
 });
 

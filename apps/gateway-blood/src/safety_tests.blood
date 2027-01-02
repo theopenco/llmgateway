@@ -473,6 +473,15 @@ priv fn classifier_named(name: str) -> gateway.safety_plan.Classifier {
 
 priv fn mapping_of(provider: str) -> gateway.types.Mapping { gateway.types.Mapping { provider_id: provider.clone(), external_id: "m" } }
 
+test "picture cache keys match TypeScript and skip remote pictures" {
+    let url = "data:image/png;base64,Zmlyc3QgcGljdHVyZQ=="
+    let first = gateway.safety_openai.picture_cache_key("test-only", "org", "first", "endpoint", url)
+    assert first == .Some("content-filter-image-moderation:v1:f5c0ae9be1c894c93054abc013254e5d42b1c17a9c5ffd6d53d21733271084f9")
+    assert gateway.safety_openai.picture_cache_key("test-only", "org", "second", "endpoint", url) != first
+    assert gateway.safety_openai.picture_cache_key("test-only", "org", "first", "endpoint", "https://example.com/p.png?signature=fixture").is_none()
+    assert gateway.safety_openai.picture_cache_key("test-only", "org", "first", "endpoint", "data:image/png;base64,Zmlyc3QgcGljdHVyZQ==!").is_none()
+}
+
 test "a matched request keeps away from providers that filter by themselves" {
     let model = gateway.types.Model { id: "m", name: "", family: "", providers: [mapping_of("strict"), mapping_of("open"), mapping_of("strict")] }
     let providers = [gateway.types.Provider { id: "strict", name: "", filters: true, credentials: .None }, gateway.types.Provider { id: "open", name: "", credentials: .None }]

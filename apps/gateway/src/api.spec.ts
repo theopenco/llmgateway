@@ -7598,15 +7598,12 @@ describe("api", () => {
 			expect(errorSpy).toHaveBeenCalledWith(
 				"gateway_content_filter_error",
 				expect.objectContaining({
-					durationMs: expect.any(Number),
 					mode: "openai",
 					requestId,
-					organizationId: "org-id",
-					projectId: "project-id",
-					apiKeyId: "token-id",
-					error: "moderation fetch failed",
+					reasons: [
+						{ reason: "unexpected", inputType: "text", code: "unexpected" },
+					],
 				}),
-				expect.any(Error),
 			);
 
 			const logs = await waitForLogs(1);
@@ -7701,15 +7698,16 @@ describe("api", () => {
 			expect(errorSpy).toHaveBeenCalledWith(
 				"gateway_content_filter_error",
 				expect.objectContaining({
-					durationMs: expect.any(Number),
 					mode: "openai",
 					requestId,
-					organizationId: "org-id",
-					projectId: "project-id",
-					apiKeyId: "token-id",
-					error: expect.stringContaining("openai"),
+					reasons: [
+						{
+							reason: "no_credential",
+							inputType: "text",
+							code: "no_credential",
+						},
+					],
 				}),
-				expect.any(Error),
 			);
 
 			const logs = await waitForLogs(1);

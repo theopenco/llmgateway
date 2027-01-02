@@ -150,7 +150,10 @@ export async function resolveContentFilterCredential(
 	selectionScope: string,
 	organizationId: string,
 	avoidIds: ReadonlySet<string> = new Set(),
-	options: { spreadPastIds?: ReadonlySet<string> } = {},
+	options: {
+		spreadPastIds?: ReadonlySet<string>;
+		advanceRoundRobin?: boolean;
+	} = {},
 ): Promise<ContentFilterCredential> {
 	const defaultBaseUrl = getProviderDefaultBaseUrl(provider) ?? "";
 	const buildUrl = (baseUrl: string) => `${baseUrl.replace(/\/+$/, "")}${path}`;
@@ -178,6 +181,7 @@ export async function resolveContentFilterCredential(
 			selectionScope,
 			excludedKeyIds,
 			rotateEveryCall: true,
+			advanceRoundRobin: options.advanceRoundRobin,
 			spreadEvenly: options.spreadPastIds !== undefined,
 			traffic: "internal",
 			onBehalfOf,
@@ -211,7 +215,11 @@ export async function resolveContentFilterCredential(
 	const envCount = readsEnvironment
 		? getEnvKeyCount(getProviderEnvVar(provider))
 		: 0;
-	const envStart = readsEnvironment ? envRotation++ : 0;
+	const envStart = !readsEnvironment
+		? 0
+		: options.advanceRoundRobin === false
+			? envRotation
+			: envRotation++;
 	const findFreeEnv = (
 		excluded: ReadonlySet<string>,
 	): ContentFilterCredential | undefined => {
@@ -297,13 +305,23 @@ export async function resolveContentFilterCredential(
 			}
 		}
 		if (readsEnvironment) {
-			return envCredential(
-				getProviderEnv(provider, { advanceRoundRobin: false }),
-			);
+			try {
+				return envCredential(
+					getProviderEnv(provider, { advanceRoundRobin: false }),
+				);
+			} catch (error) {
+				if (envCount === 0 && error instanceof Error) {
+					Object.assign(error, { code: "no_credential" });
+				}
+				throw error;
+			}
 		}
 	}
-	throw new Error(
-		`No managed credential available for provider: ${provider} (content filter)`,
+	throw Object.assign(
+		new Error(
+			`No managed credential available for provider: ${provider} (content filter)`,
+		),
+		{ code: "no_credential" },
 	);
 }
 

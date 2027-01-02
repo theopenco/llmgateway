@@ -114,7 +114,26 @@ const SCORES = {
 	suspicious: { sexual: 0.1, "sexual/minors": 0.05 },
 	middling: { violence: 0.6, harassment: 0.7 },
 	odd: { violence: "high", harassment: null },
+	partial: { sexual: 0.93 },
 };
+
+/** What OpenAI scores in every verdict; the gateways keep no verdict that lacks one. */
+const CATEGORIES = [
+	"harassment",
+	"harassment/threatening",
+	"hate",
+	"hate/threatening",
+	"illicit",
+	"illicit/violent",
+	"self-harm",
+	"self-harm/instructions",
+	"self-harm/intent",
+	"sexual",
+	"sexual/minors",
+	"violence",
+	"violence/graphic",
+];
+const NO_SCORES = Object.fromEntries(CATEGORIES.map((name) => [name, 0]));
 
 function moderate(call) {
 	const { json } = call;
@@ -136,7 +155,8 @@ function moderate(call) {
 		if (word === "unscored") {
 			return { flagged: false, categories: {} };
 		}
-		const scores = SCORES[word] ?? { violence: 0.0001, sexual: 0.00002 };
+		const found = SCORES[word] ?? { violence: 0.0001, sexual: 0.00002 };
+		const scores = word === "partial" ? found : { ...NO_SCORES, ...found };
 		return {
 			flagged: word in SCORES && word !== "suspicious",
 			categories: Object.fromEntries(

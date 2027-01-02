@@ -208,7 +208,7 @@ priv fn loop_of(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> Opti
 
 priv fn begin_loop(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, state: gateway.search_loop.State) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let given: Option<gateway.desk.Inner> = c.inner.clone()
-    let inner = gateway.desk.Inner { origin: "chat-completions", trace_id: .Some(c.trace_id.clone()) }
+    let inner = gateway.desk.Inner { origin: "chat-completions", trace_id: .Some(c.trace_id.clone()), moderation_scope: .Some(gateway.safety_chat.failure_scope_of(c)) }
     if given is .Some(outer) {
         inner.origin = outer.origin.clone()
         inner.has_cache_markers = outer.has_cache_markers

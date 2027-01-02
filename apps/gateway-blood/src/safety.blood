@@ -31,6 +31,7 @@ pub struct Ask {
     pub barred: Vec<gateway.safety_plan.Classifier> = [],
     /// What the operator's own filter made of the request before, and whether the row is marked for that alone.
     pub screened: Option<Screened> = .None,
+    pub failure_scope: Option<str> = .None,
     pub is_tagged: bool = false,
     pub clearance: Clearance = .Free,
     /// What the models of one chain have in common: each of them is judged, and the request is counted once.
@@ -48,6 +49,7 @@ pub enum Clearance {
 
 /// A request for the operator's own filter ([[gateway.safety_env]]), which asks one classifier about all of it.
 pub struct Screening {
+    pub failure_scope: str,
     pub classifier: gateway.safety_plan.Classifier,
     pub messages_json: str,
     pub request_id: str,
@@ -89,6 +91,7 @@ pub struct Read {
     pub check: gateway.safety_verdict.Check,
     /// What ends the check of all of the request, its pictures included.
     pub ends: Option<gateway.safety_verdict.Failed> = .None,
+    pub diagnostic: Option<gateway.safety_verdict.Failed> = .None,
     pub took_ms: u64,
     pub ended_ns: u64,
 }
@@ -96,6 +99,7 @@ pub struct Read {
 /// What OpenAI made of a picture.
 pub struct Seen {
     pub said: gateway.safety_openai.Said,
+    pub diagnostic: Option<gateway.safety_verdict.Failed> = .None,
     pub ended_ns: u64,
 }
 
@@ -116,6 +120,7 @@ pub fn run(mut d: gateway.desk.Desk, ask: Ask) needs { gateway.desk.Host } {
 
 /// Everybody who looks at a request, and what they said so far.
 priv struct Round {
+    about: gateway.safety_openai.About,
     batch: u64,
     began_ns: u64,
     shadows: Vec<gateway.safety_plan.Classifier>,
@@ -179,6 +184,7 @@ pub fn screen(mut d: gateway.desk.Desk, it: Screening) -> Screened needs { gatew
         origin: Origin { project_id: "", api_key_id: "", endpoint: "", model: "" },
         barred: it.barred.clone(),
         clearance: it.clearance,
+        failure_scope: .Some(it.failure_scope.clone()),
     }
     let round = begin(mut d, ask)
     let screened = Screened { check: check_of(mut d, ask.plan, mut round, 0)? }
@@ -222,7 +228,7 @@ priv fn begin(mut d: gateway.desk.Desk, ask: Ask) -> Round needs { gateway.desk.
         sees_pictures = is_openai_in || gateway.safety_openai.is_available(mut d, ask.organization_id)
         if !sees_pictures { gateway.safety_keys.note_skipped(mut d, .OpenAi, "images", ask.organization_id) }
     }
-    let about = gateway.safety_openai.About { request_id: ask.request_id.clone(), organization_id: ask.organization_id.clone(), trace: ask.trace.clone() }
+    let about = gateway.safety_openai.About { request_id: ask.request_id.clone(), organization_id: ask.organization_id.clone(), trace: ask.trace.clone(), failure_scope: ask.failure_scope.clone() ?? "case:${ask.case.from}:${ask.case.n}" }
     let tasks: Vec<gateway.tasks.Task> = []
     let read_by: Vec<u64> = [0]
     if !has_read(ask, plan.classifier) { tasks.push(.Read(reading_of(plan, about, plan.classifier, doc.root()))) }
@@ -256,7 +262,7 @@ priv fn begin(mut d: gateway.desk.Desk, ask: Ask) -> Round needs { gateway.desk.
     }
     let reads: Vec<Option<gateway.tasks.Answer>> = Vec.filled<Option<gateway.tasks.Answer>>(shadows.len() + 1, .None)
     let batch = gateway.desk.hand_out(mut d, move tasks)
-    Round { batch, began_ns, shadows, known, read_by, seen_by, urls: sent, pictures, wants_pictures, sees_pictures, reads, seen }
+    Round { about: about.clone(), batch, began_ns, shadows, known, read_by, seen_by, urls: sent, pictures, wants_pictures, sees_pictures, reads, seen }
 }
 
 /// What the operator's filter heard about a picture.
@@ -284,6 +290,8 @@ priv fn check_of(mut d: gateway.desk.Desk, plan: gateway.safety_plan.Plan, mut r
     let looks = classifier is .OpenAi || (round.wants_pictures && round.sees_pictures)
     let said: Vec<gateway.safety_openai.Said> = []
     let seen_ns: u64 = round.began_ns
+    let diagnostics: Vec<gateway.safety_verdict.Failed> = []
+    if read.diagnostic is .Some(error) { diagnostics.push(error.clone()) }
     if looks {
         for i in 0..round.seen.len() {
             if round.seen[i] is .None {
@@ -295,9 +303,11 @@ priv fn check_of(mut d: gateway.desk.Desk, plan: gateway.safety_plan.Plan, mut r
             if round.seen[i] is .Some(seen) {
                 seen_ns = std.num.max(seen_ns, seen.ended_ns)
                 said.push(seen.said.clone())
+                if seen.diagnostic is .Some(error) { diagnostics.push(error.clone()) }
             }
         }
     }
+    log_openai_failures(d, round.about, diagnostics)
     let check = if classifier is .OpenAi {
         with_said(read, said)
     } else {
@@ -415,25 +425,98 @@ pub fn read(mut d: gateway.desk.Desk, reading: Reading) -> Read needs { gateway.
             done.check.results = text.results.clone()
             done.check.responses = said.responses.clone()
             done.check.errors = said.errors.clone()
+            done.diagnostic = note_openai(d, "text", said, text.scored == text.expected)
             done.check.text = .Some(text)
             done.ends = said.ends.clone()
         },
     }
     done.ended_ns = gateway.desk.now_ns(d)
     done.took_ms = milliseconds(began, done.ended_ns)
-    for error in done.check.errors { note_error(d, reading.about, error) }
-    if done.ends is .Some(error) { note_error(d, reading.about, error) }
+    if !(reading.classifier is .OpenAi) { for error in done.check.errors { note_error(d, reading.about, error) } }
     done
 }
 
 /// What OpenAI has to say about a picture.
 pub fn look(mut d: gateway.desk.Desk, url: str, about: gateway.safety_openai.About, until_ns: u64) -> Seen needs { gateway.desk.Host } fails { gateway.desk.Left } {
     let said = gateway.safety_openai.moderate(mut d, about, .Picture(url.clone()), until_ns)?
-    for error in said.errors { note_error(d, about, error) }
-    Seen { said, ended_ns: gateway.desk.now_ns(d) }
+    let diagnostic = note_openai(d, "image", said, said.results.len() == 1 && !said.results[0].scored.scores.is_empty())
+    Seen { said, diagnostic, ended_ns: gateway.desk.now_ns(d) }
 }
 
-/// `logContentFilterError`. What the classifier was asked and what it has answered stays out of it.
+priv fn note_openai(d: gateway.desk.Desk, input_type: str, said: gateway.safety_openai.Said, scored: bool) -> Option<gateway.safety_verdict.Failed> {
+    let failure = if said.ends.is_some() { said.ends.clone() } else { said.errors.get_cloned(0) }
+    let outcome = if scored && failure.is_none() { if said.cached { "cached" } else { "screened" } } else { "no_verdict" }
+    if outcome == "no_verdict" {
+        let error = failure ?? gateway.safety_verdict.Failed { source: .OpenAi, kind: "bad_response", message: "unexpected moderation response" }
+        error.input_type = .Some(input_type.clone())
+        let reason = openai_reason(error)
+        gateway.desk.count(d, .More { name: .ModerationOutcome, values: gateway.metrics.all_of([input_type, outcome, reason]), by: 1.0 })
+        return .Some(error)
+    }
+    gateway.desk.count(d, .More { name: .ModerationOutcome, values: gateway.metrics.all_of([input_type, outcome, "none"]), by: 1.0 })
+    .None
+}
+
+priv fn openai_reason(error: gateway.safety_verdict.Failed) -> str {
+    if error.status == .Some(429) { return "rate_limit" }
+    if error.status is .Some(401 | 402 | 403) { return "credential_rejected" }
+    if error.status == .Some(400) && error.input_type == .Some("image") { return "bad_image" }
+    if error.status.is_none() && error.code == .Some("no_credential") { return "no_credential" }
+    error.kind.clone()
+}
+
+priv fn diagnostics_json(errors: Vec<gateway.safety_verdict.Failed>) -> str {
+    let codes: Vec<str> = ["invalid_api_key","invalid_image","invalid_image_format","invalid_image_url","image_too_large","invalid_request_error","rate_limit_exceeded","insufficient_quota","permission_denied","account_deactivated","billing_hard_limit_reached","ECONNRESET","ECONNREFUSED","ENOTFOUND","ETIMEDOUT","EAI_AGAIN","UND_ERR_CONNECT_TIMEOUT"]
+    let seen: Vec<str> = []
+    for error in errors {
+        let reason = openai_reason(error)
+        let code = error.code.clone() ?? ""
+        let detail = std.bytes.Bytes.new()
+        detail.push_str("{\"reason\":")
+        gateway.js.push_str(mut detail, reason)
+        if error.input_type is .Some(kind) { detail.push_str(",\"inputType\":"); gateway.js.push_str(mut detail, kind) }
+        if error.status is .Some(status) { detail.push_str(",\"status\":$status") }
+        detail.push_str(",\"code\":")
+        gateway.js.push_str(mut detail, if codes.contains(code) { code } else { reason })
+        detail.push_byte('}')
+        let json = detail.into_str_lossy()
+        if !seen.contains(json) { seen.push(json) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..seen.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(seen[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn log_openai_failures(d: gateway.desk.Desk, about: gateway.safety_openai.About, errors: Vec<gateway.safety_verdict.Failed>) needs { gateway.desk.Host } {
+    if errors.is_empty() { return }
+    let is_error = errors.any { error => error.kind != "upstream_4xx" || openai_reason(error) == "credential_rejected" }
+    let now_ms = gateway.desk.now_ms(d)
+    let first = d.world.state.cases.with { mut cases => cases.note_openai_failure(about.failure_scope, now_ms, is_error) }
+    if !first { return }
+    let line = if is_error { gateway.journal.error("gateway_content_filter_error") } else { gateway.journal.warn("gateway_content_filter_error") }
+    gateway.desk.tell(d, line.text("provider", "openai").text("mode", "openai").text("requestId", about.request_id).text("organizationId", about.organization_id).json("reasons", diagnostics_json(errors)))
+}
+
+test "OpenAI failure diagnostics distinguish rate limits, bad images and rejected credentials" {
+    let errors: Vec<gateway.safety_verdict.Failed> = [
+        gateway.safety_calls.refused(.OpenAi, .Some("image"), 429, r#"{"error":{"code":"rate_limit_exceeded"}}"#),
+        gateway.safety_calls.refused(.OpenAi, .Some("text"), 401, r#"{"error":{"code":"invalid_api_key"}}"#),
+        gateway.safety_calls.refused(.OpenAi, .Some("image"), 400, r#"{"error":{"code":"untrusted value"}}"#),
+    ]
+    assert diagnostics_json(errors) == r#"[{"reason":"rate_limit","inputType":"image","status":429,"code":"rate_limit_exceeded"},{"reason":"credential_rejected","inputType":"text","status":401,"code":"invalid_api_key"},{"reason":"bad_image","inputType":"image","status":400,"code":"bad_image"}]"#
+    let cases = gateway.safety_cases.Cases.new()
+    assert cases.note_openai_failure("request", 1, false)
+    assert !cases.note_openai_failure("request", 2, false)
+    assert cases.note_openai_failure("request", 3, true)
+    assert !cases.note_openai_failure("request", 4, true)
+}
+
+/// The classifier's input stays out of the diagnostic log.
 priv fn note_error(d: gateway.desk.Desk, about: gateway.safety_openai.About, error: gateway.safety_verdict.Failed) needs { gateway.desk.Host } {
     let is_theirs = error.kind == "upstream_4xx" && error.status != .Some(401) && error.status != .Some(403)
     let line = if is_theirs { gateway.journal.warn("gateway_content_filter_error") } else { gateway.journal.error("gateway_content_filter_error") }
