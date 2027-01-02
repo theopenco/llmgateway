@@ -307,8 +307,8 @@ describe("ElevenLabsRealtimeProxySession", () => {
 		const [, started, first, second, stopped, committed, completed] = events();
 		const itemId = started!.item_id;
 		expect(started).toMatchObject({ audio_start_ms: 0 });
-		expect(first).toMatchObject({ item_id: itemId, delta: "Hello," });
-		expect(second).toMatchObject({ item_id: itemId, delta: " world." });
+		expect(first).toMatchObject({ item_id: itemId, delta: "Hello" });
+		expect(second).toMatchObject({ item_id: itemId, delta: " world" });
 		expect(stopped).toMatchObject({ item_id: itemId, audio_end_ms: 1500 });
 		expect(committed).toMatchObject({
 			item_id: itemId,
@@ -326,6 +326,208 @@ describe("ElevenLabsRealtimeProxySession", () => {
 			new Decimal("0.22").times(1.5).dividedBy(3600).toString(),
 		);
 		session.shutdown(1000, "test");
+	});
+
+	describe("revised partials", () => {
+		const HELLO = [
+			"Hello,",
+			"Hello world.",
+			"Hello world. How are",
+			"Hello world. How are you doing today?",
+		];
+
+		async function play(partials: string[], manual: boolean) {
+			const test = createSession();
+			if (manual) {
+				test.update({ turn_detection: null });
+			}
+			test.append(SECOND);
+			await flush();
+			const deltas: unknown[] = [];
+			for (const text of partials) {
+				const before = test.events().length;
+				test.upstreamSends({ message_type: "partial_transcript", text });
+				await flush();
+				deltas.push(
+					test
+						.events()
+						.slice(before)
+						.find((event) => event.type.endsWith(".delta"))?.delta ?? "",
+				);
+			}
+			if (manual) {
+				test.clientSends({ type: "input_audio_buffer.commit" });
+				await flush();
+			}
+			test.upstreamSends({
+				message_type: "committed_transcript",
+				text: "The final text.",
+			});
+			await flush();
+			test.session.shutdown(1000, "test");
+			return { events: test.events(), deltas };
+		}
+
+		it.each([
+			["server VAD", false],
+			["manual", true],
+		])(
+			"keeps sending new words in a %s turn and settles it once",
+			async (_name, manual) => {
+				const { events, deltas } = await play(HELLO, manual);
+				expect(deltas).toEqual([
+					"Hello",
+					" world",
+					". How are",
+					" you doing today",
+				]);
+				const spoken = events.filter((event) => "content_index" in event);
+				expect(spoken).toHaveLength(5);
+				expect(spoken.at(-1)).toMatchObject({
+					type: "conversation.item.input_audio_transcription.completed",
+					transcript: "The final text.",
+					usage: { type: "duration", seconds: 1 },
+				});
+				expect(new Set(spoken.map((event) => event.item_id)).size).toBe(1);
+				expect(new Set(events.map((event) => event.event_id)).size).toBe(
+					events.length,
+				);
+				expect(billedSeconds()).toEqual([1]);
+			},
+		);
+
+		it.each<[string, Array<[partial: string, delta: string]>]>([
+			[
+				"does not keep a full stop that goes",
+				[
+					["No.", "No"],
+					["No smoking is allowed.", " smoking is allowed"],
+				],
+			],
+			[
+				"does not keep a comma that goes",
+				[
+					["No,", "No"],
+					["No smoking is allowed.", " smoking is allowed"],
+				],
+			],
+			[
+				"waits while the punctuation at the end changes",
+				[
+					["Hello", "Hello"],
+					["Hello.", ""],
+					["Hello! ", ""],
+					["Hello", ""],
+					["Hello, world", ", world"],
+				],
+			],
+			[
+				"pauses while a sent word differs",
+				[
+					["I can go", "I can go"],
+					["I can't go today", ""],
+					["I can go today", " today"],
+				],
+			],
+			[
+				"pauses while punctuation between sent words differs",
+				[
+					["No, smoking", "No, smoking"],
+					["No smoking is", ""],
+					["No, smoking is", " is"],
+				],
+			],
+			[
+				"does not repeat words after a shorter text",
+				[
+					["no no no.", "no no no"],
+					["no", ""],
+					["no no no no", " no"],
+				],
+			],
+			[
+				"keeps numbers whole",
+				[
+					["So 10,", "So 10"],
+					["So 10,000.", ",000"],
+					["So 10,000.5", ".5"],
+				],
+			],
+			[
+				"does not depend on how long the blanks are",
+				[
+					["Hi,", "Hi"],
+					[`Hi${" ".repeat(5_000)}`, ""],
+					[`Hi${" ".repeat(5_000)}... there`, `${" ".repeat(5_000)}... there`],
+				],
+			],
+			[
+				"compares combining marks as they are",
+				[
+					["Α\u1ab0Σ,", "Α\u1ab0Σ"],
+					["α\u1ab0ς next", ""],
+					["Α\u1ab0Σ next 👩‍👩‍👧.", " next 👩‍👩‍👧"],
+				],
+			],
+			[
+				"holds dashes and punctuation of other scripts",
+				[
+					["Hello—", "Hello"],
+					["Hello 你好，", " 你好"],
+					["Hello 你好世界。", "世界"],
+				],
+			],
+			[
+				"sends unlisted symbols at once",
+				[
+					["Hello (", "Hello ("],
+					["Hello world", ""],
+				],
+			],
+		])("%s", async (_name, steps) => {
+			const { events, deltas } = await play(
+				steps.map(([partial]) => partial),
+				false,
+			);
+			expect(deltas).toEqual(steps.map(([, delta]) => delta));
+			expect(events.at(-1)).toMatchObject({ transcript: "The final text." });
+		});
+
+		it.each([
+			["after a commit", "committed_transcript"],
+			["after a clear", "input_audio_buffer.clear"],
+			["after the upstream closes", "close"],
+		])("starts afresh %s", async (_name, end) => {
+			const test = createSession();
+			for (let turn = 0; turn < 2; turn++) {
+				test.append(SECOND);
+				await flush();
+				for (const text of HELLO.slice(0, 2)) {
+					test.upstreamSends({ message_type: "partial_transcript", text });
+				}
+				await flush();
+				if (end === "close") {
+					test.upstream().emit("close", 1000, Buffer.from(""));
+				} else if (end === "committed_transcript") {
+					test.upstreamSends({ message_type: end, text: "Hello world." });
+				} else {
+					test.clientSends({ type: end });
+				}
+				await flush();
+			}
+			const spoken = test.events().filter((event) => "content_index" in event);
+			const turn = [
+				"Hello",
+				" world",
+				...(end === "input_audio_buffer.clear" ? [] : ["Hello world."]),
+			];
+			expect(spoken.map((event) => event.delta ?? event.transcript)).toEqual([
+				...turn,
+				...turn,
+			]);
+			expect(new Set(spoken.map((event) => event.item_id)).size).toBe(2);
+			test.session.shutdown(1000, "test");
+		});
 	});
 
 	it("skips a silent upstream commit", async () => {

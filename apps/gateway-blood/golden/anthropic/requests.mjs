@@ -264,7 +264,7 @@ export const requests = (signer) => [
 		{
 			messages: [
 				user("Go"),
-				calls("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"),
+				calls(...Array.from({ length: 18 }, (_, index) => `${index + 1}`)),
 				result("1", " 5 "),
 				result("2", "1.50"),
 				result("3", '"text\\n"'),
@@ -277,6 +277,12 @@ export const requests = (signer) => [
 				result("10", "5 apples"),
 				result("11", "-0"),
 				result("12", quoted),
+				result("13", "1234567890123456789"),
+				result("14", "-9007199254740993"),
+				result("15", "6.020E+23"),
+				result("16", '"1234567890123456789"'),
+				result("17", "007"),
+				result("18", " false "),
 			],
 		},
 	],

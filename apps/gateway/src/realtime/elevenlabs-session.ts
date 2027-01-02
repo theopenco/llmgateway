@@ -99,6 +99,12 @@ const CLIENT_UPSTREAM_ERRORS = new Set([
 	"insufficient_audio_activity",
 ]);
 
+/**
+ * Punctuation that ElevenLabs puts at the end of a partial and often drops or
+ * changes once more words follow. The Blood gateway has the same list.
+ */
+const PROVISIONAL_ENDING = ' \t\r\n.,!?;:…-–—"”»。，、！？；：،؟؛।';
+
 let eventCounter = 0;
 
 function nextEventId(): string {
@@ -1053,6 +1059,8 @@ export class ElevenLabsRealtimeProxySession {
 	 * ElevenLabs sends the whole segment text so far and may revise it; OpenAI
 	 * clients append deltas, so only extensions of the text already delivered
 	 * are forwarded, and the completed transcript settles any revision.
+	 * Punctuation at the end waits for the words after it, so that "Hello,"
+	 * revised to "Hello world" still extends what was delivered.
 	 */
 	private handlePartial(text: unknown): void {
 		if (typeof text !== "string" || text === "") {
@@ -1080,17 +1088,22 @@ export class ElevenLabsRealtimeProxySession {
 			}
 		}
 		this.currentPartial = text;
-		if (
-			text.length > this.deliveredPartial.length &&
-			text.startsWith(this.deliveredPartial)
-		) {
+		const from = this.deliveredPartial.length;
+		if (!text.startsWith(this.deliveredPartial)) {
+			return;
+		}
+		let end = text.length;
+		while (end > from && PROVISIONAL_ENDING.includes(text[end - 1]!)) {
+			end--;
+		}
+		if (end > from) {
 			this.sendEvent({
 				type: "conversation.item.input_audio_transcription.delta",
 				item_id: this.currentItemId,
 				content_index: 0,
-				delta: text.slice(this.deliveredPartial.length),
+				delta: text.slice(from, end),
 			});
-			this.deliveredPartial = text;
+			this.deliveredPartial = text.slice(0, end);
 		}
 	}
 
