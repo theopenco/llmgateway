@@ -81,7 +81,7 @@ Only organization **owners** can change the retention level — admins and proje
 
 ## Retention Periods
 
-Full request and response payloads in activity logs are cleared after **30 days**. This includes prompts, completions, tool payloads, raw request and response bodies, and provider error details. Request metadata used for analytics is kept. The same period applies to payloads stored before switching to Metadata Only.
+Full request and response payloads in activity logs are cleared after **30 days**. This includes prompts, completions, tool payloads, and raw request and response bodies. Provider error text is cleared at the same time, on requests logged since the cleanup first included it; the HTTP status code stays. Requests logged before that keep their error text. Request metadata used for analytics is kept. The same period applies to payloads stored before switching to Metadata Only.
 
 <Callout type="info">
 	The Responses API does not require data retention. Stored responses (used for

@@ -8,7 +8,10 @@ import {
 	vi,
 } from "vitest";
 
-import { db, eq, inArray, tables } from "@llmgateway/db";
+import { db, eq, inArray, sql, tables } from "@llmgateway/db";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
+import { EXPIRED_ERROR_TEXT } from "@llmgateway/shared/log-retention";
+import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "@llmgateway/shared/provider-errors";
 
 import {
 	acquireLease,
@@ -20,6 +23,7 @@ import {
 	resetLogRetentionCursor,
 	touchLease,
 	enforceRetentionPlanGating,
+	ERROR_DETAILS_CLEANUP_START_SETTING_ID,
 	LeaseLostError,
 } from "./worker.js";
 
@@ -114,6 +118,11 @@ describe("worker", () => {
 		await db
 			.delete(tables.lock)
 			.where(inArray(tables.lock.key, retentionTestIds.lockKeys));
+		await db
+			.delete(tables.systemSetting)
+			.where(
+				eq(tables.systemSetting.id, ERROR_DETAILS_CLEANUP_START_SETTING_ID),
+			);
 	};
 
 	beforeEach(async () => {
@@ -860,16 +869,6 @@ describe("worker", () => {
 					messages: [{ role: "user", content: "hello" }],
 					rawRequest: { input: "hello" },
 					upstreamResponse: { output: "response content" },
-					errorDetails: {
-						statusCode: 400,
-						statusText: "Bad Request",
-						responseText: "prompt leaked in error",
-					},
-					internalErrorDetails: {
-						statusCode: 400,
-						statusText: "Bad Request",
-						responseText: "internal provider detail",
-					},
 					userAgent: "test-user-agent",
 					routingMetadata: {
 						selectedProvider: "openai",
@@ -937,8 +936,6 @@ describe("worker", () => {
 			expect(cleanedLog?.upstreamResponse).toBeNull();
 			expect(cleanedLog?.userAgent).toBeNull();
 			expect(cleanedLog?.gatewayContentFilterResponse).toBeNull();
-			expect(cleanedLog?.errorDetails).toBeNull();
-			expect(cleanedLog?.internalErrorDetails).toBeNull();
 			// Nulling the whole column is what clears the classifier verdicts too.
 			expect(cleanedLog?.routingMetadata).toBeNull();
 			expect(cleanedLog?.dataRetentionCleanedUp).toBe(true);
@@ -947,10 +944,6 @@ describe("worker", () => {
 				where: { id: { eq: "retention-recent-log" } },
 			});
 			expect(recentLog?.routingMetadata).toEqual(expiredLog.routingMetadata);
-			expect(recentLog?.errorDetails).toEqual(expiredLog.errorDetails);
-			expect(recentLog?.internalErrorDetails).toEqual(
-				expiredLog.internalErrorDetails,
-			);
 			expect(recentLog?.dataRetentionCleanedUp).toBe(false);
 		});
 
@@ -1043,166 +1036,360 @@ describe("worker", () => {
 			expect(stillHeld?.content).toBe("response content");
 		});
 
-		test("backfills error details for rows already cleaned up", async () => {
-			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+		describe("error details", () => {
 			const DAY_MS = 24 * 60 * 60 * 1000;
-			const oldCreatedAt = new Date(Date.now() - 31 * DAY_MS);
-
-			await db.insert(tables.user).values({
-				id: "retention-backfill-user",
-				email: "backfill@example.com",
-				name: "Backfill User",
-			});
-			await db.insert(tables.organization).values({
-				id: "retention-backfill-org",
-				name: "Backfill Org",
-				billingEmail: "backfill@example.com",
-			});
-			await db.insert(tables.project).values({
-				id: "retention-backfill-project",
-				organizationId: "retention-backfill-org",
-				name: "Backfill Project",
-				mode: "credits",
-			});
-			await db.insert(tables.apiKey).values({
-				id: "retention-backfill-key",
-				projectId: "retention-backfill-project",
-				tokenHash: "retention-backfill-token",
-				tokenMasked: "retention-backfill-token",
-				description: "Backfill Key",
-				createdBy: "retention-backfill-user",
-			});
-
-			const errorDetails = {
-				statusCode: 500,
-				statusText: "Error",
-				responseText: "provider leaked prompt",
+			const daysAgo = (days: number) => {
+				const ageMs = days * DAY_MS;
+				return new Date(Date.now() - ageMs);
 			};
+			const PRIVATE = "invented-private-text";
+			const errorDetails = {
+				statusCode: 429,
+				statusText: PRIVATE,
+				responseText: `{"statusCode":401,"error":"${PRIVATE}"}`,
+				cause: PRIVATE,
+			};
+			const internalErrorDetails = { ...errorDetails, statusCode: 418 };
+			const KEPT = { errorDetails, internalErrorDetails };
+			const expired = (
+				statusCode: number,
+				responseText = EXPIRED_ERROR_TEXT,
+			) => ({ statusCode, statusText: "", responseText });
+			const CLEARED = {
+				errorDetails: expired(429),
+				internalErrorDetails: null,
+			};
+			const PAYLOAD_CLEARED = { content: null, cleaned: true };
 
-			await db.insert(tables.log).values([
-				{
-					id: "retention-backfill-log",
-					requestId: "retention-backfill-request",
-					createdAt: oldCreatedAt,
-					updatedAt: oldCreatedAt,
-					organizationId: "retention-backfill-org",
-					projectId: "retention-backfill-project",
-					apiKeyId: "retention-backfill-key",
+			const insertOrg = async (id: string, legalHoldUntil?: Date) => {
+				await db.insert(tables.organization).values({
+					id,
+					name: id,
+					billingEmail: "errors@example.com",
+					legalHoldUntil,
+				});
+			};
+			const insertLog = async (
+				id: string,
+				createdAt: Date,
+				overrides: Partial<typeof tables.log.$inferInsert> = {},
+			) => {
+				await db.insert(tables.log).values({
+					id,
+					requestId: id,
+					createdAt,
+					updatedAt: createdAt,
+					organizationId: "errors-org",
+					projectId: "errors-project",
+					apiKeyId: "errors-key",
 					duration: 100,
 					requestedModel: "openai/gpt-4o-mini",
 					usedModel: "gpt-4o-mini",
 					usedProvider: "openai",
 					responseSize: 100,
+					content: "response content",
 					hasError: true,
-					errorDetails,
-					internalErrorDetails: errorDetails,
-					dataRetentionCleanedUp: true,
+					errorCategory: "rate_limit",
+					finishReason: "upstream_error",
+					unifiedFinishReason: "upstream_error",
+					...KEPT,
 					mode: "credits",
 					usedMode: "credits",
-				},
-				{
-					id: "retention-backfill-recent",
-					requestId: "retention-backfill-recent-request",
-					createdAt: new Date(),
-					updatedAt: new Date(),
-					organizationId: "retention-backfill-org",
-					projectId: "retention-backfill-project",
-					apiKeyId: "retention-backfill-key",
-					duration: 100,
-					requestedModel: "openai/gpt-4o-mini",
-					usedModel: "gpt-4o-mini",
-					usedProvider: "openai",
-					responseSize: 100,
-					hasError: true,
-					errorDetails,
-					internalErrorDetails: errorDetails,
-					dataRetentionCleanedUp: true,
-					mode: "credits",
-					usedMode: "credits",
-				},
-			]);
-
-			await cleanupExpiredLogData();
-
-			const cleaned = await db.query.log.findFirst({
-				where: { id: { eq: "retention-backfill-log" } },
-			});
-			expect(cleaned?.errorDetails).toBeNull();
-			expect(cleaned?.internalErrorDetails).toBeNull();
-			expect(cleaned?.dataRetentionCleanedUp).toBe(true);
-
-			const recent = await db.query.log.findFirst({
-				where: { id: { eq: "retention-backfill-recent" } },
-			});
-			expect(recent?.errorDetails).toEqual(errorDetails);
-			expect(recent?.internalErrorDetails).toEqual(errorDetails);
-		});
-
-		test("backfill respects legal hold for already cleaned rows", async () => {
-			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
-			const DAY_MS = 24 * 60 * 60 * 1000;
-			const now = Date.now();
-			const oldCreatedAt = new Date(now - 31 * DAY_MS);
-			const errorDetails = {
-				statusCode: 502,
-				statusText: "Bad Gateway",
-				responseText: "sensitive upstream detail",
+					...overrides,
+				});
+			};
+			const moveLog = async (id: string, microseconds: number) => {
+				await db
+					.update(tables.log)
+					.set({
+						createdAt: sql`${tables.log.createdAt} + ${microseconds} * interval '1 microsecond'`,
+					})
+					.where(eq(tables.log.id, id));
+			};
+			const startErrorCleanupAt = async (createdAt: Date) => {
+				await db.insert(tables.systemSetting).values({
+					id: ERROR_DETAILS_CLEANUP_START_SETTING_ID,
+					enabled: true,
+					createdAt,
+					// Never read, so a broken one changes nothing.
+					value: "-infinity, not a date",
+				});
+			};
+			const readStart = async () =>
+				await db.query.systemSetting.findFirst({
+					where: { id: { eq: ERROR_DETAILS_CLEANUP_START_SETTING_ID } },
+				});
+			const readLogs = async () => {
+				const rows = await db
+					.select({
+						id: tables.log.id,
+						content: tables.log.content,
+						errorDetails: tables.log.errorDetails,
+						internalErrorDetails: tables.log.internalErrorDetails,
+						cleaned: tables.log.dataRetentionCleanedUp,
+						hasError: tables.log.hasError,
+						errorCategory: tables.log.errorCategory,
+						finishReason: tables.log.finishReason,
+						unifiedFinishReason: tables.log.unifiedFinishReason,
+						// Changes whenever the row is written.
+						version: sql<string>`${tables.log}.xmin::text`,
+					})
+					.from(tables.log);
+				return Object.fromEntries(rows.map((row) => [row.id, row]));
+			};
+			const readAsCustomer = async (id: string) => {
+				const [row] = await db
+					.select()
+					.from(tables.log)
+					.where(eq(tables.log.id, id));
+				return toCustomerLog(row);
 			};
 
-			await db.insert(tables.user).values({
-				id: "retention-backfill-held-user",
-				email: "held-backfill@example.com",
-				name: "Held Backfill User",
-			});
-			await db.insert(tables.organization).values({
-				id: "retention-backfill-held-org",
-				name: "Held Backfill Org",
-				billingEmail: "held-backfill@example.com",
-				legalHoldUntil: new Date(now + DAY_MS),
-			});
-			await db.insert(tables.project).values({
-				id: "retention-backfill-held-project",
-				organizationId: "retention-backfill-held-org",
-				name: "Held Backfill Project",
-				mode: "credits",
-			});
-			await db.insert(tables.apiKey).values({
-				id: "retention-backfill-held-key",
-				projectId: "retention-backfill-held-project",
-				tokenHash: "retention-backfill-held-token",
-				tokenMasked: "retention-backfill-held-token",
-				description: "Held Backfill Key",
-				createdBy: "retention-backfill-held-user",
-			});
-			await db.insert(tables.log).values({
-				id: "retention-backfill-held-log",
-				requestId: "retention-backfill-held-request",
-				createdAt: oldCreatedAt,
-				updatedAt: oldCreatedAt,
-				organizationId: "retention-backfill-held-org",
-				projectId: "retention-backfill-held-project",
-				apiKeyId: "retention-backfill-held-key",
-				duration: 100,
-				requestedModel: "openai/gpt-4o-mini",
-				usedModel: "gpt-4o-mini",
-				usedProvider: "openai",
-				responseSize: 100,
-				hasError: true,
-				errorDetails,
-				internalErrorDetails: errorDetails,
-				dataRetentionCleanedUp: true,
-				mode: "credits",
-				usedMode: "credits",
+			beforeEach(async () => {
+				process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+				await insertOrg("errors-org");
 			});
 
-			await cleanupExpiredLogData();
+			test("records the start once and keeps them on every earlier log", async () => {
+				await insertLog("pending", daysAgo(31));
+				await insertLog("cleaned", daysAgo(60), {
+					content: null,
+					dataRetentionCleanedUp: true,
+				});
+				await insertLog("recent", daysAgo(1));
+				const before = await readLogs();
 
-			const held = await db.query.log.findFirst({
-				where: { id: { eq: "retention-backfill-held-log" } },
+				await cleanupExpiredLogData();
+
+				const start = await readStart();
+				const sinceStart = Date.now() - start!.createdAt.getTime();
+				expect(Math.abs(sinceStart)).toBeLessThan(60_000);
+				const logs = await readLogs();
+				expect(logs.pending).toMatchObject({ ...PAYLOAD_CLEARED, ...KEPT });
+				expect(logs.cleaned).toEqual(before.cleaned);
+				expect(logs.recent).toEqual(before.recent);
+
+				resetLogRetentionCursor();
+				await cleanupExpiredLogData();
+				expect(await readStart()).toEqual(start);
+				expect(await readLogs()).toEqual(logs);
 			});
-			expect(held?.errorDetails).toEqual(errorDetails);
-			expect(held?.internalErrorDetails).toEqual(errorDetails);
-			expect(held?.dataRetentionCleanedUp).toBe(true);
+
+			test("does not record a start while the cleanup is disabled", async () => {
+				process.env.ENABLE_DATA_RETENTION_CLEANUP = "false";
+				await cleanupExpiredLogData();
+				expect(await readStart()).toBeUndefined();
+			});
+
+			test("keeps only the status of expired logs created since the start", async () => {
+				const start = daysAgo(40);
+				await startErrorCleanupAt(start);
+				await insertLog("before", start);
+				await moveLog("before", -1);
+				await insertLog("at", start);
+				await insertLog("after", start);
+				await moveLog("after", 1);
+				await insertLog("unexpired", daysAgo(29));
+				const cleaned = { content: null, dataRetentionCleanedUp: true };
+				await insertLog("cleaned-before", daysAgo(50), cleaned);
+				await insertLog("cleaned-after", daysAgo(35), cleaned);
+				const before = await readLogs();
+
+				await cleanupExpiredLogData();
+
+				const logs = await readLogs();
+				expect(logs.before).toMatchObject({ ...PAYLOAD_CLEARED, ...KEPT });
+				for (const id of ["at", "after"]) {
+					expect(logs[id]).toEqual({
+						...before[id],
+						...PAYLOAD_CLEARED,
+						...CLEARED,
+						version: logs[id].version,
+					});
+				}
+				for (const id of ["unexpired", "cleaned-before", "cleaned-after"]) {
+					expect(logs[id]).toEqual(before[id]);
+				}
+
+				resetLogRetentionCursor();
+				await cleanupExpiredLogData();
+				expect(await readLogs()).toEqual(logs);
+			});
+
+			test("keeps both on hold, and the earlier log's after release", async () => {
+				const start = daysAgo(40);
+				await startErrorCleanupAt(start);
+				await insertOrg("errors-held-org", new Date(Date.now() + DAY_MS));
+				const held = { organizationId: "errors-held-org" };
+				await insertLog("held-before", daysAgo(41), held);
+				await insertLog("held-after", daysAgo(39), held);
+				const before = await readLogs();
+
+				await cleanupExpiredLogData();
+				expect(await readLogs()).toEqual(before);
+
+				await db
+					.update(tables.organization)
+					.set({ legalHoldUntil: null })
+					.where(eq(tables.organization.id, "errors-held-org"));
+				await cleanupExpiredLogData();
+
+				const logs = await readLogs();
+				expect(logs["held-before"]).toMatchObject({
+					...PAYLOAD_CLEARED,
+					...KEPT,
+				});
+				expect(logs["held-after"]).toMatchObject({
+					...PAYLOAD_CLEARED,
+					...CLEARED,
+				});
+			});
+
+			test("keeps a valid public status and nothing else", async () => {
+				await startErrorCleanupAt(daysAgo(40));
+				const quoted =
+					'"statusCode":500,"responseText":"This operation was aborted"';
+				const cases: [string, unknown, number | null][] = [
+					["timeout", { ...errorDetails, statusCode: 0 }, 0],
+					["nul", { ...errorDetails, responseText: "a\u0000b" }, 429],
+					["half-emoji", { ...errorDetails, responseText: "a\ud83d" }, 429],
+					["marker", { ...errorDetails, customerText: "neutral" }, 429],
+					["quoted", { statusCode: 400, statusText: quoted }, 400],
+					["none", null, null],
+					["missing", { responseText: quoted }, null],
+					["nested", { cause: { statusCode: 500 } }, null],
+					["text", { ...errorDetails, statusCode: "429" }, null],
+					["negative", { ...errorDetails, statusCode: -1 }, null],
+					["fraction", { ...errorDetails, statusCode: 429.5 }, null],
+					["huge", { ...errorDetails, statusCode: 99_999_999_999 }, null],
+					["below-http", { ...errorDetails, statusCode: 99 }, null],
+					["lowest", { ...errorDetails, statusCode: 100 }, 100],
+					["highest", { ...errorDetails, statusCode: 599 }, 599],
+					["above-http", { ...errorDetails, statusCode: 600 }, null],
+					["three-digits", { ...errorDetails, statusCode: 999 }, null],
+				];
+				for (const [id, details] of cases) {
+					await insertLog(id, daysAgo(35), {
+						errorDetails: details as typeof errorDetails,
+					});
+				}
+
+				await cleanupExpiredLogData();
+
+				const logs = await readLogs();
+				for (const [id, , status] of cases) {
+					expect(logs[id], id).toMatchObject({
+						...PAYLOAD_CLEARED,
+						errorDetails: status === null ? null : expired(status),
+						internalErrorDetails: null,
+					});
+				}
+			});
+
+			test("customers read the same kind of error with the same status", async () => {
+				await startErrorCleanupAt(daysAgo(40));
+				const cancelText = "Speech request canceled";
+				const cancel = {
+					finishReason: "canceled",
+					unifiedFinishReason: "canceled",
+					canceled: true,
+				};
+				const ordinary = {
+					...cancel,
+					errorDetails: {
+						statusCode: 499,
+						statusText: "canceled",
+						responseText: cancelText,
+					},
+				};
+				const own = { usedMode: "api-keys", mode: "api-keys" } as const;
+				// A failed cancel that holds a cancel text anywhere else.
+				const failedCancel = (details: object) => ({
+					...cancel,
+					errorDetails: details as typeof errorDetails,
+				});
+				const nested = { responseText: cancelText };
+				const failed = { ...errorDetails, responseText: "provider failure" };
+				const quoted = `","responseText":"${cancelText}"`;
+				const refused = {
+					finishReason: "client_error",
+					unifiedFinishReason: "client_error",
+					errorDetails: { ...errorDetails, statusCode: 400 },
+				};
+				const neutral = {
+					statusCode: 502,
+					statusText: "Bad Gateway",
+					responseText: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				};
+				const cases = {
+					failure: [{}, neutral],
+					"failed-cancel": [cancel, neutral],
+					"nested-after": [
+						failedCancel({ ...failed, message: nested }),
+						neutral,
+					],
+					"nested-before": [
+						failedCancel({
+							statusCode: 429,
+							message: nested,
+							statusText: PRIVATE,
+							responseText: "provider failure",
+						}),
+						neutral,
+					],
+					"nested-status-text": [
+						failedCancel({ ...failed, statusText: nested }),
+						neutral,
+					],
+					"quoted-status-text": [
+						failedCancel({ ...failed, statusText: quoted }),
+						neutral,
+					],
+					"quoted-response": [
+						failedCancel({ ...failed, responseText: quoted }),
+						neutral,
+					],
+					"longer-text": [
+						failedCancel({ ...failed, responseText: `${cancelText} by us` }),
+						neutral,
+					],
+					cancel: [ordinary, expired(499, cancelText)],
+					"cancel-with-escapes": [
+						{
+							...ordinary,
+							errorDetails: {
+								...ordinary.errorDetails,
+								statusText: 'a "b" \\ \u0000 \ud83d',
+								cause: PRIVATE,
+							},
+						},
+						expired(499, cancelText),
+					],
+					"cancel-without-details": [
+						{ ...cancel, hasError: false, errorDetails: null },
+						null,
+					],
+					refused: [refused, expired(400)],
+					"own-failure": [own, expired(429)],
+					"own-failed-cancel": [{ ...cancel, ...own }, expired(429)],
+					"own-cancel": [{ ...ordinary, ...own }, expired(499, cancelText)],
+				} as const;
+				const before = new Map<string, number | undefined>();
+				for (const [id, [overrides]] of Object.entries(cases)) {
+					await insertLog(id, daysAgo(35), overrides);
+					const shown = await readAsCustomer(id);
+					before.set(id, shown.errorDetails?.statusCode);
+				}
+
+				await cleanupExpiredLogData();
+
+				for (const [id, [, details]] of Object.entries(cases)) {
+					const shown = await readAsCustomer(id);
+					expect(shown.dataRetentionCleanedUp).toBe(true);
+					expect(shown.errorDetails, id).toEqual(details);
+					expect(shown.errorDetails?.statusCode, id).toBe(before.get(id));
+				}
+			});
 		});
 	});
 

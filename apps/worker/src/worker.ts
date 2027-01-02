@@ -87,7 +87,9 @@ import {
 	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import { botQueue } from "@llmgateway/shared/channel-bots";
+import { CANCEL_MESSAGES } from "@llmgateway/shared/customer-log";
 import {
+	EXPIRED_ERROR_TEXT,
 	getLogRetentionCutoff,
 	LOG_RETENTION_DAYS,
 } from "@llmgateway/shared/log-retention";
@@ -1049,17 +1051,47 @@ let logRetentionCursor: {
 	createdAt: string;
 	since: number;
 } | null = null;
-let errorDetailsBackfillCursor: {
-	held: string;
-	createdAt: string;
-	since: number;
-} | null = null;
 const LOG_RETENTION_CURSOR_MAX_AGE_MS = 60 * 60 * 1000;
-const ERROR_DETAILS_BACKFILL_MAX_BATCHES_PER_RUN = 100;
+
+/**
+ * `system_setting` row whose `created_at` is when the cleanup first ran with
+ * error details included; its other columns are not read. Logs created before it
+ * keep their details for good, whatever state they are in, so never delete the
+ * row or move it back. Without it no details are cleared.
+ *
+ * Both `created_at` columns are filled by Postgres (`now()`, the start of the
+ * inserting transaction) and hold no time zone, so they compare correctly only
+ * while every session uses the same one, UTC.
+ */
+export const ERROR_DETAILS_CLEANUP_START_SETTING_ID =
+	"log-error-details-cleanup-start";
+
+// Matched on the JSON text from its start, since a JSON operator fails on an
+// escaped NUL or half an emoji and would stop the cleanup. Every writer puts the
+// status, its text and the response text first, in this order; anything else,
+// such as the same words in a nested or quoted text, does not match.
+const STORED_STATUS = "0|[1-5][0-9]{2}";
+const STORED_STATUS_PATTERN = `^\\s*\\{\\s*"statusCode"\\s*:\\s*(${STORED_STATUS})\\s*[,}]`;
+const STORED_CANCEL_PATTERN = `^\\s*\\{\\s*"statusCode"\\s*:\\s*(?:${STORED_STATUS})\\s*,\\s*"statusText"\\s*:\\s*"(?:[^"\\\\]|\\\\.)*"\\s*,\\s*"responseText"\\s*:\\s*"(${[...CANCEL_MESSAGES].join("|")})"\\s*[,}]`;
+
+const createdSinceErrorCleanupStart = sql`${log.createdAt} >= (SELECT ${tables.systemSetting.createdAt} FROM ${tables.systemSetting} WHERE ${tables.systemSetting.id} = ${ERROR_DETAILS_CLEANUP_START_SETTING_ID})`;
+
+// Only the status and fixed texts remain. An ordinary cancel keeps the gateway's
+// own message, which is what tells it from one with a provider failure.
+const storedStatus = sql`substring(${log.errorDetails}::text from ${STORED_STATUS_PATTERN}::text)`;
+const storedCancelMessage = sql`CASE WHEN ${log.finishReason} = 'canceled' THEN substring(${log.errorDetails}::text from ${STORED_CANCEL_PATTERN}::text) END`;
+const expiredErrorDetails = sql`CASE
+	WHEN NOT coalesce(${createdSinceErrorCleanupStart}, false) THEN ${log.errorDetails}
+	WHEN ${storedStatus} IS NOT NULL THEN json_build_object(
+		'statusCode', ${storedStatus}::int,
+		'statusText', '',
+		'responseText', coalesce(${storedCancelMessage}, ${EXPIRED_ERROR_TEXT}::text)
+	)
+END`;
+const expiredInternalErrorDetails = sql`CASE WHEN NOT coalesce(${createdSinceErrorCleanupStart}, false) THEN ${log.internalErrorDetails} END`;
 
 export function resetLogRetentionCursor(): void {
 	logRetentionCursor = null;
-	errorDetailsBackfillCursor = null;
 }
 
 export async function cleanupExpiredLogData(): Promise<void> {
@@ -1093,6 +1125,15 @@ export async function cleanupExpiredLogData(): Promise<void> {
 		) {
 			logRetentionCursor = null;
 		}
+
+		// Inserted once; its `created_at` is the start.
+		await db
+			.insert(tables.systemSetting)
+			.values({
+				id: ERROR_DETAILS_CLEANUP_START_SETTING_ID,
+				enabled: true,
+			})
+			.onConflictDoNothing();
 
 		let totalCleaned = 0;
 
@@ -1168,8 +1209,8 @@ export async function cleanupExpiredLogData(): Promise<void> {
 						gatewayContentFilterResponse: null,
 						responsesApiData: null,
 						routingMetadata: null,
-						errorDetails: null,
-						internalErrorDetails: null,
+						errorDetails: expiredErrorDetails,
+						internalErrorDetails: expiredInternalErrorDetails,
 						dataRetentionCleanedUp: true,
 					})
 					// Use `= ANY($1)` with a single array parameter instead of
@@ -1215,107 +1256,6 @@ export async function cleanupExpiredLogData(): Promise<void> {
 		if (totalCleaned > 0) {
 			logger.info(
 				`Total cleaned up verbose data from ${totalCleaned} logs (older than ${LOG_RETENTION_DAYS} days)`,
-			);
-		}
-
-		// Backfill: rows already cleaned before error details were included.
-		const backfillCursorAgeMs = errorDetailsBackfillCursor
-			? Date.now() - errorDetailsBackfillCursor.since
-			: 0;
-		if (
-			!held ||
-			errorDetailsBackfillCursor?.held !== held ||
-			backfillCursorAgeMs > LOG_RETENTION_CURSOR_MAX_AGE_MS
-		) {
-			errorDetailsBackfillCursor = null;
-		}
-
-		let hasMoreErrorDetails = true;
-		let totalErrorDetailsCleaned = 0;
-		let backfillBatches = 0;
-		while (
-			hasMoreErrorDetails &&
-			!isStopRequested() &&
-			backfillBatches < ERROR_DETAILS_BACKFILL_MAX_BATCHES_PER_RUN
-		) {
-			const batch = await db.transaction(async (tx) => {
-				await tx.execute(sql`SET LOCAL random_page_cost = 1.1`);
-
-				const cursor = errorDetailsBackfillCursor?.createdAt;
-				const recordsToClean = await tx
-					.select({
-						id: log.id,
-						createdAt: sql<string>`${log.createdAt}::text`,
-					})
-					.from(log)
-					.where(
-						and(
-							lt(log.createdAt, cutoffDate),
-							cursor
-								? sql`${log.createdAt} >= ${cursor}::timestamp`
-								: undefined,
-							sql`${log.dataRetentionCleanedUp} = true`,
-							or(
-								isNotNull(log.errorDetails),
-								isNotNull(log.internalErrorDetails),
-							),
-							excludeLegalHoldOrganizations(
-								log.organizationId,
-								heldOrganizationIds,
-							),
-							organizationNotOnLegalHold(log.organizationId),
-						),
-					)
-					.orderBy(log.createdAt)
-					.limit(CLEANUP_BATCH_SIZE)
-					.for("update", { skipLocked: true });
-
-				if (recordsToClean.length === 0) {
-					return { count: 0, last: undefined };
-				}
-
-				const idsToClean = recordsToClean.map((r) => r.id);
-				await tx
-					.update(log)
-					.set({
-						errorDetails: null,
-						internalErrorDetails: null,
-					})
-					.where(
-						and(
-							sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`,
-							organizationNotOnLegalHold(log.organizationId),
-						),
-					);
-
-				return {
-					count: recordsToClean.length,
-					last: recordsToClean[recordsToClean.length - 1].createdAt,
-				};
-			});
-
-			totalErrorDetailsCleaned += batch.count;
-			backfillBatches++;
-			if (held && batch.last) {
-				errorDetailsBackfillCursor = {
-					held,
-					createdAt: batch.last,
-					since: errorDetailsBackfillCursor?.since ?? Date.now(),
-				};
-			}
-			if (batch.count < CLEANUP_BATCH_SIZE) {
-				hasMoreErrorDetails = false;
-			}
-			if (batch.count > 0) {
-				logger.info(
-					`Cleaned up error details from ${batch.count} logs in batch`,
-				);
-			}
-		}
-
-		if (totalErrorDetailsCleaned > 0) {
-			logger.info(
-				`Total cleaned up error details from ${totalErrorDetailsCleaned} logs (older than ${LOG_RETENTION_DAYS} days)`,
 			);
 		}
 

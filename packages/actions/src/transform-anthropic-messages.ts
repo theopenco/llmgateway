@@ -478,8 +478,8 @@ export async function transformAnthropicMessages(
 			try {
 				// Try to parse as JSON to see if it's structured data
 				const parsed = JSON.parse(contentStr);
-				// If it's an object, keep it as JSON string for Anthropic
-				if (typeof parsed === "object") {
+				// Re-serializing a number can round large IDs or change its notation.
+				if (typeof parsed === "object" || typeof parsed === "number") {
 					toolResultContent = contentStr;
 				} else {
 					toolResultContent = String(parsed);
