@@ -67,6 +67,23 @@ describe("transformAnthropicMessages", () => {
 			unsigned,
 		);
 
+	it.each([
+		["1234567890123456789", "1234567890123456789"],
+		["3.10", "3.10"],
+		["1e400", "1e400"],
+		['"sunny"', "sunny"],
+		["", "No output"],
+		[null, "No output"],
+	])("converts tool output %j to Anthropic text", async (content, expected) => {
+		const result = await transformAnthropicMessages([
+			...messages.slice(0, 2),
+			{ role: "tool", tool_call_id: "call_1", content } as BaseMessage,
+		]);
+		expect(result[2]!.content).toMatchObject([
+			{ type: "tool_result", tool_use_id: "call_1", content: expected },
+		]);
+	});
+
 	it("replays unsigned thinking on tool turns when asked (DeepSeek)", async () => {
 		const [, assistant] = await transform(true);
 		expect(assistant!.content[0]).toEqual({

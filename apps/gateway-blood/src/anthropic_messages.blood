@@ -695,13 +695,14 @@ priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode, has_hal
     if !is_scalar(text) || !push_scalar(mut out, text, has_halves) { push_raw(mut out, .Some(content)) }
 }
 
-/// Whether a text could be a JSON number, boolean or string.
+/// Whether a text could be a JSON boolean or string. A number goes as it was written: read and printed again, a long id
+/// would come out rounded and `3.10` without its zero.
 priv fn is_scalar(text: [u8]) -> bool {
     let at: u64 = 0
     while at < text.len() && (text[at] == ' ' || text[at] == '\n' || text[at] == '\t' || text[at] == '\r') { at += 1 }
     if at == text.len() { return false }
     let c = text[at]
-    c == '"' || c == '-' || c == 't' || c == 'f' || (c >= '0' && c <= '9')
+    c == '"' || c == 't' || c == 'f'
 }
 
 /// Appends such a value the way TypeScript unpacks it: `String(JSON.parse(text))`. False when the
@@ -718,15 +719,8 @@ priv fn push_scalar(mut out: std.bytes.Bytes, text: [u8], has_halves: bool) -> b
         }
         return true
     }
-    if !root.is_number() && !root.is_bool() { return false }
-    out.push_byte('"')
-    if root.is_number() {
-        // Past the largest double there is only infinity.
-        if root.as_f64() is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str(if root.raw_bytes()[0] == '-' { "-Infinity" } else { "Infinity" }) }
-    } else {
-        out.push_str(if root.as_bool() ?? false { "true" } else { "false" })
-    }
-    out.push_byte('"')
+    if !root.is_bool() { return false }
+    out.push_str(if root.as_bool() ?? false { "\"true\"" } else { "\"false\"" })
     true
 }
 
