@@ -21,6 +21,9 @@ pub struct State {
     pub is_broken: bool = false,
     /// How many bytes the pictures may still have, for a host the customer named.
     room: Option<u64> = .None,
+    last_try: bool = false,
+    pub none_delivered: bool = false,
+    pub provider_tokens: u64 = 0,
     /// What the answer is billed by besides its counts.
     served_size: Option<str> = .None,
     author: Option<gateway.image_answer.SvgAuthor> = .None,
@@ -454,10 +457,10 @@ priv fn start(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
 
 priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     // Side by side they would count against each other's room in any order.
-    let most = if c.drawing.room is .Some(_) { 1 } else { AT_ONCE }
+    let most = if c.drawing.last_try || c.drawing.room is .Some(_) { 1 } else { AT_ONCE }
     loop {
         let has_room = if c.drawing.room is .Some(left) { left > 0 } else { true }
-        if c.drawing.waiting >= most || !has_room { break }
+        if c.drawing.waiting >= most || (!has_room && !c.drawing.last_try) { break }
         let .Some(url) = next_url(mut c) else { break }
         let job = gateway.drawing_fetch.Job {
             url,
@@ -465,13 +468,21 @@ priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
             timeout_ms: r.cfg.pictures.fetch_timeout_ms,
             guards: r.cfg.pictures.guards,
             most_bytes: c.drawing.room,
+            last_try: c.drawing.last_try,
             trace: .Some(gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled }),
             whose: gateway.refused_url.whose_at("chat", c.organization_id),
         }
         c.drawing.waiting += 1
         gateway.errands.send(mut r, f, .Download(job))
     }
-    if c.drawing.waiting == 0 { done(mut r, mut c, f) }
+    if c.drawing.waiting > 0 { return }
+    // Run the Images endpoint's final download attempt before billing.
+    if !c.drawing.last_try && c.inner is .Some(inner) && inner.most_images.is_some() && c.drawing.pictures.any({ url => !url.starts_with("data:") }) {
+        c.drawing.last_try = true
+        c.drawing.next = 0
+        return go_on(mut r, mut c, f)
+    }
+    done(mut r, mut c, f)
 }
 
 /// The next picture that is no data URL.
@@ -488,13 +499,40 @@ pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, mov
     if !(c.step is .Drawing) || c.drawing.waiting == 0 { return }
     c.drawing.waiting -= 1
     if c.drawing.room is .Some(left) { c.drawing.room = .Some(left.saturating_sub(outcome.size)) }
-    if outcome.at < c.drawing.pictures.len() && outcome.url is .Some(url) { c.drawing.pictures[outcome.at] = url.clone() }
+    if outcome.at < c.drawing.pictures.len() && outcome.url is .Some(url) {
+        let empty = c.inner is .Some(inner) && inner.most_images.is_some() && url.ends_with(";base64,")
+        if !empty { c.drawing.pictures[outcome.at] = url.clone() }
+    }
     go_on(mut r, mut c, f)
 }
+
+/// Only failed downloads reduce the provider's image-token count. Caps still count the whole batch.
+priv fn deduct(mut c: gateway.chat.Chat, mut usage: gateway.types.Usage, failed: u64, total: u64) {
+    let doc = gateway.chat.rows_of(std.text.from_utf8_lossy(c.attempt.body))
+    let counts = doc.root().get("usage") ?? doc.root()
+    let details = if counts.get("completion_tokens_details") is .Some(found) { found } else { counts.get("output_tokens_details") ?? counts }
+    let reasoning = usage.reasoning_tokens ?? detail(details, "reasoning_tokens") ?? 0
+    let other = reasoning.saturating_add(detail(details, "text_tokens") ?? 0)
+    let tokens = usage.image_output_tokens ?? detail(details, "image_tokens") ?? (usage.completion_tokens ?? 0).saturating_sub(other)
+    let lost = tokens.saturating_mul(failed) / total
+    c.drawing.provider_tokens = usage.total_tokens ?? (usage.prompt_tokens ?? 0).saturating_add(usage.completion_tokens ?? 0)
+    usage.image_output_tokens = .Some(tokens - lost)
+    if usage.completion_tokens is .Some(n) { usage.completion_tokens = .Some(n.saturating_sub(lost)) }
+    if usage.total_tokens is .Some(n) { usage.total_tokens = .Some(n.saturating_sub(lost)) }
+}
+
+priv fn detail(details: std.json.DocNode, key: str) -> Option<u64> { details.get(key)?.as_u64() }
 
 /// All pictures are there. The answer is billed and logged like any other.
 priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let pictures = std.mem.take(mut c.drawing.pictures)
+    let total = pictures.len()
+    let images_api = if c.inner is .Some(inner) { inner.most_images.is_some() } else { false }
+    if images_api { pictures.retain({ url => url.starts_with("data:") }) }
+    let failed = total - pictures.len()
+    if failed > 0 { c.cache.seconds = .None }
+    c.drawing.none_delivered = failed > 0 && pictures.is_empty()
+    let by_tokens = failed > 0 && r.routes[c.attempt.route].mapping.image_prices is .Some(prices) && prices.drawn.is_some()
     tell_surplus(mut r, c, pictures.len())
     let lines: str = ""
     for url in pictures {
@@ -505,6 +543,11 @@ priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     let kept = std.mem.take(mut c.drawing.reply)
     if (try kept.pop()).ok() is .Some(known) {
         let reply = known
+        if by_tokens { deduct(mut c, mut reply.usage, failed, total) }
+        if images_api && reply.pictures.any({ url => !url.starts_with("data:") }) {
+            reply.downloaded = .Some(pictures.clone())
+            reply.images = pictures.len()
+        }
         reply.pictures = []
         if !lines.is_empty() { reply.logged_images = .Some(lines) }
         c.attempt.reply = .Some(reply)
@@ -514,6 +557,7 @@ priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     let .Some(found) = std.mem.take(mut c.drawing.answer) else { return }
     let answer = found
     answer.pictures = move pictures
+    if by_tokens { deduct(mut c, mut answer.usage, failed, total) }
     let route = r.routes[c.attempt.route]
     let reply = if answer.is_passed_on {
         let raw = gateway.completion.Reply.passed_on(c.attempt.body, answer.finish_reason.clone(), answer.usage.clone(), answer.length)

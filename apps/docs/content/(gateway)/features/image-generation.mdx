@@ -76,6 +76,8 @@ Both `/v1/images/generations` and `/v1/images/edits` return a `usage` object wit
 
 `cost_details` has the same fields as `usage.cost_details` on [chat completions](#response-format).
 
+If the gateway cannot download an image from the provider, it leaves that image out of `data` and does not bill for it. If all downloads fail, the request is free.
+
 To estimate a cost before sending a request, open the model from the [models page](https://llmgateway.io/models?filters=1&imageGeneration=true). Its Pricing tab lists the price per image for the listed sizes and qualities, plus the token rates of models billed by tokens.
 
 ### GIF output

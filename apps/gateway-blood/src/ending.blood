@@ -247,7 +247,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
         tool_text: called,
         image_tokens: if streamed && !early { gateway.google.image_tokens(c.attempt.stream.google.image_bytes) } else { 0 },
         ending: if !streamed || early { .Whole } else { gateway.stream.ending(c.attempt.stream) },
-        retain: retains(c),
+        retain: retains(c) && !c.drawing.none_delivered,
         terms,
         // The other APIs' readers leave a total out when TypeScript does.
         sums_total: r.routes[route].mapping.heard() is .OpenAi && traits.sums_total_tokens,
@@ -274,7 +274,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
         settled.usage.reasoning_tokens = reply.reasoning_tokens
     }
     let is_unbilled = !c.attempt.canceled && c.attempt.verdict is .Some(verdict) && verdict.unbilled
-    if is_unbilled || c.is_sponsored { gateway.costs.waive(mut settled.costs) }
+    if is_unbilled || c.is_sponsored || c.drawing.none_delivered { gateway.costs.waive(mut settled.costs) }
     c.bill.settled = .Some(settled)
 }
 
@@ -472,9 +472,10 @@ priv fn unbilled(c: gateway.chat.Chat, id: str) -> Option<Vec<str>> {
     gateway.sessions.unbilled_command(c, id, settled.costs.total ?? 0.0)
 }
 
-/// The tokens in the log row.
+/// The provider spent the tokens of failed downloads too.
 priv fn total_tokens(c: gateway.chat.Chat) -> f64 {
     let .Some(settled) = c.bill.settled else { return 0.0 }
+    if c.drawing.provider_tokens > 0 { return c.drawing.provider_tokens.to_f64() }
     if settled.usage.total_tokens is .Some(total) && total > 0 { return total.to_f64() }
     (settled.usage.prompt_tokens ?? 0).to_f64() + (settled.usage.completion_tokens ?? 0).to_f64()
 }

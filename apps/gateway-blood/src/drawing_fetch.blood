@@ -13,6 +13,7 @@ pub struct Job {
     /// The room there is for it. A customer's own server picks the URLs of its answer, and with them how much lands in
     /// the memory all requests share.
     pub most_bytes: Option<u64> = .None,
+    pub last_try: bool = false,
     /// The trace of the chat, and whose it is.
     pub trace: Option<gateway.trace.Trace> = .None,
     pub whose: gateway.refused_url.Whose = gateway.refused_url.Whose {},
@@ -38,6 +39,15 @@ priv enum Try {
 
 pub fn run(mut d: gateway.desk.Desk, job: Job) -> Outcome needs { gateway.desk.Host } fails { gateway.desk.Left } {
     d.whose = job.whose.clone()
+    if job.last_try {
+        let guard: gateway.desk.Guard = if job.guards { .Content } else { .Provider }
+        let limits = gateway.contents.Limits { plan: "", is_production: false }
+        let picture = gateway.contents_fetch.fetch(mut d, job.url, limits, job.timeout_ms, guard, job.trace.clone()) catch {
+            gateway.desk.Left {} => fail gateway.desk.Left {},
+            _ => return Outcome { at: job.at },
+        }
+        return Outcome { at: job.at, url: .Some(data_url(picture)) }
+    }
     let tries: u64 = 0
     loop {
         tries += 1

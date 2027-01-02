@@ -496,11 +496,15 @@ export async function recordProviderKeyUsageById(
  * and against its provider key's own caps. Cached responses never reached the
  * provider, so they count against neither.
  */
-async function recordRateLimitUsage(logData: LogInsertData): Promise<void> {
+async function recordRateLimitUsage(
+	logData: LogInsertData,
+	providerTokens?: number,
+): Promise<void> {
 	if (logData.cached) {
 		return;
 	}
 	const tokens =
+		providerTokens ||
 		Number(logData.totalTokens ?? 0) ||
 		Number(logData.promptTokens ?? 0) + Number(logData.completionTokens ?? 0);
 
@@ -549,7 +553,10 @@ export function inferenceLocationOfUsedModel(
 
 export async function insertLog(
 	logData: LogInsertData,
-	options?: { retentionLevel?: "retain" | "none" | null },
+	options?: {
+		retentionLevel?: "retain" | "none" | null;
+		providerTokens?: number;
+	},
 ): Promise<unknown> {
 	// Fail closed on retention: unless the organization is explicitly known to
 	// retain data, strip the request/response payload fields here — before the
@@ -688,7 +695,7 @@ export async function insertLog(
 		recordSpend(logData.organizationId, organizationBilledCost(logData)),
 		holdWalletCost(logData, id),
 	]);
-	await recordRateLimitUsage(logData);
+	await recordRateLimitUsage(logData, options?.providerTokens);
 
 	// A stable id makes the worker's insert idempotent: a retried or redelivered
 	// message hits ON CONFLICT (id) DO NOTHING instead of billing twice.
