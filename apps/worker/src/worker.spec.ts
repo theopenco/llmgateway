@@ -9,6 +9,9 @@ import {
 } from "vitest";
 
 import { db, eq, inArray, sql, tables } from "@llmgateway/db";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
+import { EXPIRED_ERROR_TEXT } from "@llmgateway/shared/log-retention";
+import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "@llmgateway/shared/provider-errors";
 
 import {
 	acquireLease,
@@ -1039,17 +1042,24 @@ describe("worker", () => {
 				const ageMs = days * DAY_MS;
 				return new Date(Date.now() - ageMs);
 			};
+			const PRIVATE = "invented-private-text";
 			const errorDetails = {
-				statusCode: 400,
-				statusText: "Bad Request",
-				responseText: "text from the provider",
+				statusCode: 429,
+				statusText: PRIVATE,
+				responseText: `{"statusCode":401,"error":"${PRIVATE}"}`,
+				cause: PRIVATE,
 			};
-			const internalErrorDetails = {
-				...errorDetails,
-				responseText: "text from the platform",
-			};
+			const internalErrorDetails = { ...errorDetails, statusCode: 418 };
 			const KEPT = { errorDetails, internalErrorDetails };
-			const CLEARED = { errorDetails: null, internalErrorDetails: null };
+			const expired = (
+				statusCode: number,
+				responseText = EXPIRED_ERROR_TEXT,
+			) => ({ statusCode, statusText: "", responseText });
+			const CLEARED = {
+				errorDetails: expired(429),
+				internalErrorDetails: null,
+			};
+			const PAYLOAD_CLEARED = { content: null, cleaned: true };
 
 			const insertOrg = async (id: string, legalHoldUntil?: Date) => {
 				await db.insert(tables.organization).values({
@@ -1079,7 +1089,7 @@ describe("worker", () => {
 					responseSize: 100,
 					content: "response content",
 					hasError: true,
-					errorCategory: "upstream",
+					errorCategory: "rate_limit",
 					finishReason: "upstream_error",
 					unifiedFinishReason: "upstream_error",
 					...KEPT,
@@ -1088,11 +1098,21 @@ describe("worker", () => {
 					...overrides,
 				});
 			};
-			const startErrorCleanupAt = async (start: Date) => {
+			const moveLog = async (id: string, microseconds: number) => {
+				await db
+					.update(tables.log)
+					.set({
+						createdAt: sql`${tables.log.createdAt} + ${microseconds} * interval '1 microsecond'`,
+					})
+					.where(eq(tables.log.id, id));
+			};
+			const startErrorCleanupAt = async (createdAt: Date) => {
 				await db.insert(tables.systemSetting).values({
 					id: ERROR_DETAILS_CLEANUP_START_SETTING_ID,
 					enabled: true,
-					value: start.toISOString(),
+					createdAt,
+					// Never read, so a broken one changes nothing.
+					value: "-infinity, not a date",
 				});
 			};
 			const readStart = async () =>
@@ -1117,6 +1137,13 @@ describe("worker", () => {
 					.from(tables.log);
 				return Object.fromEntries(rows.map((row) => [row.id, row]));
 			};
+			const readAsCustomer = async (id: string) => {
+				const [row] = await db
+					.select()
+					.from(tables.log)
+					.where(eq(tables.log.id, id));
+				return toCustomerLog(row);
+			};
 
 			beforeEach(async () => {
 				process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
@@ -1135,14 +1162,10 @@ describe("worker", () => {
 				await cleanupExpiredLogData();
 
 				const start = await readStart();
-				const startedAt = new Date(`${start?.value}Z`).getTime();
-				expect(Math.abs(Date.now() - startedAt)).toBeLessThan(60_000);
+				const sinceStart = Date.now() - start!.createdAt.getTime();
+				expect(Math.abs(sinceStart)).toBeLessThan(60_000);
 				const logs = await readLogs();
-				expect(logs.pending).toMatchObject({
-					...KEPT,
-					content: null,
-					cleaned: true,
-				});
+				expect(logs.pending).toMatchObject({ ...PAYLOAD_CLEARED, ...KEPT });
 				expect(logs.cleaned).toEqual(before.cleaned);
 				expect(logs.recent).toEqual(before.recent);
 
@@ -1158,12 +1181,14 @@ describe("worker", () => {
 				expect(await readStart()).toBeUndefined();
 			});
 
-			test("clears them only on expired logs created since the start", async () => {
+			test("keeps only the status of expired logs created since the start", async () => {
 				const start = daysAgo(40);
 				await startErrorCleanupAt(start);
-				await insertLog("before", new Date(start.getTime() - 1));
+				await insertLog("before", start);
+				await moveLog("before", -1);
 				await insertLog("at", start);
-				await insertLog("after", new Date(start.getTime() + 1));
+				await insertLog("after", start);
+				await moveLog("after", 1);
 				await insertLog("unexpired", daysAgo(29));
 				const cleaned = { content: null, dataRetentionCleanedUp: true };
 				await insertLog("cleaned-before", daysAgo(50), cleaned);
@@ -1173,12 +1198,11 @@ describe("worker", () => {
 				await cleanupExpiredLogData();
 
 				const logs = await readLogs();
-				const payloadCleared = { content: null, cleaned: true };
-				expect(logs.before).toMatchObject({ ...payloadCleared, ...KEPT });
+				expect(logs.before).toMatchObject({ ...PAYLOAD_CLEARED, ...KEPT });
 				for (const id of ["at", "after"]) {
 					expect(logs[id]).toEqual({
 						...before[id],
-						...payloadCleared,
+						...PAYLOAD_CLEARED,
 						...CLEARED,
 						version: logs[id].version,
 					});
@@ -1211,15 +1235,107 @@ describe("worker", () => {
 				await cleanupExpiredLogData();
 
 				const logs = await readLogs();
-				const payloadCleared = { content: null, cleaned: true };
 				expect(logs["held-before"]).toMatchObject({
-					...payloadCleared,
+					...PAYLOAD_CLEARED,
 					...KEPT,
 				});
 				expect(logs["held-after"]).toMatchObject({
-					...payloadCleared,
+					...PAYLOAD_CLEARED,
 					...CLEARED,
 				});
+			});
+
+			test("keeps a valid public status and nothing else", async () => {
+				await startErrorCleanupAt(daysAgo(40));
+				const quoted =
+					'"statusCode":500,"responseText":"This operation was aborted"';
+				const cases: [string, unknown, number | null][] = [
+					["timeout", { ...errorDetails, statusCode: 0 }, 0],
+					["nul", { ...errorDetails, responseText: "a\u0000b" }, 429],
+					["half-emoji", { ...errorDetails, responseText: "a\ud83d" }, 429],
+					["marker", { ...errorDetails, customerText: "neutral" }, 429],
+					["quoted", { statusCode: 400, statusText: quoted }, 400],
+					["none", null, null],
+					["missing", { responseText: quoted }, null],
+					["nested", { cause: { statusCode: 500 } }, null],
+					["text", { ...errorDetails, statusCode: "429" }, null],
+					["negative", { ...errorDetails, statusCode: -1 }, null],
+					["fraction", { ...errorDetails, statusCode: 429.5 }, null],
+					["huge", { ...errorDetails, statusCode: 99_999_999_999 }, null],
+				];
+				for (const [id, details] of cases) {
+					await insertLog(id, daysAgo(35), {
+						errorDetails: details as typeof errorDetails,
+					});
+				}
+
+				await cleanupExpiredLogData();
+
+				const logs = await readLogs();
+				for (const [id, , status] of cases) {
+					expect(logs[id], id).toMatchObject({
+						...PAYLOAD_CLEARED,
+						errorDetails: status === null ? null : expired(status),
+						internalErrorDetails: null,
+					});
+				}
+			});
+
+			test("customers read the same kind of error with the same status", async () => {
+				await startErrorCleanupAt(daysAgo(40));
+				const cancelText = "Speech request canceled";
+				const cancel = {
+					finishReason: "canceled",
+					unifiedFinishReason: "canceled",
+					canceled: true,
+				};
+				const ordinary = {
+					...cancel,
+					errorDetails: {
+						statusCode: 499,
+						statusText: "canceled",
+						responseText: cancelText,
+					},
+				};
+				const own = { usedMode: "api-keys", mode: "api-keys" } as const;
+				const refused = {
+					finishReason: "client_error",
+					unifiedFinishReason: "client_error",
+					errorDetails: { ...errorDetails, statusCode: 400 },
+				};
+				const neutral = {
+					statusCode: 502,
+					statusText: "Bad Gateway",
+					responseText: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				};
+				const cases = {
+					failure: [{}, neutral],
+					"failed-cancel": [cancel, neutral],
+					cancel: [ordinary, expired(499, cancelText)],
+					"cancel-without-details": [
+						{ ...cancel, hasError: false, errorDetails: null },
+						null,
+					],
+					refused: [refused, expired(400)],
+					"own-failure": [own, expired(429)],
+					"own-failed-cancel": [{ ...cancel, ...own }, expired(429)],
+					"own-cancel": [{ ...ordinary, ...own }, expired(499, cancelText)],
+				} as const;
+				const before = new Map<string, number | undefined>();
+				for (const [id, [overrides]] of Object.entries(cases)) {
+					await insertLog(id, daysAgo(35), overrides);
+					const shown = await readAsCustomer(id);
+					before.set(id, shown.errorDetails?.statusCode);
+				}
+
+				await cleanupExpiredLogData();
+
+				for (const [id, [, details]] of Object.entries(cases)) {
+					const shown = await readAsCustomer(id);
+					expect(shown.dataRetentionCleanedUp).toBe(true);
+					expect(shown.errorDetails, id).toEqual(details);
+					expect(shown.errorDetails?.statusCode, id).toBe(before.get(id));
+				}
 			});
 		});
 	});

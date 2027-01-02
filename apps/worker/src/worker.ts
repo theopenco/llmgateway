@@ -87,7 +87,9 @@ import {
 	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import { botQueue } from "@llmgateway/shared/channel-bots";
+import { CANCEL_MESSAGES } from "@llmgateway/shared/customer-log";
 import {
+	EXPIRED_ERROR_TEXT,
 	getLogRetentionCutoff,
 	LOG_RETENTION_DAYS,
 } from "@llmgateway/shared/log-retention";
@@ -1052,19 +1054,40 @@ let logRetentionCursor: {
 const LOG_RETENTION_CURSOR_MAX_AGE_MS = 60 * 60 * 1000;
 
 /**
- * `system_setting` row holding when the cleanup first ran with error details
- * included. Logs created before it keep theirs for good, whatever state they are
- * in, so never move it to an earlier time. Without a value none are cleared.
+ * `system_setting` row whose `created_at` is when the cleanup first ran with
+ * error details included; its other columns are not read. Logs created before it
+ * keep their details for good, whatever state they are in, so never delete the
+ * row or move it back. Without it no details are cleared.
+ *
+ * Both `created_at` columns are filled by Postgres (`now()`, the start of the
+ * inserting transaction) and hold no time zone, so they compare correctly only
+ * while every session uses the same one, UTC.
  */
 export const ERROR_DETAILS_CLEANUP_START_SETTING_ID =
 	"log-error-details-cleanup-start";
 
-/** Null on a log created since that start, the stored value on an older one. */
-function clearedSinceStart(
-	column: typeof log.errorDetails | typeof log.internalErrorDetails,
-) {
-	return sql`CASE WHEN ${log.createdAt} >= (SELECT ${tables.systemSetting.value}::timestamp FROM ${tables.systemSetting} WHERE ${tables.systemSetting.id} = ${ERROR_DETAILS_CLEANUP_START_SETTING_ID}) THEN NULL ELSE ${column} END`;
-}
+// Matched on the JSON text, since a JSON operator fails on an escaped NUL or half
+// an emoji and would stop the cleanup. Every writer puts the status first, and
+// quotes inside a stored text are escaped, so only the real keys match.
+const STORED_STATUS_PATTERN =
+	'^\\s*\\{\\s*"statusCode"\\s*:\\s*(0|[1-9][0-9]{2})\\s*[,}]';
+const STORED_CANCEL_PATTERN = `"responseText"\\s*:\\s*"(${[...CANCEL_MESSAGES].join("|")})"`;
+
+const createdSinceErrorCleanupStart = sql`${log.createdAt} >= (SELECT ${tables.systemSetting.createdAt} FROM ${tables.systemSetting} WHERE ${tables.systemSetting.id} = ${ERROR_DETAILS_CLEANUP_START_SETTING_ID})`;
+
+// Only the status and fixed texts remain. An ordinary cancel keeps the gateway's
+// own message, which is what tells it from one with a provider failure.
+const storedStatus = sql`substring(${log.errorDetails}::text from ${STORED_STATUS_PATTERN}::text)`;
+const storedCancelMessage = sql`CASE WHEN ${log.finishReason} = 'canceled' THEN substring(${log.errorDetails}::text from ${STORED_CANCEL_PATTERN}::text) END`;
+const expiredErrorDetails = sql`CASE
+	WHEN NOT coalesce(${createdSinceErrorCleanupStart}, false) THEN ${log.errorDetails}
+	WHEN ${storedStatus} IS NOT NULL THEN json_build_object(
+		'statusCode', ${storedStatus}::int,
+		'statusText', '',
+		'responseText', coalesce(${storedCancelMessage}, ${EXPIRED_ERROR_TEXT}::text)
+	)
+END`;
+const expiredInternalErrorDetails = sql`CASE WHEN NOT coalesce(${createdSinceErrorCleanupStart}, false) THEN ${log.internalErrorDetails} END`;
 
 export function resetLogRetentionCursor(): void {
 	logRetentionCursor = null;
@@ -1102,13 +1125,12 @@ export async function cleanupExpiredLogData(): Promise<void> {
 			logRetentionCursor = null;
 		}
 
-		// Recorded once. The database clock also sets `log.created_at`.
+		// Inserted once; its `created_at` is the start.
 		await db
 			.insert(tables.systemSetting)
 			.values({
 				id: ERROR_DETAILS_CLEANUP_START_SETTING_ID,
 				enabled: true,
-				value: sql`localtimestamp::text`,
 			})
 			.onConflictDoNothing();
 
@@ -1186,8 +1208,8 @@ export async function cleanupExpiredLogData(): Promise<void> {
 						gatewayContentFilterResponse: null,
 						responsesApiData: null,
 						routingMetadata: null,
-						errorDetails: clearedSinceStart(log.errorDetails),
-						internalErrorDetails: clearedSinceStart(log.internalErrorDetails),
+						errorDetails: expiredErrorDetails,
+						internalErrorDetails: expiredInternalErrorDetails,
 						dataRetentionCleanedUp: true,
 					})
 					// Use `= ANY($1)` with a single array parameter instead of
