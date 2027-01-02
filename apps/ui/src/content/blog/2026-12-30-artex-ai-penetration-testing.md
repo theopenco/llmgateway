@@ -6,6 +6,11 @@ updatedAt: "2027-01-02"
 title: "AI Penetration Testing With Artex at LLM Gateway"
 summary: "We tried AI penetration testing with Artex and DeepSeek through LLM Gateway. Here’s what the agents checked, what they reported and why two low-severity observations are still unverified."
 categories: ["Engineering"]
+faqs:
+  - question: "Did Artex confirm any vulnerabilities in LLM Gateway?"
+    answer: "No. It rated two observations low severity. Neither has been independently verified."
+  - question: "Did the review cover signed-in users?"
+    answer: "No. The completed run covered the public API and website without signing in."
 ---
 
 [Artex](https://github.com/BaaRai/ARTEX) is an open-source, self-hosted tool for AI penetration testing. What interested us was a question we often have about an automated security report: can we see what the software actually returned, or do we have to take the model’s word for it?
@@ -41,3 +46,7 @@ For our two observations, the open question is whether the information should ha
 3. **Record the decision.** Ask the system owner what behavior was intended and document the impact before calling it a vulnerability. If a change is needed, track the fix and its rollout separately.
 
 If you find a security issue in LLM Gateway, please [report it privately](https://github.com/theopenco/llmgateway/security/advisories/new).
+
+- [Create an LLM Gateway account](https://llmgateway.io/signup)
+- [Read the LLM Gateway documentation](https://docs.llmgateway.io/)
+- [Learn how to rotate API keys](/blog/api-key-rotation)
