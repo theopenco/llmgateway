@@ -3,7 +3,7 @@ import { Suspense } from "react";
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { AllModels } from "@/components/models/all-models";
-import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { fetchDirectoryProviders, fetchModels } from "@/lib/fetch-models";
 
 export const metadata = {
 	title: "Text-to-Image Models - AI Image Generation",
@@ -20,7 +20,7 @@ export const metadata = {
 export default async function TextToImageModelsPage() {
 	const [models, providers] = await Promise.all([
 		fetchModels(),
-		fetchProviders(),
+		fetchDirectoryProviders(),
 	]);
 
 	return (

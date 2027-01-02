@@ -4,6 +4,7 @@ import { getVirtualModelTarget } from "@llmgateway/models";
 import {
 	fetchModelsFromApi,
 	fetchProvidersFromApi,
+	toDirectoryProviders,
 } from "@llmgateway/shared/components";
 
 import { getConfig } from "./config-server";
@@ -51,6 +52,10 @@ export const fetchProviders = cache(async (): Promise<ApiProvider[]> => {
 	const config = getConfig();
 	return await fetchProvidersFromApi(config.apiBackendUrl);
 });
+
+export const fetchDirectoryProviders = cache(async (): Promise<ApiProvider[]> =>
+	toDirectoryProviders(await fetchProviders()),
+);
 
 export interface PublicAppsData {
 	apps: {

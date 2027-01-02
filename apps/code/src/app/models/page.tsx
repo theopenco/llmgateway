@@ -14,6 +14,7 @@ import {
 import {
 	fetchModelsFromApi,
 	fetchProvidersFromApi,
+	toDirectoryProviders,
 } from "@llmgateway/shared/components";
 
 import type { Metadata } from "next";
@@ -76,7 +77,7 @@ export default async function DevPassModelsPage() {
 				<DevPassModelsDirectory
 					uiUrl={config.uiUrl}
 					models={codingModels}
-					providers={providers}
+					providers={toDirectoryProviders(providers)}
 					title="Coding models on DevPass"
 					description="The coding models on your DevPass plan — filter by pricing tier to see exactly which models count against the weekly premium allowance and which don't."
 					seoContent={
