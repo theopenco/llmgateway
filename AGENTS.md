@@ -129,3 +129,7 @@ Never ask for or echo API keys or OAuth secrets. Keys for local e2e, demos or be
 ## License
 
 Core functionality is AGPLv3 ([LICENSE](LICENSE)); commercial features in `ee/` require an Enterprise license ([ee/LICENSE](ee/LICENSE)). For enterprise licensing, contact contact@llmgateway.io.
+
+## No documentation files
+
+Do not write documentation `.md` files: no design notes, plans, runbooks, architecture write-ups, feature READMEs or `docs/*.md`. They go out of date and nobody maintains them. Put what a reader must know in the code as a short comment, in a test, or in the pull request description. This file, skills and the product's published docs site are not meant.
