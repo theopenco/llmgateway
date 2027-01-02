@@ -1051,6 +1051,21 @@ let logRetentionCursor: {
 } | null = null;
 const LOG_RETENTION_CURSOR_MAX_AGE_MS = 60 * 60 * 1000;
 
+/**
+ * `system_setting` row holding when the cleanup first ran with error details
+ * included. Logs created before it keep theirs for good, whatever state they are
+ * in, so never move it to an earlier time. Without a value none are cleared.
+ */
+export const ERROR_DETAILS_CLEANUP_START_SETTING_ID =
+	"log-error-details-cleanup-start";
+
+/** Null on a log created since that start, the stored value on an older one. */
+function clearedSinceStart(
+	column: typeof log.errorDetails | typeof log.internalErrorDetails,
+) {
+	return sql`CASE WHEN ${log.createdAt} >= (SELECT ${tables.systemSetting.value}::timestamp FROM ${tables.systemSetting} WHERE ${tables.systemSetting.id} = ${ERROR_DETAILS_CLEANUP_START_SETTING_ID}) THEN NULL ELSE ${column} END`;
+}
+
 export function resetLogRetentionCursor(): void {
 	logRetentionCursor = null;
 }
@@ -1086,6 +1101,16 @@ export async function cleanupExpiredLogData(): Promise<void> {
 		) {
 			logRetentionCursor = null;
 		}
+
+		// Recorded once. The database clock also sets `log.created_at`.
+		await db
+			.insert(tables.systemSetting)
+			.values({
+				id: ERROR_DETAILS_CLEANUP_START_SETTING_ID,
+				enabled: true,
+				value: sql`localtimestamp::text`,
+			})
+			.onConflictDoNothing();
 
 		let totalCleaned = 0;
 
@@ -1161,6 +1186,8 @@ export async function cleanupExpiredLogData(): Promise<void> {
 						gatewayContentFilterResponse: null,
 						responsesApiData: null,
 						routingMetadata: null,
+						errorDetails: clearedSinceStart(log.errorDetails),
+						internalErrorDetails: clearedSinceStart(log.internalErrorDetails),
 						dataRetentionCleanedUp: true,
 					})
 					// Use `= ANY($1)` with a single array parameter instead of

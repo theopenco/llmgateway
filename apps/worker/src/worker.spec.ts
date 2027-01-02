@@ -8,7 +8,7 @@ import {
 	vi,
 } from "vitest";
 
-import { db, eq, inArray, tables } from "@llmgateway/db";
+import { db, eq, inArray, sql, tables } from "@llmgateway/db";
 
 import {
 	acquireLease,
@@ -20,6 +20,7 @@ import {
 	resetLogRetentionCursor,
 	touchLease,
 	enforceRetentionPlanGating,
+	ERROR_DETAILS_CLEANUP_START_SETTING_ID,
 	LeaseLostError,
 } from "./worker.js";
 
@@ -114,6 +115,11 @@ describe("worker", () => {
 		await db
 			.delete(tables.lock)
 			.where(inArray(tables.lock.key, retentionTestIds.lockKeys));
+		await db
+			.delete(tables.systemSetting)
+			.where(
+				eq(tables.systemSetting.id, ERROR_DETAILS_CLEANUP_START_SETTING_ID),
+			);
 	};
 
 	beforeEach(async () => {
@@ -1025,6 +1031,196 @@ describe("worker", () => {
 				where: { id: { eq: "retention-held-log" } },
 			});
 			expect(stillHeld?.content).toBe("response content");
+		});
+
+		describe("error details", () => {
+			const DAY_MS = 24 * 60 * 60 * 1000;
+			const daysAgo = (days: number) => {
+				const ageMs = days * DAY_MS;
+				return new Date(Date.now() - ageMs);
+			};
+			const errorDetails = {
+				statusCode: 400,
+				statusText: "Bad Request",
+				responseText: "text from the provider",
+			};
+			const internalErrorDetails = {
+				...errorDetails,
+				responseText: "text from the platform",
+			};
+			const KEPT = { errorDetails, internalErrorDetails };
+			const CLEARED = { errorDetails: null, internalErrorDetails: null };
+
+			const insertOrg = async (id: string, legalHoldUntil?: Date) => {
+				await db.insert(tables.organization).values({
+					id,
+					name: id,
+					billingEmail: "errors@example.com",
+					legalHoldUntil,
+				});
+			};
+			const insertLog = async (
+				id: string,
+				createdAt: Date,
+				overrides: Partial<typeof tables.log.$inferInsert> = {},
+			) => {
+				await db.insert(tables.log).values({
+					id,
+					requestId: id,
+					createdAt,
+					updatedAt: createdAt,
+					organizationId: "errors-org",
+					projectId: "errors-project",
+					apiKeyId: "errors-key",
+					duration: 100,
+					requestedModel: "openai/gpt-4o-mini",
+					usedModel: "gpt-4o-mini",
+					usedProvider: "openai",
+					responseSize: 100,
+					content: "response content",
+					hasError: true,
+					errorCategory: "upstream",
+					finishReason: "upstream_error",
+					unifiedFinishReason: "upstream_error",
+					...KEPT,
+					mode: "credits",
+					usedMode: "credits",
+					...overrides,
+				});
+			};
+			const startErrorCleanupAt = async (start: Date) => {
+				await db.insert(tables.systemSetting).values({
+					id: ERROR_DETAILS_CLEANUP_START_SETTING_ID,
+					enabled: true,
+					value: start.toISOString(),
+				});
+			};
+			const readStart = async () =>
+				await db.query.systemSetting.findFirst({
+					where: { id: { eq: ERROR_DETAILS_CLEANUP_START_SETTING_ID } },
+				});
+			const readLogs = async () => {
+				const rows = await db
+					.select({
+						id: tables.log.id,
+						content: tables.log.content,
+						errorDetails: tables.log.errorDetails,
+						internalErrorDetails: tables.log.internalErrorDetails,
+						cleaned: tables.log.dataRetentionCleanedUp,
+						hasError: tables.log.hasError,
+						errorCategory: tables.log.errorCategory,
+						finishReason: tables.log.finishReason,
+						unifiedFinishReason: tables.log.unifiedFinishReason,
+						// Changes whenever the row is written.
+						version: sql<string>`${tables.log}.xmin::text`,
+					})
+					.from(tables.log);
+				return Object.fromEntries(rows.map((row) => [row.id, row]));
+			};
+
+			beforeEach(async () => {
+				process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+				await insertOrg("errors-org");
+			});
+
+			test("records the start once and keeps them on every earlier log", async () => {
+				await insertLog("pending", daysAgo(31));
+				await insertLog("cleaned", daysAgo(60), {
+					content: null,
+					dataRetentionCleanedUp: true,
+				});
+				await insertLog("recent", daysAgo(1));
+				const before = await readLogs();
+
+				await cleanupExpiredLogData();
+
+				const start = await readStart();
+				const startedAt = new Date(`${start?.value}Z`).getTime();
+				expect(Math.abs(Date.now() - startedAt)).toBeLessThan(60_000);
+				const logs = await readLogs();
+				expect(logs.pending).toMatchObject({
+					...KEPT,
+					content: null,
+					cleaned: true,
+				});
+				expect(logs.cleaned).toEqual(before.cleaned);
+				expect(logs.recent).toEqual(before.recent);
+
+				resetLogRetentionCursor();
+				await cleanupExpiredLogData();
+				expect(await readStart()).toEqual(start);
+				expect(await readLogs()).toEqual(logs);
+			});
+
+			test("does not record a start while the cleanup is disabled", async () => {
+				process.env.ENABLE_DATA_RETENTION_CLEANUP = "false";
+				await cleanupExpiredLogData();
+				expect(await readStart()).toBeUndefined();
+			});
+
+			test("clears them only on expired logs created since the start", async () => {
+				const start = daysAgo(40);
+				await startErrorCleanupAt(start);
+				await insertLog("before", new Date(start.getTime() - 1));
+				await insertLog("at", start);
+				await insertLog("after", new Date(start.getTime() + 1));
+				await insertLog("unexpired", daysAgo(29));
+				const cleaned = { content: null, dataRetentionCleanedUp: true };
+				await insertLog("cleaned-before", daysAgo(50), cleaned);
+				await insertLog("cleaned-after", daysAgo(35), cleaned);
+				const before = await readLogs();
+
+				await cleanupExpiredLogData();
+
+				const logs = await readLogs();
+				const payloadCleared = { content: null, cleaned: true };
+				expect(logs.before).toMatchObject({ ...payloadCleared, ...KEPT });
+				for (const id of ["at", "after"]) {
+					expect(logs[id]).toEqual({
+						...before[id],
+						...payloadCleared,
+						...CLEARED,
+						version: logs[id].version,
+					});
+				}
+				for (const id of ["unexpired", "cleaned-before", "cleaned-after"]) {
+					expect(logs[id]).toEqual(before[id]);
+				}
+
+				resetLogRetentionCursor();
+				await cleanupExpiredLogData();
+				expect(await readLogs()).toEqual(logs);
+			});
+
+			test("keeps both on hold, and the earlier log's after release", async () => {
+				const start = daysAgo(40);
+				await startErrorCleanupAt(start);
+				await insertOrg("errors-held-org", new Date(Date.now() + DAY_MS));
+				const held = { organizationId: "errors-held-org" };
+				await insertLog("held-before", daysAgo(41), held);
+				await insertLog("held-after", daysAgo(39), held);
+				const before = await readLogs();
+
+				await cleanupExpiredLogData();
+				expect(await readLogs()).toEqual(before);
+
+				await db
+					.update(tables.organization)
+					.set({ legalHoldUntil: null })
+					.where(eq(tables.organization.id, "errors-held-org"));
+				await cleanupExpiredLogData();
+
+				const logs = await readLogs();
+				const payloadCleared = { content: null, cleaned: true };
+				expect(logs["held-before"]).toMatchObject({
+					...payloadCleared,
+					...KEPT,
+				});
+				expect(logs["held-after"]).toMatchObject({
+					...payloadCleared,
+					...CLEARED,
+				});
+			});
 		});
 	});
 
