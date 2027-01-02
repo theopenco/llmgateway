@@ -1,6 +1,7 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
+import { requireApiKeyMemberAccess } from "@/lib/api-key-access.js";
 import { getMcpUsage, getMcpUsageBreakdown } from "@/lib/mcp-usage.js";
 import { userHasProjectAccess } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -15,10 +16,7 @@ import {
 } from "@llmgateway/shared";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
-import {
-	getClientIpFromRequest,
-	isIpAllowedByIamRules,
-} from "@llmgateway/shared/client-ip";
+import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { z } from "zod";
@@ -62,15 +60,13 @@ mcp.use("*", async (c, next) => {
 		});
 	}
 	const [member, user] = await Promise.all([
-		db.query.userOrganization.findFirst({
-			where: { userId: key.createdBy, organizationId: organization.id },
-		}),
+		requireApiKeyMemberAccess(key, organization.id, getClientIpFromRequest(c)),
 		db.query.user.findFirst({
 			where: { id: key.createdBy },
 			columns: { id: true, name: true, status: true, blockReason: true },
 		}),
 	]);
-	if (!member || !user) {
+	if (!user) {
 		throw new HTTPException(403, {
 			message: "Organization membership required.",
 		});
@@ -80,27 +76,6 @@ mcp.use("*", async (c, next) => {
 		throw new HTTPException(403, {
 			message: accountBlockMessage(user.blockReason),
 		});
-	}
-	const clientIp = getClientIpFromRequest(c);
-	const ruleGroups = await Promise.all([
-		member.role === "developer" && member.teamId
-			? db.query.organizationTeamIamRule.findMany({
-					where: { teamId: member.teamId, status: "active" },
-				})
-			: Promise.resolve([]),
-		db.query.userIamRule.findMany({
-			where: { userOrganizationId: member.id, status: "active" },
-		}),
-		db.query.apiKeyIamRule.findMany({
-			where: { apiKeyId: key.id, status: "active" },
-		}),
-	]);
-	for (const rules of ruleGroups) {
-		if (!isIpAllowedByIamRules(rules, clientIp)) {
-			throw new HTTPException(403, {
-				message: "Access denied by an IP restriction",
-			});
-		}
 	}
 
 	const period = getApiKeyCurrentPeriodState(key);

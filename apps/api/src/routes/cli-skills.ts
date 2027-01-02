@@ -1,6 +1,7 @@
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
+import { requireApiKeyMemberAccess } from "@/lib/api-key-access.js";
 import {
 	organizationSkillSchema,
 	serializeOrganizationSkill,
@@ -14,6 +15,7 @@ import { createRoute } from "@/utils/create-route.js";
 
 import { db } from "@llmgateway/db";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
+import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 export const cliSkills = new OpenAPIHono<{
@@ -83,6 +85,11 @@ cliSkills.use("/*", async (c, next) => {
 			message: "Organization skills are not included in your enterprise plan",
 		});
 	}
+	await requireApiKeyMemberAccess(
+		key,
+		organization.id,
+		getClientIpFromRequest(c),
+	);
 	c.set("skillOrganizationId", organization.id);
 	await next();
 });

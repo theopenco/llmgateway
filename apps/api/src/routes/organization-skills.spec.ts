@@ -5,6 +5,7 @@ import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import { getClientIpHeaderName } from "@llmgateway/shared/client-ip";
 
 const organizationId = "skill-test-org";
 const otherOrganizationId = "skill-other-org";
@@ -71,9 +72,12 @@ describe("organization skills", () => {
 			body: body === undefined ? undefined : JSON.stringify(body),
 		});
 	}
-	function cli(path = "", credential = token) {
+	function cli(path = "", credential = token, ip?: string) {
 		return app.request(`/v1/skills${path}`, {
-			headers: { Authorization: `Bearer ${credential}` },
+			headers: {
+				Authorization: `Bearer ${credential}`,
+				...(ip && { [getClientIpHeaderName()]: ip }),
+			},
 		});
 	}
 	async function createSkill() {
@@ -81,6 +85,47 @@ describe("organization skills", () => {
 		expect(response.status).toBe(201);
 		return (await response.json()).skill as { id: string; name: string };
 	}
+
+	test.each(["key", "member", "team"] as const)(
+		"applies the %s IP policy to the list and bundle",
+		async (scope) => {
+			await createSkill();
+			const rule = {
+				ruleType: "allow_ip_cidrs" as const,
+				ruleValue: { ipCidrs: ["192.0.2.0/24"] },
+			};
+			if (scope === "key") {
+				await db.insert(tables.apiKeyIamRule).values({ ...rule, apiKeyId });
+			} else if (scope === "member") {
+				await db
+					.insert(tables.userIamRule)
+					.values({ ...rule, userOrganizationId: membershipId });
+			} else {
+				const teamId = "skill-test-team";
+				await db
+					.insert(tables.organizationTeam)
+					.values({ id: teamId, organizationId, name: "Skills" });
+				await db
+					.update(tables.userOrganization)
+					.set({ role: "developer", teamId })
+					.where(eq(tables.userOrganization.id, membershipId));
+				await db
+					.insert(tables.userProject)
+					.values({ userOrganizationId: membershipId, projectId });
+				await db
+					.insert(tables.organizationTeamProject)
+					.values({ teamId, projectId });
+				await db
+					.insert(tables.organizationTeamIamRule)
+					.values({ ...rule, teamId });
+			}
+			for (const path of ["", "/code-review"]) {
+				expect((await cli(path)).status).toBe(403);
+				expect((await cli(path, token, "198.51.100.1")).status).toBe(403);
+				expect((await cli(path, token, "192.0.2.1")).status).toBe(200);
+			}
+		},
+	);
 
 	test("publishes an imported bundle, updates it, disables it, and deletes it", async () => {
 		const skill = await createSkill();
