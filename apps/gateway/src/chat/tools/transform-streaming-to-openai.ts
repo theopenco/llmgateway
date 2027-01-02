@@ -954,7 +954,9 @@ export function transformStreamingToOpenai(
 							: mapFinishReasonToOpenai(
 									candidate.finishReason,
 									usedProvider,
-									toolCalls.length > 0,
+									// Google may send the calls and the finish reason in
+									// separate chunks.
+									toolCallIndex > 0,
 									data.promptFeedback?.blockReason,
 								),
 				};
@@ -978,10 +980,11 @@ export function transformStreamingToOpenai(
 
 				const finishChoices = candidates.length
 					? candidates.map((candidate, candidateIdx) => {
-							const candidateParts: any[] = candidate?.content?.parts ?? [];
-							const candidateHasFunctionCalls = candidateParts.some(
-								(part) => part.functionCall,
-							);
+							// This chunk has no calls, but earlier ones may have had some.
+							const candidateHasFunctionCalls =
+								(options?.googleToolCallIndices?.get(
+									candidate.index ?? candidateIdx,
+								) ?? 0) > 0;
 							const finishReason = candidate.finishReason as string | undefined;
 
 							return {

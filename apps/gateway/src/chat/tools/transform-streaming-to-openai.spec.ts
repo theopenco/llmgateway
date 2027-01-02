@@ -298,6 +298,46 @@ describe("transformStreamingToOpenai", () => {
 		}
 	});
 
+	it.each([
+		["empty text", { content: { parts: [{ text: "" }] } }],
+		["no content", {}],
+	])(
+		"reports earlier Google tool calls when the last chunk has %s",
+		(_name, last) => {
+			const googleToolCallIndices = new Map<number, number>();
+			const finishReasons = (candidates: unknown[]) =>
+				transformStreamingToOpenai(
+					"google-ai-studio",
+					"gemini-3.8-flash",
+					{ candidates },
+					[],
+					undefined,
+					true,
+					undefined,
+					undefined,
+					{ googleToolCallIndices },
+				).choices.map(
+					(choice: { finish_reason: string | null }) => choice.finish_reason,
+				);
+			const call = { functionCall: { name: "read_file", args: {} } };
+
+			expect(
+				finishReasons([
+					{ index: 0, content: { parts: [{ text: "Hello" }] } },
+					{ index: 1, content: { parts: [call] } },
+					{ index: 2, content: { parts: [call] } },
+				]),
+			).toEqual([null, null, null]);
+			expect(
+				finishReasons([
+					{ ...last, index: 0, finishReason: "STOP" },
+					{ ...last, index: 1, finishReason: "STOP" },
+					{ ...last, index: 2, finishReason: "MAX_TOKENS" },
+				]),
+			).toEqual(["stop", "tool_calls", "length"]);
+		},
+	);
+
 	it("keeps streamed thought signatures inline without caching them", () => {
 		setexMock.mockClear();
 		const result = transformStreamingToOpenai(
