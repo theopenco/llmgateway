@@ -639,6 +639,7 @@ const googleEvents = () => [
 			{ content: { parts: [{ text: "x" }] } },
 		],
 	},
+	{ candidates: [{ finishReason: "STOP" }] },
 	...[
 		"STOP",
 		"MAX_TOKENS",

@@ -427,7 +427,7 @@ priv fn google(mut s: State, a: About, data: gateway.value.Value, mut ids: Vec<s
         made.push(named("choices", .List(move choices)))
     } else if is_blocked || is_over {
         let ends: Vec<gateway.value.Value> = []
-        for i in 0..candidates.len() { ends.push(choice(number_of(candidates[i], i), assistant(), google_reason(a, candidates[i], false, is_blocked, true))) }
+        for i in 0..candidates.len() { ends.push(choice(number_of(candidates[i], i), assistant(), google_reason(a, candidates[i], has_called(s, place_of(candidates[i], i)), is_blocked, true))) }
         if candidates.is_empty() { ends.push(choice(.Number(0.0), assistant(), .Text(finish_reason(.None, a.provider, false, is_blocked)))) }
         made.push(named("choices", .List(move ends)))
     } else {
@@ -440,6 +440,9 @@ priv fn google(mut s: State, a: About, data: gateway.value.Value, mut ids: Vec<s
 
 priv fn number_of(candidate: gateway.value.Value, i: u64) -> gateway.value.Value { if gateway.value.get(candidate, "index") is .Some(found) && found is .Number(n) { .Number(n) } else { .Number(i.to_f64()) } }
 
+/// The key under which a stream remembers a candidate.
+priv fn place_of(candidate: gateway.value.Value, i: u64) -> str { key_of(.Some(or(gateway.value.get(candidate, "index"), .Number(i.to_f64())))) }
+
 /// `is_last` is for an event in which nobody says anything, where a missing reason counts as one.
 priv fn google_reason(a: About, candidate: gateway.value.Value, has_calls: bool, is_blocked: bool, is_last: bool) -> gateway.value.Value {
     let reason = gateway.value.get(candidate, "finishReason")
@@ -447,13 +450,13 @@ priv fn google_reason(a: About, candidate: gateway.value.Value, has_calls: bool,
     .Text(finish_reason(if reason is .Some(found) && found is .Text(said) { .Some(said.clone()) } else { .None }, a.provider, has_calls, is_blocked))
 }
 
-/// What a candidate says in this event, nothing if it has no content, and whether it calls a tool.
+/// What a candidate says in this event, nothing if it has no content, and whether it has called a tool so far.
 priv fn google_choice(mut s: State, a: About, data: gateway.value.Value, candidate: gateway.value.Value, i: u64, mut ids: Vec<str>) -> (Option<Vec<gateway.value.Field>>, bool) fails { Odd } {
     let given = at(candidate, ["content", "parts"])
     if given is .Some(it) && !(it is .List(_) | .Null) { fail Odd {} }
     let parts = items_of(given)
     if parts.any({ part => part is .Null }) { fail Odd {} }
-    let place = key_of(.Some(or(gateway.value.get(candidate, "index"), .Number(i.to_f64()))))
+    let place = place_of(candidate, i)
     let content: str = ""
     let thoughts: str = ""
     let has_text = false
@@ -489,9 +492,9 @@ priv fn google_choice(mut s: State, a: About, data: gateway.value.Value, candida
         if gateway.value.get(page, "web") is .Some(web) && gateway.value.is_truthy(web) { pages.push(citation(or(gateway.value.get(web, "uri"), .Text("")), gateway.value.or_undefined(gateway.value.get(web, "title")))) }
     }
     if !pages.is_empty() { delta.push(named("annotations", .List(move pages))) }
-    if has_text || has_thoughts || has_images || has_calls || has_signature { return (.Some(delta), has_calls) }
+    if has_text || has_thoughts || has_images || has_calls || has_signature { return (.Some(delta), has_called(s, place)) }
     // Another candidate may have content, and then this one is shown with all it has.
-    (if delta.len() > 1 { .Some(delta) } else { .None }, has_calls)
+    (if delta.len() > 1 { .Some(delta) } else { .None }, has_called(s, place))
 }
 
 /// `buildGoogleReasoningDetails`: signed parts, so that a client can send them back.
@@ -541,6 +544,9 @@ priv fn shown(value: Option<view gateway.value.Value>) -> str {
 }
 
 priv fn picture(url: str) -> gateway.value.Value { .Object([named("type", .Text("image_url")), named("image_url", .Object([named("url", text(url))]))]) }
+
+/// Whether a candidate has called a tool, in this event or an earlier one.
+priv fn has_called(s: State, place: str) -> bool { s.calls.any({ known => known.0 == place && known.1 > 0.0 }) }
 
 priv fn google_calls(mut s: State, place: str, parts: Vec<gateway.value.Value>, mut ids: Vec<str>) -> gateway.value.Value {
     let calls: Vec<gateway.value.Value> = []

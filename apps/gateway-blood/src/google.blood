@@ -1311,6 +1311,8 @@ priv struct Candidate {
     /// `None` when there is no `finishReason`, empty when there is one that says nothing.
     reason: Option<str> = .None,
     index: u64 = 0,
+    /// Whether it has called a tool, in this event or an earlier one.
+    calls_tools: bool = false,
     /// The pages the answer rests on, as a list without brackets.
     sources: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Whether a search shows at all, and what it was asked, if Google says.
@@ -1353,7 +1355,7 @@ priv fn read_candidate(found: std.json.DocNode, index: u64, mut p: Progress, mos
     }
     let parts: Option<std.json.DocNode> = if found.get("content") is .Some(content) { gateway.completion.present(content, "parts") } else { .None }
     let said = read_parts(parts, mut p, most_parts)?
-    let candidate = Candidate { said: move said, reason: move reason, index }
+    let candidate = Candidate { said: move said, reason: move reason, index, calls_tools: p.at.calls > 0 }
     if set_under(found, "groundingMetadata") is .Some(grounding) { read_grounding(mut candidate, grounding) }
     candidate
 }
@@ -1614,9 +1616,9 @@ priv fn has_output(said: Said) -> bool { said.has_text || said.has_thought || sa
 priv fn shown_reason(candidate: Candidate, has_output: bool, is_over: bool, is_blocked: bool) -> Option<str> {
     if has_output {
         let .Some(raw) = candidate.reason else { return .None }
-        return .Some(client_reason(raw, candidate.said.call_count > 0, is_blocked))
+        return .Some(client_reason(raw, candidate.calls_tools, is_blocked))
     }
-    if is_over { .Some(client_reason(candidate.reason ?? "", false, is_blocked)) } else { .None }
+    if is_over { .Some(client_reason(candidate.reason ?? "", candidate.calls_tools, is_blocked)) } else { .None }
 }
 
 priv fn push_choices(mut json: std.bytes.Bytes, first: Candidate, others: Vec<Candidate>, event: std.json.DocNode, has_output: bool, is_over: bool, is_blocked: bool) {
