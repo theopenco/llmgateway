@@ -1262,6 +1262,11 @@ describe("worker", () => {
 					["negative", { ...errorDetails, statusCode: -1 }, null],
 					["fraction", { ...errorDetails, statusCode: 429.5 }, null],
 					["huge", { ...errorDetails, statusCode: 99_999_999_999 }, null],
+					["below-http", { ...errorDetails, statusCode: 99 }, null],
+					["lowest", { ...errorDetails, statusCode: 100 }, 100],
+					["highest", { ...errorDetails, statusCode: 599 }, 599],
+					["above-http", { ...errorDetails, statusCode: 600 }, null],
+					["three-digits", { ...errorDetails, statusCode: 999 }, null],
 				];
 				for (const [id, details] of cases) {
 					await insertLog(id, daysAgo(35), {
@@ -1298,6 +1303,14 @@ describe("worker", () => {
 					},
 				};
 				const own = { usedMode: "api-keys", mode: "api-keys" } as const;
+				// A failed cancel that holds a cancel text anywhere else.
+				const failedCancel = (details: object) => ({
+					...cancel,
+					errorDetails: details as typeof errorDetails,
+				});
+				const nested = { responseText: cancelText };
+				const failed = { ...errorDetails, responseText: "provider failure" };
+				const quoted = `","responseText":"${cancelText}"`;
 				const refused = {
 					finishReason: "client_error",
 					unifiedFinishReason: "client_error",
@@ -1311,7 +1324,47 @@ describe("worker", () => {
 				const cases = {
 					failure: [{}, neutral],
 					"failed-cancel": [cancel, neutral],
+					"nested-after": [
+						failedCancel({ ...failed, message: nested }),
+						neutral,
+					],
+					"nested-before": [
+						failedCancel({
+							statusCode: 429,
+							message: nested,
+							statusText: PRIVATE,
+							responseText: "provider failure",
+						}),
+						neutral,
+					],
+					"nested-status-text": [
+						failedCancel({ ...failed, statusText: nested }),
+						neutral,
+					],
+					"quoted-status-text": [
+						failedCancel({ ...failed, statusText: quoted }),
+						neutral,
+					],
+					"quoted-response": [
+						failedCancel({ ...failed, responseText: quoted }),
+						neutral,
+					],
+					"longer-text": [
+						failedCancel({ ...failed, responseText: `${cancelText} by us` }),
+						neutral,
+					],
 					cancel: [ordinary, expired(499, cancelText)],
+					"cancel-with-escapes": [
+						{
+							...ordinary,
+							errorDetails: {
+								...ordinary.errorDetails,
+								statusText: 'a "b" \\ \u0000 \ud83d',
+								cause: PRIVATE,
+							},
+						},
+						expired(499, cancelText),
+					],
 					"cancel-without-details": [
 						{ ...cancel, hasError: false, errorDetails: null },
 						null,

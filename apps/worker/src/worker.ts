@@ -1066,12 +1066,13 @@ const LOG_RETENTION_CURSOR_MAX_AGE_MS = 60 * 60 * 1000;
 export const ERROR_DETAILS_CLEANUP_START_SETTING_ID =
 	"log-error-details-cleanup-start";
 
-// Matched on the JSON text, since a JSON operator fails on an escaped NUL or half
-// an emoji and would stop the cleanup. Every writer puts the status first, and
-// quotes inside a stored text are escaped, so only the real keys match.
-const STORED_STATUS_PATTERN =
-	'^\\s*\\{\\s*"statusCode"\\s*:\\s*(0|[1-9][0-9]{2})\\s*[,}]';
-const STORED_CANCEL_PATTERN = `"responseText"\\s*:\\s*"(${[...CANCEL_MESSAGES].join("|")})"`;
+// Matched on the JSON text from its start, since a JSON operator fails on an
+// escaped NUL or half an emoji and would stop the cleanup. Every writer puts the
+// status, its text and the response text first, in this order; anything else,
+// such as the same words in a nested or quoted text, does not match.
+const STORED_STATUS = "0|[1-5][0-9]{2}";
+const STORED_STATUS_PATTERN = `^\\s*\\{\\s*"statusCode"\\s*:\\s*(${STORED_STATUS})\\s*[,}]`;
+const STORED_CANCEL_PATTERN = `^\\s*\\{\\s*"statusCode"\\s*:\\s*(?:${STORED_STATUS})\\s*,\\s*"statusText"\\s*:\\s*"(?:[^"\\\\]|\\\\.)*"\\s*,\\s*"responseText"\\s*:\\s*"(${[...CANCEL_MESSAGES].join("|")})"\\s*[,}]`;
 
 const createdSinceErrorCleanupStart = sql`${log.createdAt} >= (SELECT ${tables.systemSetting.createdAt} FROM ${tables.systemSetting} WHERE ${tables.systemSetting.id} = ${ERROR_DETAILS_CLEANUP_START_SETTING_ID})`;
 
