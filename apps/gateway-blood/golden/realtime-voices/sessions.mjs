@@ -396,6 +396,27 @@ const scribeUp = [
 	{ error: "bare" },
 	{ message_type: "other" },
 ];
+/** What becomes of a turn whose text so far is revised. */
+const revised = [
+	[
+		"Hello,",
+		"Hello world.",
+		"Hello world. How are",
+		"Hello world. How are you doing today?",
+	],
+	["No.", "No smoking is allowed."],
+	["No,", "No smoking, is", "No smoking is", "No smoking, is allowed"],
+	["Hello", "Hello.", "Hello!", "Hello", "Hello, world", "Hello world again"],
+	["I can go", "I can't go today", "I can go today"],
+	["cannot", "can not go", "cannot go"],
+	["no no.", "no", "no no no,", "no no no no"],
+	["So 10,", "So 10,000.", "So 10,000.5 people"],
+	["Hello—", "Hello world – ", `Hello world${" ".repeat(50)}... there`],
+	["Α\u1ab0Σ,", "α\u1ab0ς next", "Α\u1ab0Σ next", "Α\u1ab0Σ next.\u0301"],
+	["Cafe", "Cafe\u0301, 👩‍👩‍👧!", "Cafe\u0301, 👩‍👩‍👧 très"],
+	["你好，", "你好世界。", "你好世界！今天"],
+	["...", "…", "... Hello"],
+];
 const scribeUpWrong = [
 	"nope",
 	"[]",
@@ -691,6 +712,27 @@ for (const kind of Object.keys(kinds)) {
 				);
 			}
 		}
+	}
+	if (kind === "scribe") {
+		// The random sessions stay what they were.
+		const before = seed;
+		for (const [i, partials] of revised.entries()) {
+			await add(`revised ${i + 1}`, {}, async () => {
+				const session = await open(kind);
+				await begin(kind, session);
+				for (const message of [
+					...partials.map((value) => said("partial_transcript", value)),
+					said("committed_transcript", partials.at(-1)),
+				]) {
+					await session.step("up", session.ups.length, text(message));
+				}
+				await yes(session);
+				await session.step("hang_up", 1001, "server_shutdown");
+				await yes(session);
+				return session.steps;
+			});
+		}
+		seed = before;
 	}
 	const rounds = (kind === "scribe" ? 30 : 60) * scale;
 	for (let i = 0; i < rounds; i++) {
