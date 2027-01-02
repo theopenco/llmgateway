@@ -55,8 +55,12 @@ const PROVIDER_FAILURES = new Set<string | null>([
 	"upstream_error",
 ]);
 
-/** Texts of an ordinary cancel, which holds no provider error. */
-const CANCEL_MESSAGES = new Set([
+/**
+ * Texts of an ordinary cancel, which holds no provider error. The log cleanup
+ * keeps them on expired rows and builds a pattern from them: letters and spaces
+ * only.
+ */
+export const CANCEL_MESSAGES = new Set([
 	"This operation was aborted",
 	"The operation was aborted due to timeout",
 	"Speech request canceled",

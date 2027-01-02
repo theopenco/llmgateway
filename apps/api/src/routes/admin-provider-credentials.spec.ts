@@ -40,6 +40,7 @@ import {
 } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
+import { EXPIRED_ERROR_TEXT } from "@llmgateway/shared/log-retention";
 
 import type * as LlmGatewayActions from "@llmgateway/actions";
 import type { ProviderModelMapping } from "@llmgateway/models";
@@ -2992,6 +2993,38 @@ describe("managed credential reorder cache invalidation", () => {
 				{ headers: { Cookie: cookie } },
 			);
 			expect(missing.status).toBe(404);
+		});
+
+		test("groups expired errors by status over a long window", async () => {
+			const expired = (statusCode: number) => ({
+				providerKeyId,
+				cost: 0,
+				error: "upstream_error" as const,
+				errorDetails: {
+					statusCode,
+					statusText: "",
+					responseText: EXPIRED_ERROR_TEXT,
+				},
+			});
+			await seedTraffic([expired(503), expired(503), expired(429), expired(0)]);
+
+			for (const window of ["90d", "365d"]) {
+				const res = await app.request(
+					`/admin/provider-keys/${providerKeyId}/error-types?window=${window}`,
+					{ headers: { Cookie: cookie } },
+				);
+				expect(res.status).toBe(200);
+				const body = (await res.json()) as {
+					errors: { statusCode: number | null; count: number }[];
+				};
+				expect(
+					body.errors.map((error) => [error.statusCode, error.count]),
+				).toEqual([
+					[503, 2],
+					[0, 1],
+					[429, 1],
+				]);
+			}
 		});
 
 		test("scopes a key's errors by class, client errors opt-in", async () => {

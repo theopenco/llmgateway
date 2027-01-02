@@ -7,6 +7,7 @@ import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, shortLogColumns, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import { EXPIRED_ERROR_TEXT } from "@llmgateway/shared/log-retention";
 import {
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
 	PLATFORM_PROVIDER_REJECTION_MESSAGE,
@@ -509,6 +510,24 @@ describe("provider errors on customer log reads", () => {
 		statusText: "Bad Gateway",
 		responseText: PLATFORM_PROVIDER_ERROR_MESSAGE,
 	};
+
+	test("an expired error keeps its status, which a platform key still hides", async () => {
+		const errorDetails = {
+			statusCode: 429,
+			statusText: "",
+			responseText: EXPIRED_ERROR_TEXT,
+		};
+		await seedLog({ errorDetails, dataRetentionCleanedUp: true });
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row.errorDetails).toEqual(BAD_GATEWAY);
+		}
+
+		await db.update(tables.log).set({ usedMode: "api-keys" });
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row.errorDetails).toEqual(errorDetails);
+		}
+	});
+
 	const accountFailures = [401, 402, 403, 429].map((statusCode) => {
 		const reason = statusCode === 429 ? "upstream_error" : "gateway_error";
 		return {
